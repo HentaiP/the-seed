@@ -71,6 +71,8 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(session.world.minute, 35)
         with self.assertRaises(TypeError):
             Session(world(), None, 10)                     # minutes_per_turn is a keyword
+        with self.assertRaises(TypeError):
+            session.act("我四處看看。", False)               # and so is advance
 
     def test_without_a_configured_model_a_turn_can_be_previewed_but_not_played(self):
         for model in (None, UnconfiguredText()):

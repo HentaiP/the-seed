@@ -276,7 +276,11 @@ class ScratchRootTests(TempTree):
         with mock.patch.dict(os.environ, {"TMPDIR": str(self.base)}):
             scratch = fs.create_scratch()
         try:
-            scratch.write(["zone", "card.md"], b"WRITTEN")
+            scratch.write("zone/card.md", b"WRITTEN")                       # a slash path, or its parts
+            scratch.write(["zone", "other.md"], b"OTHER")
+            for bad in ("zone/../escape.md", "./x.md", "zone//y.md", "zone/card.md"):
+                with self.subTest(bad), self.assertRaises(fs.ScratchError):
+                    scratch.write(bad, b"x")
             with scratch.root() as written:
                 self.assertEqual(written.path, scratch.path)
                 os.rename(scratch.path, self.base / "moved")                # wherever its name points by then

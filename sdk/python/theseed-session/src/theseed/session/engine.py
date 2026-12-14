@@ -247,7 +247,7 @@ class Session:
         return {"planner": planner, "writer": {"messages": msgs, "schema": turn_schema(world, cast, with_flags=not self.plan)},
                 "note": note}
 
-    def act(self, player_input: str, advance: bool = True) -> "TurnResult":
+    def act(self, player_input: str, *, advance: bool = True) -> "TurnResult":
         """Play one turn on `player_input`. A turn the gatekeeper refuses is discarded and changes nothing; a committed
         one sets at most one flag, records the history and (with `advance`) moves the clock on."""
         if not is_configured(self.llm):

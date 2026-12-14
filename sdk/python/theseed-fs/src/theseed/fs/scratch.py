@@ -316,8 +316,11 @@ class Scratch:
             fd = self._dirs[key] = make_dir_at(self.dir(key[:-1]), key[-1])
         return fd
 
-    def write(self, parts: list[str], data: bytes) -> None:
-        """Create the file `<scratch>/parts...` (its directories as needed) and write `data` to it."""
+    def write(self, rel, data: bytes) -> None:
+        """Create the file `<scratch>/rel` (a `/`-separated path, or its parts; its directories as needed) and write
+        `data` to it. Every name is created exclusively below its parent's descriptor: `..`, `.`, an empty name or one
+        that exists already is refused (ScratchError)."""
+        parts = rel.split("/") if isinstance(rel, str) else list(rel)
         write_file_at(self.dir(parts[:-1]), parts[-1], data)
 
     def root(self) -> "PackRoot":
