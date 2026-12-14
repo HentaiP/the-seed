@@ -13,8 +13,9 @@ whose id cannot be known: the 2025-11-25 schema makes the id optional but not nu
 everywhere else it is `"id": null`. `params.task` on a request is ignored: no `tasks` capability is declared, and the
 2025-11-25 task rules say a receiver without it processes the request normally.
 
-SIGTERM and SIGHUP end the server (exit status 143 or 129) through `theseed.mcp.termination`, after the scratch
-directory of a running call is removed; this module is the one place that names and installs them.
+SIGTERM and SIGHUP end the server (exit status 143 or 129), and on Windows Ctrl+Break (SIGBREAK, exit status 149),
+through `theseed.mcp.termination`, after the scratch directory of a running call is removed; this module is the one place
+that names and installs them. Ctrl+C is Python's KeyboardInterrupt (exit status 130).
 
     seed-mcp --root .                 # installed (from a checkout: its templates and specs are served)
     seed-mcp --root . --checkout ~/the-seed     # installed anywhere else: name the checkout to serve
@@ -396,10 +397,14 @@ OVERSIZE = _Oversize()
 # --------------------------------------------------------------------------- entry point
 
 
+TERMINATION_SIGNALS = ("SIGTERM", "SIGHUP", "SIGBREAK")
+
+
 def install_termination_handlers() -> None:
-    """Make SIGTERM and SIGHUP raise (see _exit_on_signal): either would otherwise kill the process with a
-    scratch directory still on disk. The one place the server names a POSIX signal."""
-    for name in ("SIGTERM", "SIGHUP"):
+    """Make SIGTERM and SIGHUP (and Ctrl+Break on Windows) raise (see _exit_on_signal): each would otherwise kill the
+    process with a scratch directory still on disk. The one place the server names a signal; one this platform does not
+    have is skipped."""
+    for name in TERMINATION_SIGNALS:
         try:
             signal.signal(getattr(signal, name), termination._exit_on_signal)
         except (AttributeError, ValueError):     # no such signal here, or not the main thread: nothing to install
