@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Offline tests for the theseed.session API: Session, TurnResult and the preview (the engine's rules themselves are
+covered by kernel/runtime's suites and the golden turns).
+
+    python sdk/python/tests/test_session.py
+"""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[2]
+for _src in sorted(HERE.parent.glob("*/src"), reverse=True):      # run from a checkout, installed or not
+    if str(_src) not in sys.path:
+        sys.path.insert(0, str(_src))
+
+from theseed.llm import UnconfiguredText  # noqa: E402
+from theseed.pack import load_zone  # noqa: E402
+from theseed.session import DISCARDED_TURN, Session, TurnResult  # noqa: E402
+from theseed.world import World  # noqa: E402
+
+EXAMPLE = REPO / "kernel" / "runtime" / "examples" / "mistweir"
+PLAN = {"player_intent": "看看四周", "beat": "艾德溫在塔下補燈芯", "progress": "日常互動", "on_stage": ["艾德溫"], "set_flags": []}
+SCENE = {"narration": "你走到燈守塔下，燈油的味道混著河泥，堰堤的水聲一陣一陣。", "present": ["艾德溫"],
+         "dialogue": [{"speaker": "艾德溫", "line": "燈芯還在，油沒了。"}], "choices": ["問燈油", "去淺灘"]}
+
+
+class Scripted:
+    def __init__(self, *answers):
+        self.answers, self.calls = list(answers), []
+
+    def chat_json(self, messages, schema, name, temperature=None):
+        self.calls.append(name)
+        return self.answers.pop(0)
+
+
+def world(minute: int = 25) -> World:
+    return World(load_zone(EXAMPLE, "zones/zone-001"), seed=7, start_minute=minute)
+
+
+class SessionTests(unittest.TestCase):
+    def test_a_committed_turn_is_a_turn_result(self):
+        session = Session(world(), Scripted(PLAN, SCENE))
+        result = session.act("我四處看看。")
+        self.assertIsInstance(result, TurnResult)
+        self.assertEqual((result.status, result.committed, result.flags_set, result.notes, result.world_snapshot),
+                         ("committed", True, (), (), None))
+        self.assertTrue(result.text.startswith("你走到燈守塔下"))
+        self.assertIn("艾德溫：「燈芯還在，油沒了。」", result.text)
+        self.assertEqual(result.render(), result.text)
+        self.assertEqual((session.turn, session.world.minute), (1, 30))
+
+    def test_a_discarded_turn_changes_nothing_and_renders_the_notice(self):
+        session = Session(world(0), Scripted({**PLAN, "set_flags": ["mw_beast_slain"]}))
+        result = session.act("我把水獸殺了。")
+        self.assertEqual((result.status, result.text, result.flags_set), ("discarded", "", ()))
+        self.assertEqual(len(result.notes), 1)
+        self.assertIn("mw_beast_slain", result.notes[0])
+        self.assertEqual(result.render(), DISCARDED_TURN + "\n" + result.notes[0])
+        self.assertEqual((session.turn, session.world.minute, session.world.flags), (0, 0, set()))
+
+    def test_the_options_are_keywords_and_a_model_can_come_in_a_set(self):
+        models = SimpleNamespace(text=Scripted(PLAN, SCENE))
+        session = Session(world(), models, memory=object(), plan=True, attempts=1, history_turns=2, minutes_per_turn=10)
+        self.assertIs(session.llm, models.text)
+        self.assertEqual(session.act("我四處看看。").status, "committed")
+        self.assertEqual(session.world.minute, 35)
+        with self.assertRaises(TypeError):
+            Session(world(), None, 10)                     # minutes_per_turn is a keyword
+
+    def test_without_a_configured_model_a_turn_can_be_previewed_but_not_played(self):
+        for model in (None, UnconfiguredText()):
+            with self.subTest(model=type(model).__name__):
+                session = Session(world(), model)
+                with self.assertRaises(RuntimeError):
+                    session.act("我四處看看。")
+                self.assertIn("writer", session.preview("我四處看看。"))
+
+    def test_the_preview_is_the_requests_a_turn_would_send(self):
+        session = Session(world(), None)
+        preview = session.preview("我四處看看。")
+        self.assertEqual([m["role"] for m in preview["planner"]["messages"]], ["system", "user"])
+        self.assertEqual(preview["planner"]["schema"]["required"], ["player_intent", "beat", "progress", "on_stage", "set_flags"])
+        self.assertTrue(preview["writer"]["messages"][-1]["content"].endswith("（以上為預覽用的佔位規劃）"))
+        self.assertIn("persona: npc-mw-ferry-girl", preview["writer"]["messages"][-1]["content"])    # every persona, in a preview
+        self.assertIsNotNone(preview["note"])
+        self.assertNotIn("set_flags", preview["writer"]["schema"]["properties"])
+        unplanned = Session(world(), None, plan=False).preview("我四處看看。")
+        self.assertIsNone(unplanned["planner"])
+        self.assertIsNone(unplanned["note"])
+        self.assertIn("set_flags", unplanned["writer"]["schema"]["properties"])
+        self.assertNotIn("persona:", unplanned["writer"]["messages"][-1]["content"])
+
+
+if __name__ == "__main__":
+    unittest.main()
