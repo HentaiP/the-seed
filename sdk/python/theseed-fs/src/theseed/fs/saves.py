@@ -8,6 +8,12 @@ O_APPEND, read under a byte limit, listed or removed, always relative to its par
 special file (FIFO, socket, device) anywhere below the root is refused, never followed or opened for writing; renaming
 or replacing the root, an ancestor of it or a directory on the way after it was opened sends nothing elsewhere.
 
+A file that is changed in place (appended to, or locked) must have no other name: a hard link would carry the change
+to the file behind it, another NPC's ledger or something outside the save, so one with other links is refused (EMLINK)
+before a byte is written. A replace never changes the file it replaces, so it needs no such check. `lock(rel)` holds an
+exclusive lock on a lock file while a block runs, across processes (flock on POSIX, a locked byte on Windows): what
+`theseed.memory` takes around every change of one NPC's files.
+
 Everything a save holds is written through this class: `world.json` (`theseed.session`) and the NPC memory directories
 (`theseed.memory`). One thing is not: SQLite opens its database by path. `sqlite_path(rel)` hands such a path out only
 after the directories on the way have been walked from the descriptor (made when missing), the entry has been checked to
@@ -28,9 +34,11 @@ every operation (ValueError), as a closed PackRoot does.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import os
 import stat
+import time
 from pathlib import Path
 
 from . import _posix, _windows
@@ -46,6 +54,9 @@ _NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _BINARY = getattr(os, "O_BINARY", 0)
 _CREATE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW | _CLOEXEC | _BINARY
 _APPEND = os.O_WRONLY | os.O_APPEND | os.O_CREAT | _NOFOLLOW | _CLOEXEC | _NONBLOCK | _BINARY
+_LOCK = os.O_RDWR | os.O_CREAT | _NOFOLLOW | _CLOEXEC | _NONBLOCK | _BINARY
+LOCK_TIMEOUT = 10.0          # seconds a lock is waited for before TimeoutError
+_LOCK_POLL = 0.02
 
 
 def _refused(kind: str | None, name: str) -> OSError:
@@ -66,6 +77,23 @@ def _kind_of(info: os.stat_result) -> str:
     if stat.S_ISREG(mode):
         return "file"
     return "other"
+
+
+def _single(fd: int, name: str) -> None:
+    """Refuse an open file that is not a regular file, or that has other names (hard links): it is about to be changed
+    in place, and the change must not reach a file behind another name."""
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):
+        raise _refused("other", name)
+    if info.st_nlink > 1:
+        raise OSError(errno.EMLINK, "a file with other links (hard links) is refused in a save directory", name)
+
+
+def _lock_calls():
+    """(try_lock, unlock) of this platform's file locks."""
+    if _windows.available():
+        return _windows.try_lock, _windows.unlock
+    return _posix.try_lock, _posix.unlock
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -284,7 +312,8 @@ class SaveRoot(PackRoot):
 
     def append(self, rel, data: bytes) -> None:
         """Append `data` to the file `rel` (made, 0600, with its directories, when missing) and fsync it. The file is
-        opened with O_NOFOLLOW and checked with fstat before a byte is written: a link or a special file is refused."""
+        opened with O_NOFOLLOW and checked with fstat before a byte is written: a link, a special file or a file with other
+        names (hard links, EMLINK) is refused."""
         self._live()
         parts = _plain_parts(rel)
         if not parts:
@@ -314,10 +343,59 @@ class SaveRoot(PackRoot):
             finally:
                 os.close(dfd)
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                raise _refused("other", name)
+            _single(fd, name)
             _write_all(fd, data)
             os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    @contextlib.contextmanager
+    def lock(self, rel, *, timeout: float = LOCK_TIMEOUT):
+        """Hold an exclusive lock on the file `rel` (made, empty and 0600, with its directories, when missing) while the
+        block runs. Another process, or another root in this one, that locks the same file waits for it, at most
+        `timeout` seconds (then TimeoutError: nothing waits forever). The file is reached and checked as `append`
+        reaches and checks one (no link, no special file, no other names) and is never written. Not reentrant: the same
+        root locking the file again inside the block waits for itself."""
+        self._live()
+        parts = _plain_parts(rel)
+        if not parts:
+            raise OSError(errno.EINVAL, "a file name is needed")
+        name = parts[-1]
+        if self.handle is not None:
+            with self._handle(parts[:-1], True) as directory:
+                fd = _windows.as_fd(_windows.open_lock(directory, name, private=True), os.O_RDWR)
+        elif self.fd is None:
+            directory = self._fallback_dirs(parts[:-1], True)
+            try:
+                kind = _kind_of(os.lstat(directory / name))
+            except FileNotFoundError:
+                kind = None
+            if kind not in (None, "file"):
+                raise _refused(kind, name)
+            fd = os.open(directory / name, _LOCK, FILE_MODE)
+        else:
+            dfd = self._dir(parts[:-1], True)
+            try:
+                try:
+                    fd = os.open(name, _LOCK, FILE_MODE, dir_fd=dfd)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.EMLINK, errno.ENXIO, errno.EISDIR):
+                        raise _refused(self._entry(dfd, name), name) from None
+                    raise
+            finally:
+                os.close(dfd)
+        try:
+            _single(fd, name)
+            try_lock, unlock = _lock_calls()
+            deadline = time.monotonic() + timeout
+            while not try_lock(fd):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(errno.ETIMEDOUT, f"the lock was not given within {timeout:g} seconds", name)
+                time.sleep(_LOCK_POLL)
+            try:
+                yield
+            finally:
+                unlock(fd)
         finally:
             os.close(fd)
 

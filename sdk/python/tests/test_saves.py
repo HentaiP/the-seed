@@ -13,6 +13,7 @@ import sqlite3
 import stat
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -141,6 +142,101 @@ class SaveRootTests(TempSave):
         sub.write_atomic("core.md", b"c")
         self.assertEqual((self.base / "memory/npc-c/core.md").read_bytes(), b"c")
         self.assertIsInstance(sub, SaveRoot)
+
+
+class HardLinkTests(TempSave):
+    """A file with other names is never changed in place: a change through one name would change every other one."""
+
+    def setUp(self):
+        super().setUp()
+        self.save = self.opened(self.base / "save", create=True)
+        self.victim = self.base / "victim"
+        self.victim.write_bytes(b"untouched\n")
+
+    def link(self, rel: str) -> Path:
+        target = self.base / "save" / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.link(self.victim, target)
+        except OSError:
+            self.skipTest("this file system has no hard links")
+        return target
+
+    def test_an_append_to_a_file_with_other_links_is_refused(self):
+        self.link("memory/npc/events.jsonl")
+        with self.assertRaises(OSError) as caught:
+            self.save.append("memory/npc/events.jsonl", b'{"evil": 1}\n')
+        self.assertEqual(caught.exception.errno, errno.EMLINK)
+        self.assertEqual(self.victim.read_bytes(), b"untouched\n")
+
+    def test_a_lock_file_with_other_links_is_refused(self):
+        self.link("memory/npc/.lock")
+        with self.assertRaises(OSError) as caught, self.save.lock("memory/npc/.lock"):
+            pass
+        self.assertEqual(caught.exception.errno, errno.EMLINK)
+
+    def test_a_replace_leaves_the_other_names_alone(self):
+        self.link("core.md")
+        self.save.write_atomic("core.md", b"new")                 # the name is replaced, the other one keeps its file
+        self.assertEqual(self.victim.read_bytes(), b"untouched\n")
+        self.assertEqual((self.base / "save" / "core.md").read_bytes(), b"new")
+
+
+LOCKER = """
+import sys, time
+sys.path[:0] = sys.argv[3].split(__import__("os").pathsep)
+from theseed.fs import SaveRoot
+with SaveRoot.open(sys.argv[1]) as save, save.lock(sys.argv[2]):
+    print("held", flush=True)
+    sys.stdin.readline()
+"""
+
+
+class LockTests(TempSave):
+    def setUp(self):
+        super().setUp()
+        self.save = self.opened(self.base / "save", create=True)
+
+    def test_a_lock_is_exclusive_between_roots_and_is_given_back(self):
+        other = self.opened(self.base / "save")
+        with self.save.lock("memory/npc/.lock"):
+            started = time.monotonic()
+            with self.assertRaises(TimeoutError), other.lock("memory/npc/.lock", timeout=0.3):
+                pass
+            self.assertGreaterEqual(time.monotonic() - started, 0.25)
+        with other.lock("memory/npc/.lock", timeout=5):           # given back when the block ended
+            pass
+        if POSIX:
+            self.assertEqual(mode(self.base / "save" / "memory" / "npc" / ".lock"), 0o600)
+
+    def test_a_lock_is_exclusive_between_processes(self):
+        import subprocess
+        sources = os.pathsep.join(str(p) for p in sorted(HERE.parent.glob("*/src")))
+        holder = subprocess.Popen([sys.executable, "-c", LOCKER, str(self.base / "save"), "memory/npc/.lock", sources],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(holder.stdout.readline().strip(), "held")
+            with self.assertRaises(TimeoutError), self.save.lock("memory/npc/.lock", timeout=0.3):
+                pass
+            holder.stdin.write("done\n")
+            holder.stdin.flush()
+            self.assertEqual(holder.wait(timeout=60), 0)
+            with self.save.lock("memory/npc/.lock", timeout=5):
+                pass
+        finally:
+            if holder.poll() is None:
+                holder.kill()
+                holder.wait()
+            holder.stdin.close()
+            holder.stdout.close()
+
+    @unittest.skipUnless(SYMLINKS, NO_SYMLINKS)
+    def test_a_lock_is_never_taken_through_a_link(self):
+        outside = self.base / "outside"
+        outside.write_bytes(b"")
+        os.symlink(outside, self.base / "save" / ".lock")
+        with self.assertRaises(OSError), self.save.lock(".lock"):
+            pass
 
 
 class ClosedSaveTests(TempSave):

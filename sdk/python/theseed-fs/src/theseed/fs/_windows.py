@@ -334,6 +334,10 @@ if _LOADED:        # pragma: no cover - exercised on Windows only
                 raise _last_error() from None
             return info.dwVolumeSerialNumber, (info.nFileIndexHigh << 32) | info.nFileIndexLow
 
+    def link_count(handle: Handle) -> int:
+        """How many names (hard links) the file behind an open handle has."""
+        return int(_information(handle, FileStandardInfo, FILE_STANDARD_INFO).NumberOfLinks)
+
     def deleted(handle: Handle) -> bool:
         """Whether the file or directory behind an open handle has been deleted (or is being deleted)."""
         try:
@@ -621,19 +625,44 @@ if _LOADED:        # pragma: no cover - exercised on Windows only
                         disposition=FILE_CREATE, options=FILE_NON_DIRECTORY_FILE,
                         security=private_security(False) if private else None)
 
-    def open_append(directory: Handle, name: str, *, private: bool) -> Handle:
-        """The file `name` of an open directory opened for appending only (made, empty, when missing): a reparse point or
-        a directory there is refused before anything is written."""
-        handle = _nt_open(directory, check_name(name), FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
-                          disposition=FILE_OPEN_IF, security=private_security(False) if private else None)
+    def _open_single(directory: Handle, name: str, access: int, private: bool) -> Handle:
+        """The file `name` of an open directory (made, empty, when missing) with `access`: a reparse point, a directory,
+        anything but a disk file, or a file with other names (hard links: a change through this one would change them
+        too, EMLINK) is refused before a byte is written."""
+        handle = _nt_open(directory, check_name(name), access | FILE_READ_ATTRIBUTES, disposition=FILE_OPEN_IF,
+                          options=FILE_NON_DIRECTORY_FILE, security=private_security(False) if private else None)
         try:
             found = kind_of(attributes(handle)[0])
             if found != "file" or _GetFileType(handle.value) != FILE_TYPE_DISK:
                 raise _refuse(found if found != "file" else "other", name)
+            if link_count(handle) > 1:
+                raise OSError(errno.EMLINK, "a file with other links (hard links) is refused", name)
             return handle
         except BaseException:
             handle.close()
             raise
+
+    def open_append(directory: Handle, name: str, *, private: bool) -> Handle:
+        """The file `name` of an open directory opened for appending only (see `_open_single`)."""
+        return _open_single(directory, name, FILE_APPEND_DATA, private)
+
+    def open_lock(directory: Handle, name: str, *, private: bool) -> Handle:
+        """The file `name` of an open directory opened to be locked (read and write access, see `_open_single`)."""
+        return _open_single(directory, name, FILE_READ_DATA | FILE_WRITE_DATA, private)
+
+    def try_lock(fd: int) -> bool:
+        """Lock the first byte of the open file `fd` without waiting (msvcrt.locking: held by this descriptor, a range
+        past the end of an empty file included); False when another holds it."""
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
+        return True
+
+    def unlock(fd: int) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
 
     def as_fd(handle: Handle, flags: int) -> int:
         """A C runtime descriptor that owns the handle from now on (binary mode)."""

@@ -68,6 +68,25 @@ def open_beneath(root, parts, directory: bool = False, create: bool = False, dir
         raise
 
 
+def try_lock(fd: int) -> bool:
+    """Take an exclusive lock on the open file `fd` without waiting (flock: held by this open file, released when it is
+    closed); False when another holds it. Raises OSError ENOTSUP where there is no flock."""
+    try:
+        import fcntl
+    except ImportError:
+        raise OSError(errno.ENOTSUP, "this platform has no file locks") from None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+def unlock(fd: int) -> None:
+    import fcntl
+    fcntl.flock(fd, fcntl.LOCK_UN)
+
+
 def _kind(entry: os.DirEntry) -> str:
     """"link", "dir", "file" or "other" for one directory entry, as lstat sees it: a link is a link, whatever it points to."""
     try:
