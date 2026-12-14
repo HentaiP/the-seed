@@ -44,6 +44,7 @@ import os
 import random
 import re
 import sys
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -145,6 +146,12 @@ def _txt(v) -> bool:
     return isinstance(v, str) and bool(v.strip())
 
 
+def _name(v) -> bool:
+    """An identifier exactly as written: `fullmatch` runs on the original value, so surrounding whitespace is an error
+    and never quietly trimmed into a match."""
+    return isinstance(v, str) and bool(NAME_RE.fullmatch(v))
+
+
 MAGIC_SYSTEMS = ("none", "elemental", "tactical_tech", "custom")
 MANIFEST_SPEC = {
     "schema": _txt, "world_id": _txt, "display_name": _txt, "version": _txt, "license_content": _txt,
@@ -176,12 +183,12 @@ ENV_SPEC = {
     "cycles": lambda v: True,   # validated separately
 }
 ENV_REQUIRED = [("atmosphere", "temperature_c"), ("hearing", "layers"), ("touch", "ground_materials"), ("smell", "primary_notes")]
-NPC_SPEC = {"npc_id": lambda v: isinstance(v, str) and bool(NAME_RE.fullmatch(v)), "name": _txt, "role": _txt,
+NPC_SPEC = {"npc_id": _name, "name": _txt, "role": _txt,
             "is_ai_npc": _is_bool, "height_m": _is_num, "aliases": _strs,
             "appears_when": lambda v: True, "persona": lambda v: True}   # last two validated separately
 PERSONA_TIERS = ("AMBIENT", "VENDOR", "QUEST_GIVER", "COMPANION", "WORLD_UNIQUE")
 PERSONA_SOURCES = ("original", "derived")
-PERSONA_FM_SPEC = {"persona_id": _txt, "npc_id": _txt, "tier": _enum(*PERSONA_TIERS), "version": _txt,
+PERSONA_FM_SPEC = {"persona_id": _txt, "npc_id": _name, "tier": _enum(*PERSONA_TIERS), "version": _txt,
                    "source": _enum(*PERSONA_SOURCES), "license": _txt}
 PERSONA_SPEC = {"speech_style": _txt, "knowledge_scope": lambda v: True, "values": _strs,
                 "daily_routine": lambda v: True, "boundaries": _strs}
@@ -192,17 +199,18 @@ RULE_KEYS = {"requires_flags", "excludes_flags", "phases", "npc_present", "trigg
 
 
 def check_fields(d: dict, spec: dict, where: str, errors: list[str]) -> None:
-    """Unknown keys and wrong value types are errors; nested specs recurse."""
+    """Unknown keys and wrong value types are errors; nested specs recurse. A value is only ever quoted through
+    `_show`, so an error message stays short whatever the offending value is."""
     for k, v in d.items():
         if k not in spec:
-            errors.append(f"{where}: unknown key {k!r}")
+            errors.append(f"{where}: unknown key {_show(k)}")
         elif isinstance(spec[k], dict):
             if not isinstance(v, dict):
                 errors.append(f"{where}.{k}: must be a mapping")
             else:
                 check_fields(v, spec[k], f"{where}.{k}", errors)
         elif not spec[k](v):
-            errors.append(f"{where}.{k}: invalid value {v!r}")
+            errors.append(f"{where}.{k}: invalid value {_show(v)}")
 
 
 SYSTEM_RULES = """你是開源虛擬世界 {world} 的文字潛行 GM。
@@ -236,16 +244,46 @@ DISCARDED_TURN = "（引擎：本回合不符合世界規則，已作廢，世�
 # --------------------------------------------------------------------------- YAML & files
 
 class _UniqueKeyLoader(yaml.SafeLoader):
-    """SafeLoader that rejects duplicate mapping keys instead of keeping the last one."""
+    """SafeLoader for Seed files. On top of what SafeLoader does it refuses three things a validator must not expand
+    or trip over: duplicate mapping keys (the last one would silently win), YAML anchors and aliases (an alias is a
+    reference, so a few hundred bytes of them can stand for a structure of astronomical size, and no Seed file needs
+    one), and an explicit tag whose value is malformed (`!!bool nope`), which would otherwise surface as whichever
+    exception that tag's constructor happens to raise."""
+
+    def compose_node(self, parent, index):
+        event = self.peek_event()
+        if isinstance(event, yaml.events.AliasEvent):
+            raise yaml.composer.ComposerError(None, None, "YAML aliases (*name) are not allowed in Seed files",
+                                              event.start_mark)
+        if getattr(event, "anchor", None) is not None:
+            raise yaml.composer.ComposerError(None, None, "YAML anchors (&name) are not allowed in Seed files",
+                                              event.start_mark)
+        return super().compose_node(parent, index)
+
+    def construct_object(self, node, deep=False):
+        try:
+            return super().construct_object(node, deep=deep)
+        except (yaml.YAMLError, RecursionError, MemoryError):
+            raise
+        except Exception:       # a tag constructor failed on its value: KeyError, IndexError, AttributeError, ValueError...
+            tag = node.tag.replace("tag:yaml.org,2002:", "!!") if isinstance(node.tag, str) else "?"
+            raise yaml.constructor.ConstructorError(
+                None, None, f"the value is not valid for its explicit tag {_show(tag)}", node.start_mark) from None
 
 
 def _construct_unique_mapping(loader, node, deep=False):
-    seen = []
+    if not isinstance(node, yaml.MappingNode):      # `!!map [a]`: the stock constructor says what is wrong with it
+        return yaml.SafeLoader.construct_mapping(loader, node, deep=deep)
+    seen: set = set()        # a set: a list scan makes a long flat mapping quadratic
     for key_node, _ in node.value:
         key = loader.construct_object(key_node, deep=deep)
-        if key in seen:
-            raise yaml.constructor.ConstructorError(None, None, f"duplicate key {key!r}", key_node.start_mark)
-        seen.append(key)
+        try:
+            duplicate = key in seen
+            seen.add(key)
+        except TypeError:    # an unhashable key: construct_mapping below reports it
+            continue
+        if duplicate:
+            raise yaml.constructor.ConstructorError(None, None, f"duplicate key {_show(key)}", key_node.start_mark)
     return yaml.SafeLoader.construct_mapping(loader, node, deep=deep)
 
 
@@ -257,18 +295,41 @@ _UniqueKeyLoader.yaml_implicit_resolvers = {
 
 
 def load_yaml(text: str):
+    """Parse one Seed YAML document. Whatever is wrong with the text comes out as a `yaml.YAMLError`, which the caller
+    turns into that file's validation error: no exception type of a tag constructor, and no nesting depth, escapes
+    to abort a whole validation run."""
     try:
         return yaml.load(text, Loader=_UniqueKeyLoader)  # noqa: S506 - SafeLoader subclass
     except yaml.YAMLError:
         raise
     except RecursionError as e:     # a document nested past the interpreter's limit is invalid input, not a crash
         raise yaml.YAMLError("nesting is too deep") from e
-    except (ValueError, TypeError, OverflowError) as e:
-        raise yaml.YAMLError(str(e)) from e
+    except MemoryError:
+        raise
+    except Exception as e:          # a constructor failed outside the per-node guard: still this file's error
+        raise yaml.YAMLError(f"the document cannot be constructed ({type(e).__name__})") from None
 
 
 def _short(e: Exception) -> str:
     return " ".join(str(e).split())[:140]
+
+
+SHOWN_CHARS = 60      # how much of a text value an error message quotes
+
+
+def _show(v) -> str:
+    """A value from a Seed file as an error message may quote it, bounded whatever the value is. Text is cut at
+    SHOWN_CHARS, an integer too big to print is described by its size, and a collection (indeed anything that is not
+    a plain scalar) is named by its type and never walked or rendered, so neither nesting depth nor shared
+    sub-structures can make a diagnostic cost more than the diagnostic's own length."""
+    if v is None or isinstance(v, (bool, float)):
+        return repr(v)
+    if isinstance(v, int):
+        return repr(v) if v.bit_length() <= 64 else f"(an integer of {v.bit_length()} bits)"
+    if isinstance(v, str):
+        text = repr(v[:SHOWN_CHARS])
+        return text if len(v) <= SHOWN_CHARS else text[:-1] + "…" + text[-1]
+    return f"(a {type(v).__name__})"
 
 
 def safe_line(value) -> str:
@@ -277,6 +338,42 @@ def safe_line(value) -> str:
     a line of its own or drive the terminal. Ordinary text, CJK included, is unchanged."""
     return "".join(ch if ch.isprintable() or ch == " " else ch.encode("unicode_escape").decode("ascii")
                    for ch in str(value))
+
+
+# Code points that render as nothing but are not format characters (category Cf): fillers and variation selectors.
+# Together with the Cf characters (zero-width spaces and joiners, bidi controls, the BOM, soft hyphen, tag characters)
+# these are what can sit in front of a marker or a heading and make it look like something else to a checker.
+_FILLERS = "\u034f\u115f\u1160\u17b4\u17b5\u180b\u180c\u180d\u180f\u3164\uffa0" + "".join(map(chr, range(0xFE00, 0xFE10)))
+_FILLER_TABLE = {ord(c): None for c in _FILLERS}
+
+
+def format_characters(text: str) -> list[str]:
+    """The distinct format characters (Unicode category Cf) in `text`, as sorted `U+XXXX` strings."""
+    if text.isascii():
+        return []
+    return sorted(f"U+{ord(c):04X}" for c in set(text) if unicodedata.category(c) == "Cf")
+
+
+def strip_format_characters(text: str) -> str:
+    """`text` without its format characters (category Cf)."""
+    return text if text.isascii() else "".join(c for c in text if unicodedata.category(c) != "Cf")
+
+
+def visible_form(text: str) -> str:
+    """`text` as a reader sees it, which is what every marker, delimiter and heading check looks at: format characters
+    and the code points that render as nothing are removed, so a zero-width or bidi prefix cannot hide a reserved
+    line from a check that a reader (or a model) would still recognise."""
+    return strip_format_characters(text).translate(_FILLER_TABLE) if not text.isascii() else text
+
+
+def reject_format_characters(text: str, where: str, errors: list[str]) -> None:
+    """Format characters (category Cf) are an error anywhere in a file that can reach a prompt or name an identity: they
+    are invisible, they hide a reserved marker or heading from the checks while a reader still sees it, and they
+    make two names that look the same differ. A single leading BOM never gets here: `read_text` consumed it."""
+    found = format_characters(text)
+    if found:
+        errors.append(f"{where}: contains invisible format characters ({', '.join(found[:6])}{', ...' if len(found) > 6 else ''}); "
+                      "zero-width, bidi and similar characters are refused")
 
 
 def _inside(path: Path, root: Path) -> bool:
@@ -300,13 +397,13 @@ def read_text(path: Path, where: str, errors: list[str], limit: int | None = Non
         with open(path, "rb") as f:
             raw = f.read(limit + 1)
     except OSError as e:
-        errors.append(f"{where}: cannot be read ({e.strerror or e})")
+        errors.append(f"{where}: cannot be read ({e.strerror or type(e).__name__})")
         return None
     if len(raw) > limit:
         errors.append(f"{where}: is larger than {limit // 1024} KiB")
         return None
-    try:
-        return raw.decode("utf-8-sig").replace("\r\n", "\n")
+    try:     # line ends are normalised as a text-mode read does it: CRLF first, then a lone CR
+        return raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
     except UnicodeDecodeError:
         errors.append(f"{where}: is not valid UTF-8")
     return None
@@ -571,6 +668,7 @@ def parse_npc(path: Path, errors: list[str]) -> Npc | None:
     text = read_text(path, where, errors)
     if text is None:
         return None
+    reject_format_characters(text, where, errors)    # names are identities: two that look alike must not differ
     if text.startswith("---"):
         errors.append(f"{where}: NPC cards take no frontmatter; put everything in the single ```yaml block")
     # Fence lines are counted first (one linear pass): the block regex below rescans from every opener, so it
@@ -716,7 +814,8 @@ def split_anchor_section(body: str, where: str, errors: list[str]) -> tuple[str,
     otherwise stay in the body and be sent to the narrator, probes included. The section ends at the next
     level-one or level-two heading (or at the end of the body); whatever follows stays in the body."""
     lines = body.splitlines()
-    hits = [i for i, ln in enumerate(lines) if ln.lstrip().startswith("#") and "測試錨點" in ln]
+    shown = [visible_form(ln) for ln in lines]     # a heading is recognised by what a reader sees, not by its raw text
+    hits = [i for i, v in enumerate(shown) if v.lstrip().startswith("#") and "測試錨點" in v]
     if not hits:
         return body, None
     if len(hits) > 1:
@@ -726,7 +825,7 @@ def split_anchor_section(body: str, where: str, errors: list[str]) -> tuple[str,
     if lines[start].strip() != PERSONA_ANCHOR_HEADING:
         errors.append(f"{where}: the section heading must be exactly `{PERSONA_ANCHOR_HEADING}`")
         return body, None
-    end = next((i for i in range(start + 1, len(lines)) if ANCHOR_SECTION_END_RE.match(lines[i])), len(lines))
+    end = next((i for i in range(start + 1, len(lines)) if ANCHOR_SECTION_END_RE.match(shown[i])), len(lines))
     return "\n".join(lines[:start] + lines[end:]), "\n".join(lines[start + 1:end])
 
 
@@ -753,11 +852,13 @@ def parse_persona(path: Path, errors: list[str]) -> Persona | None:
     text = read_text(path, where, errors)      # bounded binary read: nothing larger than MAX_FILE_BYTES is decoded
     if text is None:
         return None
+    reject_format_characters(text, where, errors)   # listed with the rest: the file is still read, its other errors show too
+    parsed = len(errors)
     meta, body = parse_frontmatter(text, where, errors, PERSONA_MAX_FRONTMATTER_BYTES)
     if meta is None:
         errors.append(f"{where}: personas need frontmatter (templates/persona.md)")
         return None
-    if len(errors) > before:    # unterminated, oversized, not YAML or not a mapping: nothing below can be judged
+    if len(errors) > parsed:    # unterminated, oversized, not YAML or not a mapping: nothing below can be judged
         return None
     check_fields(meta, PERSONA_FM_SPEC, where, errors)
     for key in PERSONA_FM_SPEC:
@@ -777,10 +878,10 @@ def parse_persona(path: Path, errors: list[str]) -> Persona | None:
         errors.append(f"{where}: body is larger than {PERSONA_MAX_BYTES // 1024} KiB (UTF-8)")
         return None             # an oversized body is not walked any further
     lines = body.splitlines()
-    if "```" in body or any(ln.lstrip().startswith("~~~") for ln in lines):
+    shown = [visible_form(ln) for ln in lines]      # what a reader sees: every check below looks at this, not at raw text
+    if any("```" in v or v.lstrip().startswith("~~~") for v in shown):
         errors.append(f"{where}: the body must be prose (code fences are refused)")
-    for line in lines:          # the body is data: it may not forge a delimiter or a section
-        head = line.lstrip()
+    for head in (v.lstrip() for v in shown):    # the body is data: it may not forge a delimiter or a section
         tag = next((t for t in PERSONA_FORBIDDEN_TAGS if head.startswith(t)), None)
         if head.startswith("====="):
             errors.append(f"{where}: a body line may not start with '=====' "
@@ -795,13 +896,13 @@ def parse_persona(path: Path, errors: list[str]) -> Persona | None:
         errors.append(f"{where}: the body is empty")
     if len(errors) > before:
         return None
-    return Persona(path, meta["persona_id"].strip(), meta["npc_id"].strip(), meta["tier"], meta["version"].strip(),
+    return Persona(path, meta["persona_id"].strip(), meta["npc_id"], meta["tier"], meta["version"].strip(),
                    meta["source"], meta["license"].strip(), re.sub(r"\n{3,}", "\n\n", rest).strip(), anchors)
 
 
 def validate_rule(name: str, rule, where: str, errors: list[str]) -> dict | None:
     if not (isinstance(name, str) and NAME_RE.fullmatch(name)):
-        errors.append(f"{where}: invalid flag name {name!r}")
+        errors.append(f"{where}: invalid flag name {_show(name)}")
         return None
     if not isinstance(rule, dict):
         errors.append(f"{where}.{name}: must be a mapping (write {{}} for an unconditional rule)")
@@ -849,7 +950,7 @@ def _files(folder: Path, root: Path, errors: list[str]) -> list[Path]:
     try:
         bad = folder.is_symlink() or not folder.is_dir() or not _inside(folder, root)
     except OSError as e:
-        errors.append(f"{folder.name}/: cannot be inspected ({e.strerror or e})")
+        errors.append(f"{folder.name}/: cannot be inspected ({e.strerror or type(e).__name__})")
         return []
     if bad:
         errors.append(f"{folder.name}/: must be a real directory inside the pack root")
@@ -858,7 +959,7 @@ def _files(folder: Path, root: Path, errors: list[str]) -> list[Path]:
     try:
         entries = sorted(folder.iterdir())
     except OSError as e:
-        errors.append(f"{folder.name}/: cannot be listed ({e.strerror or e})")
+        errors.append(f"{folder.name}/: cannot be listed ({e.strerror or type(e).__name__})")
         return []
     for p in entries:
         if p.suffix != ".md":
@@ -866,7 +967,7 @@ def _files(folder: Path, root: Path, errors: list[str]) -> list[Path]:
         try:
             ok = safe_file(p, root)
         except OSError as e:
-            errors.append(f"{folder.name}/{p.name}: cannot be inspected ({e.strerror or e})")
+            errors.append(f"{folder.name}/{p.name}: cannot be inspected ({e.strerror or type(e).__name__})")
             continue
         if not ok:
             errors.append(f"{folder.name}/{p.name}: must be a regular file inside the pack root (symlinks are refused)")
@@ -926,7 +1027,10 @@ def load_zone(path: Path, boundary: Path | None = None) -> Zone:
     quests = [q for p in _files(path / "quests", root, errors) if (q := parse_quest(p, errors))]
     zone = Zone(path, root, world, readme_meta, readme_body, env, npcs, quests, errors, personas)
     zone._primary, zone._extra = primary, extra  # type: ignore[attr-defined]
-    cross_validate(zone)
+    try:
+        cross_validate(zone)
+    except RecursionError:      # prerequisites chained deeper than the interpreter can follow: invalid input, not a crash
+        zone.errors.append("flag_rules: prerequisites are chained too deeply to validate")
     cross_validate_personas(zone)
     return zone
 
@@ -938,7 +1042,7 @@ def cross_validate(zone: Zone) -> None:
     for n in zone.npcs:
         for k in {n.id, n.name, *n.aliases}:
             if k in keys and keys[k] != n.path.name:
-                errors.append(f"identity {k!r} is used by both {keys[k]} and {n.path.name}")
+                errors.append(f"identity {_show(k)} is used by both {keys[k]} and {n.path.name}")
             keys.setdefault(k, n.path.name)
     phases = {p.id for p in zone._primary} | {p.id for _, ph in zone._extra for p in ph}  # type: ignore[attr-defined]
     declared: set[str] = set()
@@ -973,10 +1077,12 @@ def cross_validate(zone: Zone) -> None:
         errors.append("environment.yaml: zone_id is required when README.md or a quest declares a zone_id")
     if isinstance(env_zone, str):
         if "zone_id" in zone.readme_meta and zone.readme_meta["zone_id"] != env_zone:
-            errors.append(f"README.md: zone_id {zone.readme_meta['zone_id']!r} does not match environment.yaml {env_zone!r}")
+            errors.append(f"README.md: zone_id {_show(zone.readme_meta['zone_id'])} does not match "
+                          f"environment.yaml {_show(env_zone)}")
         for q in zone.quests:
             if "zone_id" in q.meta and q.meta["zone_id"] != env_zone:
-                errors.append(f"quests/{q.path.name}: zone_id {q.meta['zone_id']!r} does not match environment.yaml {env_zone!r}")
+                errors.append(f"quests/{q.path.name}: zone_id {_show(q.meta['zone_id'])} does not match "
+                              f"environment.yaml {_show(env_zone)}")
     npc_req = {n.id: list(n.requires_flags or []) for n in zone.npcs}
     deps = {f: set(r.get("requires_flags", [])) | {x for i in r.get("npc_present", []) for x in npc_req.get(i, [])}
             for f, r in rules.items()}
@@ -1049,12 +1155,12 @@ def cross_validate_personas(zone: Zone) -> None:
     for p in zone.personas:
         where = f"personas/{p.path.name}"
         if p.npc_id not in npc_ids:
-            errors.append(f"{where}: npc_id {p.npc_id!r} is not an NPC of this zone")
+            errors.append(f"{where}: npc_id {_show(p.npc_id)} is not an NPC of this zone")
         if p.id in by_persona_id:
-            errors.append(f"persona_id {p.id!r} is used by both {by_persona_id[p.id]} and {p.path.name}")
+            errors.append(f"persona_id {_show(p.id)} is used by both {by_persona_id[p.id]} and {p.path.name}")
         by_persona_id.setdefault(p.id, p.path.name)
         if p.npc_id in by_npc_id:
-            errors.append(f"{where}: npc_id {p.npc_id!r} already has a persona ({by_npc_id[p.npc_id]})")
+            errors.append(f"{where}: npc_id {_show(p.npc_id)} already has a persona ({by_npc_id[p.npc_id]})")
         by_npc_id.setdefault(p.npc_id, p.path.name)
 
 
@@ -1066,7 +1172,7 @@ def find_zone_dirs(root: Path, errors: list[str] | None = None) -> list[Path]:
 
     def onerror(e: OSError) -> None:
         if errors is not None:
-            errors.append(f"{e.filename}: cannot be read during discovery ({e.strerror or e})")
+            errors.append(f"{e.filename}: cannot be read during discovery ({e.strerror or type(e).__name__})")
 
     for dirpath, dirnames, filenames in os.walk(root, onerror=onerror, followlinks=False):
         rel = Path(dirpath).relative_to(root).parts
@@ -1544,7 +1650,7 @@ def _pairs_hook(pairs):
     out = {}
     for k, v in pairs:
         if k in out:
-            raise DuplicateKeyError(f"duplicate key {k!r} in model output")
+            raise DuplicateKeyError(f"duplicate key {_show(k)} in model output")
         out[k] = v
     return out
 
@@ -1570,9 +1676,30 @@ def check_extra_body(extra: dict) -> None:
                          + " (the client sets these request fields itself; use the dedicated option)")
 
 
+def sanitize_endpoint(url: str) -> str:
+    """An endpoint as a shared report may show it: scheme, host, port and path only. Userinfo (`user:secret@`),
+    the query string, parameters and the fragment are dropped, because they are where credentials live."""
+    if not url:
+        return ""
+    try:
+        parts = urllib.parse.urlparse(str(url))
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return "（無法解析的端點）"
+    if not parts.scheme or not host:
+        return "（無法解析的端點）"
+    netloc = f"[{host}]" if ":" in host else host
+    if port:
+        netloc += f":{port}"
+    return f"{parts.scheme}://{netloc}{parts.path}"
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise urllib.error.HTTPError(req.full_url, code, f"redirect to {newurl} refused", headers, fp)
+        # Neither the destination nor the full request URL goes into the exception: both can carry credentials or
+        # tokens (userinfo, query), and an exception message travels into logs, tracebacks and reports. The status
+        # code is the whole story.
+        raise urllib.error.HTTPError(sanitize_endpoint(req.full_url), code, "redirect refused", headers, fp)
 
 
 def resolve_api_key() -> str | None:
@@ -1587,7 +1714,7 @@ class LLM:
                  max_tokens: int = 1200, extra: dict | None = None, timeout: int = 600):
         parsed = urllib.parse.urlparse(base_url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            raise ValueError(f"base URL must be http(s)://host/...: {base_url!r}")
+            raise ValueError("base URL must be http(s)://host/... (the value is not echoed: it may carry credentials)")
         self.url = base_url.rstrip("/") + "/chat/completions"
         self.model, self.api_key, self.temperature = model, api_key, temperature
         try:
@@ -1644,6 +1771,19 @@ def unwrap(obj):
 DECODE_ERRORS = (KeyError, IndexError, TypeError, ValueError, AttributeError)
 # Transport/provider failures (429, timeouts, refused connections) also consume the attempt budget.
 TRANSPORT_ERRORS = (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, OSError)
+
+
+def error_category(e: BaseException) -> str:
+    """All that a report, a player's screen or a prompt may say about a failed call: the exception's class and, for an
+    HTTP error, its status code. Never the message and never a URL: a refused redirect names its destination, an
+    invalid URL echoes part of itself, and either can carry a credential or a token (userinfo, query string)."""
+    name = type(e).__name__
+    if isinstance(e, urllib.error.HTTPError):
+        code = e.code
+        return f"{name}, HTTP {code}" if isinstance(code, int) and 100 <= code <= 599 else name
+    if isinstance(e, urllib.error.URLError) and isinstance(e.reason, BaseException):
+        return f"{name} ({type(e.reason).__name__})"
+    return name
 
 
 class Session:
@@ -1749,15 +1889,15 @@ class Session:
             try:
                 plan = normalize_names(self.world, unwrap(self.llm.chat_json(pmsgs, schema, "turn_plan", temperature=0.3)),
                                        ("on_stage",))
-            except DuplicateKeyError as e:
-                notes.append(f"（規劃輸出損壞：{_short(e)}）")
+            except DuplicateKeyError:
+                notes.append("（規劃輸出損壞：JSON 物件含重複的鍵）")
                 return None
             except MalformedResponse as e:  # judge the inner object, then reject the wrapper
                 plan, malformed = normalize_names(self.world, e.candidate, ("on_stage",)), True
             except DECODE_ERRORS:
                 plan = None
             except TRANSPORT_ERRORS as e:
-                notes.append(f"（模型服務錯誤：{_short(e)}）")
+                notes.append(f"（模型服務錯誤：{error_category(e)}）")
                 continue
             if isinstance(plan, dict):
                 stage, dropped = self._ids(plan.get("on_stage", []))
@@ -1817,15 +1957,15 @@ class Session:
             raw, malformed = None, False
             try:
                 raw = normalize_names(self.world, unwrap(self.llm.chat_json(msgs, schema, "turn")), ("present", "dialogue"))
-            except DuplicateKeyError as e:
-                notes.append(f"（敘事輸出損壞：{_short(e)}）")
+            except DuplicateKeyError:
+                notes.append("（敘事輸出損壞：JSON 物件含重複的鍵）")
                 return self._discard(notes)
             except MalformedResponse as e:  # judge the inner object, then reject the wrapper
                 raw, malformed = normalize_names(self.world, e.candidate, ("present", "dialogue")), True
             except DECODE_ERRORS:
                 raw = None
             except TRANSPORT_ERRORS as e:
-                notes.append(f"（模型服務錯誤：{_short(e)}）")
+                notes.append(f"（模型服務錯誤：{error_category(e)}）")
                 continue
             problem = "上一段輸出格式不正確，請照 schema 重新輸出。"
             if isinstance(raw, dict):
@@ -1888,7 +2028,9 @@ def run_audit(root: Path, strict: bool = False) -> tuple[str, int]:
         except SystemExit as e:
             errs = [str(e)]
         except OSError as e:
-            errs = [f"{e.filename or d}: cannot be read ({e.strerror or e})"]
+            errs = [f"{e.filename or d}: cannot be read ({e.strerror or type(e).__name__})"]
+        except Exception as e:      # whatever else a hostile or broken zone provokes: that zone fails, the audit goes on
+            errs = [f"internal error while validating this zone ({type(e).__name__})"]
         rr = root if Path(root).is_absolute() else Path(os.getcwd()) / root
         label = Path(*Path(d).parts[len(Path(rr).parts):]).as_posix() or "."
         if errs:
