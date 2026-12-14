@@ -1029,5 +1029,81 @@ class BoundedWorkTests(unittest.TestCase):
         self.assertEqual(code, 0, report)
 
 
+class ValidationLimitsTests(unittest.TestCase):
+    """The optional budgets the MCP server passes: bounded work, same file-level errors."""
+
+    LIMITS = S.ValidationLimits()
+
+    def test_the_command_line_still_accepts_anchors_and_aliases(self):
+        self.assertEqual(S.load_yaml("a: &x 1\nb: *x\n"), {"a": 1, "b": 1})
+        with self.assertRaises(S.yaml.YAMLError):
+            S.load_yaml("a: &x 1\nb: *x\n", self.LIMITS)
+
+    def test_an_alias_bomb_is_refused_without_expanding(self):
+        bomb = ("a: &a [x, x, x, x, x]\n"
+                "b: &b [*a, *a, *a, *a, *a]\n"
+                "c: &c [*b, *b, *b, *b, *b]\n"
+                "d: *c\n")
+        with self.assertRaises(S.yaml.YAMLError):
+            S.load_yaml(bomb, self.LIMITS)
+
+    def test_the_node_budget_is_enforced(self):
+        document = "values: [" + ", ".join(["x"] * 200) + "]\n"
+        self.assertEqual(len(S.load_yaml(document, self.LIMITS)["values"]), 200)
+        with self.assertRaises(S.yaml.YAMLError) as caught:
+            S.load_yaml(document, S.ValidationLimits(yaml_nodes=50))
+        self.assertIn("nodes", str(caught.exception))
+
+    def test_the_depth_budget_is_enforced(self):
+        deep = "[" * 100 + "]" * 100
+        with self.assertRaises(S.yaml.YAMLError) as caught:
+            S.load_yaml(deep, S.ValidationLimits(yaml_depth=10))
+        self.assertIn("nesting", str(caught.exception))
+        self.assertEqual(len(S.load_yaml(deep, S.ValidationLimits(yaml_depth=200))), 1)
+
+    def test_an_invalid_unicode_scalar_is_a_file_error(self):
+        with self.assertRaises(S.yaml.YAMLError) as caught:
+            S.load_yaml('name: "a\\uD800"\n', self.LIMITS)
+        self.assertIn("Unicode scalar", str(caught.exception))
+        errs = errors({"z/README.md": '---\nzone_id: "a\\uD800"\nname: "z"\n---\n\n# z\n'})
+        self.assertTrue(any("README.md" in e for e in errs), errs)
+        self.assertFalse(any("Traceback" in e for e in errs), errs)
+
+    def test_a_very_large_integer_is_not_a_number(self):
+        huge = 10 ** 400
+        self.assertFalse(S._is_num(huge))
+        self.assertIsNone(S._num(huge))
+        self.assertTrue(S._is_num(1.5))
+        env = ENV.replace("temperature_c: 17", "temperature_c: " + "9" * 400)
+        errs = errors({"z/environment.yaml": env})
+        self.assertTrue(any("temperature_c" in e for e in errs), errs)
+
+    def test_the_flag_budget_stops_the_reference_analysis(self):
+        quest = ("---\nquest_id: q\ntitle: T\n---\n\n# q\n"
+                 + "".join(f"world_flag.f{n} = true\n" for n in range(120)))
+        with TempPack({"z/quests/q.md": quest}) as root:
+            zone = S.load_zone(root / "z", boundary=root)
+            self.assertFalse(any("world flags" in e for e in zone.errors), zone.errors)
+            zone = S.load_zone(root / "z", boundary=root, limits=S.ValidationLimits(max_flags=10))
+        self.assertTrue(any("world flags" in e for e in zone.errors), zone.errors)
+
+    def test_run_audit_passes_the_limits_through(self):
+        deep = "[" * 5000 + "]" * 5000
+        with TempPack({"z/environment.yaml": deep}) as root:
+            report, code = S.run_audit(root, strict=True, limits=self.LIMITS)
+        self.assertEqual(code, 1)
+        self.assertIn("✗ z", report)
+        self.assertIn("nesting", report)
+
+    def test_diagnostics_are_bounded(self):
+        value = {"k" * 1000: ["v"] * 1000}
+        text = S._short_repr(value)
+        self.assertLessEqual(len(text), S.MAX_DIAGNOSTIC_VALUE_CHARS + 1)
+        self.assertLessEqual(len(S._short_repr("x" * 10_000)), S.MAX_DIAGNOSTIC_VALUE_CHARS + 4)
+        errs = errors({"z/README.md": "---\n" + "y" * 900 + ": 1\n---\n\n# z\n"})
+        self.assertTrue(any("unknown key" in e for e in errs), errs)
+        self.assertTrue(all(len(e) < 1000 for e in errs), errs)
+
+
 if __name__ == "__main__":
     unittest.main()

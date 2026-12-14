@@ -3,7 +3,8 @@
 Offline tests for scripts/seed_mcp.py (no network, no model, no external service).
 
 The server is spawned as a subprocess and spoken to over its stdin/stdout pipes with
-newline-delimited JSON-RPC 2.0, which is exactly what an MCP client does.
+newline-delimited JSON-RPC 2.0, which is exactly what an MCP client does: the harness sends
+`initialize`, then `notifications/initialized`, before any other call.
 
     python3 scripts/test_seed_mcp.py
 """
@@ -16,10 +17,12 @@ import os
 import queue
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -31,6 +34,7 @@ REPO = HERE.parent
 SERVER = HERE / "seed_mcp.py"
 EXAMPLE = REPO / "kernel" / "runtime" / "examples" / "mistweir"
 EXAMPLE_ZONE = "zones/zone-001"
+NEXUS_SCHEMA = REPO / "nexus" / "character-conversion.schema.json"
 
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
@@ -53,6 +57,13 @@ MINIMAL_FILES = {
                       'flag_rules:\n  x_done: {}\n---\n\n# Q\n'),
 }
 BROKEN_ENV = MINIMAL_FILES["environment.yaml"].replace("smell:\n  primary_notes: [rain]\n", "")
+OMIT = object()
+
+CLIENT_INFO = {"name": "test-harness", "version": "1"}
+
+
+def initialize_params(version: str = M.DEFAULT_PROTOCOL_VERSION) -> dict:
+    return {"protocolVersion": version, "capabilities": {}, "clientInfo": dict(CLIENT_INFO)}
 
 
 # --------------------------------------------------------------------------- harness
@@ -61,10 +72,11 @@ BROKEN_ENV = MINIMAL_FILES["environment.yaml"].replace("smell:\n  primary_notes:
 class Server:
     """One `python scripts/seed_mcp.py --root <root>` subprocess speaking JSON-RPC over pipes."""
 
-    def __init__(self, root: Path, env: dict | None = None):
+    def __init__(self, root: Path, env: dict | None = None, handshake: bool = True):
         self.raw: list[bytes] = []
         self.stderr_chunks: list[bytes] = []
         self.consumed = 0
+        self.next_id = 1
         self._queue: queue.Queue = queue.Queue()
         environ = dict(os.environ)
         environ["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -78,6 +90,8 @@ class Server:
         self._err = threading.Thread(target=self._pump_err, daemon=True)
         self._out.start()
         self._err.start()
+        if handshake:
+            self.handshake()
 
     def _pump_out(self) -> None:
         for line in self.proc.stdout:
@@ -92,6 +106,10 @@ class Server:
     @property
     def stderr_text(self) -> str:
         return b"".join(self.stderr_chunks).decode("utf-8", "replace")
+
+    def id(self) -> int:
+        self.next_id += 1
+        return self.next_id
 
     def send(self, message: dict) -> None:
         self.send_raw(json.dumps(message).encode("utf-8") + b"\n")
@@ -111,15 +129,25 @@ class Server:
         self.consumed += 1
         return json.loads(line)
 
-    def request(self, method: str, params: dict | None = None, req_id=1) -> dict:
-        message = {"jsonrpc": "2.0", "id": req_id, "method": method}
-        if params is not None:
+    def request(self, method: str, params=OMIT, req_id=None) -> dict:
+        message = {"jsonrpc": "2.0", "id": self.id() if req_id is None else req_id, "method": method}
+        if params is not OMIT:
             message["params"] = params
         self.send(message)
         return self.read()
 
-    def call_tool(self, name: str, arguments: dict | None = None, req_id=1) -> dict:
-        response = self.request("tools/call", {"name": name, "arguments": arguments or {}}, req_id)
+    def handshake(self, version: str = M.DEFAULT_PROTOCOL_VERSION, req_id=None) -> dict:
+        response = self.request("initialize", initialize_params(version), req_id)
+        if "result" not in response:
+            raise AssertionError(f"initialize failed: {response}")
+        self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        return response
+
+    def call_tool(self, name: str, arguments=OMIT, req_id=None) -> dict:
+        params = {"name": name}
+        if arguments is not OMIT:
+            params["arguments"] = arguments
+        response = self.request("tools/call", params, req_id)
         return response["result"]
 
     def close(self) -> None:
@@ -144,7 +172,7 @@ class Server:
         """Ask the server to stop the way a process supervisor does; returns its exit code."""
         self.proc.terminate()
         try:
-            return self.proc.wait(timeout=10)
+            return self.proc.wait(timeout=20)
         finally:
             self._out.join(timeout=5)
             self._err.join(timeout=5)
@@ -154,8 +182,8 @@ class ServerTestCase(unittest.TestCase):
     root: Path | None = None
     server_env: dict | None = None
 
-    def start(self, root: Path | None = None) -> Server:
-        self.server = Server(Path(root or self.root), self.server_env)
+    def start(self, root: Path | None = None, handshake: bool = True) -> Server:
+        self.server = Server(Path(root or self.root), self.server_env, handshake=handshake)
         self.addCleanup(self._stop)
         return self.server
 
@@ -199,6 +227,12 @@ class ServerTestCase(unittest.TestCase):
         self.assertTrue(result["content"][0]["text"].strip())
         return result["structuredContent"]
 
+    def assert_result_bytes(self, response: dict, extra: int = 512) -> int:
+        """The whole serialized response (escapes and multibyte text included) is under budget."""
+        size = len(M.encode_message(response))
+        self.assertLessEqual(size, M.MAX_RESULT_BYTES + extra, size)
+        return size
+
 
 # --------------------------------------------------------------------------- unit helpers
 
@@ -210,15 +244,32 @@ class TestHelpers(unittest.TestCase):
         self.assertFalse(truncated)
 
     def test_clip_text_truncates_with_marker(self):
-        text, truncated = M.clip_text("a" * (M.MAX_TEXT_BYTES + 10))
+        text, truncated = M.clip_text("a" * (M.MAX_RESULT_TEXT_BYTES + 10))
         self.assertTrue(truncated)
         self.assertTrue(text.endswith(M.TRUNCATION_MARKER))
-        self.assertLessEqual(len(text.encode("utf-8")), M.MAX_TEXT_BYTES)
+        self.assertLessEqual(len(text.encode("utf-8")), M.MAX_RESULT_TEXT_BYTES)
 
     def test_clip_text_respects_character_boundaries(self):
-        text, truncated = M.clip_text("霧" * (M.MAX_TEXT_BYTES // 3 + 10))
+        text, truncated = M.clip_text("霧" * (M.MAX_RESULT_TEXT_BYTES // 3 + 10))
         self.assertTrue(truncated)
         text.encode("utf-8")                                  # decodes cleanly
+        self.assertLessEqual(len(text.encode("utf-8")), M.MAX_RESULT_TEXT_BYTES)
+
+    def test_clip_text_never_raises_on_an_unpaired_surrogate(self):
+        text, truncated = M.clip_text("\ud800" * 10, 8)
+        text.encode("utf-8")                                  # sanitized, not a surrogate
+        self.assertTrue(truncated)
+
+    def test_sanitize_and_utf8_len_replace_surrogates(self):
+        self.assertEqual(M.sanitize_text("a\ud800b").encode("utf-8"), b"a?b")
+        self.assertEqual(M.utf8_len("\ud800"), 1)
+
+    def test_bounded_repr_cuts_long_input(self):
+        self.assertEqual(M.bounded_repr("abc"), "'abc'")
+        long = M.bounded_repr("x" * 1000)
+        self.assertLessEqual(len(long), M.MAX_ECHO_CHARS + 4)
+        self.assertTrue(long.endswith("…'"))
+        self.assertLessEqual(len(M.bounded_repr(list(range(10_000)))), M.MAX_ECHO_CHARS + 1)
 
     def test_cap_errors_reports_what_was_left_out(self):
         errors = [f"e{i}" for i in range(10)]
@@ -227,6 +278,12 @@ class TestHelpers(unittest.TestCase):
         self.assertIn("7", M.cap_errors(errors, 3)[-1])
         self.assertIn("10", M.cap_errors(errors, 3)[-1])
         self.assertEqual(M.cap_errors(errors[:2], 3), errors[:2])
+
+    def test_cap_errors_also_respects_a_byte_budget(self):
+        errors = ["e" * 100 for _ in range(100)]
+        kept = M.cap_errors(errors, 200, 500)
+        self.assertLessEqual(sum(len(e.encode()) for e in kept), 500 + 200)
+        self.assertIn("未列出", kept[-1])
 
     def test_repair_surrogates_combines_pairs_and_rejects_lone_ones(self):
         self.assertEqual(M.repair_surrogates("plain"), None)
@@ -276,6 +333,11 @@ class TestHelpers(unittest.TestCase):
         with self.assertRaises(M.ToolError):
             M.clean_relpath("a" * (M.MAX_PATH_LENGTH + 1))
 
+    def test_clean_relpath_message_is_bounded(self):
+        with self.assertRaises(M.ToolError) as caught:
+            M.clean_relpath("/" + "x" * 200_000)
+        self.assertLess(len(str(caught.exception)), 1000)
+
     def test_zone_file_allowlist(self):
         allowed = ["README.md", "environment.yaml", "npcs/npc-a.md", "quests/q-1.md", "npcs/a.md"]
         refused = ["personas/p.md", "world-pack.yaml", "npcs/Bad.md", "npcs/a b.md",
@@ -286,8 +348,21 @@ class TestHelpers(unittest.TestCase):
         for value in refused:
             self.assertIsNone(M.ZONE_FILE_RE.match(value), value)
 
+    def test_windows_device_names_are_refused(self):
+        for name in ("CON", "con", "PRN", "aux", "NUL", "nul", "COM1", "com9", "LPT1", "lpt9",
+                     "CON.md", "nul.md", "Com5.MD"):
+            self.assertTrue(M.windows_device_stem(name), name)
+        for name in ("console", "npc-con", "com10", "lpt0", "con-artist", "COM", "NPC"):
+            self.assertFalse(M.windows_device_stem(name), name)
+        for rel in ("npcs/con.md", "npcs/CON.md", "quests/nul.md", "npcs/com1.md",
+                    "npcs/lpt9.md", "npcs/aux.md", "npcs/prn.md"):
+            with self.assertRaises(M.ToolError, msg=rel):
+                M.check_zone_relpath(rel)
+        for rel in ("README.md", "environment.yaml", "npcs/npc-con.md", "quests/q-com1x.md"):
+            self.assertEqual(M.check_zone_relpath(rel), rel)
+
     def test_tool_registry_shape(self):
-        server = M.SeedServer(Path(REPO))
+        server = M.SeedServer(REPO)
         self.assertEqual(sorted(server.tools), TOOL_NAMES)
         for name, tool in server.tools.items():
             self.assertEqual(tool.name, name)
@@ -307,18 +382,68 @@ class TestHelpers(unittest.TestCase):
                 self.assertIn(key, tool.output_schema["properties"], (name, key))
 
     def test_nexus_enum_lists_every_profile(self):
-        server = M.SeedServer(Path(REPO))
+        server = M.SeedServer(REPO)
         enum = server.tools["nexus_convert"].input_schema["properties"]["target_profile"]["enum"]
         self.assertEqual(enum, ["ballistic_frontier", "floating_tower_melee", "winged_fantasy_realm"])
 
-    def test_avatar_schema_matches_the_handler_limits(self):
-        server = M.SeedServer(Path(REPO))
-        avatar = server.tools["nexus_convert"].input_schema["properties"]["avatar"]["properties"]
-        self.assertEqual(avatar["combat_level_normalized"]["maximum"], 1000)
-        self.assertEqual(avatar["skills"]["additionalProperties"]["maximum"], 1000)
-        self.assertEqual(avatar["titles"]["items"]["minLength"], 1)
-        self.assertEqual(avatar["height_m"]["maximum"], 10)
-        self.assertEqual(avatar["exclusive_items_count"]["minimum"], 0)
+
+class TestNexusSchemaAlignment(unittest.TestCase):
+    """The MCP input schema and the handler have to mirror the repository's packet schema."""
+
+    def setUp(self):
+        self.schema = json.loads(NEXUS_SCHEMA.read_text(encoding="utf-8"))
+        server = M.SeedServer(REPO)
+        self.avatar = server.tools["nexus_convert"].input_schema["properties"]["avatar"]["properties"]
+
+    def test_avatar_id_matches_the_canonical_pattern(self):
+        canonical = self.schema["properties"]["avatar_id"]
+        self.assertEqual(canonical["pattern"], "^[a-z0-9_-]{3,40}$")
+        self.assertEqual(self.avatar["avatar_id"]["pattern"], canonical["pattern"])
+        self.assertEqual(self.avatar["avatar_id"]["minLength"], 3)
+        self.assertEqual(self.avatar["avatar_id"]["maxLength"], 40)
+        for value in ("abc", "a" * 40, "wanderer_001", "a-b_c"):
+            self.assertTrue(M.AVATAR_ID_RE.match(value), value)
+        for value in ("ab", "a" * 41, "ABC", "a b", "", "a.b"):
+            self.assertIsNone(M.AVATAR_ID_RE.match(value), value)
+
+    def test_display_name_matches_the_canonical_maximum(self):
+        self.assertEqual(self.schema["properties"]["display_name"]["maxLength"], 48)
+        self.assertEqual(self.avatar["display_name"]["maxLength"], 48)
+
+    def test_height_matches_the_canonical_range(self):
+        canonical = self.schema["properties"]["height_m"]
+        self.assertEqual(self.avatar["height_m"]["minimum"], canonical["minimum"])
+        self.assertEqual(self.avatar["height_m"]["maximum"], canonical["maximum"])
+
+    def test_combat_level_matches_the_canonical_range(self):
+        canonical = self.schema["properties"]["combat_level_normalized"]
+        self.assertEqual(self.avatar["combat_level_normalized"]["minimum"], canonical["minimum"])
+        self.assertEqual(self.avatar["combat_level_normalized"]["maximum"], canonical["maximum"])
+
+    def test_skills_match_the_canonical_range(self):
+        canonical = self.schema["properties"]["skills"]["additionalProperties"]
+        self.assertEqual(self.avatar["skills"]["additionalProperties"]["minimum"], canonical["minimum"])
+        self.assertEqual(self.avatar["skills"]["additionalProperties"]["maximum"], canonical["maximum"])
+
+    def test_a_converted_packet_satisfies_the_canonical_schema(self):
+        server = M.SeedServer(REPO)
+        avatar = {"avatar_id": "abc", "display_name": "N" * 48, "origin_world": "floating_tower_melee",
+                  "skills": {"one_handed_sword": 1000}, "height_m": 2.6, "combat_level_normalized": 200}
+        structured, _ = server.tool_nexus_convert(
+            {"avatar": avatar, "target_profile": "winged_fantasy_realm"})
+        packet = structured["packet"]
+        self.assertEqual(packet["schema"], self.schema["properties"]["schema"]["const"])
+        self.assertRegex(packet["avatar_id"], self.schema["properties"]["avatar_id"]["pattern"])
+        self.assertLessEqual(len(packet["display_name"]),
+                             self.schema["properties"]["display_name"]["maxLength"])
+        low, high = self.schema["properties"]["height_m"]["minimum"], self.schema["properties"]["height_m"]["maximum"]
+        self.assertTrue(low <= packet["height_m"] <= high)
+        low = self.schema["properties"]["combat_level_normalized"]["minimum"]
+        high = self.schema["properties"]["combat_level_normalized"]["maximum"]
+        self.assertTrue(low <= packet["combat_level_normalized"] <= high)
+        self.assertRegex(packet["integrity_hash"], self.schema["properties"]["integrity_hash"]["pattern"])
+        self.assertEqual(set(packet["vaulted_origin_assets"]),
+                         set(self.schema["properties"]["vaulted_origin_assets"]["required"]))
 
 
 # --------------------------------------------------------------------------- protocol
@@ -331,25 +456,13 @@ class TestProtocol(ServerTestCase):
         self.root = Path(self.tmp)
         self.start()
 
-    def test_initialize_negotiates_supported_version(self):
-        for version in M.SUPPORTED_PROTOCOL_VERSIONS:
-            response = self.server.request("initialize", {"protocolVersion": version,
-                                                          "capabilities": {},
-                                                          "clientInfo": {"name": "test", "version": "1"}}, 1)
-            result = response["result"]
-            self.assertEqual(result["protocolVersion"], version)
-            self.assertEqual(result["capabilities"], {"tools": {"listChanged": False}})
-            self.assertEqual(result["serverInfo"]["name"], "the-seed")
-            self.assertEqual(result["serverInfo"]["version"], M.SERVER_VERSION)
-            self.assertIsInstance(result["instructions"], str)
-
-    def test_initialize_falls_back_to_newest(self):
-        result = self.server.request("initialize", {"protocolVersion": "1999-01-01"})["result"]
-        self.assertEqual(result["protocolVersion"], M.SUPPORTED_PROTOCOL_VERSIONS[0])
-
-    def test_initialize_without_params(self):
-        result = self.server.request("initialize")["result"]
-        self.assertEqual(result["protocolVersion"], M.SUPPORTED_PROTOCOL_VERSIONS[0])
+    def test_handshake_then_tools_list(self):
+        tools = self.server.request("tools/list")["result"]["tools"]
+        self.assertEqual(sorted(tool["name"] for tool in tools), TOOL_NAMES)
+        for tool in tools:
+            self.assertTrue(tool["description"].strip(), tool["name"])
+            self.assertIs(tool["inputSchema"]["additionalProperties"], False, tool["name"])
+            self.assertIs(tool["outputSchema"]["additionalProperties"], False, tool["name"])
 
     def test_notifications_get_no_response(self):
         self.server.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
@@ -365,6 +478,8 @@ class TestProtocol(ServerTestCase):
     def test_client_responses_are_ignored(self):
         self.server.send({"jsonrpc": "2.0", "id": 9, "result": {}})
         self.server.send({"jsonrpc": "2.0", "id": 9, "error": {"code": -1, "message": "x"}})
+        self.server.send({"jsonrpc": "2.0", "id": None, "error": {"code": -1, "message": "x"}})
+        self.server.send({"jsonrpc": "2.0", "result": {}})
         self.assertEqual(self.server.request("ping", req_id=17)["result"], {})
 
     def test_ping(self):
@@ -489,13 +604,117 @@ class TestProtocol(ServerTestCase):
         self.assertEqual(self.server.request("ping", req_id=10)["result"], {})
         self.assertEqual(self.server.request("ping", req_id=11)["result"], {})
 
-    def test_tools_list_schemas(self):
-        tools = self.server.request("tools/list")["result"]["tools"]
-        self.assertEqual(sorted(tool["name"] for tool in tools), TOOL_NAMES)
-        for tool in tools:
-            self.assertTrue(tool["description"].strip(), tool["name"])
-            self.assertIs(tool["inputSchema"]["additionalProperties"], False, tool["name"])
-            self.assertIs(tool["outputSchema"]["additionalProperties"], False, tool["name"])
+
+class TestLifecycle(unittest.TestCase):
+    """The initialize sequence, on fresh in-process sessions (state lives per session)."""
+
+    def setUp(self):
+        self.server = M.SeedServer(REPO)
+
+    def send(self, message) -> dict | None:
+        return self.server.process(json.dumps(message).encode("utf-8"))
+
+    def test_tools_list_and_call_need_initialize(self):
+        for method, params in (("tools/list", {}), ("tools/call", {"name": "list_templates",
+                                                                  "arguments": {}})):
+            error = self.send({"jsonrpc": "2.0", "id": 1, "method": method,
+                               "params": params})["error"]
+            self.assertEqual(error["code"], -32002, error)
+            self.assertIn("initialize", error["message"])
+
+    def test_ping_is_allowed_before_initialize(self):
+        self.assertEqual(self.send({"jsonrpc": "2.0", "id": 1, "method": "ping"})["result"], {})
+
+    def test_initialize_requires_every_field(self):
+        broken = [
+            {},
+            {"protocolVersion": 5, "capabilities": {}, "clientInfo": dict(CLIENT_INFO)},
+            {"protocolVersion": "2025-06-18", "clientInfo": dict(CLIENT_INFO)},
+            {"protocolVersion": "2025-06-18", "capabilities": [], "clientInfo": dict(CLIENT_INFO)},
+            {"protocolVersion": "2025-06-18", "capabilities": {}},
+            {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {}},
+            {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "x"}},
+            {"protocolVersion": "2025-06-18", "capabilities": {},
+             "clientInfo": {"name": "", "version": "1"}},
+            {"protocolVersion": "2025-06-18", "capabilities": {},
+             "clientInfo": {"name": "x", "version": 2}},
+        ]
+        for params in broken:
+            error = self.send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                               "params": params})["error"]
+            self.assertEqual(error["code"], -32602, params)
+
+    def test_initialize_params_null_is_not_omitted(self):
+        error = self.send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                           "params": None})["error"]
+        self.assertEqual(error["code"], -32602)
+
+    def test_a_second_initialize_is_rejected(self):
+        self.assertIn("result", self.send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                           "params": initialize_params()}))
+        error = self.send({"jsonrpc": "2.0", "id": 2, "method": "initialize",
+                           "params": initialize_params()})["error"]
+        self.assertEqual(error["code"], -32600)
+        self.assertIn("already", error["message"])
+
+    def test_version_negotiation_per_fresh_session(self):
+        for version in M.SUPPORTED_PROTOCOL_VERSIONS:
+            server = M.SeedServer(REPO)
+            response = server.process(json.dumps(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                 "params": initialize_params(version)}).encode("utf-8"))
+            result = response["result"]
+            self.assertEqual(result["protocolVersion"], version)
+            self.assertEqual(server.protocol_version, version)
+            self.assertEqual(result["capabilities"], {"tools": {"listChanged": False}})
+            self.assertEqual(result["serverInfo"]["name"], "the-seed")
+            self.assertEqual(result["serverInfo"]["version"], M.SERVER_VERSION)
+            self.assertIsInstance(result["instructions"], str)
+
+    def test_unknown_version_falls_back_to_the_newest(self):
+        response = self.send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                              "params": initialize_params("1999-01-01")})
+        self.assertEqual(response["result"]["protocolVersion"], M.SUPPORTED_PROTOCOL_VERSIONS[0])
+
+    def test_every_tool_is_usable_after_the_handshake(self):
+        params = initialize_params()
+        self.assertIn("result", self.send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                           "params": params}))
+        tools = self.send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
+        self.assertEqual(sorted(t["name"] for t in tools), TOOL_NAMES)
+
+
+class TestMessageClassification(unittest.TestCase):
+    def setUp(self):
+        self.server = M.SeedServer(REPO)
+        self.server.initialized = True
+
+    def send(self, message) -> dict | None:
+        return self.server.process(json.dumps(message).encode("utf-8"))
+
+    def test_empty_object_is_an_invalid_request(self):
+        response = self.send({})
+        self.assertEqual(response["error"]["code"], -32600)
+        self.assertIsNone(response["id"])
+
+    def test_malformed_objects_are_invalid_requests(self):
+        for message in ({"jsonrpc": "2.0"}, {"jsonrpc": "2.0", "id": 1},
+                        {"jsonrpc": "2.0", "method": ""}, {"id": 1},
+                        {"jsonrpc": "2.0", "method": 5}, {"jsonrpc": "2.0", "params": {}}):
+            response = self.send(message)
+            self.assertIsNotNone(response, message)
+            self.assertEqual(response["error"]["code"], -32600, message)
+
+    def test_an_error_response_with_a_null_id_is_ignored(self):
+        self.assertIsNone(self.send({"jsonrpc": "2.0", "id": None,
+                                     "error": {"code": -1, "message": "x"}}))
+
+    def test_a_result_response_without_an_id_is_ignored(self):
+        self.assertIsNone(self.send({"jsonrpc": "2.0", "result": {}}))
+
+    def test_a_valid_notification_is_never_answered(self):
+        self.assertIsNone(self.send({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        self.assertIsNone(self.send({"jsonrpc": "2.0", "method": "anything/else"}))
 
 
 # --------------------------------------------------------------------------- example pack
@@ -531,8 +750,15 @@ class TestExamplePack(ServerTestCase):
         self.assertEqual(summary["exit_status"], 0)
         self.assertIn("✓ zones/zone-001", summary["report"])
 
-    def test_audit_pack_missing_dir(self):
-        self.assert_is_error(self.server.call_tool("audit_pack", {"path": "nope"}))
+    def test_audit_pack_missing_dir_reports_exit_status_2(self):
+        result = self.server.call_tool("audit_pack", {"path": "nope"})
+        self.assert_is_error(result)
+        self.assertEqual(result["structuredContent"]["exit_status"], 2)
+
+    def test_audit_pack_target_that_is_a_file_reports_exit_status_2(self):
+        result = self.server.call_tool("audit_pack", {"path": "world-pack.yaml"})
+        self.assert_is_error(result)
+        self.assertEqual(result["structuredContent"]["exit_status"], 2)
 
 
 # --------------------------------------------------------------------------- tools
@@ -565,7 +791,7 @@ class TestTools(ServerTestCase):
         self.assertFalse(structured["truncated"])
 
     def test_get_template_refuses_unknown_and_paths(self):
-        for bad in ("nope.md", "../README.md", "templates/quest.md", "/etc/passwd", ""):
+        for bad in ("nope.md", "../README.md", "templates/quest.md", "/etc/passwd", "", "CON.md"):
             self.assert_is_error(self.server.call_tool("get_template", {"name": bad}))
 
     def test_get_spec_every_allowlisted_name(self):
@@ -573,7 +799,6 @@ class TestTools(ServerTestCase):
             structured = self.assert_ok(self.server.call_tool("get_spec", {"name": name}))
             self.assertEqual(structured["path"], path)
             self.assertGreater(structured["bytes"], 0)
-            self.assertFalse(structured["truncated"])
             self.assertEqual(structured["text"], (REPO / path).read_text(encoding="utf-8"))
         self.assert_is_error(self.server.call_tool("get_spec", {"name": "SECRET_SPEC"}))
 
@@ -615,22 +840,34 @@ class TestTools(ServerTestCase):
             self.server.call_tool("validate_zone_files", {"files": many})))
 
         for rel in ("personas/p.md", "npcs/Bad_Slug.md", "world-pack.yaml", "npcs/a/b.md",
-                    "environment.yaml/../x.md"):
+                    "environment.yaml/../x.md", "npcs/con.md", "quests/nul.md"):
             result = self.server.call_tool("validate_zone_files", {"files": {**MINIMAL_FILES, rel: "x"}})
             self.assert_is_error(result)
 
         self.assert_is_error(self.server.call_tool("validate_zone_files", {"files": {}}))
         self.assert_is_error(self.server.call_tool("validate_zone_files", {"files": {"README.md": 1}}))
 
-    def test_validate_zone_files_rejects_too_much_input_in_total(self):
-        per_file = M.MAX_TOTAL_BYTES // 4 + 1024
-        self.assertLess(per_file, M.MAX_FILE_BYTES)
-        files = {"README.md": "a" * per_file, "environment.yaml": "a" * per_file,
-                 "npcs/npc-a.md": "a" * per_file, "quests/q-a.md": "a" * per_file}
+    def test_aggregate_input_limit_is_two_mebibytes(self):
+        """Spec B: 2 MiB total. The transport line limit makes it unreachable from one request."""
+        self.assertEqual(M.MAX_TOTAL_BYTES, 2 * 1024 * 1024)
+        per_file = M.MAX_FILE_BYTES - 1024
+        files = {f"npcs/npc-{index}.md": "a" * per_file for index in range(9)}
         self.assertGreater(sum(len(v) for v in files.values()), M.MAX_TOTAL_BYTES)
-        self.assertLess(sum(len(v) for v in files.values()), M.MAX_REQUEST_BYTES)
-        text = self.assert_is_error(self.server.call_tool("validate_zone_files", {"files": files}))
-        self.assertIn(str(M.MAX_TOTAL_BYTES), text)
+        server = M.SeedServer(self.root)
+        with self.assertRaises(M.ToolError) as caught:
+            server.tool_validate_zone_files({"files": files})
+        self.assertIn(str(M.MAX_TOTAL_BYTES), str(caught.exception))
+
+    def test_world_pack_counts_toward_the_aggregate_limit(self):
+        per_file = M.MAX_FILE_BYTES - 1024
+        files = {f"npcs/npc-{index}.md": "a" * per_file for index in range(8)}
+        world_pack = "a" * 16_384
+        self.assertLessEqual(sum(len(v) for v in files.values()), M.MAX_TOTAL_BYTES)
+        self.assertGreater(sum(len(v) for v in files.values()) + len(world_pack), M.MAX_TOTAL_BYTES)
+        server = M.SeedServer(self.root)
+        with self.assertRaises(M.ToolError) as caught:
+            server.tool_validate_zone_files({"files": files, "world_pack": world_pack})
+        self.assertIn("world_pack included", str(caught.exception))
 
     def test_missing_and_unknown_arguments_are_tool_errors(self):
         text = self.assert_is_error(self.server.call_tool("get_template", {}))
@@ -647,7 +884,7 @@ class TestTools(ServerTestCase):
     def test_validate_zone_files_text_stays_within_the_cap(self):
         result = self.server.call_tool("validate_zone_files", {"files": MINIMAL_FILES,
                                                                "world_pack": MINIMAL_WORLD})
-        self.assertLessEqual(len(result["content"][0]["text"].encode("utf-8")), M.MAX_TEXT_BYTES)
+        self.assertLessEqual(len(result["content"][0]["text"].encode("utf-8")), M.MAX_RESULT_BYTES)
         self.assertEqual(result["content"][0]["type"], "text")
 
     def test_scaffold_then_validate_round_trip(self):
@@ -665,6 +902,29 @@ class TestTools(ServerTestCase):
         self.assertEqual(summary["quests"], ["q-zone-scaffold-intro"])
         self.assertEqual(summary["flags"], ["zone_scaffold_intro_done"])
 
+    def test_scaffold_declares_exactly_the_intended_flag(self):
+        for zone_id, expected in (("zone-flags", "zone_flags_intro_done"),
+                                  ("a-b", "a_b_intro_done"),
+                                  ("0", "z_0_intro_done")):
+            scaffold = self.assert_ok(self.server.call_tool(
+                "scaffold_zone", {"zone_id": zone_id, "name": "旗標谷地"}))
+            quest = scaffold["files"][f"quests/q-{zone_id}-intro.md"]
+            self.assertEqual(M.runtime.FLAG_SET_RE.findall(quest), [expected], zone_id)
+            summary = self.assert_ok(self.server.call_tool(
+                "validate_zone_files", {"files": scaffold["files"],
+                                         "world_pack": scaffold["world_pack"]}))
+            self.assertEqual(summary["flags"], [expected], zone_id)
+
+    def test_scaffold_rejects_names_that_would_declare_a_flag(self):
+        for name in ("x world_flag.evil = true", "a=b", "世界旗標 world_flag.evil=true",
+                     "world_flag.evil = true"):
+            result = self.server.call_tool("scaffold_zone", {"zone_id": "zone-evil", "name": name})
+            self.assert_is_error(result)
+        result = self.server.call_tool(
+            "scaffold_zone", {"zone_id": "zone-evil", "name": "ok", "en_name": "a world_flag.x = true"})
+        self.assert_is_error(result)
+        self.assert_ok(self.server.call_tool("scaffold_zone", {"zone_id": "zone-ok", "name": "ok"}))
+
     def test_scaffold_files_are_readable_from_the_text_block(self):
         result = self.server.call_tool("scaffold_zone", {"zone_id": "zone-text", "name": "文字谷地"})
         structured = self.assert_ok(result)
@@ -674,7 +934,7 @@ class TestTools(ServerTestCase):
         rebuilt = json.loads(text[start:end])
         self.assertEqual(rebuilt["files"], structured["files"])
         self.assertEqual(rebuilt["world_pack"], structured["world_pack"])
-        self.assertLessEqual(len(text.encode("utf-8")), M.MAX_TEXT_BYTES)
+        self.assertLessEqual(len(text.encode("utf-8")), M.MAX_RESULT_TEXT_BYTES)
         summary = self.assert_ok(self.server.call_tool(
             "validate_zone_files", {"files": rebuilt["files"],
                                      "world_pack": rebuilt["world_pack"]}))
@@ -743,7 +1003,19 @@ class TestTools(ServerTestCase):
         self.assertIn("未列出", errors[-1])
         self.assertRegex(errors[-1], r"共 4\d{3} 個")
 
-    def test_audit_report_is_truncated_with_a_marker(self):
+    def test_zone_summary_dedupes_flags_across_quests(self):
+        zone = self.root / "zones" / "zone-dupes"
+        (zone / "quests").mkdir(parents=True, exist_ok=True)
+        (self.root / "world-pack.yaml").write_text(MINIMAL_WORLD, encoding="utf-8")
+        (zone / "environment.yaml").write_text(MINIMAL_FILES["environment.yaml"], encoding="utf-8")
+        for index in range(50):
+            (zone / "quests" / f"q-{index}.md").write_text(
+                f'---\nquest_id: "q-{index}"\ntitle: "T"\n---\n\n# Q\n'
+                "world_flag.shared_done = true\n", encoding="utf-8")
+        structured, _ = M.SeedServer(self.root).tool_validate_zone({"path": "zones/zone-dupes"})
+        self.assertEqual(structured["flags"], ["shared_done"])
+
+    def test_audit_report_is_truncated_with_a_marker_and_keeps_the_count(self):
         zone = self.root / "zones" / "zone-huge"
         (zone / "npcs").mkdir(parents=True, exist_ok=True)
         (self.root / "world-pack.yaml").write_text(MINIMAL_WORLD, encoding="utf-8")
@@ -754,8 +1026,9 @@ class TestTools(ServerTestCase):
         result = self.server.call_tool("audit_pack", {"path": "."})
         self.assert_is_error(result)
         text = result["content"][0]["text"]
-        self.assertTrue(text.endswith(M.TRUNCATION_MARKER), text[-80:])
-        self.assertLessEqual(len(text.encode("utf-8")), M.MAX_TEXT_BYTES)
+        self.assertTrue(text.startswith("（報告已截斷；完整報告共 1 個失敗區塊）"), text[:80])
+        self.assertIn("✗ zones/zone-huge", text)
+        self.assertLessEqual(len(text.encode("utf-8")), M.MAX_RESULT_TEXT_BYTES + 128)
         self.assertEqual(result["structuredContent"]["exit_status"], 1)
 
     def test_audit_pack_zone_walk_is_capped(self):
@@ -772,27 +1045,57 @@ class TestTools(ServerTestCase):
         self.assertIn("2 zones", text)
         self.assertIn("cap", text)
 
-    def test_audit_pack_discards_a_report_when_the_target_changed(self):
-        pack = self.root / "pack"
-        pack.mkdir()
-        (pack / "world-pack.yaml").write_text(MINIMAL_WORLD, encoding="utf-8")
+    def test_audit_snapshot_entry_budget_is_enforced(self):
+        zone = self.root / "zones" / "zone-big"
+        (zone / "npcs").mkdir(parents=True, exist_ok=True)
+        (self.root / "world-pack.yaml").write_text(MINIMAL_WORLD, encoding="utf-8")
+        (zone / "environment.yaml").write_text(MINIMAL_FILES["environment.yaml"], encoding="utf-8")
+        for index in range(6):
+            (zone / "npcs" / f"npc-{index}.md").write_text("x", encoding="utf-8")
         server = M.SeedServer(self.root)
-        outside = Path(self.tmp) / "outside"
-        outside.mkdir()
+        with mock.patch.object(M, "MAX_AUDIT_SNAPSHOT_ENTRIES", 3):
+            structured, text = server.tool_audit_pack({"path": "."})
+        self.assertFalse(structured["ok"])
+        self.assertEqual(structured["exit_status"], 2)
+        self.assertIn("entries", text)
 
-        def swap_and_audit(target, strict=False, max_zones=None):
-            shutil.rmtree(target)
-            os.symlink(outside, target)
-            return "# report\n## ✓ zones/zone-001", 0
+    def test_audit_snapshot_byte_budget_is_enforced(self):
+        zone = self.root / "zones" / "zone-fat"
+        zone.mkdir(parents=True)
+        (self.root / "world-pack.yaml").write_text(MINIMAL_WORLD, encoding="utf-8")
+        (zone / "environment.yaml").write_text(MINIMAL_FILES["environment.yaml"], encoding="utf-8")
+        server = M.SeedServer(self.root)
+        with mock.patch.object(M, "MAX_AUDIT_SNAPSHOT_BYTES", 100):
+            structured, text = server.tool_audit_pack({"path": "."})
+        self.assertFalse(structured["ok"])
+        self.assertEqual(structured["exit_status"], 2)
+        self.assertIn("bytes", text)
 
-        with mock.patch.object(M.runtime, "run_audit", swap_and_audit):
+    def test_zone_snapshot_budget_is_enforced(self):
+        zone = self.root / "zones" / "zone-many"
+        (zone / "npcs").mkdir(parents=True, exist_ok=True)
+        (zone / "environment.yaml").write_text(MINIMAL_FILES["environment.yaml"], encoding="utf-8")
+        for index in range(6):
+            (zone / "npcs" / f"npc-{index}.md").write_text("x", encoding="utf-8")
+        server = M.SeedServer(self.root)
+        with mock.patch.object(M, "MAX_ZONE_SNAPSHOT_ENTRIES", 3):
             with self.assertRaises(M.ToolError) as caught:
-                server.tool_audit_pack({"path": "pack"})
-        self.assertIn("changed", str(caught.exception))
+                server.tool_validate_zone({"path": "zones/zone-many"})
+        self.assertIn("entries", str(caught.exception))
+
+    def test_oversized_file_on_disk_is_refused(self):
+        zone = self.root / "zones" / "zone-heavy"
+        zone.mkdir(parents=True)
+        (zone / "environment.yaml").write_text("x" * (M.MAX_SNAPSHOT_FILE_BYTES + 1), encoding="utf-8")
+        server = M.SeedServer(self.root)
+        with self.assertRaises(M.ToolError) as caught:
+            server.tool_validate_zone({"path": "zones/zone-heavy"})
+        self.assertIn("limit for one file", str(caught.exception))
 
     def test_tool_text_is_truncated_with_a_marker(self):
         server = M.SeedServer(self.root)
-        big = "x" * (M.MAX_TEXT_BYTES + 4096)
+        server.initialized = True
+        big = "x" * (M.MAX_RESULT_BYTES + 4096)
         server.tools["oversized"] = M.Tool(
             name="oversized", description="test only",
             input_schema=M.input_schema({}),
@@ -808,11 +1111,11 @@ class TestTools(ServerTestCase):
         self.assertTrue(result["structuredContent"]["truncated"])
         text = result["content"][0]["text"]
         self.assertTrue(text.endswith(M.TRUNCATION_MARKER))
-        self.assertLessEqual(len(text.encode("utf-8")), M.MAX_TEXT_BYTES)
+        self.assertLessEqual(len(text.encode("utf-8")), M.MAX_RESULT_BYTES)
 
     def test_spec_and_template_text_is_capped_once(self):
-        self.assertLessEqual(2 * M.MAX_DUPLICATED_TEXT_BYTES, M.MAX_TEXT_BYTES)
         server = M.SeedServer(self.root)
+        server.initialized = True
         for tool, args in (("get_spec", {"name": "KERNEL_SPEC"}),
                            ("get_template", {"name": "world-pack.yaml"})):
             response = server.process(json.dumps(
@@ -820,23 +1123,21 @@ class TestTools(ServerTestCase):
                  "params": {"name": tool, "arguments": args}}).encode("utf-8"))
             result = response["result"]
             self.assertEqual(result["structuredContent"]["text"], result["content"][0]["text"])
-            self.assertLessEqual(len(M.encode_message(response)), M.MAX_TEXT_BYTES, tool)
+            self.assertLessEqual(len(M.encode_message(response)), M.MAX_RESULT_BYTES)
 
     def test_duplicated_text_is_clipped_once_per_copy(self):
-        (self.root / "big-spec.md").write_text("x" * (M.MAX_TEXT_BYTES * 2), encoding="utf-8")
+        (self.root / "big-spec.md").write_text("x" * (M.MAX_RESULT_BYTES * 2), encoding="utf-8")
         server = M.SeedServer(self.root)
         with mock.patch.object(M, "REPO_DIR", self.root), \
                 mock.patch.dict(M.SPECS, {"BIG_SPEC": "big-spec.md"}):
             structured, text = server.tool_get_spec({"name": "BIG_SPEC"})
         self.assertTrue(structured["truncated"])
         self.assertEqual(structured["text"], text)
-        self.assertLessEqual(len(text.encode("utf-8")), M.MAX_DUPLICATED_TEXT_BYTES)
-        self.assertLessEqual(len(M.encode_message(
-            {"content": [{"type": "text", "text": text}], "structuredContent": structured})),
-            M.MAX_TEXT_BYTES + 1024)
+        self.assertLessEqual(len(text.encode("utf-8")), M.MAX_RESULT_TEXT_BYTES)
 
     def test_unexpected_handler_error_is_reported_and_serving_continues(self):
         server = M.SeedServer(self.root)
+        server.initialized = True
 
         def explode(_args):
             raise ZeroDivisionError("handler blew up")
@@ -889,7 +1190,7 @@ class TestTools(ServerTestCase):
         self.assertEqual(zero_magic["suspended_skills"]["elemental_magic"], 300)
 
     def test_nexus_convert_rejects_bad_input(self):
-        avatar = {"avatar_id": "a", "display_name": "b", "origin_world": "c",
+        avatar = {"avatar_id": "abc", "display_name": "b", "origin_world": "c",
                   "skills": {"one_handed_sword": 920}}
         self.assert_is_error(self.server.call_tool(
             "nexus_convert", {"avatar": avatar, "target_profile": "no_such_world"}))
@@ -898,19 +1199,58 @@ class TestTools(ServerTestCase):
         self.assert_is_error(self.server.call_tool(
             "nexus_convert", {"avatar": {**avatar, "extra": 1}, "target_profile": "ballistic_frontier"}))
         self.assert_is_error(self.server.call_tool(
-            "nexus_convert", {"avatar": {"avatar_id": "a"}, "target_profile": "ballistic_frontier"}))
+            "nexus_convert", {"avatar": {"avatar_id": "abc"}, "target_profile": "ballistic_frontier"}))
         self.assert_is_error(self.server.call_tool(
             "nexus_convert", {"avatar": [], "target_profile": "ballistic_frontier"}))
 
+    def test_nexus_convert_boundaries_match_the_canonical_schema(self):
+        base = {"display_name": "N", "origin_world": "c"}
+        for avatar_id in ("abc", "a" * 40):
+            self.assert_ok(self.server.call_tool(
+                "nexus_convert", {"avatar": {**base, "avatar_id": avatar_id},
+                                  "target_profile": "ballistic_frontier"}))
+        for avatar_id in ("ab", "a" * 41, "ABC", "a b"):
+            self.assert_is_error(self.server.call_tool(
+                "nexus_convert", {"avatar": {**base, "avatar_id": avatar_id},
+                                  "target_profile": "ballistic_frontier"}))
+        for name in ("N", "名" * 48):
+            self.assert_ok(self.server.call_tool(
+                "nexus_convert", {"avatar": {**base, "avatar_id": "abc", "display_name": name},
+                                  "target_profile": "ballistic_frontier"}))
+        self.assert_is_error(self.server.call_tool(
+            "nexus_convert", {"avatar": {**base, "avatar_id": "abc", "display_name": "N" * 49},
+                              "target_profile": "ballistic_frontier"}))
+        for height in (0.8, 2.6, 1.72):
+            self.assert_ok(self.server.call_tool(
+                "nexus_convert", {"avatar": {**base, "avatar_id": "abc", "height_m": height},
+                                  "target_profile": "ballistic_frontier"}))
+        for height in (0.79, 2.61, 0, -1, 10):
+            self.assert_is_error(self.server.call_tool(
+                "nexus_convert", {"avatar": {**base, "avatar_id": "abc", "height_m": height},
+                                  "target_profile": "ballistic_frontier"}))
+        for level in (1, 200):
+            self.assert_ok(self.server.call_tool(
+                "nexus_convert", {"avatar": {**base, "avatar_id": "abc",
+                                             "combat_level_normalized": level},
+                                  "target_profile": "ballistic_frontier"}))
+        for level in (0, 201, 1000):
+            self.assert_is_error(self.server.call_tool(
+                "nexus_convert", {"avatar": {**base, "avatar_id": "abc",
+                                             "combat_level_normalized": level},
+                                  "target_profile": "ballistic_frontier"}))
 
-# --------------------------------------------------------------------------- trust boundary
+
+# --------------------------------------------------------------------------- containment
 
 
-class TestSymlinkBoundary(ServerTestCase):
+class TestContainment(ServerTestCase):
+    """Symlinks and swapped entries are refused on the descriptors, not on the names."""
+
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="seed-mcp-symlink-")
         self.addCleanup(shutil.rmtree, self.tmp, True)
         base = Path(self.tmp)
+        self.base = base
         self.root = base / "pack"
         shutil.copytree(EXAMPLE, self.root)
         self.outside = base / "outside"
@@ -931,13 +1271,325 @@ class TestSymlinkBoundary(ServerTestCase):
         text = self.assert_is_error(result)
         self.assertIn("symlink", text)
 
+    def test_symlinked_npcs_directory_is_refused(self):
+        zone = self.root / "zones" / "zone-001"
+        shutil.rmtree(zone / "npcs")
+        os.symlink(self.outside / "zones" / "zone-001" / "npcs", zone / "npcs")
+        text = self.assert_is_error(self.server.call_tool("validate_zone", {"path": EXAMPLE_ZONE}))
+        self.assertIn("symlink", text)
+
     def test_audit_refuses_symlinked_root(self):
         text = self.assert_is_error(self.server.call_tool("audit_pack", {"path": "escape"}))
         self.assertIn("symlink", text)
+        result = self.server.call_tool("audit_pack", {"path": "escape"})
+        self.assertEqual(result["structuredContent"]["exit_status"], 2)
+
+    def test_audit_refuses_a_symlink_inside_the_subtree(self):
+        os.symlink(self.outside / "world-pack.yaml", self.root / "zones" / "linked.yaml")
+        result = self.server.call_tool("audit_pack", {"path": "."})
+        self.assert_is_error(result)
+        self.assertIn("symlink", result["content"][0]["text"])
 
     def test_valid_zone_still_works_next_to_a_symlink(self):
         summary = self.assert_ok(self.server.call_tool("validate_zone", {"path": EXAMPLE_ZONE}))
         self.assertTrue(summary["ok"], summary["errors"])
+
+    def test_a_file_replaced_between_inspection_and_opening_is_refused(self):
+        """The directory entry is regular when inspected, a symlink when opened."""
+        root_fd = M.open_root(self.root)
+        try:
+            zone_fd = M.open_below(root_fd, ["zones", "zone-001"], "zones/zone-001")
+            try:
+                name = "environment.yaml"
+                self.assertTrue(stat.S_ISREG(M.entry_mode(zone_fd, name, "zones/zone-001")))
+                dest = Path(self.tmp) / "copy.yaml"
+                (self.root / "zones" / "zone-001" / name).unlink()
+                os.symlink(self.outside / "zones" / "zone-001" / name,
+                           self.root / "zones" / "zone-001" / name)
+                budget = M.SnapshotBudget("test", 10, 10_000)
+                with self.assertRaises(M.ToolError) as caught:
+                    M.copy_file(zone_fd, name, dest, "zones/zone-001", budget)
+                self.assertIn("symlink", str(caught.exception))
+                self.assertFalse(dest.exists())
+            finally:
+                os.close(zone_fd)
+        finally:
+            os.close(root_fd)
+
+    def test_same_object_rejects_an_fd_for_a_different_file(self):
+        root_fd = M.open_root(self.root)
+        try:
+            fd = os.open("world-pack.yaml", os.O_RDONLY, dir_fd=root_fd)
+            try:
+                with self.assertRaises(M.ToolError) as caught:
+                    M._same_object(root_fd, "zones", fd, "pack")
+                self.assertIn("changed", str(caught.exception))
+            finally:
+                os.close(fd)
+        finally:
+            os.close(root_fd)
+
+    def test_a_swap_after_the_snapshot_cannot_change_what_is_validated(self):
+        server = M.SeedServer(self.root)
+        real = M.runtime.load_zone
+
+        def racing(target, boundary=None, limits=None):
+            # The real pack is broken (and then replaced by a symlink) after the snapshot was
+            # taken: the validated bytes still come from the snapshot.
+            zone = self.root / "zones" / "zone-001"
+            shutil.rmtree(zone)
+            os.symlink(self.outside / "zones" / "zone-001", zone)
+            return real(target, boundary=boundary, limits=limits)
+
+        with mock.patch.object(M.runtime, "load_zone", racing):
+            structured, text = server.tool_validate_zone({"path": EXAMPLE_ZONE})
+        self.assertTrue(structured["ok"], structured["errors"])
+        self.assertEqual(structured["zone_id"], "zone-001")
+
+    def test_a_symlinked_spec_file_is_refused(self):
+        repo = self.base / "repo"
+        (repo / "specs").mkdir(parents=True)
+        (self.base / "secret.md").write_text("secret", encoding="utf-8")
+        os.symlink(self.base / "secret.md", repo / "specs" / "linked.md")
+        server = M.SeedServer(self.root)
+        with mock.patch.object(M, "REPO_DIR", repo), mock.patch.dict(M.SPECS, {"LINKED": "specs/linked.md"}):
+            with self.assertRaises(M.ToolError) as caught:
+                server.tool_get_spec({"name": "LINKED"})
+        self.assertIn("symlink", str(caught.exception))
+
+    def test_a_symlinked_templates_directory_is_refused(self):
+        repo = self.base / "repo2"
+        repo.mkdir()
+        os.symlink(REPO / "templates", repo / "templates")
+        with mock.patch.object(M, "REPO_DIR", repo):
+            with self.assertRaises(M.ToolError):
+                M.template_names()
+
+    def test_a_traversing_component_is_never_opened(self):
+        server = M.SeedServer(self.root)
+        for bad in ("zones/../../../etc", "escape/../escape", "zones/./zone-001"):
+            with self.assertRaises(M.ToolError):
+                server.tool_validate_zone({"path": bad})
+
+
+# --------------------------------------------------------------------------- yaml limits
+
+
+class TestYamlLimits(ServerTestCase):
+    """Pathological YAML is a bounded file error, never unbounded work or an internal error."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="seed-mcp-yaml-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = Path(self.tmp)
+        self.start()
+
+    def validate_files(self, files: dict, world_pack: str = MINIMAL_WORLD) -> dict:
+        return self.server.call_tool("validate_zone_files", {"files": files, "world_pack": world_pack})
+
+    def test_alias_bomb_is_refused(self):
+        bomb = ("a: &a [x, x, x, x, x, x, x, x, x]\n"
+                "b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a]\n"
+                "c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b]\n"
+                "atmosphere: *c\n")
+        started = time.monotonic()
+        result = self.validate_files({"environment.yaml": bomb})
+        self.assertLess(time.monotonic() - started, 10.0)
+        errors = result["structuredContent"]["errors"]
+        self.assertTrue(any("alias" in e.lower() or "anchor" in e.lower() for e in errors), errors)
+        self.assertEqual(self.server.request("ping")["result"], {})
+
+    def test_anchors_are_refused(self):
+        text = "atmosphere: &anchor\n  temperature_c: 1\n"
+        result = self.validate_files({"environment.yaml": text})
+        self.assertTrue(any("anchor" in e.lower() for e in result["structuredContent"]["errors"]))
+        self.assertEqual(self.server.request("ping")["result"], {})
+
+    def test_deeply_nested_documents_are_file_errors(self):
+        deep = "[" * 20_000 + "]" * 20_000
+        for tool, payload in (("files", {"environment.yaml": "atmosphere: " + deep + "\n"}),
+                              ("files", {"README.md": "---\n" + deep + "\n---\n\n# z\n"})):
+            started = time.monotonic()
+            result = self.validate_files(payload)
+            self.assertLess(time.monotonic() - started, 10.0)
+            self.assertTrue(result["structuredContent"]["errors"], payload.keys())
+        self.assertEqual(self.server.request("ping")["result"], {})
+
+    def test_a_310_digit_integer_is_an_invalid_value_not_an_internal_error(self):
+        env = ("atmosphere:\n  temperature_c: 17\n  humidity_pct: " + "9" * 400 + "\n"
+               "hearing:\n  layers: [a]\ntouch:\n  ground_materials: [b]\nsmell:\n  primary_notes: [c]\n")
+        result = self.validate_files({"environment.yaml": env})
+        text = self.assert_is_error(result)
+        self.assertTrue(text)
+        errors = result["structuredContent"]["errors"]
+        self.assertTrue(any("humidity_pct" in e and "invalid value" in e for e in errors), errors)
+        self.assertLessEqual(max(len(e) for e in errors), M.MAX_ERROR_ENTRY_CHARS + 1)
+        self.assertEqual(self.server.request("ping")["result"], {})
+
+    def test_an_unpaired_surrogate_in_yaml_is_a_file_error(self):
+        env = ('zone_id: "a\\uD800"\natmosphere:\n  temperature_c: 18\n'
+               "hearing:\n  layers: [wind]\ntouch:\n  ground_materials: [stone]\n"
+               "smell:\n  primary_notes: [rain]\n")
+        result = self.validate_files({"environment.yaml": env})
+        self.assert_is_error(result)
+        errors = result["structuredContent"]["errors"]
+        self.assertTrue(any("Unicode scalar" in e for e in errors), errors)
+        text = result["content"][0]["text"]
+        text.encode("utf-8")                     # the response never carries a lone surrogate
+        self.assertEqual(self.server.request("ping")["result"], {})
+
+    def test_the_node_budget_is_a_file_error(self):
+        items = ", ".join(["x"] * (M.LIMITS.yaml_nodes + 100))
+        env = ("atmosphere:\n  temperature_c: 17\n  weather_cycle: [" + items + "]\n"
+               "hearing:\n  layers: [a]\ntouch:\n  ground_materials: [b]\nsmell:\n  primary_notes: [c]\n")
+        started = time.monotonic()
+        result = self.validate_files({"environment.yaml": env})
+        self.assertLess(time.monotonic() - started, 10.0)
+        errors = result["structuredContent"]["errors"]
+        self.assertTrue(any("nodes" in e for e in errors), errors)
+        self.assertEqual(self.server.request("ping")["result"], {})
+
+    def test_too_many_flags_is_refused_by_the_budget(self):
+        server = M.SeedServer(self.root)
+        quests = {}
+        for index in range(3):
+            body = "".join(f"world_flag.flag_{index}_{n} = true\n" for n in range(1200))
+            quests[f"quests/q-{index}.md"] = ("---\nquest_id: q\n---\n\n# q\n" + body)
+        with mock.patch.object(M, "LIMITS", M.runtime.ValidationLimits(max_flags=100)):
+            structured, text = server.tool_validate_zone_files({"files": quests,
+                                                                "world_pack": MINIMAL_WORLD})
+        self.assertFalse(structured["ok"])
+        self.assertTrue(any("world flags" in e for e in structured["errors"]), structured["errors"])
+
+    def test_validate_zone_on_disk_uses_the_same_limits(self):
+        zone = self.root / "zones" / "zone-deep"
+        zone.mkdir(parents=True)
+        (self.root / "world-pack.yaml").write_text(MINIMAL_WORLD, encoding="utf-8")
+        (zone / "environment.yaml").write_text(
+            "atmosphere: " + "[" * 2000 + "]" * 2000 + "\n", encoding="utf-8")
+        result = self.server.call_tool("validate_zone", {"path": "zones/zone-deep"})
+        self.assert_is_error(result)
+        self.assertTrue(any("nesting" in e for e in result["structuredContent"]["errors"]))
+        self.assertEqual(self.server.request("ping")["result"], {})
+
+    def test_validate_zone_on_disk_reports_numbers_and_scalars_as_errors(self):
+        zone = self.root / "zones" / "zone-numbers"
+        zone.mkdir(parents=True)
+        (self.root / "world-pack.yaml").write_text(MINIMAL_WORLD, encoding="utf-8")
+        (zone / "environment.yaml").write_text(
+            'zone_id: "a\\uD800"\natmosphere:\n  temperature_c: 17\n  humidity_pct: '
+            + "9" * 400
+            + "\nhearing:\n  layers: [w]\ntouch:\n  ground_materials: [s]\n"
+              "smell:\n  primary_notes: [r]\n", encoding="utf-8")
+        result = self.server.call_tool("validate_zone", {"path": "zones/zone-numbers"})
+        self.assert_is_error(result)
+        errors = result["structuredContent"]["errors"]
+        self.assertTrue(any("Unicode scalar" in e for e in errors), errors)
+        self.assertEqual(self.server.request("ping")["result"], {})
+
+        (zone / "environment.yaml").write_text(
+            "atmosphere:\n  temperature_c: 17\n  humidity_pct: " + "9" * 400
+            + "\nhearing:\n  layers: [w]\ntouch:\n  ground_materials: [s]\n"
+              "smell:\n  primary_notes: [r]\n", encoding="utf-8")
+        result = self.server.call_tool("validate_zone", {"path": "zones/zone-numbers"})
+        errors = result["structuredContent"]["errors"]
+        self.assertTrue(any("humidity_pct" in e for e in errors), errors)
+        self.assertLessEqual(max(len(e) for e in errors), M.MAX_ERROR_ENTRY_CHARS + 1)
+        self.assertEqual(self.server.request("ping")["result"], {})
+
+    def assert_validation_errors(self, result: dict) -> list[str]:
+        """A bounded failure that still reports validation errors (not an internal error)."""
+        self.assertTrue(result["isError"], result)
+        self.assertTrue(result["structuredContent"]["errors"], result["structuredContent"])
+        return result["structuredContent"]["errors"]
+
+    def test_the_cli_defaults_stay_unbounded(self):
+        """The runtime's own command line keeps its old behaviour: anchors parse, no node cap."""
+        parsed = M.runtime.load_yaml("a: &x 1\nb: *x\n")
+        self.assertEqual(parsed, {"a": 1, "b": 1})
+        with self.assertRaises(M.runtime.yaml.YAMLError):
+            M.runtime.load_yaml("a: &x 1\nb: *x\n", M.LIMITS)
+
+
+# --------------------------------------------------------------------------- response size
+
+
+class TestResponseSize(ServerTestCase):
+    """Every result is bounded as serialized bytes, on success and on failure."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="seed-mcp-size-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = Path(self.tmp)
+        self.start()
+
+    def test_unknown_spec_with_a_huge_name_is_bounded(self):
+        response = self.server.request("tools/call", {"name": "get_spec",
+                                                      "arguments": {"name": "x" * 270_000}})
+        self.assertTrue(response["result"]["isError"])
+        self.assertLess(self.assert_result_bytes(response), 4096)
+
+    def test_unknown_template_with_a_multibyte_name_is_bounded(self):
+        response = self.server.request("tools/call", {"name": "get_template",
+                                                      "arguments": {"name": "霧" * 90_000}})
+        self.assertTrue(response["result"]["isError"])
+        self.assertLess(self.assert_result_bytes(response), 4096)
+
+    def test_unknown_tool_name_is_bounded(self):
+        response = self.server.request("tools/call", {"name": "t" * 500_000, "arguments": {}})
+        self.assertEqual(response["error"]["code"], -32602)
+        self.assertLess(len(M.encode_message(response)), 4096)
+
+    def test_unknown_argument_names_are_bounded(self):
+        response = self.server.request("tools/call", {"name": "get_template",
+                                                      "arguments": {"z" * 200_000: 1}})
+        self.assertTrue(response["result"]["isError"])
+        self.assertLess(len(M.encode_message(response)), 4096)
+
+    def test_path_errors_are_bounded(self):
+        response = self.server.request("tools/call", {"name": "validate_zone",
+                                                      "arguments": {"path": "/" + "x" * 200_000}})
+        self.assertTrue(response["result"]["isError"])
+        self.assertLess(len(M.encode_message(response)), 4096)
+
+    def test_nexus_packet_with_huge_titles_stays_bounded(self):
+        avatar = {"avatar_id": "abc", "display_name": "d", "origin_world": "o",
+                  "titles": ["標題" * 2000] * 40}
+        response = self.server.request("tools/call", {"name": "nexus_convert",
+                                                      "arguments": {"avatar": avatar,
+                                                                    "target_profile": "ballistic_frontier"}})
+        self.assertTrue(response["result"]["isError"])
+        self.assertLess(self.assert_result_bytes(response), 4096)
+        self.assertEqual(self.server.request("ping")["result"], {})
+
+    def test_a_full_size_spec_result_stays_under_the_budget(self):
+        response = self.server.request("tools/call", {"name": "get_spec",
+                                                      "arguments": {"name": "KERNEL_SPEC"}})
+        self.assertTrue(response["result"]["structuredContent"]["ok"])
+        self.assertLessEqual(self.assert_result_bytes(response, 0), M.MAX_RESULT_BYTES)
+
+    def test_a_packet_that_cannot_be_shrunk_becomes_a_bounded_error(self):
+        server = M.SeedServer(self.root)
+        server.initialized = True
+
+        def huge(_args):
+            return {"ok": True, "packet": {"data": "x" * (M.MAX_RESULT_BYTES * 2)}}, "text"
+
+        server.tools["huge"] = M.Tool(
+            name="huge", description="test only", input_schema=M.input_schema({}),
+            output_schema=M.output_schema({"packet": {"type": ["object", "null"]}}, ["packet"]),
+            empty={"ok": False, "packet": None}, handler=huge)
+        response = server.process(json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": "huge", "arguments": {}}}).encode("utf-8"))
+        self.assertLessEqual(len(M.encode_message(response)), M.MAX_RESULT_BYTES)
+        self.assertTrue(response["result"]["isError"])
+
+    def test_the_failure_text_and_the_structured_error_agree(self):
+        response = self.server.request("tools/call", {"name": "get_spec",
+                                                      "arguments": {"name": "y" * 300_000}})
+        result = response["result"]
+        self.assertEqual(result["content"][0]["text"], result["structuredContent"]["error"])
 
 
 # --------------------------------------------------------------------------- temp dirs
@@ -977,6 +1629,21 @@ class TestTempDirCleanup(ServerTestCase):
         self.assert_is_error(self.server.call_tool("validate_zone_files", {"files": {}}))
         self.assert_spool_empty()
 
+    def test_validate_zone_snapshot_is_cleaned_up(self):
+        pack = self.root / "pack"
+        pack.mkdir()
+        (pack / "world-pack.yaml").write_text(MINIMAL_WORLD, encoding="utf-8")
+        zone = pack / "zone-a"
+        zone.mkdir()
+        for rel, text in MINIMAL_FILES.items():
+            target = zone / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+        self.assert_ok(self.server.call_tool("validate_zone", {"path": "pack/zone-a"}))
+        self.assert_spool_empty()
+        self.assert_ok(self.server.call_tool("audit_pack", {"path": "pack"}))
+        self.assert_spool_empty()
+
     def test_temp_dir_is_removed_when_the_loader_raises_inside_the_block(self):
         server = M.SeedServer(self.root)
 
@@ -989,25 +1656,133 @@ class TestTempDirCleanup(ServerTestCase):
                 server.tool_validate_zone_files({"files": MINIMAL_FILES, "world_pack": MINIMAL_WORLD})
         self.assert_spool_empty()
 
-    def test_temp_dir_is_removed_when_a_signal_exception_unwinds_the_call(self):
+    def test_temp_dir_is_removed_when_a_termination_signal_unwinds_the_call(self):
         server = M.SeedServer(self.root)
 
         def interrupted(*_args, **_kwargs):
-            raise SystemExit(128 + signal.SIGTERM)
+            raise M.TerminationSignal(signal.SIGTERM)
 
         server.load_zone = interrupted
         with mock.patch.object(tempfile, "tempdir", str(self.tmpdir)):
-            with self.assertRaises(SystemExit):
+            with self.assertRaises(M.TerminationSignal):
                 server.tool_validate_zone_files({"files": MINIMAL_FILES, "world_pack": MINIMAL_WORLD})
         self.assert_spool_empty()
 
-    def test_sigterm_stops_the_server_without_extra_output(self):
-        server = Server(self.root)
+
+class TestTermination(unittest.TestCase):
+    """SIGTERM is a BaseException: nothing in the server or the runtime may swallow it."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="seed-mcp-term-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.tmpdir = Path(self.tmp) / "spool"
+        self.tmpdir.mkdir()
+        self.root = Path(self.tmp) / "root"
+        self.root.mkdir()
+
+    def test_the_signal_handler_raises_a_base_exception(self):
+        self.assertTrue(issubclass(M.TerminationSignal, BaseException))
+        self.assertFalse(issubclass(M.TerminationSignal, Exception))
+        with self.assertRaises(M.TerminationSignal) as caught:
+            M._exit_on_signal(signal.SIGTERM, None)
+        self.assertEqual(caught.exception.code, 128 + signal.SIGTERM)
+
+    def test_the_loader_wrapper_does_not_swallow_it(self):
+        server = M.SeedServer(self.root)
+        with mock.patch.object(M.runtime, "load_zone",
+                               side_effect=M.TerminationSignal(signal.SIGTERM)):
+            with self.assertRaises(M.TerminationSignal):
+                server.load_zone(self.root)
+        # a SystemExit from the runtime is still an ordinary tool error
+        with mock.patch.object(M.runtime, "load_zone", side_effect=SystemExit("outside the root")):
+            with self.assertRaises(M.ToolError):
+                server.load_zone(self.root)
+
+    def test_the_dispatcher_does_not_swallow_it(self):
+        server = M.SeedServer(self.root)
+        server.initialized = True
+
+        def interrupted(_args):
+            raise M.TerminationSignal(signal.SIGTERM)
+
+        server.tools["boom"] = M.Tool(
+            name="boom", description="test only", input_schema=M.input_schema({}),
+            output_schema=M.output_schema({}), empty={"ok": False}, handler=interrupted)
+        with self.assertRaises(M.TerminationSignal):
+            server.process(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                       "params": {"name": "boom", "arguments": {}}}).encode("utf-8"))
+
+    def test_sigterm_when_idle_exits_143_without_extra_output(self):
+        server = Server(self.root, handshake=False)
         self.addCleanup(server.close)
         self.assertEqual(server.request("ping")["result"], {})
         self.assertEqual(server.terminate(), 128 + signal.SIGTERM)
-        self.assert_protocol_only(server)
+        self.assert_protocol_lines(server)
         self.assertEqual(len(server.raw), server.consumed)
+
+    def test_sigterm_during_a_runtime_call_exits_143_cleanly(self):
+        """A termination request lands inside the validator, not between two requests."""
+        spool = self.tmpdir
+        server = Server(self.root, env={"TMPDIR": str(spool)})
+        self.addCleanup(server.close)
+        self.assertEqual(len(server.raw), server.consumed)      # only the handshake was answered
+        files = {"environment.yaml": (
+            "atmosphere:\n  temperature_c: 17\n  weather_cycle: ["
+            + ", ".join(["a"] * 40_000) + "]\n"
+            "hearing:\n  layers: [x]\ntouch:\n  ground_materials: [y]\n"
+            "smell:\n  primary_notes: [z]\n")}
+        for index in range(6):
+            files[f"quests/q-{index}.md"] = (
+                "---\nquest_id: q\nprerequisites: [" + ", ".join(["p"] * 8000) + "]\n---\n# q\n")
+        server.send({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                     "params": {"name": "validate_zone_files",
+                                "arguments": {"files": files, "world_pack": MINIMAL_WORLD}}})
+        time.sleep(0.15)
+        self.assertEqual(len(server.raw), server.consumed,
+                         "the call should still be running when SIGTERM arrives")
+        started = time.monotonic()
+        code = server.terminate()
+        self.assertLess(time.monotonic() - started, 15.0)
+        self.assertEqual(code, 128 + signal.SIGTERM)
+        self.assert_protocol_lines(server)
+        self.assertEqual(len(server.raw), server.consumed, "a terminated call must not answer")
+        left = sorted(p.name for p in spool.iterdir())
+        self.assertEqual(left, [], f"temp dir was not cleaned up after SIGTERM: {left}")
+
+    def assert_protocol_lines(self, server: Server) -> None:
+        for line in server.raw:
+            message = json.loads(line.decode("utf-8"))
+            self.assertEqual(message.get("jsonrpc"), "2.0")
+            self.assertIn("result" if "result" in message else "error", message)
+
+
+# --------------------------------------------------------------------------- docs
+
+
+class TestDocumentation(unittest.TestCase):
+    """docs/MCP.md has to describe what the code actually does (m2, m5)."""
+
+    def setUp(self):
+        self.text = (REPO / "docs" / "MCP.md").read_text(encoding="utf-8")
+
+    def test_march_version_is_described_as_partial(self):
+        self.assertIn("2025-03-26", self.text)
+        self.assertTrue(any(word in self.text for word in ("部分", "partial")),
+                        "March 2025 support has to be documented as partial")
+
+    def test_id_types_are_described_correctly(self):
+        self.assertIn("id", self.text)
+        for phrase in ("字串", "整數"):
+            self.assertIn(phrase, self.text)
+        self.assertNotIn("JSON-RPC 允許的 `null`、布林、浮點數", self.text)
+
+    def test_the_flag_normalization_is_documented(self):
+        self.assertIn("z_", self.text)
+        self.assertIn("_intro_done", self.text)
+
+    def test_the_result_budget_and_audit_status_are_documented(self):
+        self.assertIn("256 KiB", self.text)
+        self.assertIn("exit_status", self.text)
 
 
 if __name__ == "__main__":

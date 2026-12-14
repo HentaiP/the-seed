@@ -18,15 +18,26 @@ Trust boundary
 --------------
 `--root` is the trusted pack root (default: the current directory). Every path argument
 is a path relative to that root: absolute paths, `..`, NUL bytes and backslashes are
-refused, symlinks are refused, and the resolved path must stay inside the root.
-The repository's own `templates/` and specs are read from the checkout that holds this
-script, never from `--root`. The server never opens a socket and never spawns a process.
+refused, and the path must stay inside the root.
+
+Containment is enforced on the descriptors, not on the names: the root is opened once with
+`O_DIRECTORY|O_NOFOLLOW`, each requested component is opened relative to its parent
+descriptor with `O_NOFOLLOW`, every opened descriptor is compared with the `lstat()` of the
+name it was opened under, and the bytes that get validated are the bytes read back from
+those descriptors. Nothing is read through a path that could have been swapped after it was
+checked: what the validator sees is a private snapshot of what was opened. The repository's
+own `templates/` and specs are read the same way, anchored at the checkout that holds this
+script, never at `--root`. The server never opens a socket and never spawns a process.
+
+This layer needs POSIX descriptor-relative operations (`dir_fd=`, `O_NOFOLLOW`); on platforms
+without them the tools that touch the filesystem report that they are unsupported.
 
 Writes
 ------
-Only `validate_zone_files` writes anything, and only into a private
-`tempfile.TemporaryDirectory()` that is removed when the call ends — including when the
-call fails or the process is asked to stop with SIGTERM.
+Everything is written into a private `tempfile.TemporaryDirectory()` that is removed when the
+call ends — including when the call fails or the process is asked to stop with SIGTERM.
+`validate_zone_files` writes the caller's file contents there; `validate_zone` and
+`audit_pack` write the snapshot they validate there.
 
     python scripts/seed_mcp.py --root .
     python scripts/test_seed_mcp.py
@@ -35,12 +46,14 @@ call fails or the process is asked to stop with SIGTERM.
 from __future__ import annotations
 
 import argparse
+import errno
 import importlib.util
 import json
 import math
 import os
 import re
 import signal
+import stat
 import sys
 import tempfile
 import traceback
@@ -49,7 +62,6 @@ from pathlib import Path
 from typing import Any, Callable
 
 REPO_DIR = Path(__file__).resolve().parent.parent
-TEMPLATES_DIR = REPO_DIR / "templates"
 RUNTIME_DIR = REPO_DIR / "kernel" / "runtime"
 
 # The server writes nothing outside its private temp dir, including no bytecode caches.
@@ -67,22 +79,42 @@ SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
 DEFAULT_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
 
 MAX_REQUEST_BYTES = 1_048_576      # one JSON-RPC line, terminator not counted
-MAX_TEXT_BYTES = 262_144           # human-readable text returned per tool call
-MAX_DUPLICATED_TEXT_BYTES = MAX_TEXT_BYTES // 2   # text that a result carries twice
+MAX_RESULT_BYTES = 262_144         # one serialized tool result (content + structuredContent)
+MAX_RESULT_TEXT_BYTES = MAX_RESULT_BYTES // 2     # text that a result carries twice
+MAX_MESSAGE_BYTES = 4_096          # one error message, after clipping
+MAX_DIAGNOSTIC_BYTES = 32_768      # all error strings of one result together
+MAX_ERROR_ENTRY_CHARS = 400        # one error string
+MAX_ECHO_CHARS = 200               # user input echoed back inside a message
 MAX_FILES = 64                     # validate_zone_files
 MAX_FILE_BYTES = 262_144
-MAX_TOTAL_BYTES = 786_432          # 768 KiB: below the line limit, so the check is reachable
+MAX_TOTAL_BYTES = 2_097_152        # 2 MiB, world_pack included (Spec B)
 MAX_ERRORS = 200                   # errors[] listed in one structured result
 MAX_AUDIT_ZONES = 500              # audit_pack stops collecting zones at this many
 MAX_PATH_LENGTH = 512              # path arguments (also the schema maxLength)
 MAX_TEMPLATE_NAME_LENGTH = 128     # get_template name (also the schema maxLength)
+MAX_ZONE_SNAPSHOT_ENTRIES = 2_048  # files and directories copied for one zone
+MAX_ZONE_SNAPSHOT_BYTES = 8_388_608
+MAX_AUDIT_SNAPSHOT_ENTRIES = 20_000
+MAX_AUDIT_SNAPSHOT_BYTES = 67_108_864
+MAX_SNAPSHOT_FILE_BYTES = 1_048_576
+MAX_TITLES = 64                    # nexus_convert: keeps a packet bounded
+MAX_TITLE_CHARS = 200
 TRUNCATION_MARKER = "\n…（內容超過上限，已截斷）"
-AUDIT_CHANGED = "audit target changed while it was being audited; the report was discarded"
+RESULT_TOO_LARGE = ("the result would exceed the 256 KiB response budget; "
+                    "narrow the request and call the tool again")
+
+#: YAML and reference-analysis budgets handed to the runtime. The runtime's own command line
+#: passes none of these, so `seed_runtime.py --audit` behaves exactly as before.
+LIMITS = runtime.ValidationLimits()
 
 #: relpaths accepted by validate_zone_files: the files a zone may contain.
 ZONE_FILE_RE = re.compile(r"\A(?:README\.md|environment\.yaml|(?:npcs|quests)/[a-z0-9][a-z0-9-]{0,63}\.md)\Z")
 ZONE_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9-]{0,31}\Z")
 NAME_PART_RE = re.compile(r"[^a-z0-9_]")
+
+#: Windows reads these stems as devices, with any extension: they must never name a written file.
+WINDOWS_DEVICE_STEMS = frozenset(
+    {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)})
 
 #: get_spec allowlist: public name -> path inside the repository checkout.
 SPECS = {
@@ -105,7 +137,7 @@ TEMPLATE_HINTS = {
 INSTRUCTIONS = (
     "The Seed 世界包工具伺服器：唯讀規格與範本、離線的區域驗證。"
     "所有路徑都相對於 --root 指定的世界包根目錄；不連網、不執行外部程式，"
-    "只有 validate_zone_files 會寫入私有暫存目錄（呼叫結束即刪除）。"
+    "validate_zone／validate_zone_files／audit_pack 只會寫入私有暫存目錄（呼叫結束即刪除）。"
     "建議流程：get_spec／get_template 讀規格 → scaffold_zone 取得起點 → "
     "validate_zone_files 在寫入磁碟前驗證 → 依 errors 修正 → 寫檔後用 validate_zone 與 audit_pack 複驗。"
 )
@@ -127,8 +159,27 @@ class RpcError(Exception):
         self.message = message
 
 
+class TerminationSignal(BaseException):
+    """Raised by the SIGTERM handler so `with` blocks can clean up.
+
+    A BaseException on purpose: no `except Exception`, `except SystemExit` or `except OSError`
+    anywhere in the server or in the runtime it calls may turn "the supervisor asked us to
+    stop" into an ordinary tool error.
+    """
+
+    def __init__(self, signum: int):
+        super().__init__(f"terminated by signal {signum}")
+        self.signum = signum
+        self.code = 128 + signum
+
+
 def rpc_error(req_id, code: int, message: str) -> dict:
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+
+def _valid_id(value: Any) -> bool:
+    """JSON-RPC ids this server accepts: a string or an integer (bool is not an integer here)."""
+    return isinstance(value, str) or (isinstance(value, int) and not isinstance(value, bool))
 
 
 _SURROGATE_RE = re.compile("[\ud800-\udfff]")
@@ -223,30 +274,122 @@ def encode_message(payload: dict) -> bytes:
 # --------------------------------------------------------------------------- helpers
 
 
-def cap_errors(errors: list[str], limit: int = MAX_ERRORS) -> list[str]:
-    """Bound an unbounded error list; the last entry says how many were left out."""
-    if len(errors) <= limit:
-        return list(errors)
-    kept = list(errors[:limit])
-    kept.append(f"…另有 {len(errors) - limit} 個錯誤未列出（共 {len(errors)} 個）")
-    return kept
+def sanitize_text(text: Any) -> str:
+    """Valid UTF-8 text: an unpaired surrogate becomes U+FFFD instead of raising later."""
+    if not isinstance(text, str):
+        text = str(text)
+    return text.encode("utf-8", "replace").decode("utf-8")
 
 
-def utf8_len(text: str, field: str) -> int:
-    """Byte count of `text`, or a ToolError when it cannot be encoded as UTF-8."""
+def clip_chars(text: str, limit: int) -> str:
+    """Cut to `limit` characters with a visible marker (no exception, ever)."""
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def bounded_repr(value: Any, limit: int = MAX_ECHO_CHARS) -> str:
+    """repr() of user input, cut before it can inflate a message."""
+    if isinstance(value, str):
+        return repr(value[:limit])[:-1] + ("…'" if len(value) > limit else "'")
     try:
-        return len(text.encode("utf-8"))
-    except UnicodeEncodeError:
-        raise ToolError(f"{field} is not valid UTF-8 text (unpaired surrogate)") from None
+        text = repr(value)
+    except (RecursionError, ValueError):
+        return f"<{type(value).__name__}>"
+    return text if len(text) <= limit else text[:limit] + "…"
 
 
-def clip_text(text: str, limit: int = MAX_TEXT_BYTES) -> tuple[str, bool]:
+def utf8_len(text: str) -> int:
+    """Byte count of `text`; unpaired surrogates are counted as the replacement character."""
+    return len(sanitize_text(text).encode("utf-8"))
+
+
+def clip_text(text: str, limit: int = MAX_RESULT_TEXT_BYTES) -> tuple[str, bool]:
     """(text, truncated) — cut to `limit` UTF-8 bytes with a visible marker."""
+    text = sanitize_text(text)
     raw = text.encode("utf-8")
     if len(raw) <= limit:
         return text, False
     budget = max(0, limit - len(TRUNCATION_MARKER.encode("utf-8")))
     return raw[:budget].decode("utf-8", errors="ignore") + TRUNCATION_MARKER, True
+
+
+def cap_errors(errors: list[str], limit: int = MAX_ERRORS,
+               max_bytes: int = MAX_DIAGNOSTIC_BYTES) -> list[str]:
+    """Bound an unbounded error list by count and by bytes; the last entry says what was left out."""
+    kept: list[str] = []
+    used = 0
+    dropped = 0
+    for index, error in enumerate(errors):
+        text = clip_chars(sanitize_text(error), MAX_ERROR_ENTRY_CHARS)
+        size = len(text.encode("utf-8"))
+        if len(kept) >= limit or used + size > max_bytes:
+            dropped = len(errors) - index
+            break
+        kept.append(text)
+        used += size
+    if dropped:
+        kept.append(f"…另有 {dropped} 個錯誤未列出（共 {len(errors)} 個）")
+    return kept
+
+
+def serialized_size(obj: Any) -> int:
+    return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def tool_failure(tool: "Tool", message: str) -> dict:
+    """An isError result: the message and the empty payload of `tool`, both bounded."""
+    text = clip_chars(sanitize_text(message), MAX_MESSAGE_BYTES)
+    structured = dict(tool.empty, ok=False, error=text)
+    return {"content": [{"type": "text", "text": text}],
+            "structuredContent": structured, "isError": True}
+
+
+def build_result(tool: "Tool", structured: dict, text: str,
+                 is_error: bool | None = None) -> dict:
+    """One tool result, with the serialized size enforced in a single place.
+
+    `content[0].text` and `structuredContent` describe the same thing, so when the pair is over
+    budget both copies shrink together. A structured payload that is over budget on its own
+    degrades to a bounded tool error rather than an oversized packet.
+    """
+    text = sanitize_text(text)
+    if is_error is None:
+        is_error = not bool(structured.get("ok"))
+    result = {"content": [{"type": "text", "text": text}],
+              "structuredContent": structured, "isError": is_error}
+    if serialized_size(result) <= MAX_RESULT_BYTES:
+        return result
+    # The same text is often carried twice (content[0].text and one string field of the
+    # structured payload): both copies shrink together so the result keeps describing one thing.
+    duplicate_key = next((key for key, value in structured.items()
+                          if isinstance(value, str) and value is text), None)
+    if duplicate_key is None:
+        duplicate_key = next((key for key, value in structured.items()
+                              if isinstance(value, str) and value == text and len(value) > 1024), None)
+    skeleton = {"content": [{"type": "text", "text": ""}],
+                "structuredContent": ({**structured, duplicate_key: ""}
+                                      if duplicate_key else structured),
+                "isError": is_error}
+    overhead = serialized_size(skeleton)
+    copies = 2 if duplicate_key else 1
+    limit = max(0, (MAX_RESULT_BYTES - overhead - 256) // copies)
+    for _ in range(12):              # each pass shrinks the estimate; 12 is far more than needed
+        if limit < 64:
+            break
+        clipped, truncated = clip_text(text, limit)
+        shrunk = dict(structured)
+        if duplicate_key:
+            shrunk[duplicate_key] = clipped
+        if truncated and "truncated" in shrunk:
+            shrunk["truncated"] = True
+        candidate = {"content": [{"type": "text", "text": clipped}],
+                     "structuredContent": shrunk, "isError": is_error}
+        size = serialized_size(candidate)
+        if size <= MAX_RESULT_BYTES:
+            return candidate
+        # Escapes (newlines, quotes, multibyte sequences) are counted too, so the byte budget
+        # of the clipping step is only a first estimate: shrink proportionally and try again.
+        limit = min(limit - 64, int(limit * MAX_RESULT_BYTES / size))
+    return tool_failure(tool, RESULT_TOO_LARGE)
 
 
 def clean_relpath(value: Any, field: str = "path", *, allow_root: bool = False) -> str:
@@ -262,15 +405,33 @@ def clean_relpath(value: Any, field: str = "path", *, allow_root: bool = False) 
     if "\\" in value:
         raise ToolError(f"{field} must use '/' as the separator; backslashes are refused")
     if value.startswith("/") or value.startswith("~"):
-        raise ToolError(f"{field} must be relative to the pack root, not {value!r}")
+        raise ToolError(f"{field} must be relative to the pack root, not {bounded_repr(value)}")
     if re.match(r"\A[A-Za-z]:", value):
         raise ToolError(f"{field} must be relative to the pack root (no drive letters)")
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
         raise ToolError(f"{field} must not contain control characters")
     if any(part in ("", ".", "..") for part in value.split("/")):
-        raise ToolError(f"{field} must not contain empty, '.' or '..' segments: {value!r}")
+        raise ToolError(f"{field} must not contain empty, '.' or '..' segments: {bounded_repr(value)}")
     if len(value) > MAX_PATH_LENGTH:
         raise ToolError(f"{field} must be at most {MAX_PATH_LENGTH} characters")
+    return value
+
+
+def windows_device_stem(name: str) -> bool:
+    """True when Windows would read `name` as a device (`CON.md`, `nul`, `COM1.tar`)."""
+    return name.split(".")[0].strip(" .").upper() in WINDOWS_DEVICE_STEMS
+
+
+def check_zone_relpath(value: Any) -> str:
+    """A validate_zone_files relpath: the allowlist plus names that are safe to create."""
+    if not isinstance(value, str) or not ZONE_FILE_RE.match(value):
+        raise ToolError(
+            f"relpath {bounded_repr(value)} is not allowed; allowed: README.md, environment.yaml, "
+            "npcs/<slug>.md, quests/<slug>.md (slug [a-z0-9][a-z0-9-]{0,63})")
+    for part in value.split("/"):
+        if windows_device_stem(part):
+            raise ToolError(f"relpath {bounded_repr(value)} is reserved on Windows "
+                            "(CON, PRN, AUX, NUL, COM1-9, LPT1-9 are device names)")
     return value
 
 
@@ -281,17 +442,16 @@ def yaml_str(value: str) -> str:
 
 def zone_summary(zone) -> dict:
     zone_id = zone.readme_meta.get("zone_id") or zone.env.get("zone_id")
-    flags: list[str] = []
-    for quest in zone.quests:
-        for flag in quest.flags:
-            if flag not in flags:
-                flags.append(flag)
+    if isinstance(zone_id, str):
+        zone_id = clip_chars(zone_id, MAX_PATH_LENGTH)     # a text field has no length of its own
+    flags = {flag for quest in zone.quests for flag in quest.flags}
     return {
         "ok": not zone.errors,
         "errors": cap_errors(list(zone.errors)),
         "zone_id": zone_id if isinstance(zone_id, str) and zone_id.strip() else None,
         "npcs": sorted({npc.id for npc in zone.npcs}),
-        "quests": sorted(str(q.meta.get("quest_id") or q.path.stem) for q in zone.quests),
+        "quests": sorted({clip_chars(str(q.meta.get("quest_id") or q.path.stem), MAX_PATH_LENGTH)
+                          for q in zone.quests}),
         "flags": sorted(flags),
     }
 
@@ -330,22 +490,326 @@ def template_description(name: str, text: str) -> str:
     return "(no description)"
 
 
+# --------------------------------------------------------------------------- descriptors
+
+_DIR_FLAGS = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+              | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+_FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+
+
+def _open_error(exc: OSError, label: str, dir_fd: int | None = None,
+                name: str | None = None) -> ToolError:
+    if exc.errno in (errno.ELOOP, errno.ENOTDIR) and dir_fd is not None and name is not None:
+        try:                     # Linux reports ENOTDIR for O_NOFOLLOW|O_DIRECTORY on a symlink
+            if stat.S_ISLNK(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode):
+                return ToolError(f"{label}: symlinks are refused")
+        except OSError:
+            pass
+    if exc.errno == errno.ELOOP:
+        return ToolError(f"{label}: symlinks are refused")
+    if exc.errno == errno.ENOENT:
+        return ToolError(f"{label}: not found")
+    if exc.errno == errno.ENOTDIR:
+        return ToolError(f"{label}: not a directory")
+    return ToolError(f"{label}: cannot be opened ({exc.strerror or exc})")
+
+
+def open_root(path: Path, label: str = "pack root") -> int:
+    """An fd for a trusted root directory: opened once, never a symlink, checked with fstat."""
+    try:
+        fd = os.open(str(path), _DIR_FLAGS)
+    except OSError as exc:
+        raise _open_error(exc, label) from None
+    try:
+        if not stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise ToolError(f"{label}: not a directory")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _same_object(dir_fd: int, name: str, fd: int, label: str) -> None:
+    """The opened descriptor must be the inode `name` points at: no symlink, no swap.
+
+    `label` is how the entry is named in an error message.
+    """
+    try:
+        named = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except NotImplementedError:      # no descriptor-relative stat here: O_NOFOLLOW carried it
+        return
+    except OSError as exc:
+        raise _open_error(exc, label, dir_fd, name) from None
+    opened = os.fstat(fd)
+    if (named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino):
+        raise ToolError(f"{label}: is a symlink, or changed while it was being opened; "
+                        "refusing to read it")
+
+
+def open_below(root_fd: int, parts: list[str], label: str) -> int:
+    """Open `<root>/parts...` one component at a time, refusing symlinks; the caller owns the fd."""
+    current = os.dup(root_fd)
+    try:
+        for part in parts:
+            try:
+                child = os.open(part, _DIR_FLAGS, dir_fd=current)
+            except OSError as exc:
+                raise _open_error(exc, label, current, part) from None
+            try:
+                _same_object(current, part, child, label)
+            except BaseException:
+                os.close(child)
+                raise
+            os.close(current)
+            current = child
+        return current
+    except BaseException:
+        os.close(current)
+        raise
+
+
+def entry_mode(dir_fd: int, name: str, label: str) -> int:
+    """The lstat() mode of one entry below an open directory (never follows a symlink)."""
+    try:
+        return os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode
+    except NotImplementedError:
+        raise ToolError("descriptor-relative filesystem access is not available on this platform") from None
+    except OSError as exc:
+        raise _open_error(exc, f"{label}/{name}") from None
+
+
+def entry_mode_or_none(dir_fd: int, name: str, label: str) -> int | None:
+    """Like `entry_mode`, but a missing entry is None rather than an error."""
+    try:
+        return os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode
+    except FileNotFoundError:
+        return None
+    except NotImplementedError:
+        raise ToolError("descriptor-relative filesystem access is not available on this platform") from None
+    except OSError as exc:
+        raise _open_error(exc, f"{label}/{name}") from None
+
+
+def list_fd(dir_fd: int, label: str) -> list[str]:
+    try:
+        return sorted(os.listdir(dir_fd))
+    except NotImplementedError:
+        raise ToolError("descriptor-relative filesystem access is not available on this platform") from None
+    except OSError as exc:
+        raise _open_error(exc, label) from None
+
+
+def read_fd(fd: int, label: str, limit: int = MAX_SNAPSHOT_FILE_BYTES) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError as exc:
+            raise ToolError(f"{label}: cannot be read ({exc.strerror or exc})") from None
+        if not chunk:
+            return b"".join(chunks)
+        total += len(chunk)
+        if total > limit:
+            raise ToolError(f"{label}: is larger than the {limit}-byte limit for one file")
+        chunks.append(chunk)
+
+
+def read_below(root_fd: int, parts: list[str], label: str) -> bytes:
+    """Read one regular file below a root fd, with no symlink in any component."""
+    if not parts:
+        raise ToolError(f"{label}: not a file")
+    parent = open_below(root_fd, parts[:-1], label)
+    try:
+        name = parts[-1]
+        try:
+            fd = os.open(name, _FILE_FLAGS, dir_fd=parent)
+        except OSError as exc:
+            raise _open_error(exc, f"{label}") from None
+        try:
+            _same_object(parent, name, fd, label)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ToolError(f"{label}: not a regular file")
+            return read_fd(fd, label)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent)
+
+
+def list_below(root_fd: int, parts: list[str], label: str) -> list[str]:
+    """Regular file names in one directory below a root fd (symlinks are not listed)."""
+    fd = open_below(root_fd, parts, label)
+    try:
+        return [name for name in list_fd(fd, label)
+                if stat.S_ISREG(entry_mode(fd, name, label))]
+    finally:
+        os.close(fd)
+
+
+class SnapshotBudget:
+    """Entries and bytes a snapshot may spend before the call is refused."""
+
+    def __init__(self, label: str, entries: int, max_bytes: int):
+        self.label = label
+        self.entries = entries
+        self.max_bytes = max_bytes
+        self.used_entries = 0
+        self.used_bytes = 0
+
+    def spend_entry(self) -> None:
+        self.used_entries += 1
+        if self.used_entries > self.entries:
+            raise ToolError(f"{self.label}: more than {self.entries} entries; too large to snapshot")
+
+    def spend_bytes(self, size: int) -> None:
+        self.used_bytes += size
+        if self.used_bytes > self.max_bytes:
+            raise ToolError(f"{self.label}: more than {self.max_bytes} bytes; too large to snapshot")
+
+
+def copy_file(dir_fd: int, name: str, dest: Path, label: str, budget: SnapshotBudget) -> None:
+    """Copy one regular file from an open directory into the private snapshot."""
+    try:
+        fd = os.open(name, _FILE_FLAGS, dir_fd=dir_fd)
+    except OSError as exc:
+        raise _open_error(exc, f"{label}/{name}") from None
+    try:
+        _same_object(dir_fd, name, fd, f"{label}/{name}")
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ToolError(f"{label}/{name}: not a regular file")
+        if info.st_size > MAX_SNAPSHOT_FILE_BYTES:
+            raise ToolError(f"{label}/{name}: {info.st_size} bytes exceeds the "
+                            f"{MAX_SNAPSHOT_FILE_BYTES}-byte limit for one file")
+        data = read_fd(fd, f"{label}/{name}")
+    finally:
+        os.close(fd)
+    budget.spend_bytes(len(data))
+    try:
+        dest.write_bytes(data)
+    except OSError as exc:
+        raise ToolError(f"cannot write the private snapshot: {exc.strerror or exc}") from None
+
+
+def snapshot_zone(root_fd: int, parts: list[str], rel: str, dest: Path) -> None:
+    """Copy the files the runtime reads for one zone into `dest` (a private directory)."""
+    label = f"zone {rel!r}"
+    budget = SnapshotBudget(f"zone snapshot of {rel!r}",
+                            MAX_ZONE_SNAPSHOT_ENTRIES, MAX_ZONE_SNAPSHOT_BYTES)
+    zone_fd = open_below(root_fd, parts, label)
+    try:
+        for name in list_fd(zone_fd, label):
+            mode = entry_mode(zone_fd, name, label)
+            if stat.S_ISLNK(mode):
+                raise ToolError(f"{label}: symlinks are refused ({name})")
+            if stat.S_ISREG(mode) and name in ("README.md", "environment.yaml"):
+                budget.spend_entry()
+                copy_file(zone_fd, name, dest / name, label, budget)
+            elif stat.S_ISDIR(mode) and name in ("npcs", "quests"):
+                budget.spend_entry()
+                child = open_below(zone_fd, [name], label)
+                try:
+                    (dest / name).mkdir()
+                    for sub in list_fd(child, f"{label}/{name}"):
+                        sub_mode = entry_mode(child, sub, f"{label}/{name}")
+                        if stat.S_ISLNK(sub_mode):
+                            raise ToolError(f"{label}/{name}: symlinks are refused ({sub})")
+                        if stat.S_ISREG(sub_mode) and sub.endswith(".md"):
+                            budget.spend_entry()
+                            copy_file(child, sub, dest / name / sub, f"{label}/{name}", budget)
+                finally:
+                    os.close(child)
+    finally:
+        os.close(zone_fd)
+
+
+def copy_manifest(root_fd: int, parts: list[str], rel: str, zone_dir: Path) -> None:
+    """Copy the nearest world-pack.yaml the runtime would find into the snapshot zone."""
+    label = f"zone {rel!r}"
+    for depth in range(len(parts), -1, -1):
+        prefix = parts[:depth]
+        dir_fd = open_below(root_fd, prefix, label)
+        try:
+            mode = entry_mode_or_none(dir_fd, "world-pack.yaml", label)
+            if mode is None:
+                continue
+            if stat.S_ISLNK(mode):
+                raise ToolError(f"{label}: world-pack.yaml symlinks are refused")
+            if not stat.S_ISREG(mode):
+                continue
+            budget = SnapshotBudget(f"world-pack.yaml of {rel!r}", 1, MAX_SNAPSHOT_FILE_BYTES)
+            budget.spend_entry()
+            copy_file(dir_fd, "world-pack.yaml", zone_dir / "world-pack.yaml", label, budget)
+            return
+        finally:
+            os.close(dir_fd)
+
+
+def snapshot_tree(root_fd: int, parts: list[str], rel: str, dest: Path) -> None:
+    """Copy a whole subtree into a private directory, for auditing."""
+    label = f"audit target {rel!r}"
+    budget = SnapshotBudget(f"audit snapshot of {rel!r}",
+                            MAX_AUDIT_SNAPSHOT_ENTRIES, MAX_AUDIT_SNAPSHOT_BYTES)
+    base_fd = open_below(root_fd, parts, label)
+    try:
+        _copy_tree(base_fd, dest, label, budget)
+    finally:
+        os.close(base_fd)
+
+
+def _copy_tree(dir_fd: int, dest: Path, label: str, budget: SnapshotBudget) -> None:
+    for name in list_fd(dir_fd, label):
+        if name == ".git":                 # never part of discovery, and far too big to copy
+            continue
+        mode = entry_mode(dir_fd, name, label)
+        if stat.S_ISLNK(mode):
+            raise ToolError(f"{label}/{name}: symlinks are refused")
+        if stat.S_ISDIR(mode):
+            budget.spend_entry()
+            child = open_below(dir_fd, [name], label)
+            try:
+                target = dest / name
+                target.mkdir()
+                _copy_tree(child, target, f"{label}/{name}", budget)
+            finally:
+                os.close(child)
+        elif stat.S_ISREG(mode):
+            budget.spend_entry()
+            copy_file(dir_fd, name, dest / name, label, budget)
+
+
 # --------------------------------------------------------------------------- templates
 
 
 def template_names() -> list[str]:
-    if not TEMPLATES_DIR.is_dir():
-        raise ToolError("templates/ is missing from the repository checkout")
-    return sorted(p.name for p in TEMPLATES_DIR.iterdir() if p.is_file() and not p.is_symlink())
+    fd = open_root(REPO_DIR, "repository checkout")
+    try:
+        return list_below(fd, ["templates"], "templates/")
+    except ToolError as exc:
+        raise ToolError(f"templates/ is missing from the repository checkout ({exc})") from None
+    finally:
+        os.close(fd)
+
+
+def read_repo_text(parts: list[str], label: str) -> str:
+    fd = open_root(REPO_DIR, "repository checkout")
+    try:
+        data = read_below(fd, parts, label)
+    finally:
+        os.close(fd)
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ToolError(f"{label}: is not valid UTF-8") from None
 
 
 def read_template(name: str) -> str:
-    path = TEMPLATES_DIR / name
-    if not path.is_file() or path.is_symlink():
-        raise ToolError(f"template {name!r} is missing from the repository checkout")
-    text = path.read_text(encoding="utf-8")
+    if windows_device_stem(name):
+        raise ToolError(f"template {bounded_repr(name)} is a reserved device name on Windows")
+    text = read_repo_text(["templates", name], f"templates/{bounded_repr(name)}")
     if not text:
-        raise ToolError(f"template {name!r} is empty in the repository checkout")
+        raise ToolError(f"template {bounded_repr(name)} is empty in the repository checkout")
     return text
 
 
@@ -438,23 +902,40 @@ class Tool:
                 "inputSchema": self.input_schema, "outputSchema": self.output_schema}
 
 
+#: nexus/character-conversion.schema.json, mirrored: the MCP input has to accept exactly what
+#: produces a canonical packet, so the two can never drift apart again.
+AVATAR_ID_RE = re.compile(r"\A[a-z0-9_-]{3,40}\Z")
+DISPLAY_NAME_MAX = 48
+HEIGHT_RANGE = (0.8, 2.6)
+COMBAT_LEVEL_RANGE = (1, 200)
+SKILL_RANGE = (0, 1000)
+PACKET_SCHEMA_ID = "the-seed/nexus-avatar/v1"
+INTEGRITY_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
+
 AVATAR_KEYS = {"avatar_id", "display_name", "origin_world", "skills", "suspended_skills",
                "height_m", "combat_level_normalized", "titles", "exclusive_items_count"}
 AVATAR_REQUIRED = ("avatar_id", "display_name", "origin_world")
 TEXT_FIELD_MAX = 200
+MAX_SKILLS = 256
+MAX_SKILL_NAME = 64
 
 
 def _skill_map(value: Any, field: str) -> dict:
     if not isinstance(value, dict):
         raise ToolError(f"{field} must be an object mapping skill name to an integer (0-1000)")
+    if len(value) > MAX_SKILLS:
+        raise ToolError(f"{field} must have at most {MAX_SKILLS} entries")
     out = {}
+    low, high = SKILL_RANGE
     for key, val in value.items():
         if not isinstance(key, str) or not key.strip():
             raise ToolError(f"{field} keys must be non-empty strings")
+        if len(key) > MAX_SKILL_NAME:
+            raise ToolError(f"{field} keys must be at most {MAX_SKILL_NAME} characters")
         if isinstance(val, bool) or not isinstance(val, int):
-            raise ToolError(f"{field}[{key!r}] must be an integer (0-1000)")
-        if not 0 <= val <= 1000:
-            raise ToolError(f"{field}[{key!r}] must be between 0 and 1000")
+            raise ToolError(f"{field}[{bounded_repr(key)}] must be an integer (0-1000)")
+        if not low <= val <= high:
+            raise ToolError(f"{field}[{bounded_repr(key)}] must be between 0 and 1000")
         out[key] = val
     return out
 
@@ -465,30 +946,41 @@ def check_avatar(avatar: Any) -> dict:
     unknown = sorted(set(avatar) - AVATAR_KEYS)
     if unknown:
         raise ToolError(f"avatar has unknown keys {unknown}; allowed: {sorted(AVATAR_KEYS)}")
-    for key in AVATAR_REQUIRED:
-        value = avatar.get(key)
-        if not isinstance(value, str) or not value.strip():
-            raise ToolError(f"avatar.{key} must be a non-empty string")
-        if len(value) > TEXT_FIELD_MAX:
-            raise ToolError(f"avatar.{key} must be at most {TEXT_FIELD_MAX} characters")
-    checked = {key: avatar[key] for key in AVATAR_REQUIRED}
+    avatar_id = avatar.get("avatar_id")
+    if not isinstance(avatar_id, str) or not AVATAR_ID_RE.match(avatar_id):
+        raise ToolError("avatar.avatar_id must match [a-z0-9_-]{3,40}")
+    name = avatar.get("display_name")
+    if not isinstance(name, str) or not name.strip():
+        raise ToolError("avatar.display_name must be a non-empty string")
+    if len(name) > DISPLAY_NAME_MAX:
+        raise ToolError(f"avatar.display_name must be at most {DISPLAY_NAME_MAX} characters")
+    origin = avatar.get("origin_world")
+    if not isinstance(origin, str) or not origin.strip():
+        raise ToolError("avatar.origin_world must be a non-empty string")
+    if len(origin) > TEXT_FIELD_MAX:
+        raise ToolError(f"avatar.origin_world must be at most {TEXT_FIELD_MAX} characters")
+    checked = {"avatar_id": avatar_id, "display_name": name, "origin_world": origin}
     checked["skills"] = _skill_map(avatar.get("skills", {}), "avatar.skills")
     if "suspended_skills" in avatar:
         checked["suspended_skills"] = _skill_map(avatar["suspended_skills"], "avatar.suspended_skills")
     if "height_m" in avatar:
         height = avatar["height_m"]
-        if isinstance(height, bool) or not isinstance(height, (int, float)) or not 0 < height <= 10:
-            raise ToolError("avatar.height_m must be a number in (0, 10]")
+        low, high = HEIGHT_RANGE
+        if isinstance(height, bool) or not isinstance(height, (int, float)) or not low <= height <= high:
+            raise ToolError(f"avatar.height_m must be a number in [{low}, {high}]")
         checked["height_m"] = height
     if "combat_level_normalized" in avatar:
         level = avatar["combat_level_normalized"]
-        if isinstance(level, bool) or not isinstance(level, int) or not 1 <= level <= 1000:
-            raise ToolError("avatar.combat_level_normalized must be an integer between 1 and 1000")
+        low, high = COMBAT_LEVEL_RANGE
+        if isinstance(level, bool) or not isinstance(level, int) or not low <= level <= high:
+            raise ToolError(f"avatar.combat_level_normalized must be an integer between {low} and {high}")
         checked["combat_level_normalized"] = level
     if "titles" in avatar:
         titles = avatar["titles"]
-        if not isinstance(titles, list) or not all(isinstance(t, str) and t.strip() for t in titles):
-            raise ToolError("avatar.titles must be a list of non-empty strings")
+        if (not isinstance(titles, list) or len(titles) > MAX_TITLES
+                or not all(isinstance(t, str) and t.strip() and len(t) <= MAX_TITLE_CHARS for t in titles)):
+            raise ToolError(f"avatar.titles must be a list of at most {MAX_TITLES} non-empty strings "
+                            f"of at most {MAX_TITLE_CHARS} characters")
         checked["titles"] = list(titles)
     if "exclusive_items_count" in avatar:
         count = avatar["exclusive_items_count"]
@@ -501,6 +993,48 @@ def check_avatar(avatar: Any) -> dict:
 def _printable(value: str) -> bool:
     """YAML can carry any printable scalar; DEL, C1 controls and noncharacters are refused."""
     return all(ch.isprintable() for ch in value)
+
+
+def check_packet(packet: Any) -> None:
+    """Refuse to hand back a packet that the repository's packet schema would reject."""
+    if not isinstance(packet, dict):
+        raise ToolError("the conversion did not produce an object")
+    problems: list[str] = []
+    if packet.get("schema") != PACKET_SCHEMA_ID:
+        problems.append("schema")
+    avatar_id = packet.get("avatar_id")
+    if not isinstance(avatar_id, str) or not AVATAR_ID_RE.match(avatar_id):
+        problems.append("avatar_id")
+    name = packet.get("display_name")
+    if not isinstance(name, str) or not 1 <= len(name) <= DISPLAY_NAME_MAX:
+        problems.append("display_name")
+    height = packet.get("height_m")
+    low, high = HEIGHT_RANGE
+    if isinstance(height, bool) or not isinstance(height, (int, float)) or not low <= height <= high:
+        problems.append("height_m")
+    level = packet.get("combat_level_normalized")
+    low, high = COMBAT_LEVEL_RANGE
+    if isinstance(level, bool) or not isinstance(level, int) or not low <= level <= high:
+        problems.append("combat_level_normalized")
+    for field in ("skills", "suspended_skills"):
+        skills = packet.get(field, {})
+        if not isinstance(skills, dict) or any(
+                isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 1000
+                for v in skills.values()):
+            problems.append(field)
+    if not isinstance(packet.get("titles"), list):
+        problems.append("titles")
+    vaulted = packet.get("vaulted_origin_assets")
+    if not (isinstance(vaulted, dict) and isinstance(vaulted.get("currency_vaulted"), bool)
+            and isinstance(vaulted.get("exclusive_items_count"), int)
+            and not isinstance(vaulted.get("exclusive_items_count"), bool)
+            and vaulted["exclusive_items_count"] >= 0):
+        problems.append("vaulted_origin_assets")
+    if not isinstance(packet.get("integrity_hash"), str) or not INTEGRITY_RE.match(packet["integrity_hash"]):
+        problems.append("integrity_hash")
+    if problems:
+        raise ToolError("the conversion produced a packet outside nexus/character-conversion.schema.json: "
+                        + ", ".join(problems))
 
 
 def check_scaffold_inputs(args: dict) -> tuple[str, str, str]:
@@ -525,6 +1059,11 @@ def check_scaffold_inputs(args: dict) -> tuple[str, str, str]:
         raise ToolError("en_name must be at most 120 characters")
     if not _printable(en_name):
         raise ToolError("en_name must not contain control characters or unassigned code points")
+    for field, value in (("name", name), ("en_name", en_name)):
+        # The scaffolded quest body is scanned for `world_flag.X = true`; a name must not add one.
+        if "=" in value or runtime.FLAG_SET_RE.search(value):
+            raise ToolError(f"{field} must not contain '=' or a world_flag.<name> = true pattern: "
+                            "the scaffolded text is scanned for flag declarations")
     return zone_id, name, en_name
 
 
@@ -533,6 +1072,8 @@ class SeedServer:
         self.root = Path(os.path.realpath(root))
         self.templates = template_names()
         self.tools: dict[str, Tool] = self._build_tools()
+        self.initialized = False
+        self.protocol_version: str | None = None
 
     # ---------------------------------------------------------------- tool registry
 
@@ -626,17 +1167,27 @@ class SeedServer:
                         "type": "object", "additionalProperties": False,
                         "required": list(AVATAR_REQUIRED),
                         "properties": {
-                            "avatar_id": {"type": "string", "minLength": 1, "maxLength": TEXT_FIELD_MAX},
-                            "display_name": {"type": "string", "minLength": 1, "maxLength": TEXT_FIELD_MAX},
+                            "avatar_id": {"type": "string", "pattern": "^[a-z0-9_-]{3,40}$",
+                                          "minLength": 3, "maxLength": 40},
+                            "display_name": {"type": "string", "minLength": 1,
+                                             "maxLength": DISPLAY_NAME_MAX},
                             "origin_world": {"type": "string", "minLength": 1, "maxLength": TEXT_FIELD_MAX},
-                            "skills": {"type": "object", "additionalProperties":
+                            "skills": {"type": "object", "maxProperties": MAX_SKILLS,
+                                       "propertyNames": {"minLength": 1, "maxLength": MAX_SKILL_NAME},
+                                       "additionalProperties":
                                        {"type": "integer", "minimum": 0, "maximum": 1000}},
-                            "suspended_skills": {"type": "object", "additionalProperties":
+                            "suspended_skills": {"type": "object", "maxProperties": MAX_SKILLS,
+                                                 "propertyNames": {"minLength": 1, "maxLength": MAX_SKILL_NAME},
+                                                 "additionalProperties":
                                                  {"type": "integer", "minimum": 0, "maximum": 1000}},
-                            "height_m": {"type": "number", "exclusiveMinimum": 0, "maximum": 10},
-                            "combat_level_normalized": {"type": "integer", "minimum": 1, "maximum": 1000},
-                            "titles": {"type": "array",
-                                       "items": {"type": "string", "minLength": 1}},
+                            "height_m": {"type": "number", "minimum": HEIGHT_RANGE[0],
+                                         "maximum": HEIGHT_RANGE[1]},
+                            "combat_level_normalized": {"type": "integer",
+                                                        "minimum": COMBAT_LEVEL_RANGE[0],
+                                                        "maximum": COMBAT_LEVEL_RANGE[1]},
+                            "titles": {"type": "array", "maxItems": MAX_TITLES,
+                                       "items": {"type": "string", "minLength": 1,
+                                                 "maxLength": MAX_TITLE_CHARS}},
                             "exclusive_items_count": {"type": "integer", "minimum": 0},
                         }},
                     "target_profile": {"type": "string", "enum": nexus_profiles()},
@@ -666,40 +1217,27 @@ class SeedServer:
 
     # ---------------------------------------------------------------- path handling
 
-    def resolve(self, rel: str) -> Path:
-        """Map a cleaned relative path onto the pack root, refusing symlinks."""
-        if rel == ".":
-            return self.root
-        current = self.root
-        for part in rel.split("/"):
-            current = current / part
-            try:
-                if current.is_symlink():
-                    raise ToolError(f"path must not contain symlinks: {rel}")
-            except OSError as exc:
-                raise ToolError(f"cannot inspect {rel}: {exc.strerror or exc}") from None
-        try:
-            inside = runtime._inside(current, self.root)
-        except OSError as exc:
-            raise ToolError(f"cannot resolve {rel}: {exc.strerror or exc}") from None
-        if not inside:
-            raise ToolError(f"path must stay inside the pack root: {rel}")
-        return current
-
-    def zone_path(self, value: Any) -> Path:
+    def parts(self, value: Any) -> tuple[str, list[str]]:
         rel = clean_relpath(value, "path", allow_root=True)
-        target = self.resolve(rel)
-        try:
-            is_dir = target.is_dir()
-        except OSError as exc:
-            raise ToolError(f"cannot inspect {rel}: {exc.strerror or exc}") from None
-        if not is_dir:
-            raise ToolError(f"zone directory not found below the pack root: {rel}")
-        return target
+        return rel, ([] if rel == "." else rel.split("/"))
+
+    def pack_fd(self) -> int:
+        return open_root(self.root, "pack root")
+
+    def zone_snapshot(self, root_fd: int, parts: list[str], rel: str, base: Path) -> Path:
+        """A private copy of the zone's files plus the manifest the runtime would find."""
+        zone_dir = base / "zone"
+        zone_dir.mkdir()
+        snapshot_zone(root_fd, parts, rel, zone_dir)
+        copy_manifest(root_fd, parts, rel, zone_dir)
+        return zone_dir
 
     def load_zone(self, target: Path, boundary: Path | None = None):
+        # BaseException-only failures (the termination signal) are deliberately not caught here:
+        # `except SystemExit` must not turn "the supervisor asked us to stop" into a tool error.
         try:
-            return runtime.load_zone(target, boundary=self.root if boundary is None else boundary)
+            return runtime.load_zone(target, boundary=self.root if boundary is None else boundary,
+                                     limits=LIMITS)
         except SystemExit as exc:
             raise ToolError(str(exc) or "zone path rejected by the runtime") from None
         except OSError as exc:
@@ -713,7 +1251,7 @@ class SeedServer:
             text = read_template(name)
             entries.append({"name": name,
                             "description": template_description(name, text),
-                            "bytes": len(text.encode("utf-8"))})
+                            "bytes": utf8_len(text)})
         lines = [f"templates/（{len(entries)} 個檔案）"]
         lines += [f"- {e['name']}（{e['bytes']} bytes）：{e['description']}" for e in entries]
         return {"ok": True, "templates": entries}, "\n".join(lines)
@@ -721,30 +1259,35 @@ class SeedServer:
     def tool_get_template(self, args: dict) -> tuple[dict, str]:
         name = args.get("name")
         if not isinstance(name, str) or len(name) > MAX_TEMPLATE_NAME_LENGTH or name not in self.templates:
-            raise ToolError(f"unknown template {name!r}; known templates: {', '.join(self.templates)}")
+            raise ToolError(f"unknown template {bounded_repr(name)}; known templates: "
+                            + clip_chars(", ".join(self.templates), MAX_ECHO_CHARS))
         text = read_template(name)
-        clipped, truncated = clip_text(text, MAX_DUPLICATED_TEXT_BYTES)
-        structured = {"ok": True, "name": name, "bytes": len(text.encode("utf-8")),
+        clipped, truncated = clip_text(text, MAX_RESULT_TEXT_BYTES)
+        structured = {"ok": True, "name": name, "bytes": utf8_len(text),
                       "truncated": truncated, "text": clipped}
         return structured, clipped
 
     def tool_get_spec(self, args: dict) -> tuple[dict, str]:
         name = args.get("name")
         if not isinstance(name, str) or name not in SPECS:
-            raise ToolError(f"unknown spec {name!r}; known specs: {', '.join(sorted(SPECS))}")
-        path = REPO_DIR / SPECS[name]
-        if not path.is_file():
-            raise ToolError(f"{SPECS[name]} is missing from the repository checkout")
-        text = path.read_text(encoding="utf-8")
-        clipped, truncated = clip_text(text, MAX_DUPLICATED_TEXT_BYTES)
+            raise ToolError(f"unknown spec {bounded_repr(name)}; known specs: "
+                            + clip_chars(", ".join(sorted(SPECS)), MAX_ECHO_CHARS))
+        text = read_repo_text(SPECS[name].split("/"), SPECS[name])
+        clipped, truncated = clip_text(text, MAX_RESULT_TEXT_BYTES)
         structured = {"ok": True, "name": name, "path": SPECS[name],
-                      "bytes": len(text.encode("utf-8")), "truncated": truncated, "text": clipped}
+                      "bytes": utf8_len(text), "truncated": truncated, "text": clipped}
         return structured, clipped
 
     def tool_validate_zone(self, args: dict) -> tuple[dict, str]:
-        rel = clean_relpath(args.get("path"), "path", allow_root=True)
-        zone = self.load_zone(self.zone_path(rel))
-        summary = zone_summary(zone)
+        rel, parts = self.parts(args.get("path"))
+        with tempfile.TemporaryDirectory(prefix="seed-mcp-") as tmp:
+            base = Path(tmp)
+            root_fd = self.pack_fd()
+            try:
+                zone_dir = self.zone_snapshot(root_fd, parts, rel, base)
+            finally:
+                os.close(root_fd)
+            summary = zone_summary(self.load_zone(zone_dir, boundary=base))
         return summary, zone_text(rel, summary)
 
     def tool_validate_zone_files(self, args: dict) -> tuple[dict, str]:
@@ -758,26 +1301,25 @@ class SeedServer:
         checked: list[tuple[str, str]] = []
         total = 0
         for rel, content in files.items():
-            if not isinstance(rel, str) or not ZONE_FILE_RE.match(rel):
-                raise ToolError(
-                    f"relpath {rel!r} is not allowed; allowed: README.md, environment.yaml, "
-                    "npcs/<slug>.md, quests/<slug>.md (slug [a-z0-9][a-z0-9-]{0,63})")
+            check_zone_relpath(rel)
             if not isinstance(content, str):
                 raise ToolError(f"{rel}: content must be a string")
-            size = utf8_len(content, rel)
+            size = utf8_len(content)
             if size > MAX_FILE_BYTES:
                 raise ToolError(f"{rel}: {size} bytes exceeds the {MAX_FILE_BYTES}-byte limit per file")
             total += size
-            if total > MAX_TOTAL_BYTES:
-                raise ToolError(f"total input exceeds the {MAX_TOTAL_BYTES}-byte limit")
             checked.append((rel, content))
         world_pack = args.get("world_pack")
         if world_pack is not None:
             if not isinstance(world_pack, str):
                 raise ToolError("world_pack must be a string holding world-pack.yaml")
-            size = utf8_len(world_pack, "world_pack")
+            size = utf8_len(world_pack)
             if size > MAX_FILE_BYTES:
                 raise ToolError(f"world_pack: {size} bytes exceeds the {MAX_FILE_BYTES}-byte limit")
+            total += size
+        if total > MAX_TOTAL_BYTES:
+            raise ToolError(f"total input is {total} bytes and exceeds the {MAX_TOTAL_BYTES}-byte limit "
+                            "(world_pack included)")
         with tempfile.TemporaryDirectory(prefix="seed-mcp-") as tmp:
             base = Path(tmp)
             if world_pack is not None:
@@ -792,20 +1334,28 @@ class SeedServer:
         return summary, zone_text("validate_zone_files", summary)
 
     def tool_audit_pack(self, args: dict) -> tuple[dict, str]:
-        rel = clean_relpath(args.get("path"), "path", allow_root=True)
-        target = self.resolve(rel)
+        rel, parts = self.parts(args.get("path"))
         try:
-            is_dir = target.is_dir()
-        except OSError as exc:
-            raise ToolError(f"cannot inspect {rel}: {exc.strerror or exc}") from None
-        if not is_dir:
-            raise ToolError(f"audit root is not a directory below the pack root: {rel}")
-        report, code = runtime.run_audit(target, strict=True, max_zones=MAX_AUDIT_ZONES)
-        # run_audit realpaths its own target, so a directory swapped for a symlink mid-audit
-        # would be audited outside --root: discard that report instead of trusting it.
-        if os.path.realpath(target) != str(target):
-            raise ToolError(AUDIT_CHANGED)
-        clipped, _ = clip_text(report, MAX_DUPLICATED_TEXT_BYTES)
+            with tempfile.TemporaryDirectory(prefix="seed-mcp-") as tmp:
+                base = Path(tmp) / "pack"
+                base.mkdir()
+                root_fd = self.pack_fd()
+                try:
+                    snapshot_tree(root_fd, parts, rel, base)
+                finally:
+                    os.close(root_fd)
+                report, code = runtime.run_audit(base, strict=True, max_zones=MAX_AUDIT_ZONES,
+                                                 limits=LIMITS)
+        except ToolError as exc:
+            # The audit never started, so the exit status says so instead of claiming success.
+            message = str(exc)
+            return {"ok": False, "exit_status": 2, "report": message,
+                    "error": message}, message
+        failed = sum(1 for line in report.splitlines() if line.startswith("## ✗"))
+        clipped, truncated = clip_text(report, MAX_RESULT_TEXT_BYTES)
+        if truncated:
+            # The count goes first: a later size pass may cut the tail, never the header.
+            clipped = f"（報告已截斷；完整報告共 {failed} 個失敗區塊）\n" + clipped
         return {"ok": code == 0, "exit_status": code, "report": clipped}, clipped
 
     def tool_nexus_convert(self, args: dict) -> tuple[dict, str]:
@@ -813,17 +1363,20 @@ class SeedServer:
         target = args.get("target_profile")
         profiles = nexus_profiles()
         if not isinstance(target, str) or target not in profiles:
-            raise ToolError(f"unknown target_profile {target!r}; valid profiles: {', '.join(profiles)}")
+            raise ToolError(f"unknown target_profile {bounded_repr(target)}; valid profiles: "
+                            + ", ".join(profiles))
         try:
             packet = nexus_module().convert_avatar(avatar, target)
         except ValueError as exc:
-            raise ToolError(str(exc)) from None
+            raise ToolError(clip_chars(str(exc), MAX_ECHO_CHARS)) from None
+        check_packet(packet)
         return {"ok": True, "packet": packet}, json.dumps(packet, ensure_ascii=False, indent=2)
 
     def tool_scaffold_zone(self, args: dict) -> tuple[dict, str]:
         zone_id, name, en_name = check_scaffold_inputs(args)
         qid = f"q-{zone_id}-intro"
         npc_id = f"npc-{zone_id}-keeper"
+        # The flag name comes from the zone id alone (the id is [a-z0-9-]), never from `name`.
         flag = NAME_PART_RE.sub("_", zone_id) + "_intro_done"
         if flag[0].isdigit():
             flag = "z_" + flag
@@ -847,6 +1400,10 @@ class SeedServer:
         quest = replace_line(quest, "zone_id: ", f"zone_id: {yaml_str(zone_id)}", "quest.md")
         quest = replace_line(quest, "# 委託：", f"# 委託：{name} 入門委託", "quest.md")
         quest = replace_once(quest, "world_flag.zone001_bell_restored", f"world_flag.{flag}", "quest.md")
+        declared = set(runtime.FLAG_SET_RE.findall(quest))
+        if declared != {flag}:
+            raise ToolError("the scaffolded quest would declare world flags "
+                            f"{sorted(declared)} instead of [{flag}]; refusing to return it")
 
         world_pack = read_template("world-pack.yaml")
         world_pack = replace_line(world_pack, "world_id: ", f"world_id: {yaml_str(zone_id + '-world')}",
@@ -862,8 +1419,8 @@ class SeedServer:
         }
         payload = {"files": files, "world_pack": world_pack}
         lines = [f"已依 templates/ 產生區域 {zone_id}（{len(files)} 個檔案；尚未寫入磁碟）"]
-        lines += [f"- {rel}（{utf8_len(text, rel)} bytes）" for rel, text in files.items()]
-        lines += [f"- world_pack：world-pack.yaml（{utf8_len(world_pack, 'world_pack')} bytes）",
+        lines += [f"- {rel}（{utf8_len(text)} bytes）" for rel, text in files.items()]
+        lines += [f"- world_pack：world-pack.yaml（{utf8_len(world_pack)} bytes）",
                   f"旗標：{flag}；NPC id：{npc_id}；任務 id：{qid}",
                   "下一步：把下面 JSON 的 files 與 world_pack 交給 validate_zone_files，"
                   "errors 清空後再寫入磁碟。",
@@ -872,7 +1429,7 @@ class SeedServer:
                   json.dumps(payload, ensure_ascii=False, indent=2),
                   "```"]
         text = "\n".join(lines)
-        if utf8_len(text, "scaffold output") > MAX_TEXT_BYTES:
+        if utf8_len(text) > MAX_RESULT_TEXT_BYTES:
             raise ToolError("scaffold output does not fit in one tool result")
         return {"ok": True, **payload}, text
 
@@ -882,9 +1439,26 @@ class SeedServer:
         return [tool.spec() for tool in self.tools.values()]
 
     def initialize(self, params: dict) -> dict:
+        if self.initialized:
+            raise RpcError(-32600, "invalid request: initialize has already been answered "
+                                   "in this session")
         requested = params.get("protocolVersion")
-        version = (requested if isinstance(requested, str) and requested in SUPPORTED_PROTOCOL_VERSIONS
+        if not isinstance(requested, str) or not requested.strip():
+            raise RpcError(-32602, "invalid params: initialize needs a protocolVersion string")
+        capabilities = params.get("capabilities")
+        if not isinstance(capabilities, dict):
+            raise RpcError(-32602, "invalid params: initialize needs a capabilities object")
+        client = params.get("clientInfo")
+        if not isinstance(client, dict):
+            raise RpcError(-32602, "invalid params: initialize needs a clientInfo object")
+        for key in ("name", "version"):
+            value = client.get(key)
+            if not isinstance(value, str) or not value.strip():
+                raise RpcError(-32602, f"invalid params: clientInfo.{key} must be a non-empty string")
+        version = (requested if requested in SUPPORTED_PROTOCOL_VERSIONS
                    else DEFAULT_PROTOCOL_VERSION)
+        self.initialized = True
+        self.protocol_version = version
         return {
             "protocolVersion": version,
             "capabilities": {"tools": {"listChanged": False}},
@@ -892,31 +1466,38 @@ class SeedServer:
             "instructions": INSTRUCTIONS,
         }
 
+    def require_initialized(self, method: str) -> None:
+        if not self.initialized:
+            raise RpcError(-32002, f"server is not initialized: send initialize before {method}")
+
     def dispatch(self, method: str, params: dict) -> dict:
         if method == "initialize":
             return self.initialize(params)
-        if method == "ping":
+        if method == "ping":                 # the liveness check is allowed before initialize
             return {}
         if method == "tools/list":
+            self.require_initialized(method)
             return {"tools": self.tool_specs()}
         if method == "tools/call":
+            self.require_initialized(method)
             return self.call_tool(params)
-        raise RpcError(-32601, f"method not found: {method}")
+        raise RpcError(-32601, f"method not found: {clip_chars(method, MAX_ECHO_CHARS)}")
 
     def call_tool(self, params: dict) -> dict:
         name = params.get("name")
         if not isinstance(name, str) or not name:
             raise RpcError(-32602, "invalid params: tools/call needs a tool name")
-        arguments = params.get("arguments", {})
-        if arguments is None:
+        if "arguments" in params:            # an explicit null is not the same as no arguments
+            arguments = params["arguments"]
+            if not isinstance(arguments, dict):
+                raise RpcError(-32602, "invalid params: arguments must be an object")
+        else:
             arguments = {}
-        if not isinstance(arguments, dict):
-            raise RpcError(-32602, "invalid params: arguments must be an object")
         tool = self.tools.get(name)
         if tool is None:
-            raise RpcError(-32602, f"unknown tool: {name}")
+            raise RpcError(-32602, f"unknown tool: {clip_chars(name, MAX_ECHO_CHARS)}")
         known = set(tool.input_schema["properties"])
-        unknown = sorted(set(arguments) - known)
+        unknown = sorted(bounded_repr(key) for key in set(arguments) - known)
         missing = [key for key in tool.input_schema.get("required", []) if key not in arguments]
         if unknown or missing:
             problems = []
@@ -925,26 +1506,14 @@ class SeedServer:
             if unknown:
                 problems.append(f"unknown argument(s) {unknown}")
             # a model can fix its own arguments, so this is a tool result, not a protocol error
-            return self.failure(tool, "invalid input: " + "; ".join(problems)
+            return tool_failure(tool, "invalid input: " + "; ".join(problems)
                                 + f"; allowed arguments: {sorted(known)}")
         try:
             structured, text = tool.handler(arguments)
         except ToolError as exc:
-            return self.failure(tool, str(exc))
+            return tool_failure(tool, str(exc))
         # ok: false is a tool-level failure (bad input or a failed validation), reported as a result
-        is_error = not bool(structured.get("ok"))
-        clipped, truncated = clip_text(text)
-        if truncated and "truncated" in structured:
-            structured = {**structured, "truncated": True}
-        return {"content": [{"type": "text", "text": clipped}],
-                "structuredContent": structured,
-                "isError": is_error}
-
-    @staticmethod
-    def failure(tool: Tool, message: str) -> dict:
-        structured = dict(tool.empty, ok=False, error=message)
-        return {"content": [{"type": "text", "text": message}],
-                "structuredContent": structured, "isError": True}
+        return build_result(tool, structured, text)
 
     def process(self, raw: bytes) -> dict | None:
         """One request line in, one response object out (None = no response)."""
@@ -969,34 +1538,32 @@ class SeedServer:
                              "invalid request: batch arrays are not supported (send one object per line)")
         if not isinstance(message, dict):
             return rpc_error(None, -32600, "invalid request: expected a JSON-RPC object")
+        # Classify responses first: this server never sends a request, so anything that carries
+        # result/error and no method is a response and is ignored — whatever its id looks like.
+        if "method" not in message and ("result" in message or "error" in message):
+            return None
         is_request = "id" in message
         req_id = message.get("id")
-        if is_request and not (isinstance(req_id, str) or (isinstance(req_id, int) and not isinstance(req_id, bool))):
-            return rpc_error(None, -32600, "invalid request: id must be a string or an integer")
+        echo_id = req_id if (is_request and _valid_id(req_id)) else None
         if message.get("jsonrpc") != "2.0":
-            if is_request:
-                return rpc_error(req_id, -32600, 'invalid request: jsonrpc must be "2.0"')
-            return None
+            return rpc_error(echo_id, -32600, 'invalid request: jsonrpc must be "2.0"')
         method = message.get("method")
-        if method is None and ("result" in message or "error" in message):
-            return None                  # a response to a server request; this server sends none
         if not isinstance(method, str) or not method:
-            if is_request:
-                return rpc_error(req_id, -32600, "invalid request: method must be a non-empty string")
-            return None
+            return rpc_error(echo_id, -32600, "invalid request: method must be a non-empty string")
+        if is_request and not _valid_id(req_id):
+            return rpc_error(None, -32600, "invalid request: id must be a string or an integer")
         if method.startswith("notifications/"):
             if is_request:
-                return rpc_error(req_id, -32601, f"method not found: {method}")
+                return rpc_error(req_id, -32601, f"method not found: {clip_chars(method, MAX_ECHO_CHARS)}")
             return None                  # client notifications are never answered
-        params = message.get("params", {})
-        if params is None:
-            params = {}
-        if not isinstance(params, dict):
-            if is_request:
-                return rpc_error(req_id, -32602, "invalid params: params must be an object")
-            return None
         if not is_request:
             return None                      # a notification never gets a response
+        if "params" in message:              # an explicit null is not the same as omitted
+            params = message["params"]
+            if not isinstance(params, dict):
+                return rpc_error(req_id, -32602, "invalid params: params must be an object")
+        else:
+            params = {}
         try:
             result = self.dispatch(method, params)
         except RpcError as exc:
@@ -1073,8 +1640,8 @@ OVERSIZE = _Oversize()
 
 
 def _exit_on_signal(signum, _frame) -> None:
-    """Turn a termination signal into an exception so `with` blocks can clean up."""
-    raise SystemExit(128 + signum)
+    """Turn a termination signal into an exception no error handler can swallow."""
+    raise TerminationSignal(signum)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1098,8 +1665,8 @@ def main(argv: list[str] | None = None) -> int:
         return SeedServer(root).serve(sys.stdin.buffer, out)
     except KeyboardInterrupt:
         return 130
-    except SystemExit as exc:             # raised by the signal handler above
-        return exc.code if isinstance(exc.code, int) else 1
+    except TerminationSignal as exc:      # raised by the signal handler above
+        return exc.code
 
 
 if __name__ == "__main__":

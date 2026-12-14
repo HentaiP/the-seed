@@ -48,7 +48,7 @@ python kernel/runtime/test_seed_runtime.py
 
 ## 資料格式
 
-所有 YAML 都拒絕重複的鍵；檔案以 UTF-8 讀取（可含 BOM），無法解碼會回報為該檔案的錯誤。日期樣式的值一律當作字串。下面列出的每個欄位都會檢查型別；未列出的鍵一律視為錯誤。
+所有 YAML 都拒絕重複的鍵；檔案以 UTF-8 讀取（可含 BOM），無法解碼會回報為該檔案的錯誤。日期樣式的值一律當作字串。下面列出的每個欄位都會檢查型別；未列出的鍵一律視為錯誤。命令列的驗證沒有其他上限；`scripts/seed_mcp.py` 會額外傳入 `ValidationLimits`（每個檔案 50,000 個節點、嵌套 64 層、拒絕 anchor／alias、拒絕未成對代理對的 Unicode 純量、每區 2,000 個旗標與 20,000 條旗標規則邊），把一份刻意放大的輸入變成該檔案的錯誤而不是無界的工作。上限只由呼叫端傳入，CLI 的行為不變。
 
 ```text
 <pack root>/world-pack.yaml          ruleset.magic_system 必須是 none / elemental / tactical_tech / custom

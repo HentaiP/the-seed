@@ -77,10 +77,39 @@ PROGRESS_VALUES = ["推進劇情", "揭露資訊", "引入阻礙或代價", "日
 WEATHER_SLOT_MIN = 30
 DEFAULT_PHASES = [("morning", "上午", 360), ("afternoon", "下午", 300), ("evening", "傍晚", 180), ("night", "夜晚", 600)]
 
+# Diagnostics are bounded: one interpolated value is described, never dumped whole (a crafted
+# file could otherwise turn one error message into megabytes of text).
+MAX_DIAGNOSTIC_VALUE_CHARS = 200
+
+
+def _short_repr(value, limit: int = MAX_DIAGNOSTIC_VALUE_CHARS) -> str:
+    """repr() of a parsed value, capped: containers are described, long text is cut."""
+    if isinstance(value, (dict, list, tuple, set, frozenset)):
+        return f"<{type(value).__name__} of {len(value)} items>"
+    if isinstance(value, bytes):
+        return f"<bytes of {len(value)}>"
+    if isinstance(value, str) and len(value) > limit:
+        return repr(value[:limit])[:-1] + "…'"
+    try:
+        text = repr(value)
+    except (RecursionError, ValueError):
+        return f"<{type(value).__name__}>"
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _bounded(text: str, limit: int = MAX_DIAGNOSTIC_VALUE_CHARS * 2) -> str:
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
 # Typed field specs (Seed templates + the optional runtime fields documented in README).
 # A spec value is either a predicate or a nested spec dict.
 def _is_num(v) -> bool:
-    return not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    try:                       # a 310-digit integer is not a float, but it is still a number literal
+        return math.isfinite(v)
+    except (OverflowError, ValueError):
+        return False
 
 
 def _is_int(v, lo: int = 0) -> bool:
@@ -153,14 +182,14 @@ def check_fields(d: dict, spec: dict, where: str, errors: list[str]) -> None:
     """Unknown keys and wrong value types are errors; nested specs recurse."""
     for k, v in d.items():
         if k not in spec:
-            errors.append(f"{where}: unknown key {k!r}")
+            errors.append(f"{where}: unknown key {_short_repr(k)}")
         elif isinstance(spec[k], dict):
             if not isinstance(v, dict):
                 errors.append(f"{where}.{k}: must be a mapping")
             else:
                 check_fields(v, spec[k], f"{where}.{k}", errors)
         elif not spec[k](v):
-            errors.append(f"{where}.{k}: invalid value {v!r}")
+            errors.append(f"{where}.{k}: invalid value {_short_repr(v)}")
 
 
 SYSTEM_RULES = """你是開源虛擬世界「{world}」的文字潛行 GM。
@@ -213,7 +242,7 @@ def _construct_unique_mapping(loader, node, deep=False):
         else:
             seen.add(key)
         if duplicate:
-            raise yaml.constructor.ConstructorError(None, None, f"duplicate key {key!r}", key_node.start_mark)
+            raise yaml.constructor.ConstructorError(None, None, f"duplicate key {_short_repr(key)}", key_node.start_mark)
     return yaml.SafeLoader.construct_mapping(loader, node, deep=deep)
 
 
@@ -224,15 +253,113 @@ _UniqueKeyLoader.yaml_implicit_resolvers = {
     for k, v in yaml.SafeLoader.yaml_implicit_resolvers.items()}
 
 
-def load_yaml(text: str):
+@dataclass(frozen=True)
+class ValidationLimits:
+    """Optional budgets for one validation run (the command line passes none).
+
+    The MCP server passes these so one crafted world pack cannot turn a bounded request into
+    unbounded work. `yaml_*` bound a single document; `max_flags` and `max_edges` stop the
+    prerequisite analysis from going quadratic before it starts.
+    """
+
+    yaml_nodes: int = 50_000
+    yaml_depth: int = 64
+    max_flags: int = 2_000
+    max_edges: int = 20_000
+
+
+class _GuardedLoader(_UniqueKeyLoader):
+    """SafeLoader with the duplicate-key check plus node, depth and alias guards."""
+
+    def __init__(self, stream, limits):
+        super().__init__(stream)
+        self._limits = limits
+        self._depth = 0
+        self._nodes = 0
+
+    def compose_node(self, parent, index):
+        if self.check_event(yaml.AliasEvent):
+            event = self.peek_event()
+            raise yaml.composer.ComposerError(None, None, "YAML aliases (*name) are not accepted here",
+                                             event.start_mark)
+        event = self.peek_event()
+        if getattr(event, "anchor", None):
+            raise yaml.composer.ComposerError(None, None, "YAML anchors (&name) are not accepted here",
+                                             event.start_mark)
+        self._depth += 1
+        try:
+            if self._depth > self._limits.yaml_depth:
+                raise yaml.composer.ComposerError(
+                    None, None, f"YAML nesting is deeper than {self._limits.yaml_depth} levels",
+                    event.start_mark)
+            node = super().compose_node(parent, index)
+        finally:
+            self._depth -= 1
+        self._nodes += 1
+        if self._nodes > self._limits.yaml_nodes:
+            raise yaml.composer.ComposerError(
+                None, None, f"YAML document has more than {self._limits.yaml_nodes} nodes",
+                getattr(node, "start_mark", None))
+        return node
+
+
+_BAD_SCALAR = "a string holds an invalid Unicode scalar (an unpaired surrogate escape)"
+
+
+def _invalid_scalar(value) -> str | None:
+    """Why `value` holds a string that cannot be written back as UTF-8 (None when it is clean).
+
+    YAML `\\uD800` escapes decode to lone surrogates; every later encode() would raise, so they
+    are refused here, at the file that carries them. Iterative, and shared structures are visited
+    once.
+    """
+    stack, seen = [value], set()
+    while stack:
+        item = stack.pop()
+        if isinstance(item, str):
+            try:
+                item.encode("utf-8")
+            except UnicodeEncodeError:
+                return _BAD_SCALAR
+        elif isinstance(item, dict):
+            if id(item) in seen:
+                continue
+            seen.add(id(item))
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple, set, frozenset)):
+            if id(item) in seen:
+                continue
+            seen.add(id(item))
+            stack.extend(item)
+    return None
+
+
+def load_yaml(text: str, limits: "ValidationLimits | None" = None):
+    """Parse one YAML document. Duplicate keys are always refused.
+
+    With `limits`, the document is additionally bounded before it can cost anything: anchors and
+    aliases, nesting depth, node count and invalid Unicode scalars are all refused. The command
+    line interface passes no limits, so its behaviour is unchanged.
+    """
+    loader = _UniqueKeyLoader(text)
+    if limits is not None:
+        loader = _GuardedLoader(text, limits)
     try:
-        return yaml.load(text, Loader=_UniqueKeyLoader)  # noqa: S506 - SafeLoader subclass
+        data = loader.get_single_data()
     except yaml.YAMLError:
         raise
     except RecursionError as e:  # deeply nested input is this file's problem, not the caller's
         raise yaml.YAMLError(f"nesting is too deep ({_short(e)})") from None
     except (ValueError, TypeError, OverflowError) as e:
         raise yaml.YAMLError(str(e)) from e
+    finally:
+        loader.dispose()
+    if limits is not None:
+        problem = _invalid_scalar(data)
+        if problem is not None:
+            raise yaml.YAMLError(problem)
+    return data
 
 
 def _short(e: Exception) -> str:
@@ -267,7 +394,10 @@ def read_text(path: Path, where: str, errors: list[str]) -> str | None:
 def _num(v) -> float | None:
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
-    return float(v) if math.isfinite(v) else None
+    try:
+        return float(v) if math.isfinite(v) else None
+    except (OverflowError, ValueError):     # an integer too large for a float is not a number
+        return None
 
 
 def _text(v) -> bool:
@@ -285,7 +415,7 @@ def _name_list(v) -> bool:
 def _unknown(d: dict, allowed: set[str], where: str, errors: list[str]) -> None:
     extra = sorted(map(str, set(d) - allowed))
     if extra:
-        errors.append(f"{where}: unknown keys {extra}")
+        errors.append(_bounded(f"{where}: unknown keys {extra}"))
 
 
 # --------------------------------------------------------------------------- data model
@@ -376,7 +506,8 @@ def find_manifest(zone: Path, boundary: Path) -> Path | None:
 
 # --------------------------------------------------------------------------- parsers (strict)
 
-def parse_frontmatter(text: str, where: str, errors: list[str]) -> tuple[dict | None, str]:
+def parse_frontmatter(text: str, where: str, errors: list[str],
+                      limits: ValidationLimits | None = None) -> tuple[dict | None, str]:
     """(meta, body). meta is None when there is no frontmatter; errors are appended for bad ones."""
     if not text.startswith("---"):
         return None, text
@@ -386,7 +517,7 @@ def parse_frontmatter(text: str, where: str, errors: list[str]) -> tuple[dict | 
         return {}, text
     raw = m.group(1) or ""
     try:
-        meta = load_yaml(raw) if raw.strip() else {}
+        meta = load_yaml(raw, limits) if raw.strip() else {}
     except yaml.YAMLError as e:
         errors.append(f"{where}: frontmatter does not parse ({_short(e)})")
         return {}, text[m.end():]
@@ -396,13 +527,13 @@ def parse_frontmatter(text: str, where: str, errors: list[str]) -> tuple[dict | 
     return meta, text[m.end():]
 
 
-def parse_manifest(path: Path, errors: list[str]) -> dict:
+def parse_manifest(path: Path, errors: list[str], limits: ValidationLimits | None = None) -> dict:
     where = "world-pack.yaml"
     text = read_text(path, where, errors)
     if text is None:
         return {}
     try:
-        data = load_yaml(text)
+        data = load_yaml(text, limits)
     except yaml.YAMLError as e:
         errors.append(f"{where}: does not parse ({_short(e)})")
         return {}
@@ -444,13 +575,14 @@ def parse_phases(items, where: str, errors: list[str]) -> list[Phase]:
     return out
 
 
-def parse_environment(path: Path, errors: list[str]) -> tuple[dict, list[Phase], list[tuple[str, list[Phase]]]]:
+def parse_environment(path: Path, errors: list[str], limits: ValidationLimits | None = None
+                      ) -> tuple[dict, list[Phase], list[tuple[str, list[Phase]]]]:
     where = "environment.yaml"
     text = read_text(path, where, errors)
     if text is None:
         return {}, [], []
     try:
-        env = load_yaml(text)
+        env = load_yaml(text, limits)
     except yaml.YAMLError as e:
         errors.append(f"{where}: does not parse ({_short(e)})")
         return {}, [], []
@@ -493,7 +625,7 @@ def parse_environment(path: Path, errors: list[str]) -> tuple[dict, list[Phase],
     return env, primary, extra
 
 
-def parse_npc(path: Path, errors: list[str]) -> Npc | None:
+def parse_npc(path: Path, errors: list[str], limits: ValidationLimits | None = None) -> Npc | None:
     where = f"npcs/{path.name}"
     before = len(errors)
     text = read_text(path, where, errors)
@@ -507,7 +639,7 @@ def parse_npc(path: Path, errors: list[str]) -> Npc | None:
         errors.append(f"{where}: must contain exactly one ```yaml block and no other code fences")
         return None
     try:
-        card = load_yaml(blocks[0])
+        card = load_yaml(blocks[0], limits)
     except yaml.YAMLError as e:
         errors.append(f"{where}: yaml does not parse ({_short(e)})")
         return None
@@ -547,7 +679,7 @@ def parse_npc(path: Path, errors: list[str]) -> Npc | None:
 
 def validate_rule(name: str, rule, where: str, errors: list[str]) -> dict | None:
     if not (isinstance(name, str) and NAME_RE.fullmatch(name)):
-        errors.append(f"{where}: invalid flag name {name!r}")
+        errors.append(f"{where}: invalid flag name {_short_repr(name)}")
         return None
     if not isinstance(rule, dict):
         errors.append(f"{where}.{name}: must be a mapping (write {{}} for an unconditional rule)")
@@ -562,13 +694,13 @@ def validate_rule(name: str, rule, where: str, errors: list[str]) -> dict | None
     return rule if len(errors) == before else None
 
 
-def parse_quest(path: Path, errors: list[str]) -> Quest | None:
+def parse_quest(path: Path, errors: list[str], limits: ValidationLimits | None = None) -> Quest | None:
     where = f"quests/{path.name}"
     before = len(errors)
     text = read_text(path, where, errors)
     if text is None:
         return None
-    meta, body = parse_frontmatter(text, where, errors)
+    meta, body = parse_frontmatter(text, where, errors, limits)
     if meta is None:
         errors.append(f"{where}: quests need frontmatter (templates/quest.md)")
         return None
@@ -621,9 +753,11 @@ def _files(folder: Path, root: Path, errors: list[str]) -> list[Path]:
     return out
 
 
-def load_zone(path: Path, boundary: Path | None = None) -> Zone:
+def load_zone(path: Path, boundary: Path | None = None,
+              limits: ValidationLimits | None = None) -> Zone:
     """Load and fully validate a zone. `boundary` is the trusted pack root (default: cwd).
-    Zone.errors is empty only if everything matches the Seed formats."""
+    Zone.errors is empty only if everything matches the Seed formats.
+    `limits` is optional (the command line passes none): see ValidationLimits."""
     raw_root = Path(boundary if boundary is not None else os.getcwd())
     given = raw_root if raw_root.is_absolute() else Path(os.getcwd()) / raw_root   # no '..' collapsing yet
     boundary = Path(os.path.realpath(given))                                         # resolve in filesystem order
@@ -651,13 +785,13 @@ def load_zone(path: Path, boundary: Path | None = None) -> Zone:
     elif not safe_file(mdir / "world-pack.yaml", mdir):
         errors.append("world-pack.yaml: must be a regular file")
     else:
-        world = parse_manifest(mdir / "world-pack.yaml", errors)
+        world = parse_manifest(mdir / "world-pack.yaml", errors, limits)
     readme_meta, readme_body = {}, ""
     if os.path.lexists(path / "README.md"):
         if safe_file(path / "README.md", root):
             text = read_text(path / "README.md", "README.md", errors)
             if text is not None:
-                m, readme_body = parse_frontmatter(text, "README.md", errors)
+                m, readme_body = parse_frontmatter(text, "README.md", errors, limits)
                 readme_meta = m or {}
                 check_fields(readme_meta, ZONE_README_SPEC, "README.md", errors)
         else:
@@ -666,23 +800,23 @@ def load_zone(path: Path, boundary: Path | None = None) -> Zone:
     if not safe_file(path / "environment.yaml", root):
         errors.append("environment.yaml: missing, or not a regular file inside the pack root")
     else:
-        env, primary, extra = parse_environment(path / "environment.yaml", errors)
-    npcs = [n for p in _files(path / "npcs", root, errors) if (n := parse_npc(p, errors))]
-    quests = [q for p in _files(path / "quests", root, errors) if (q := parse_quest(p, errors))]
+        env, primary, extra = parse_environment(path / "environment.yaml", errors, limits)
+    npcs = [n for p in _files(path / "npcs", root, errors) if (n := parse_npc(p, errors, limits))]
+    quests = [q for p in _files(path / "quests", root, errors) if (q := parse_quest(p, errors, limits))]
     zone = Zone(path, root, world, readme_meta, readme_body, env, npcs, quests, errors)
     zone._primary, zone._extra = primary, extra  # type: ignore[attr-defined]
-    cross_validate(zone)
+    cross_validate(zone, limits)
     return zone
 
 
-def cross_validate(zone: Zone) -> None:
+def cross_validate(zone: Zone, limits: ValidationLimits | None = None) -> None:
     """References between files: identities, flags, phases, NPC requirements, routines."""
     errors = zone.errors
     keys: dict[str, str] = {}
     for n in zone.npcs:
         for k in {n.id, n.name, *n.aliases}:
             if k in keys and keys[k] != n.path.name:
-                errors.append(f"identity {k!r} is used by both {keys[k]} and {n.path.name}")
+                errors.append(f"identity {_short_repr(k)} is used by both {keys[k]} and {n.path.name}")
             keys.setdefault(k, n.path.name)
     phases = {p.id for p in zone._primary} | {p.id for _, ph in zone._extra for p in ph}  # type: ignore[attr-defined]
     declared: set[str] = set()
@@ -695,32 +829,44 @@ def cross_validate(zone: Zone) -> None:
                 errors.append(f"flag_rules.{f}: defined in both {owner[f]} and {q.path.name}")
             owner.setdefault(f, q.path.name)
             rules.setdefault(f, r)
+    if limits is not None:
+        edges = sum(len(r.get("requires_flags", [])) + len(r.get("excludes_flags", []))
+                    + len(r.get("npc_present", [])) + len(r.get("phases", []))
+                    for r in rules.values())
+        if len(declared) > limits.max_flags:
+            errors.append(f"this zone declares {len(declared)} world flags; more than {limits.max_flags} "
+                          "is refused for one validation (the reference analysis is bounded)")
+        if edges > limits.max_edges:
+            errors.append(f"this zone declares {edges} flag-rule edges; more than {limits.max_edges} "
+                          "is refused for one validation (the reference analysis is bounded)")
+        if len(declared) > limits.max_flags or edges > limits.max_edges:
+            return
     npc_ids = {n.id for n in zone.npcs}
     for name, r in rules.items():
         for k in ("requires_flags", "excludes_flags"):
             for f in r.get(k, []):
                 if f not in declared:
-                    errors.append(f"flag_rules.{name}.{k}: {f!r} is not declared in this zone")
+                    errors.append(f"flag_rules.{name}.{k}: {_short_repr(f)} is not declared in this zone")
                 if f == name:
                     errors.append(f"flag_rules.{name}.{k}: refers to itself")
         if set(r.get("requires_flags", [])) & set(r.get("excludes_flags", [])):
             errors.append(f"flag_rules.{name}: a flag cannot be both required and excluded")
         for p in r.get("phases", []):
             if p not in phases:
-                errors.append(f"flag_rules.{name}.phases: {p!r} is not a phase of this zone")
+                errors.append(f"flag_rules.{name}.phases: {_short_repr(p)} is not a phase of this zone")
         for i in r.get("npc_present", []):
             if i not in npc_ids:
-                errors.append(f"flag_rules.{name}.npc_present: {i!r} is not an NPC of this zone")
+                errors.append(f"flag_rules.{name}.npc_present: {_short_repr(i)} is not an NPC of this zone")
     env_zone = zone.env.get("zone_id") if isinstance(zone.env, dict) else None
     declared_elsewhere = "zone_id" in zone.readme_meta or any("zone_id" in q.meta for q in zone.quests)
     if declared_elsewhere and not isinstance(env_zone, str):
         errors.append("environment.yaml: zone_id is required when README.md or a quest declares a zone_id")
     if isinstance(env_zone, str):
         if "zone_id" in zone.readme_meta and zone.readme_meta["zone_id"] != env_zone:
-            errors.append(f"README.md: zone_id {zone.readme_meta['zone_id']!r} does not match environment.yaml {env_zone!r}")
+            errors.append(f"README.md: zone_id {_short_repr(zone.readme_meta['zone_id'])} does not match environment.yaml {_short_repr(env_zone)}")
         for q in zone.quests:
             if "zone_id" in q.meta and q.meta["zone_id"] != env_zone:
-                errors.append(f"quests/{q.path.name}: zone_id {q.meta['zone_id']!r} does not match environment.yaml {env_zone!r}")
+                errors.append(f"quests/{q.path.name}: zone_id {_short_repr(q.meta['zone_id'])} does not match environment.yaml {_short_repr(env_zone)}")
     npc_req = {n.id: list(n.requires_flags or []) for n in zone.npcs}
     deps = {f: set(r.get("requires_flags", [])) | {x for i in r.get("npc_present", []) for x in npc_req.get(i, [])}
             for f, r in rules.items()}
@@ -773,7 +919,7 @@ def cross_validate(zone: Zone) -> None:
     for n in zone.npcs:
         for f in n.requires_flags or []:
             if f not in declared:
-                errors.append(f"npcs/{n.path.name}: appears_when flag {f!r} is not declared in this zone")
+                errors.append(f"npcs/{n.path.name}: appears_when flag {_short_repr(f)} is not declared in this zone")
         unknown = sorted(set(n.persona["daily_routine"]) - phases)
         if unknown:
             errors.append(f"npcs/{n.path.name}: daily_routine keys {unknown} are not phases of this zone")
@@ -1497,7 +1643,8 @@ class Session:
 
 # --------------------------------------------------------------------------- audit
 
-def run_audit(root: Path, strict: bool = False, max_zones: int | None = None) -> tuple[str, int]:
+def run_audit(root: Path, strict: bool = False, max_zones: int | None = None,
+              limits: ValidationLimits | None = None) -> tuple[str, int]:
     if not root.is_dir():
         return f"audit root not found: {root}", 2
     discovery: list[str] = []
@@ -1507,7 +1654,7 @@ def run_audit(root: Path, strict: bool = False, max_zones: int | None = None) ->
     failed = 0
     for d in zone_dirs:
         try:
-            zone = load_zone(d, boundary=root)
+            zone = load_zone(d, boundary=root, limits=limits)
             errs = zone.errors
         except SystemExit as e:
             errs = [str(e)]
