@@ -11,10 +11,13 @@ newline-delimited JSON-RPC 2.0, which is exactly what an MCP client does: the ha
 
 from __future__ import annotations
 
+import collections
+import errno
 import json
 import io
 import os
 import queue
+import re
 import shutil
 import signal
 import stat
@@ -79,6 +82,83 @@ def fake_checkout(base: Path) -> Path:
 # --------------------------------------------------------------------------- harness
 
 
+def typed_id(value) -> tuple:
+    """A JSON-RPC id as a dictionary key: `1` and `true` are different ids, though Python says 1 == True."""
+    return (type(value).__name__, value)
+
+
+def is_sound_id(value) -> bool:
+    return isinstance(value, str) or (isinstance(value, int) and not isinstance(value, bool))
+
+
+def requests_in(payload) -> list:
+    """The ids a message (or batch) obliges a server to answer: every object with an id that is not a response."""
+    members = payload if isinstance(payload, list) else [payload]
+    ids = []
+    for member in members:
+        if not isinstance(member, dict) or "id" not in member or not is_sound_id(member["id"]):
+            continue
+        if "method" not in member and ("result" in member or "error" in member):
+            continue
+        ids.append(member["id"])
+    return ids
+
+
+def check_stdout(lines: list[bytes], outstanding: collections.Counter, negotiated_at: int | None,
+                 version: str | None) -> list[dict]:
+    """Every line the server wrote is one well-formed JSON-RPC response, and answers something that was asked.
+
+    A message has exactly one of `result` and `error`; an error is an object with an integer code and a
+    string message; a response that carries an id answers a request that is still outstanding (once); a
+    response that carries none can only be an error for a request whose id could not be read, and it
+    follows the negotiated version: `"id": null` before a version is negotiated and in 2025-03-26 and
+    2025-06-18, and no `id` member at all in 2025-11-25 (its error schema forbids null).
+    Returns the messages that were checked.
+    """
+    outstanding = collections.Counter(outstanding)
+    messages: list[dict] = []
+    for index, line in enumerate(lines):
+        text = line.decode("utf-8")
+        if not text.strip() or text.count("\n") != 1:
+            raise AssertionError(f"stdout line {index} is not a single non-blank line: {text[:80]!r}")
+        payload = json.loads(text)
+        if isinstance(payload, list):                      # a batch response: never an empty array
+            if not payload:
+                raise AssertionError("an empty array on stdout")
+        for message in (payload if isinstance(payload, list) else [payload]):
+            where = f"stdout line {index}: {text[:160]!r}"
+            if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+                raise AssertionError(f"not a JSON-RPC 2.0 object: {where}")
+            if ("result" in message) == ("error" in message):
+                raise AssertionError(f"must hold exactly one of result and error: {where}")
+            if "error" in message:
+                error = message["error"]
+                if not (isinstance(error, dict) and set(error) <= {"code", "message", "data"}
+                        and isinstance(error.get("code"), int) and not isinstance(error["code"], bool)
+                        and isinstance(error.get("message"), str) and error["message"]):
+                    raise AssertionError(f"not a valid error object: {where}")
+            elif not isinstance(message["result"], dict):
+                raise AssertionError(f"an MCP result is an object: {where}")
+            identified = "id" in message and message["id"] is not None
+            if identified:
+                if not is_sound_id(message["id"]):
+                    raise AssertionError(f"the id is neither a string nor an integer: {where}")
+                key = typed_id(message["id"])
+                if outstanding[key] <= 0:
+                    raise AssertionError(f"a response to a request nobody has outstanding: {where}")
+                outstanding[key] -= 1
+            else:
+                if "error" not in message or message["error"]["code"] not in (-32700, -32600):
+                    raise AssertionError(f"a response without an id can only be a parse or invalid-request error: {where}")
+                omitted = version == "2025-11-25" and negotiated_at is not None and index >= negotiated_at
+                if omitted and "id" in message:
+                    raise AssertionError(f"2025-11-25 omits an id that cannot be known, never sends null: {where}")
+                if not omitted and message.get("id", "missing") is not None:
+                    raise AssertionError(f"before 2025-11-25 an unknown id is `null`: {where}")
+            messages.append(message)
+    return messages
+
+
 class Server:
     """One `python scripts/seed_mcp.py --root <root>` subprocess speaking JSON-RPC over pipes."""
 
@@ -87,11 +167,17 @@ class Server:
         self.stderr_chunks: list[bytes] = []
         self.consumed = 0
         self.next_id = 1
+        self.outstanding: collections.Counter = collections.Counter()   # requests sent and not yet answered
+        self.negotiated_at: int | None = None       # index of the first stdout line the negotiated version covers
+        self.version: str | None = None
         self._queue: queue.Queue = queue.Queue()
         environ = dict(os.environ)
         environ["PYTHONDONTWRITEBYTECODE"] = "1"
-        if env:
-            environ.update(env)
+        for key, value in (env or {}).items():
+            if value is None:                      # None removes the variable from the child's environment
+                environ.pop(key, None)
+            else:
+                environ[key] = value
         self.proc = subprocess.Popen(
             [sys.executable, str(SERVER), "--root", str(root)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -125,6 +211,12 @@ class Server:
         self.send_raw(json.dumps(message).encode("utf-8") + b"\n")
 
     def send_raw(self, data: bytes) -> None:
+        try:
+            sent = json.loads(data)
+        except (ValueError, RecursionError):
+            sent = None                              # unreadable lines are answered without an id
+        for request_id in requests_in(sent):
+            self.outstanding[typed_id(request_id)] += 1
         self.proc.stdin.write(data)
         self.proc.stdin.flush()
 
@@ -150,6 +242,8 @@ class Server:
         response = self.request("initialize", initialize_params(version), req_id)
         if "result" not in response:
             raise AssertionError(f"initialize failed: {response}")
+        self.version = response["result"]["protocolVersion"]
+        self.negotiated_at = self.consumed          # lines from here on are written under that version
         self.send({"jsonrpc": "2.0", "method": "notifications/initialized"})
         return response
 
@@ -206,18 +300,9 @@ class ServerTestCase(unittest.TestCase):
                          f"server did not exit cleanly; stderr:\n{self.server.stderr_text}")
 
     def assert_protocol_only(self, server: Server) -> None:
-        """Every line that ever appeared on stdout is one JSON-RPC message."""
-        for line in server.raw:
-            text = line.decode("utf-8")
-            self.assertTrue(text.strip(), "blank line on stdout")
-            self.assertEqual(text.count("\n"), 1, "stdout line is not a single line")
-            payload = json.loads(text)
-            if isinstance(payload, list):                      # a batch response: never an empty array
-                self.assertTrue(payload, "an empty array on stdout")
-            for message in (payload if isinstance(payload, list) else [payload]):
-                self.assertIsInstance(message, dict)
-                self.assertEqual(message.get("jsonrpc"), "2.0")
-                self.assertIn("result" if "result" in message else "error", message)
+        """Every line that ever appeared on stdout is one well-formed response to something that was asked
+        (see check_stdout): exactly one of result/error, a valid error object, ids that correlate."""
+        check_stdout(server.raw, server.outstanding, server.negotiated_at, server.version)
 
     def assert_error(self, response: dict, code: int) -> dict:
         self.assertNotIn("result", response, response)
@@ -1082,6 +1167,45 @@ class TestTools(ServerTestCase):
         self.assertFalse(text.startswith("（報告已截斷"), text[:60])
         self.assertEqual(text.count("## ✗"), 3)
 
+    def fake_report(self, text: str, failed: int):
+        server = local_server(self, self.root)
+        report = M.runtime.AuditReport(text, 1, zones=failed, failed=failed, errors=failed)
+        with mock.patch.object(M.runtime, "run_audit_report", return_value=report):
+            return call(server, "audit_pack", path=".")
+
+    def test_an_escape_heavy_report_below_the_text_limit_still_carries_the_count(self):
+        """114 KB of text is under the 128 KiB text limit, but every newline is two bytes of JSON and the text
+        is carried twice: the pair is over 256 KiB. Deciding on the raw length used to cut it without the header."""
+        text = "## ✗ zones/z（1 errors）\n" + "\n" * 114_000
+        self.assertLess(len(text.encode("utf-8")), M.MAX_RESULT_TEXT_BYTES)
+        result = self.fake_report(text, failed=7)
+        shown = result["content"][0]["text"]
+        header = "（報告已截斷；完整報告共 7 個失敗區塊）\n"
+        self.assertTrue(shown.startswith(header), shown[:60])
+        self.assertEqual(result["structuredContent"]["report"], shown)       # in both copies
+        self.assertLessEqual(len(M.encode_message({"result": result})), M.MAX_RESULT_BYTES + 512)
+        self.assertTrue(shown.endswith(M.TRUNCATION_MARKER))
+        self.assertEqual(result["structuredContent"]["exit_status"], 1)
+
+    def test_escape_heavy_reports_of_every_size_around_the_limit_are_decided_on_the_final_size(self):
+        for newlines in (60_000, 90_000, 100_000, 125_000, 130_000):
+            with self.subTest(newlines=newlines):
+                text = "## ✗ zones/z（1 errors）\n" + "\n" * newlines
+                result = self.fake_report(text, failed=2)
+                shown = result["content"][0]["text"]
+                size = len(M.encode_message({"result": result}))
+                self.assertLessEqual(size, M.MAX_RESULT_BYTES + 512)
+                cut = shown.endswith(M.TRUNCATION_MARKER)
+                self.assertEqual(shown.startswith("（報告已截斷"), cut)             # cut exactly when it has the header
+                self.assertEqual(result["structuredContent"]["report"], shown)
+
+    def test_a_report_the_runtime_already_cut_always_carries_the_count(self):
+        server = local_server(self, self.root)
+        report = M.runtime.AuditReport("## ✗ zones/a（1 errors）\n- x", 1, zones=40, failed=40, errors=40, truncated=True)
+        with mock.patch.object(M.runtime, "run_audit_report", return_value=report):
+            result = call(server, "audit_pack", path=".")
+        self.assertTrue(result["content"][0]["text"].startswith("（報告已截斷；完整報告共 40 個失敗區塊）\n"))
+
     def test_audit_pack_zone_walk_is_capped(self):
         for index in range(3):
             zone = self.root / "zones" / f"zone-{index}"
@@ -1370,26 +1494,26 @@ class TestContainment(ServerTestCase):
         self.assertTrue(summary["ok"], summary["errors"])
 
     def test_a_file_replaced_between_inspection_and_opening_is_refused(self):
-        """The directory entry is regular when inspected, a symlink when opened."""
+        """The directory entry is regular when inspected, a symlink when opened (with either resolver)."""
+        dest_dir = Path(self.tmp) / "dest"
+        dest_dir.mkdir()
+        dest_fd = M.open_root(dest_dir)
+        self.addCleanup(os.close, dest_fd)
         root_fd = M.open_root(self.root)
-        try:
-            zone_fd = M.open_below(root_fd, ["zones", "zone-001"], "zones/zone-001")
-            try:
-                name = "environment.yaml"
-                self.assertTrue(stat.S_ISREG(M.entry_mode(zone_fd, name, "zones/zone-001")))
-                dest = Path(self.tmp) / "copy.yaml"
-                (self.root / "zones" / "zone-001" / name).unlink()
-                os.symlink(self.outside / "zones" / "zone-001" / name,
-                           self.root / "zones" / "zone-001" / name)
+        self.addCleanup(os.close, root_fd)
+        zone_fd = M.open_below(root_fd, ["zones", "zone-001"], "zones/zone-001")
+        self.addCleanup(os.close, zone_fd)
+        name = "environment.yaml"
+        self.assertTrue(stat.S_ISREG(M.entry_mode(zone_fd, name, "zones/zone-001")))
+        (self.root / "zones" / "zone-001" / name).unlink()
+        os.symlink(self.outside / "zones" / "zone-001" / name, self.root / "zones" / "zone-001" / name)
+        for label, resolver in resolvers():
+            with self.subTest(label), mock.patch.object(M, "_OPENAT2", resolver):
                 budget = M.SnapshotBudget("test", 10, 10_000)
                 with self.assertRaises(M.ToolError) as caught:
-                    M.copy_file(zone_fd, name, dest, "zones/zone-001", budget)
+                    M.copy_file(root_fd, ["zones", "zone-001", name], dest_fd, "copy.yaml", "zones/zone-001", budget)
                 self.assertIn("symlink", str(caught.exception))
-                self.assertFalse(dest.exists())
-            finally:
-                os.close(zone_fd)
-        finally:
-            os.close(root_fd)
+                self.assertFalse((dest_dir / "copy.yaml").exists())
 
     def test_same_object_rejects_an_fd_for_a_different_file(self):
         root_fd = M.open_root(self.root)
@@ -1580,6 +1704,34 @@ class TestYamlLimits(ServerTestCase):
         self.assertTrue(result["structuredContent"]["errors"], result["structuredContent"])
         return result["structuredContent"]["errors"]
 
+    HUGE = "0x" + "f" * 5000            # 20,000 bits: hexadecimal has no digit limit, turning it into decimal text does
+
+    def test_a_huge_integer_key_is_a_file_error_in_every_kind_of_mapping_and_the_server_keeps_serving(self):
+        """M4: `str()` over the unknown keys of a phase or a flag rule raised ValueError and became -32603."""
+        phases = ("cycles:\n  - id: day\n    phases:\n      - id: dawn\n        duration_min: 10\n"
+                  f"        temp_c_range: [1, 2]\n        ? {self.HUGE}\n        : 1\n")
+        rules = (f'---\nquest_id: "q-x"\ntitle: "T"\nzone_id: "zone-x"\nflag_rules:\n  x_done:\n'
+                 f"    ? {self.HUGE}\n    : 1\n---\n\n# Q\n")
+        readme = f'---\nzone_id: "zone-x"\nname: "X"\n? {self.HUGE}\n: 1\n---\n\n# X\n'
+        cases = (("phase mapping", "environment.yaml", MINIMAL_FILES["environment.yaml"] + phases, "unknown keys [<int>]"),
+                 ("quest rule mapping", "quests/q-x.md", rules, "unknown keys [<int>]"),
+                 ("zone README", "README.md", readme, "unknown key <int>"))
+        for label, rel, text, needle in cases:
+            with self.subTest(label):
+                result = self.validate_files({**MINIMAL_FILES, rel: text})
+                self.assertTrue(result["isError"], result)
+                errors = result["structuredContent"]["errors"]
+                self.assertEqual(len([e for e in errors if needle in e]), 1, errors)       # a file error, not -32603
+                self.assertEqual(self.server.request("ping")["result"], {})
+        zone = zone_on_disk(self.root)
+        (self.root / zone / "quests" / "q-x.md").write_text(rules, encoding="utf-8")
+        on_disk = self.server.call_tool("validate_zone", {"path": zone})                    # the same through a snapshot
+        self.assertTrue(any("unknown keys [<int>]" in e for e in on_disk["structuredContent"]["errors"]))
+        audit = self.server.call_tool("audit_pack", {"path": "."})
+        self.assertEqual(audit["structuredContent"]["exit_status"], 1)
+        self.assertIn("unknown keys [<int>]", audit["structuredContent"]["report"])
+        self.assertEqual(self.server.request("ping")["result"], {})
+
     def test_the_cli_defaults_stay_unbounded(self):
         """The runtime's own command line keeps its old behaviour: anchors parse, no node cap."""
         parsed = M.runtime.load_yaml("a: &x 1\nb: *x\n")
@@ -1728,7 +1880,7 @@ class TestTempDirCleanup(ServerTestCase):
             raise RuntimeError("loader exploded")
 
         server.load_zone = boom
-        with mock.patch.object(tempfile, "tempdir", str(self.tmpdir)):
+        with mock.patch.dict(os.environ, {"TMPDIR": str(self.tmpdir)}):
             with self.assertRaises(RuntimeError):
                 server.tool_validate_zone_files({"files": MINIMAL_FILES, "world_pack": MINIMAL_WORLD})
         self.assert_spool_empty()
@@ -1740,7 +1892,7 @@ class TestTempDirCleanup(ServerTestCase):
             raise M.TerminationSignal(signal.SIGTERM)
 
         server.load_zone = interrupted
-        with mock.patch.object(tempfile, "tempdir", str(self.tmpdir)):
+        with mock.patch.dict(os.environ, {"TMPDIR": str(self.tmpdir)}):
             with self.assertRaises(M.TerminationSignal):
                 server.tool_validate_zone_files({"files": MINIMAL_FILES, "world_pack": MINIMAL_WORLD})
         self.assert_spool_empty()
@@ -1750,6 +1902,7 @@ class TestTermination(unittest.TestCase):
     """SIGTERM is a BaseException: nothing in the server or the runtime may swallow it."""
 
     def setUp(self):
+        self.addCleanup(setattr, M, "_terminating", None)          # the handler remembers the signal process-wide
         self.tmp = tempfile.mkdtemp(prefix="seed-mcp-term-")
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.tmpdir = Path(self.tmp) / "spool"
@@ -1763,6 +1916,28 @@ class TestTermination(unittest.TestCase):
         with self.assertRaises(M.TerminationSignal) as caught:
             M._exit_on_signal(signal.SIGTERM, None)
         self.assertEqual(caught.exception.code, 128 + signal.SIGTERM)
+
+    def test_a_termination_whose_exception_was_lost_still_stops_the_serve_loop(self):
+        """If an error handler replaces TerminationSignal with some other exception (it happened: a double
+        close raised in place of it), the request to stop is not forgotten: the loop ends at the next message."""
+        server = M.SeedServer(self.root)
+        self.addCleanup(server.close)
+        try:
+            M._exit_on_signal(signal.SIGTERM, None)
+        except M.TerminationSignal:
+            pass                                                   # ...and something up the stack swallowed it
+        out = io.BytesIO()
+        with self.assertRaises(M.TerminationSignal) as caught:
+            server.serve(io.BytesIO(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n'), out)
+        self.assertEqual(caught.exception.code, 128 + signal.SIGTERM)
+        self.assertEqual(out.getvalue(), b"", "a server that was told to stop answered another request")
+
+    def test_the_serve_loop_is_unaffected_until_a_signal_has_arrived(self):
+        server = M.SeedServer(self.root)
+        self.addCleanup(server.close)
+        out = io.BytesIO()
+        self.assertEqual(server.serve(io.BytesIO(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n'), out), 0)
+        self.assertEqual(json.loads(out.getvalue())["result"], {})
 
     def test_the_loader_wrapper_does_not_swallow_it(self):
         server = M.SeedServer(self.root)
@@ -1798,10 +1973,7 @@ class TestTermination(unittest.TestCase):
         self.assertEqual(len(server.raw), server.consumed)
 
     def assert_protocol_lines(self, server: Server) -> None:
-        for line in server.raw:
-            message = json.loads(line.decode("utf-8"))
-            self.assertEqual(message.get("jsonrpc"), "2.0")
-            self.assertIn("result" if "result" in message else "error", message)
+        check_stdout(server.raw, server.outstanding, server.negotiated_at, server.version)
 
 
 # --------------------------------------------------------------------------- shared helpers for the hardening tests
@@ -1830,6 +2002,12 @@ def local_server(case: unittest.TestCase, root: Path) -> "M.SeedServer":
     server = M.SeedServer(root)
     case.addCleanup(server.close)
     return server
+
+
+def resolvers() -> list:
+    """The two ways a whole relative path is resolved from the root: the kernel's openat2 (where there is one)
+    and the descent that is verified from below. Tests that are about containment run with both."""
+    return ([("openat2", M._OPENAT2)] if M._OPENAT2 is not None else []) + [("descent", None)]
 
 
 def frames_here() -> int:
@@ -1932,17 +2110,36 @@ class TestRootDescriptorHandling(unittest.TestCase):
         shutil.copytree(EXAMPLE, self.root)
 
     def test_requests_only_open_relative_to_a_descriptor(self):
+        """Nothing below the trusted root or the checkout is ever opened by a pathname, with either resolver.
+
+        The one open by name is the scratch directory's parent (TMPDIR), which is neither of them."""
+        spool = Path(self.tmp) / "spool"
+        spool.mkdir()
         server = local_server(self, self.root)
-        opened = []
-        with mock.patch.object(M, "os", RecordingOs(os, opened)):
-            self.assertTrue(call(server, "validate_zone", path=EXAMPLE_ZONE)["structuredContent"]["ok"])
-            self.assertTrue(call(server, "audit_pack", path=".")["structuredContent"]["ok"])
-            self.assertTrue(call(server, "get_spec", name="KERNEL_SPEC")["structuredContent"]["ok"])
-            self.assertTrue(call(server, "get_template", name="quest.md")["structuredContent"]["ok"])
-            self.assertTrue(call(server, "scaffold_zone", zone_id="zone-fd", name="fd")["structuredContent"]["ok"])
-        self.assertGreater(len(opened), 20)
-        absolute = [path for path, dir_fd in opened if dir_fd is None]
-        self.assertEqual(absolute, [], "a request opened something by pathname")
+        for label, resolver in resolvers():
+            with self.subTest(label):
+                opened, kernel = [], []
+
+                def recording(dir_fd, path, flags, real=resolver):
+                    kernel.append((path, dir_fd))
+                    return real(dir_fd, path, flags)
+
+                with mock.patch.dict(os.environ, {"TMPDIR": str(spool)}), \
+                        mock.patch.object(M, "os", RecordingOs(os, opened)), \
+                        mock.patch.object(M, "_OPENAT2", recording if resolver else None):
+                    self.assertTrue(call(server, "validate_zone", path=EXAMPLE_ZONE)["structuredContent"]["ok"])
+                    self.assertTrue(call(server, "audit_pack", path=".")["structuredContent"]["ok"])
+                    self.assertTrue(call(server, "get_spec", name="KERNEL_SPEC")["structuredContent"]["ok"])
+                    self.assertTrue(call(server, "get_template", name="quest.md")["structuredContent"]["ok"])
+                    self.assertTrue(call(server, "scaffold_zone", zone_id="zone-fd", name="fd")["structuredContent"]["ok"])
+                self.assertGreater(len(opened) + len(kernel), 20)
+                by_name = {path for path, dir_fd in opened if dir_fd is None}
+                self.assertEqual(by_name, {str(spool)}, "a request opened something by pathname")
+                if resolver:
+                    self.assertGreater(len(kernel), 20)
+                    for path, dir_fd in kernel:
+                        self.assertGreaterEqual(dir_fd, 0)
+                        self.assertFalse(path.startswith("/") or ".." in path.split("/"), path)
 
     def test_a_request_never_reuses_the_retained_description_for_listing(self):
         """A dup() shares the directory position, which hides entries created after the open on btrfs."""
@@ -2098,37 +2295,45 @@ class TestNonBlockingOpens(ServerTestCase):
         os.mkfifo(self.root / self.zone / "README.md")
         os.mkdir(self.root / self.zone / "npcs")
         os.mkfifo(self.root / self.zone / "npcs" / "swapped.md")
-        completed = run_snippet('''
-            from pathlib import Path
-            root = Path(sys.argv[1])
-            real_scan = M.scan_dir
-            def lying_scan(dir_fd, label, budget):          # whatever is listed is claimed to be a plain file
-                return [(name, M.FILE if kind == M.OTHER else kind) for name, kind in real_scan(dir_fd, label, budget)]
-            M.scan_dir = lying_scan
-            fd = M.open_root(root)
-            try:
-                M.snapshot_zone_tree(fd, ["zones", "zone-a"], "zones/zone-a", Path(sys.argv[2]))
-            except M.ToolError as exc:
-                print("refused:", exc)
-            else:
-                print("snapshot completed")
-            for name in ("environment.yaml", "README.md"):
-                zone_fd = M.open_below(fd, ["zones", "zone-a"], "zone")
+        for resolver in ("kernel", "descent"):
+            completed = run_snippet('''
+                from pathlib import Path
+                if sys.argv[3] == "descent":
+                    M._OPENAT2 = None
+                os.environ["TMPDIR"] = sys.argv[2]
+                root = Path(sys.argv[1])
+                real_scan, real_kind = M.scan_dir, M.kind_of
+                def lying_scan(dir_fd, label, budget):          # whatever is listed is claimed to be a plain file
+                    return [(name, M.FILE if kind == M.OTHER else kind) for name, kind in real_scan(dir_fd, label, budget)]
+                def lying_kind(mode):
+                    kind = real_kind(mode)
+                    return M.FILE if kind == M.OTHER else kind
+                M.scan_dir, M.kind_of = lying_scan, lying_kind
+                fd = M.open_root(root)
+                with M.private_scratch() as scratch:
+                    try:
+                        M.snapshot_zone_tree(fd, ["zones", "zone-a"], "zones/zone-a", scratch)
+                    except M.ToolError as exc:
+                        print("refused:", exc)
+                    else:
+                        print("snapshot completed")
+                    for name in ("environment.yaml", "README.md"):
+                        try:
+                            M.copy_file(fd, ["zones", "zone-a", name], scratch.fd, "x", "zone: " + name,
+                                        M.SnapshotBudget("t", 5, 10**6))
+                        except M.ToolError as exc:
+                            print("copy refused:", exc)
                 try:
-                    M.copy_file(zone_fd, name, Path(sys.argv[2]) / "x", "zone: " + name, M.SnapshotBudget("t", 5, 10**6))
+                    M.read_below(fd, ["zones", "zone-a", "README.md"], "zones/zone-a/README.md")
                 except M.ToolError as exc:
-                    print("copy refused:", exc)
-                os.close(zone_fd)
-            try:
-                M.read_below(fd, ["zones", "zone-a", "README.md"], "zones/zone-a/README.md")
-            except M.ToolError as exc:
-                print("read refused:", exc)
-        ''', str(self.root), self.tmp, timeout=20)
-        self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertIn("refused:", completed.stdout)
-        self.assertIn("not a regular file", completed.stdout)
-        self.assertEqual(completed.stdout.count("copy refused:"), 2, completed.stdout)
-        self.assertIn("read refused:", completed.stdout)
+                    print("read refused:", exc)
+            ''', str(self.root), self.tmp, resolver, timeout=20)
+            with self.subTest(resolver):
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                self.assertIn("refused:", completed.stdout)
+                self.assertIn("not a regular file", completed.stdout)
+                self.assertEqual(completed.stdout.count("copy refused:"), 2, completed.stdout)
+                self.assertIn("read refused:", completed.stdout)
 
     def test_the_blocking_flavour_really_would_hang(self):
         """Control: without O_NONBLOCK the same open waits for a writer, and a bounded wait proves it."""
@@ -2389,6 +2594,12 @@ class TestEnumerationBudgets(unittest.TestCase):
         self.fd = M.open_root(self.root)
         self.addCleanup(os.close, self.fd)
 
+    def dest_fd(self, path: Path) -> int:
+        """A snapshot destination: an existing directory, as a descriptor (that is what snapshots are written to)."""
+        fd = M.open_root(path)
+        self.addCleanup(os.close, fd)
+        return fd
+
     def test_a_huge_directory_stops_at_the_budget_without_being_materialised(self):
         fake = FakeScandir(10_000_000)
         with mock.patch.object(M.os, "scandir", fake):
@@ -2433,14 +2644,14 @@ class TestEnumerationBudgets(unittest.TestCase):
         dest = Path(self.tmp) / "snap-ok"
         dest.mkdir()
         with mock.patch.object(M, "MAX_AUDIT_SNAPSHOT_ENTRIES", entries):
-            M.snapshot_tree(self.fd, [], ".", dest)
+            M.snapshot_tree(self.fd, [], ".", self.dest_fd(dest))
         self.assertEqual(sorted(p.relative_to(dest).as_posix() for p in dest.rglob("*")),
                          ["a.txt", "b", "b/c.txt", "b/d", "b/d/e.txt"])
         dest = Path(self.tmp) / "snap-over"
         dest.mkdir()
         with mock.patch.object(M, "MAX_AUDIT_SNAPSHOT_ENTRIES", entries - 1):
             with self.assertRaises(M.ToolError) as caught:
-                M.snapshot_tree(self.fd, [], ".", dest)
+                M.snapshot_tree(self.fd, [], ".", self.dest_fd(dest))
         self.assertIn("entries", str(caught.exception))
 
     def test_only_the_bounded_collection_is_sorted(self):
@@ -2463,11 +2674,12 @@ class TestEnumerationBudgets(unittest.TestCase):
         self.nest(M.MAX_SNAPSHOT_DEPTH)
         dest = Path(self.tmp) / "deep-ok"
         dest.mkdir()
+        dest_fd = self.dest_fd(dest)
         before = len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else None
         saved = sys.getrecursionlimit()
         sys.setrecursionlimit(frames_here() + 40)     # a recursive walk needs several frames per level
         try:
-            M.snapshot_tree(self.fd, [], ".", dest)
+            M.snapshot_tree(self.fd, [], ".", dest_fd)
         finally:
             sys.setrecursionlimit(saved)
         self.assertTrue(next(dest.rglob("leaf.txt")).is_file())
@@ -2535,16 +2747,22 @@ class TestScratchInsideTheAuditedTree(ServerTestCase):
         self.assert_spool_empty()
         self.assertEqual(self.server.request("ping")["result"], {})
 
+    def make_scratch(self) -> "M.Scratch":
+        """A real scratch directory in the spool, which is inside the tree that is about to be snapshotted."""
+        with mock.patch.dict(os.environ, {"TMPDIR": str(self.spool)}):
+            scratch = M.create_scratch()
+        self.addCleanup(scratch.remove)
+        return scratch
+
     def test_the_scratch_directory_is_not_copied_into_itself(self):
         """The old behaviour: the snapshot destination existed below the source, so the copy walked into it."""
         root_fd = M.open_root(self.root)
         self.addCleanup(os.close, root_fd)
-        scratch = Path(tempfile.mkdtemp(prefix="seed-mcp-", dir=self.spool))
-        self.addCleanup(shutil.rmtree, scratch, True)
-        dest = scratch / "pack"
-        dest.mkdir()
-        info = os.stat(scratch)
-        M.snapshot_tree(root_fd, [], ".", dest, skip=(info.st_dev, info.st_ino))
+        scratch = self.make_scratch()
+        dest_fd = M.make_dir_at(scratch.fd, "pack")
+        self.addCleanup(os.close, dest_fd)
+        M.snapshot_tree(root_fd, [], ".", dest_fd, skip=scratch.identity)
+        dest = scratch.path / "pack"
         names = sorted(p.name for p in dest.iterdir())
         self.assertIn("spool", names)                          # the pack's own directory is copied...
         self.assertEqual(list((dest / "spool").iterdir()), [])  # ...without the scratch directory in it
@@ -2554,13 +2772,12 @@ class TestScratchInsideTheAuditedTree(ServerTestCase):
         """Control for the test above: this is what the exclusion prevents."""
         root_fd = M.open_root(self.root)
         self.addCleanup(os.close, root_fd)
-        scratch = Path(tempfile.mkdtemp(prefix="seed-mcp-", dir=self.spool))
-        self.addCleanup(shutil.rmtree, scratch, True)
-        dest = scratch / "pack"
-        dest.mkdir()
+        scratch = self.make_scratch()
+        dest_fd = M.make_dir_at(scratch.fd, "pack")
+        self.addCleanup(os.close, dest_fd)
         with mock.patch.object(M, "MAX_SNAPSHOT_DEPTH", 4):
             with self.assertRaises(M.ToolError) as caught:
-                M.snapshot_tree(root_fd, [], ".", dest)
+                M.snapshot_tree(root_fd, [], ".", dest_fd)
         self.assertIn("levels deep", str(caught.exception))
 
     def test_the_scratch_directory_is_excluded_by_identity_not_by_name(self):
@@ -2768,14 +2985,82 @@ class TestBatchesAndErrorIds(ServerTestCase):
         self.assertEqual(server.read()["id"], 99)
         return response
 
-    def test_the_size_of_a_batch_is_bounded(self):
+    def test_a_batch_runs_a_bounded_number_of_requests_and_answers_each_of_the_rest_with_an_error(self):
+        """The limit is on work, not on the whole line: the over-limit requests are answered, not run, and the
+        answers of the ones that did run are not thrown away with them."""
         self.session(M.BATCH_PROTOCOL_VERSION)
         exact = self.send_batch([self.ping(i) for i in range(M.MAX_BATCH_ITEMS)])
         self.assertEqual(len(exact), M.MAX_BATCH_ITEMS)
-        over = self.send_batch([self.ping(i) for i in range(M.MAX_BATCH_ITEMS + 1)])
-        self.assertEqual(over["error"]["code"], -32600)
-        self.assertIn(str(M.MAX_BATCH_ITEMS), over["error"]["message"])
+        self.assertTrue(all("result" in item for item in exact))
+        over = self.send_batch([self.ping(i) for i in range(M.MAX_BATCH_ITEMS + 4)])
+        self.assertEqual([item["id"] for item in over], list(range(M.MAX_BATCH_ITEMS + 4)))
+        self.assertTrue(all("result" in item for item in over[:M.MAX_BATCH_ITEMS]))
+        for item in over[M.MAX_BATCH_ITEMS:]:
+            self.assertEqual(item["error"]["code"], -32600)
+            self.assertIn(str(M.MAX_BATCH_ITEMS), item["error"]["message"])
         self.assertEqual(self.server.request("ping", req_id=7)["id"], 7)
+
+    def test_seventeen_notifications_are_not_an_error(self):
+        """Notifications never get a response, so a batch of nothing but them is answered with nothing, however long."""
+        self.session(M.BATCH_PROTOCOL_VERSION)
+        note = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+        for count in (M.MAX_BATCH_ITEMS, M.MAX_BATCH_ITEMS + 1, 500):
+            self.server.send_raw(json.dumps([note] * count).encode() + b"\n")
+        unknown = {"jsonrpc": "2.0", "method": "anything/else", "params": {"x": 1}}
+        self.server.send_raw(json.dumps([unknown] * 40).encode() + b"\n")
+        self.assertEqual(self.server.request("ping", req_id=2)["id"], 2)       # the first thing back is this answer
+
+    def test_notifications_and_responses_do_not_count_against_the_work_limit(self):
+        self.session(M.BATCH_PROTOCOL_VERSION)
+        note = {"jsonrpc": "2.0", "method": "notifications/x"}
+        reply = {"jsonrpc": "2.0", "id": 77, "result": {}}
+        items = [note, reply] * 30 + [self.ping(i) for i in range(M.MAX_BATCH_ITEMS)] + [note] * 30
+        response = self.send_batch(items)
+        self.assertEqual([item["id"] for item in response], list(range(M.MAX_BATCH_ITEMS)))
+        self.assertTrue(all("result" in item for item in response))
+
+    def test_a_valid_ping_and_an_unpaired_surrogate_are_answered_separately(self):
+        self.session(M.BATCH_PROTOCOL_VERSION)
+        response = self.send_batch([self.ping(1), {"jsonrpc": "2.0", "id": 2, "method": "pi\ud800ng"}, self.ping(3)])
+        self.assertEqual([item["id"] for item in response], [1, 2, 3])        # the readable id is echoed
+        self.assertEqual(response[0]["result"], {})
+        self.assertEqual(response[1]["error"]["code"], -32700)
+        self.assertIn("surrogate", response[1]["error"]["message"])
+        self.assertEqual(response[2]["result"], {})
+        self.assertEqual(self.server.request("ping", req_id=4)["id"], 4)
+
+    def test_an_unusable_member_never_takes_its_siblings_with_it(self):
+        self.session(M.BATCH_PROTOCOL_VERSION)
+        items = [
+            self.ping("a"),
+            {"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {"x": "__INF__"}},     # becomes 1e999: not finite
+            {"jsonrpc": "2.0", "id": "b\ud800", "method": "ping"},                         # the id itself is unusable
+            {"jsonrpc": "2.0", "method": "notifications/x", "params": {"s": "\ud800"}},    # a notification: no answer
+            {"jsonrpc": "2.0", "id": 9, "result": "\ud800"},                              # a response: ignored
+            7,                                                                              # not even an object
+            self.ping("z"),
+        ]
+        self.server.send_raw(json.dumps(items).replace('"__INF__"', "1e999").encode() + b"\n")
+        response = self.server.read()
+        self.assertEqual(len(response), 5, response)
+        self.assertEqual(response[0], {"jsonrpc": "2.0", "id": "a", "result": {}})
+        self.assertEqual((response[1]["id"], response[1]["error"]["code"]), (2, -32700))
+        self.assertIsNone(response[2]["id"])
+        self.assertEqual(response[2]["error"]["code"], -32700)
+        self.assertEqual((response[3]["id"], response[3]["error"]["code"]), (None, -32600))
+        self.assertEqual(response[4], {"jsonrpc": "2.0", "id": "z", "result": {}})
+
+    def test_an_unreadable_notification_is_not_answered_outside_a_batch_either(self):
+        """JSON-RPC 4.1: a notification never gets a response, whatever it holds."""
+        server = self.session(M.DEFAULT_PROTOCOL_VERSION)
+        server.send_raw(b'{"jsonrpc":"2.0","method":"notifications/x","params":{"s":"\\ud800"}}\n')
+        server.send_raw(b'{"jsonrpc":"2.0","method":"notifications/x","params":{"n":1e999}}\n')
+        server.send_raw(b'{"jsonrpc":"2.0","id":5,"result":{"s":"\\ud800"}}\n')       # a response
+        response = server.request("ping", req_id=6)
+        self.assertEqual(response["id"], 6)
+        server.send_raw(b'{"jsonrpc":"2.0","id":7,"method":"ping","params":{"s":"\\ud800"}}\n')
+        answered = server.read()
+        self.assertEqual((answered["error"]["code"], answered["id"] if "id" in answered else None), (-32700, 7))
 
     # ------------------------------------------------------------------ batches in every other session
 
@@ -3067,12 +3352,23 @@ class TestPaginationAndTasks(ServerTestCase):
                                              "params": {"cursor": "abc"}}).encode())
         self.assertEqual(response["error"]["code"], -32002)
 
-    def test_task_augmentation_is_method_not_found_and_the_tool_does_not_run(self):
-        for task in ({"ttl": 60000}, {}, None):
+    def test_task_augmentation_is_ignored_and_the_ordinary_result_comes_back(self):
+        """2025-11-25 Tasks: a receiver without the tasks capability processes the request normally and
+        ignores the task field. The tool runs, and what is returned is the plain result (no task object)."""
+        plain = self.server.request("tools/call", {"name": "get_template", "arguments": {"name": "quest.md"}})
+        self.assertIn("result", plain)
+        for task in ({"ttl": 60000}, {}, None, "x", 5, [1], {"unknown": {"nested": True}}):
             with self.subTest(task=task):
-                error = self.assert_error(self.server.request(
-                    "tools/call", {"name": "list_templates", "arguments": {}, "task": task}), -32601)
-                self.assertIn("task", error["message"])
+                augmented = self.server.request(
+                    "tools/call", {"name": "get_template", "arguments": {"name": "quest.md"}, "task": task})
+                self.assertEqual(augmented["result"], plain["result"])
+                self.assertNotIn("task", augmented["result"])
+                self.assertNotIn("error", augmented)
+        failing = self.server.request(
+            "tools/call", {"name": "get_template", "arguments": {"name": "nope.md"}, "task": {"ttl": 1}})
+        self.assertTrue(failing["result"]["isError"])          # a tool-level failure stays a tool-level failure
+
+    def test_an_augmented_call_runs_the_tool_exactly_once(self):
         server = M.SeedServer(REPO)
         self.addCleanup(server.close)
         server.initialized = True
@@ -3082,12 +3378,21 @@ class TestPaginationAndTasks(ServerTestCase):
             output_schema=M.output_schema({}), empty={"ok": False},
             handler=lambda args: (ran.append(1) or {"ok": True}, "ran"))
         message = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                   "params": {"name": "counted", "arguments": {}, "task": {"ttl": 1}}}
-        self.assertEqual(server.process(json.dumps(message).encode())["error"]["code"], -32601)
-        self.assertEqual(ran, [])
-        del message["params"]["task"]
-        self.assertIn("result", server.process(json.dumps(message).encode()))
+                   "params": {"name": "counted", "arguments": {}}}
+        plain = server.process(json.dumps(message).encode())
         self.assertEqual(ran, [1])
+        message["params"]["task"] = {"ttl": 1}
+        augmented = server.process(json.dumps(message).encode())
+        self.assertEqual(ran, [1, 1])                       # once more, not zero times and not twice
+        self.assertEqual(augmented, plain)
+        self.assertEqual(augmented["result"]["structuredContent"], {"ok": True})
+
+    def test_the_task_field_changes_nothing_else_about_the_call(self):
+        """An unknown tool, bad arguments and the like are still the errors they always were."""
+        self.assert_error(self.server.request(
+            "tools/call", {"name": "nope", "arguments": {}, "task": {"ttl": 1}}), -32602)
+        self.assert_error(self.server.request(
+            "tools/call", {"name": "list_templates", "arguments": "x", "task": {"ttl": 1}}), -32602)
 
     def test_a_plain_call_is_unaffected(self):
         self.assert_ok(self.server.call_tool("list_templates"))
@@ -3113,6 +3418,9 @@ class TestPlatformSupport(unittest.TestCase):
                 self.assertIn(f"os.{flag}", M.fs_support_problem())
         for label, patched, function in (("open(dir_fd", "supports_dir_fd", os.open),
                                          ("stat(dir_fd", "supports_dir_fd", os.stat),
+                                         ("mkdir(dir_fd", "supports_dir_fd", os.mkdir),
+                                         ("unlink(dir_fd", "supports_dir_fd", os.unlink),
+                                         ("rmdir(dir_fd", "supports_dir_fd", os.rmdir),
                                          ("stat(follow_symlinks", "supports_follow_symlinks", os.stat),
                                          ("scandir(", "supports_fd", os.scandir)):
             with self.subTest(label):
@@ -3171,10 +3479,11 @@ class TestSigtermDeferral(unittest.TestCase):
         saved = signal.getsignal(signal.SIGTERM)
         signal.signal(signal.SIGTERM, M._exit_on_signal)
         self.addCleanup(signal.signal, signal.SIGTERM, saved)
-        patcher = mock.patch.object(tempfile, "tempdir", str(self.spool))
+        patcher = mock.patch.dict(os.environ, {"TMPDIR": str(self.spool)})
         patcher.start()
         self.addCleanup(patcher.stop)
         self.addCleanup(self.assert_quiescent)
+        self.addCleanup(setattr, M, "_terminating", None)
 
     def assert_quiescent(self):
         self.assertEqual((M._critical, M._pending), (0, None), "the deferral state leaked")
@@ -3183,51 +3492,76 @@ class TestSigtermDeferral(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.spool.iterdir()), [], "the scratch directory leaked")
 
     def test_a_signal_while_the_directory_is_being_created_still_ends_with_it_removed(self):
-        real = tempfile.mkdtemp
+        real = M.Scratch.make.__func__
 
-        def mkdtemp_then_signal(*args, **kwargs):
-            path = real(*args, **kwargs)
+        def make_then_signal(cls, *args):
+            scratch = real(cls, *args)
             signal.raise_signal(signal.SIGTERM)          # the directory exists, nothing owns it yet
-            return path
+            return scratch
 
-        with mock.patch.object(tempfile, "mkdtemp", mkdtemp_then_signal):
+        with mock.patch.object(M.Scratch, "make", classmethod(make_then_signal)):
             with self.assertRaises(M.TerminationSignal) as caught:
-                with M.private_tempdir():
+                with M.private_scratch():
                     self.fail("the body ran although the signal had already arrived")
         self.assertEqual(caught.exception.code, 128 + signal.SIGTERM)
         self.assert_spool_empty()
 
     def test_a_signal_while_the_directory_is_being_removed_waits_for_the_removal(self):
-        real = shutil.rmtree
+        real = M._empty_directory
 
-        def signal_then_remove(path, *args, **kwargs):
+        def signal_then_empty(fd):
             signal.raise_signal(signal.SIGTERM)          # in the middle of cleanup
-            return real(path, *args, **kwargs)
+            return real(fd)
 
-        with mock.patch.object(shutil, "rmtree", signal_then_remove):
+        with mock.patch.object(M, "_empty_directory", signal_then_empty):
             with self.assertRaises(M.TerminationSignal):
-                with M.private_tempdir() as base:
-                    (base / "file").write_text("x", encoding="utf-8")
+                with M.private_scratch() as scratch:
+                    scratch.write(["file"], b"x")
         self.assert_spool_empty()
+
+    def test_a_signal_in_the_middle_of_writing_a_file_ends_the_call_with_the_signal_and_closes_the_descriptor_once(self):
+        """The regression behind a flaky SIGTERM test: the signal's exception surfaced inside os.fdopen, the
+        cleanup closed the descriptor a second time, and the resulting EBADF was raised *instead of* the
+        signal -- an ordinary error, which the server answered and went on serving."""
+        directory = M.open_root(self.spool)
+        self.addCleanup(os.close, directory)
+        real = os.fdopen
+        seen = []
+
+        def fdopen_then_signal(fd, *args, **kwargs):
+            seen.append(fd)
+            handle = real(fd, *args, **kwargs)
+            handle.close()                               # what happens to a half-built file object when the exception
+            #                                              leaves C code: it is gone, and so is the descriptor it owned
+            signal.raise_signal(signal.SIGTERM)          # ...and the signal's exception surfaces right here
+            return handle
+
+        with mock.patch.object(M.os, "fdopen", fdopen_then_signal):
+            with self.assertRaises(M.TerminationSignal):        # not OSError: Bad file descriptor
+                M.write_file_at(directory, "half-written", b"data")
+        self.assertEqual(len(seen), 1)
+        with self.assertRaises(OSError):                        # closed (once: a second close would have raised
+            os.fstat(seen[0])                                   # in place of the signal, as asserted above)
+        self.assertTrue((self.spool / "half-written").exists())
 
     def test_a_signal_in_the_body_unwinds_immediately_and_cleans_up(self):
         with self.assertRaises(M.TerminationSignal):
-            with M.private_tempdir() as base:
-                (base / "file").write_text("x", encoding="utf-8")
+            with M.private_scratch() as scratch:
+                scratch.write(["file"], b"x")
                 signal.raise_signal(signal.SIGTERM)
                 self.fail("the signal should have interrupted the body")
         self.assert_spool_empty()
 
     def test_every_other_way_out_cleans_up_and_resets_the_state(self):
-        with M.private_tempdir() as base:
-            self.assertTrue(base.is_dir())
+        with M.private_scratch() as scratch:
+            self.assertTrue(scratch.path.is_dir())
         self.assert_spool_empty()
         with self.assertRaises(RuntimeError):
-            with M.private_tempdir():
+            with M.private_scratch():
                 raise RuntimeError("body failed")
         self.assert_spool_empty()
         with self.assertRaises(M.ToolError):
-            with M.private_tempdir():
+            with M.private_scratch():
                 raise M.ToolError("tool failed")
         self.assert_spool_empty()
 
@@ -3243,9 +3577,9 @@ class TestSigtermDeferral(unittest.TestCase):
             M._exit_on_signal(signal.SIGTERM, None)     # outside any section it raises at once
 
     def test_an_unusable_temporary_directory_is_a_tool_error(self):
-        with mock.patch.object(tempfile, "tempdir", str(Path(self.tmp) / "nowhere" / "at" / "all")):
+        with mock.patch.dict(os.environ, {"TMPDIR": str(Path(self.tmp) / "nowhere" / "at" / "all")}):
             with self.assertRaises(M.ToolError) as caught:
-                with M.private_tempdir():
+                with M.private_scratch():
                     self.fail("no directory could have been created")
             self.assertIn("TMPDIR", str(caught.exception))
             server = M.SeedServer(REPO)
@@ -3255,19 +3589,21 @@ class TestSigtermDeferral(unittest.TestCase):
             self.assertIn("cannot create the private temporary directory", result["content"][0]["text"])
 
     def test_a_removal_that_fails_is_reported_on_stderr_and_does_not_hide_the_result(self):
-        real_cleanup = tempfile.TemporaryDirectory.cleanup
+        real = os.rmdir
 
-        def failing_cleanup(holder):
-            real_cleanup(holder)                         # (the directory really goes; only the report is staged)
-            raise OSError(13, "Permission denied")
+        def refusing(path, *, dir_fd=None):
+            if str(path).startswith("seed-mcp-"):         # the scratch directory's own entry, not its contents
+                raise OSError(13, "Permission denied")
+            return real(path, dir_fd=dir_fd)
 
-        with mock.patch.object(tempfile.TemporaryDirectory, "cleanup", failing_cleanup), \
-                mock.patch.object(sys, "stderr", io.StringIO()) as err:
-            with M.private_tempdir() as base:
-                self.assertTrue(base.is_dir())
+        with mock.patch.object(os, "rmdir", refusing), mock.patch.object(sys, "stderr", io.StringIO()) as err:
+            with M.private_scratch() as scratch:
+                scratch.write(["file"], b"x")
+                self.assertTrue(scratch.path.is_dir())
         self.assertIn("could not remove", err.getvalue())
         self.assertIn("Permission denied", err.getvalue())
-        self.assert_spool_empty()
+        (left,) = list(self.spool.iterdir())                 # the empty directory stays, its contents do not
+        self.assertEqual(list(left.iterdir()), [])
 
 
 class TestSigtermLifecycle(unittest.TestCase):
@@ -3434,6 +3770,1218 @@ class TestFlagAnalysisOverTheTransport(ServerTestCase):
         self.assertTrue(any("exactly one" in e for e in response["result"]["structuredContent"]["errors"]))
 
 
+# --------------------------------------------------------------------------- M1: containment across the whole path
+
+
+def move_out_on_open(case: unittest.TestCase, resolver, victim: Path, away: Path, when) -> tuple[list, object]:
+    """Patches that move `victim` to `away` at the moment `when(name_or_path)` first holds during a walk.
+
+    With the kernel resolver the hook sees the complete relative path; with the descent it sees the single
+    name being opened below an already open directory. Returns (patches to enter, list that records the move).
+    """
+    moved: list[bool] = []
+
+    def relocate():
+        if not moved:
+            os.rename(victim, away)
+            moved.append(True)
+
+    if resolver is not None:
+        def hooked(dir_fd, path, flags):
+            if when(path):
+                relocate()
+            return resolver(dir_fd, path, flags)
+
+        return [mock.patch.object(M, "_OPENAT2", hooked)], moved
+
+    class Hook(RecordingOs):
+        def open(self, path, flags, mode=0o777, *, dir_fd=None):
+            if dir_fd is not None and when(path):
+                relocate()
+            return self._real.open(path, flags, mode, dir_fd=dir_fd)
+
+    return [mock.patch.object(M, "_OPENAT2", None), mock.patch.object(M, "os", Hook(os, []))], moved
+
+
+class TestContainmentAcrossThePath(unittest.TestCase):
+    """M1: an opened directory can be moved out of the tree; nothing read through it may be trusted.
+
+    A descriptor stays valid across a rename, so "each component was opened relative to the previous one"
+    does not say the result is below the root. Every open therefore resolves the complete relative path from
+    the root descriptor: with openat2 where the kernel has it, otherwise by a descent that is checked from
+    below afterwards. Each scenario runs with both.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="seed-mcp-moved-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.base = Path(self.tmp)
+        self.root = self.base / "pack"
+        shutil.copytree(EXAMPLE, self.root)
+        self.away = self.base / "elsewhere"
+        self.away.mkdir()
+
+    def fresh(self):
+        """A pristine copy of the example pack at `root`, and an empty directory to move things to."""
+        shutil.rmtree(self.root, True)
+        shutil.rmtree(self.away, True)
+        shutil.copytree(EXAMPLE, self.root)
+        self.away.mkdir()
+
+    def enter(self, patches):
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_the_premise_a_stale_descriptor_still_opens_children_of_a_moved_directory(self):
+        root_fd = M.open_root(self.root)
+        self.addCleanup(os.close, root_fd)
+        zones = os.open("zones", M._DIR_FLAGS, dir_fd=root_fd)
+        self.addCleanup(os.close, zones)
+        os.rename(self.root / "zones", self.away / "zones")
+        child = os.open("zone-001", M._DIR_FLAGS, dir_fd=zones)                # still works: the hole
+        os.close(child)
+        for label, resolver in resolvers():
+            with self.subTest(label), mock.patch.object(M, "_OPENAT2", resolver):
+                with self.assertRaises(M.ToolError):                           # a fresh resolution from the root does not
+                    M.open_below(root_fd, ["zones", "zone-001"], "zone")
+
+    def test_a_zone_directory_moved_out_while_it_is_read_is_refused(self):
+        for label, resolver in resolvers():
+            with self.subTest(label):
+                self.fresh()
+                server = M.SeedServer(self.root)
+                patches, moved = move_out_on_open(
+                    self, resolver, self.root / "zones", self.away / "zones",
+                    lambda name: name.endswith("environment.yaml"))
+                spy = mock.Mock(side_effect=AssertionError("something that had left the tree was validated"))
+                with mock.patch.object(M.runtime, "load_zone", spy):
+                    for patch in patches:
+                        patch.start()
+                    try:
+                        result = server.call_tool({"name": "validate_zone", "arguments": {"path": EXAMPLE_ZONE}})
+                    finally:
+                        for patch in reversed(patches):
+                            patch.stop()
+                server.close()
+                self.assertEqual(moved, [True])
+                self.assertTrue(result["isError"], result)
+                text = result["content"][0]["text"]
+                self.assertTrue("not found" in text or "moved" in text, text)
+                spy.assert_not_called()
+
+    def test_files_added_to_a_moved_directory_are_never_read(self):
+        """The review's case: the directory was opened, moved out, and then given content of someone's choosing."""
+        for label, resolver in resolvers():
+            with self.subTest(label):
+                self.fresh()
+                planted = self.away / "zones" / "zone-001" / "npcs" / "planted.md"
+                real_rename = os.rename
+
+                def move_and_plant(src, dst):
+                    real_rename(src, dst)
+                    planted.write_text("```yaml\nnpc_id: planted\nname: Planted\n```\n", encoding="utf-8")
+
+                server = M.SeedServer(self.root)
+                patches, moved = move_out_on_open(
+                    self, resolver, self.root / "zones", self.away / "zones",
+                    lambda name: name.endswith("npcs"))
+                with mock.patch.object(os, "rename", move_and_plant):
+                    for patch in patches:
+                        patch.start()
+                    try:
+                        result = server.call_tool({"name": "validate_zone", "arguments": {"path": EXAMPLE_ZONE}})
+                    finally:
+                        for patch in reversed(patches):
+                            patch.stop()
+                server.close()
+                self.assertEqual(moved, [True])
+                self.assertTrue(planted.is_file())
+                self.assertTrue(result["isError"], result)
+                self.assertNotIn("planted", json.dumps(result))
+
+    def test_an_intermediate_directory_moved_out_during_the_audit_walk_is_refused(self):
+        for label, resolver in resolvers():
+            with self.subTest(label):
+                self.fresh()
+                deep = self.root / "a" / "b" / "c"
+                deep.mkdir(parents=True)
+                (deep / "leaf.txt").write_text("x", encoding="utf-8")
+                server = M.SeedServer(self.root)
+                patches, moved = move_out_on_open(
+                    self, resolver, self.root / "a", self.away / "a",
+                    lambda name: name == "a/b/c" or name == "c")
+                for patch in patches:
+                    patch.start()
+                try:
+                    result = server.call_tool({"name": "audit_pack", "arguments": {"path": "."}})
+                finally:
+                    for patch in reversed(patches):
+                        patch.stop()
+                server.close()
+                self.assertEqual(moved, [True])
+                self.assertTrue(result["isError"], result)
+                self.assertEqual(result["structuredContent"]["exit_status"], 2)
+
+    def test_a_manifest_directory_moved_out_before_the_manifest_is_read_is_refused(self):
+        """world-pack.yaml is read last, from the directory the search found it in: by its complete path too."""
+        for label, resolver in resolvers():
+            with self.subTest(label):
+                self.fresh()
+                shutil.copytree(EXAMPLE, self.root / "sub")
+                server = M.SeedServer(self.root)
+                patches, moved = move_out_on_open(
+                    self, resolver, self.root / "sub", self.away / "sub",
+                    lambda name: name.endswith("world-pack.yaml"))
+                for patch in patches:
+                    patch.start()
+                try:
+                    result = server.call_tool({"name": "validate_zone",
+                                               "arguments": {"path": f"sub/{EXAMPLE_ZONE}"}})
+                finally:
+                    for patch in reversed(patches):
+                        patch.stop()
+                server.close()
+                self.assertEqual(moved, [True])
+                self.assertTrue(result["isError"], result)
+                self.assertFalse(result["structuredContent"]["ok"])                      # not a clean pass
+                text = result["content"][0]["text"]
+                self.assertTrue("not found" in text or "moved" in text, text)
+
+    def test_verify_ancestry_follows_the_chain_back_to_the_root(self):
+        (self.root / "x" / "y").mkdir(parents=True)
+        root_fd = M.open_root(self.root)
+        self.addCleanup(os.close, root_fd)
+        chain, fds = [], []
+        current = os.dup(root_fd)
+        fds.append(current)
+        info = os.fstat(current)
+        chain.append((info.st_dev, info.st_ino))
+        for name in ("x", "y"):
+            current, info = M.open_dir_below(current, name, "t")
+            fds.append(current)
+            chain.append((info.st_dev, info.st_ino))
+        self.addCleanup(lambda: [os.close(fd) for fd in fds])
+        M.verify_ancestry(current, chain, "x/y")                              # intact: fine
+        os.rename(self.root / "x", self.away / "x")
+        with self.assertRaises(M.ToolError) as caught:
+            M.verify_ancestry(current, chain, "x/y")
+        self.assertIn("moved or replaced", str(caught.exception))
+        os.rename(self.away / "x", self.root / "x")
+        M.verify_ancestry(current, chain, "x/y")                              # back where it was: fine again
+        os.rename(self.root / "x" / "y", self.root / "y")                     # one level up the tree: still below
+        with self.assertRaises(M.ToolError):                                  # ...but not along the chain it was opened by
+            M.verify_ancestry(current, chain, "x/y")
+
+    def test_what_cannot_be_shown_to_lie_below_the_root_is_refused(self):
+        (self.root / "x").mkdir()
+        root_fd = M.open_root(self.root)
+        self.addCleanup(os.close, root_fd)
+        x_fd, info = M.open_dir_below(root_fd, "x", "x")
+        self.addCleanup(os.close, x_fd)
+        chain = [(os.fstat(root_fd).st_dev, os.fstat(root_fd).st_ino), (info.st_dev, info.st_ino)]
+        real_open = os.open
+
+        def refusing(path, flags, mode=0o777, *, dir_fd=None):
+            if path == "..":
+                raise OSError(13, "Permission denied")
+            return real_open(path, flags, mode, dir_fd=dir_fd)
+
+        with mock.patch.object(M.os, "open", refusing):
+            with self.assertRaises(M.ToolError) as caught:
+                M.verify_ancestry(x_fd, chain, "x")
+        self.assertIn("cannot be shown to lie below the pack root", str(caught.exception))
+        with self.assertRaises(M.ToolError):                                  # the chain's last entry must be the directory
+            M.verify_ancestry(root_fd, chain, "x")
+
+    def test_the_descent_checks_after_the_final_open_not_only_before_it(self):
+        (self.root / "p" / "q").mkdir(parents=True)
+        (self.root / "p" / "q" / "f.txt").write_text("data", encoding="utf-8")
+        root_fd = M.open_root(self.root)
+        self.addCleanup(os.close, root_fd)
+        patches, moved = move_out_on_open(self, None, self.root / "p", self.away / "p", lambda name: name == "f.txt")
+        self.enter(patches)
+        with self.assertRaises(M.ToolError) as caught:
+            M.read_below(root_fd, ["p", "q", "f.txt"], "p/q/f.txt")
+        self.assertEqual(moved, [True])
+        self.assertIn("no longer lies below the pack root", str(caught.exception))
+
+    def test_the_descent_checks_before_the_final_open_too(self):
+        """A file of a directory that has already left the tree is not even opened."""
+        (self.root / "p" / "q").mkdir(parents=True)
+        (self.root / "p" / "q" / "f.txt").write_text("data", encoding="utf-8")
+        root_fd = M.open_root(self.root)
+        self.addCleanup(os.close, root_fd)
+        opened, moved = [], []
+        root, away = self.root, self.away
+
+        class Hook(RecordingOs):
+            def open(self, path, flags, mode=0o777, *, dir_fd=None):
+                opened.append(path)
+                if path == "q" and dir_fd is not None and not moved:       # as the last directory is opened, `p` leaves the tree
+                    os.rename(root / "p", away / "p")
+                    moved.append(True)
+                return self._real.open(path, flags, mode, dir_fd=dir_fd)
+
+        with mock.patch.object(M, "_OPENAT2", None), mock.patch.object(M, "os", Hook(os, [])):
+            with self.assertRaises(M.ToolError) as caught:
+                M.read_below(root_fd, ["p", "q", "f.txt"], "p/q/f.txt")
+        self.assertEqual(moved, [True])
+        self.assertIn("no longer lies below the pack root", str(caught.exception))
+        self.assertNotIn("f.txt", opened, "the file was opened although its directory had left the tree")
+
+    @unittest.skipIf(M._OPENAT2 is None, "the kernel (or its sandbox) does not offer openat2")
+    def test_openat2_refuses_what_leaves_the_root_or_follows_a_symlink(self):
+        os.symlink(self.away, self.root / "escape")
+        root_fd = M.open_root(self.root)
+        self.addCleanup(os.close, root_fd)
+        for path, errnos in (("../elsewhere", {errno.EXDEV}), ("escape", {errno.ENOTDIR, errno.ELOOP}),
+                             ("escape/x", {errno.ELOOP}), ("zones/zone-001/../../..", {errno.EXDEV})):
+            with self.subTest(path):
+                with self.assertRaises(OSError) as caught:
+                    M._OPENAT2(root_fd, path, M._DIR_FLAGS)
+                self.assertIn(caught.exception.errno, errnos)
+        fd = M._OPENAT2(root_fd, "zones/zone-001", M._DIR_FLAGS)
+        os.close(fd)
+
+    @unittest.skipIf(M._OPENAT2 is None, "the kernel (or its sandbox) does not offer openat2")
+    def test_the_kernel_resolver_is_what_is_used_when_it_is_there(self):
+        root_fd = M.open_root(self.root)
+        self.addCleanup(os.close, root_fd)
+        calls = []
+
+        def spying(dir_fd, path, flags, real=M._OPENAT2):
+            calls.append(path)
+            return real(dir_fd, path, flags)
+
+        with mock.patch.object(M, "_OPENAT2", spying):
+            os.close(M.open_below(root_fd, ["zones", "zone-001"], "zone"))
+            M.read_below(root_fd, ["zones", "zone-001", "environment.yaml"], "env")
+        self.assertEqual(calls, ["zones/zone-001", "zones/zone-001/environment.yaml"])
+
+    def test_without_openat2_every_platform_still_fails_closed(self):
+        os.symlink(self.away, self.root / "escape")
+        root_fd = M.open_root(self.root)
+        self.addCleanup(os.close, root_fd)
+        with mock.patch.object(M, "_OPENAT2", None):
+            for path in (["escape"], ["escape", "x"], ["zones", "nope"], ["world-pack.yaml", "x"]):
+                with self.subTest(path), self.assertRaises(M.ToolError):
+                    M.open_below(root_fd, path, "t")
+            os.close(M.open_below(root_fd, ["zones"], "zones"))
+            self.assertIn(b"magic_system", M.read_below(root_fd, ["world-pack.yaml"], "world-pack.yaml"))
+
+    def test_both_resolvers_say_the_same_thing_about_the_same_problem(self):
+        os.symlink(self.away, self.root / "escape")
+        (self.root / "afile").write_text("x", encoding="utf-8")
+        root_fd = M.open_root(self.root)
+        self.addCleanup(os.close, root_fd)
+        for parts, needle in ((["escape"], "symlinks are refused"), (["escape", "x"], "symlinks are refused"),
+                              (["nope"], "not found"), (["afile", "x"], "not a directory"),
+                              (["zones", "nope", "deeper"], "not found")):
+            messages = []
+            for label, resolver in resolvers():
+                with mock.patch.object(M, "_OPENAT2", resolver):
+                    with self.assertRaises(M.ToolError) as caught:
+                        M.open_below(root_fd, parts, "label")
+                    messages.append(str(caught.exception))
+            for message in messages:
+                self.assertIn(needle, message, (parts, messages))
+            self.assertEqual(len(set(messages)), 1, (parts, messages))
+
+    def test_both_resolvers_serve_a_normal_request_identically(self):
+        results = []
+        for label, resolver in resolvers():
+            with mock.patch.object(M, "_OPENAT2", resolver):
+                server = local_server(self, self.root)
+                results.append((call(server, "validate_zone", path=EXAMPLE_ZONE),
+                                call(server, "audit_pack", path=".")))
+        for other in results[1:]:
+            self.assertEqual(other, results[0])
+        self.assertTrue(results[0][0]["structuredContent"]["ok"])
+
+
+# --------------------------------------------------------------------------- B2: writes are anchored to the scratch descriptor
+
+
+class TestScratchWritesAreAnchored(unittest.TestCase):
+    """B2: renaming the scratch directory (or an ancestor) mid-call cannot redirect a write, and cleanup
+    still removes the original."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="seed-mcp-anchor-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.base = Path(self.tmp)
+        self.spool = self.base / "spool"
+        self.spool.mkdir()
+        self.escape = self.base / "escape"                  # where a hostile rename would like the writes to land
+        self.escape.mkdir()
+        self.root = self.base / "pack"
+        self.root.mkdir()
+        zone_on_disk(self.root)
+        self.server = local_server(self, self.root)
+        patcher = mock.patch.dict(os.environ, {"TMPDIR": str(self.spool)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def scratch_name(self) -> str:
+        (name,) = [p.name for p in self.spool.iterdir() if p.name.startswith("seed-mcp-")]
+        return name
+
+    def hostile(self, after_writes: int, attack):
+        """Patch the file writer so `attack()` runs once, right after `after_writes` files have been written."""
+        real = M.write_file_at
+        state = {"writes": 0, "attacked": False}
+
+        def writer(parent_fd, name, data):
+            real(parent_fd, name, data)
+            state["writes"] += 1
+            if state["writes"] == after_writes and not state["attacked"]:
+                state["attacked"] = True
+                attack()
+
+        return mock.patch.object(M, "write_file_at", writer), state
+
+    def files_below(self, directory: Path) -> list[str]:
+        return sorted(p.relative_to(directory).as_posix() for p in directory.rglob("*"))
+
+    FILES = {"README.md": MINIMAL_FILES["README.md"], "environment.yaml": MINIMAL_FILES["environment.yaml"],
+             "quests/q-x.md": MINIMAL_FILES["quests/q-x.md"]}
+
+    def test_the_scratch_directory_renamed_and_replaced_by_a_symlink_mid_write(self):
+        moved = self.base / "moved-away"
+
+        def attack():
+            name = self.scratch_name()
+            os.rename(self.spool / name, moved)
+            os.symlink(self.escape, self.spool / name)               # the old name now leads somewhere else
+
+        patch, state = self.hostile(2, attack)
+        with patch:
+            result = call(self.server, "validate_zone_files", files=self.FILES, world_pack=MINIMAL_WORLD)
+        self.assertTrue(state["attacked"])
+        self.assertTrue(result["isError"], result)
+        self.assertEqual(result["content"][0]["text"], M.MOVED_SCRATCH)
+        self.assertEqual(self.files_below(self.escape), [], "a write was redirected")
+        # cleanup went through the descriptor: the original (now somewhere else) is gone, not left behind
+        if os.path.isdir("/proc/self/fd"):
+            self.assertFalse(moved.exists(), self.files_below(moved) if moved.exists() else "")
+        else:
+            self.assertEqual(self.files_below(moved), [])
+        (left,) = list(self.spool.iterdir())                        # only the attacker's own symlink remains
+        self.assertTrue(left.is_symlink())
+
+    def test_an_ancestor_of_the_scratch_directory_renamed_mid_write(self):
+        nested = self.base / "outer" / "inner" / "spool"
+        nested.mkdir(parents=True)
+        decoy = self.escape / "inner" / "spool"
+        decoy.mkdir(parents=True)
+
+        def attack():
+            (name,) = [p.name for p in nested.iterdir()]
+            (decoy / name).mkdir()                                  # the same name, ready to catch a path-based write
+            os.rename(self.base / "outer", self.base / "outer.orig")
+            os.symlink(self.escape, self.base / "outer")
+
+        patch, state = self.hostile(2, attack)
+        with mock.patch.dict(os.environ, {"TMPDIR": str(nested)}), patch:
+            result = call(self.server, "validate_zone_files", files=self.FILES, world_pack=MINIMAL_WORLD)
+        self.assertTrue(state["attacked"])
+        self.assertTrue(result["isError"], result)
+        self.assertEqual(result["content"][0]["text"], M.MOVED_SCRATCH)
+        (decoy_dir,) = list(decoy.iterdir())
+        self.assertEqual(self.files_below(decoy_dir), [], "a write followed the renamed ancestor")
+        # the pinned parent still names the original directory, so the original is removed where it now is
+        self.assertEqual(list((self.base / "outer.orig" / "inner" / "spool").iterdir()), [])
+
+    def test_the_snapshot_of_validate_zone_is_anchored_too(self):
+        moved = self.base / "moved-snap"
+
+        def attack():
+            name = self.scratch_name()
+            os.rename(self.spool / name, moved)
+            os.symlink(self.escape, self.spool / name)
+
+        zone = zone_on_disk(self.root, "zones/zone-b")
+        real = M.make_dir_at
+        state = {"n": 0}
+
+        def maker(parent_fd, name):
+            fd = real(parent_fd, name)
+            state["n"] += 1
+            if state["n"] == 2:                                       # `zone`, then its first inner directory
+                attack()
+            return fd
+
+        with mock.patch.object(M, "make_dir_at", maker):
+            result = call(self.server, "validate_zone", path=zone)
+        self.assertGreaterEqual(state["n"], 2)
+        self.assertTrue(result["isError"], result)
+        self.assertEqual(self.files_below(self.escape), [])
+        if os.path.isdir("/proc/self/fd"):
+            self.assertFalse(moved.exists())
+
+    def test_the_audit_snapshot_is_anchored_too(self):
+        moved = self.base / "moved-audit"
+        state = {"n": 0}
+        real = M.write_file_at
+
+        def writer(parent_fd, name, data):
+            real(parent_fd, name, data)
+            state["n"] += 1
+            if state["n"] == 3:
+                scratch = self.scratch_name()
+                os.rename(self.spool / scratch, moved)
+                os.symlink(self.escape, self.spool / scratch)
+
+        with mock.patch.object(M, "write_file_at", writer):
+            result = call(self.server, "audit_pack", path=".")
+        self.assertTrue(result["isError"], result)
+        self.assertEqual(self.files_below(self.escape), [])
+        self.assertIn("moved or replaced", result["content"][0]["text"])
+        if os.path.isdir("/proc/self/fd"):
+            self.assertFalse(moved.exists())
+
+    def test_without_an_attack_nothing_changes_and_nothing_is_left(self):
+        result = call(self.server, "validate_zone_files", files=self.FILES, world_pack=MINIMAL_WORLD)
+        self.assertTrue(result["structuredContent"]["ok"], result)
+        self.assertEqual(list(self.spool.iterdir()), [])
+
+    def test_every_creation_is_relative_to_a_descriptor_and_exclusive(self):
+        made, created = [], []
+
+        class Recording(RecordingOs):
+            def mkdir(self, path, mode=0o777, *, dir_fd=None):
+                made.append((path, dir_fd))
+                return self._real.mkdir(path, mode, dir_fd=dir_fd)
+
+            def open(self, path, flags, mode=0o777, *, dir_fd=None):
+                if flags & self._real.O_CREAT:
+                    created.append((path, flags, dir_fd))
+                return self._real.open(path, flags, mode, dir_fd=dir_fd)
+
+        zone = zone_on_disk(self.root, "zones/zone-c")
+        with mock.patch.object(M, "os", Recording(os, [])):
+            call(self.server, "validate_zone_files", files=self.FILES, world_pack=MINIMAL_WORLD)
+            call(self.server, "validate_zone", path=zone)
+            call(self.server, "audit_pack", path=".")
+        self.assertGreater(len(made), 5)
+        self.assertGreater(len(created), 10)
+        for path, dir_fd in made:
+            self.assertIsNotNone(dir_fd, path)                       # mkdirat, never mkdir(path)
+            self.assertNotIn("/", path)                              # one component at a time
+        for path, flags, dir_fd in created:
+            self.assertIsNotNone(dir_fd, path)
+            self.assertNotIn("/", path)
+            for flag in (os.O_EXCL, os.O_NOFOLLOW, os.O_CREAT):
+                self.assertTrue(flags & flag, (path, flags))
+
+    def test_creation_never_reuses_a_name_and_never_follows_a_symlink(self):
+        fd = M.open_root(self.escape)
+        self.addCleanup(os.close, fd)
+        (self.base / "victim").write_text("untouched", encoding="utf-8")
+        os.symlink(self.base / "victim", self.escape / "link")
+        os.symlink(self.base, self.escape / "dirlink")
+        M.write_file_at(fd, "new", b"1")
+        for name in ("new", "link", "dirlink"):
+            with self.subTest(name), self.assertRaises(M.ToolError):
+                M.write_file_at(fd, name, b"overwritten")
+        os.close(M.make_dir_at(fd, "sub"))
+        for name in ("sub", "new", "link", "dirlink"):
+            with self.subTest(dir=name), self.assertRaises(M.ToolError):
+                M.make_dir_at(fd, name)
+        self.assertEqual((self.base / "victim").read_text(encoding="utf-8"), "untouched")
+        self.assertEqual((self.escape / "new").read_bytes(), b"1")
+        self.assertEqual(stat.S_IMODE((self.escape / "new").stat().st_mode) & 0o077, 0)     # private files
+        self.assertEqual(stat.S_IMODE((self.escape / "sub").stat().st_mode) & 0o077, 0)     # private directories
+
+    def test_a_write_goes_out_through_the_descriptor_it_created(self):
+        fd = M.open_root(self.escape)
+        self.addCleanup(os.close, fd)
+        opened = []
+        real = os.fdopen
+
+        def spying(descriptor, *args, **kwargs):
+            opened.append((descriptor, args))
+            return real(descriptor, *args, **kwargs)
+
+        with mock.patch.object(M.os, "fdopen", spying):
+            M.write_file_at(fd, "via-fdopen", "bytes".encode())
+        self.assertEqual(len(opened), 1)
+        self.assertEqual(opened[0][1], ("wb",))
+        self.assertEqual((self.escape / "via-fdopen").read_bytes(), b"bytes")
+
+    def test_the_scratch_directory_is_pinned_when_it_is_made(self):
+        scratch = M.create_scratch()
+        try:
+            self.assertEqual(os.fstat(scratch.fd).st_ino, scratch.path.stat().st_ino)
+            self.assertEqual(stat.S_IMODE(scratch.path.stat().st_mode), 0o700)
+            scratch.verify()
+            os.rename(scratch.path, self.base / "renamed")
+            with self.assertRaises(M.ToolError):
+                scratch.verify()
+            os.rename(self.base / "renamed", scratch.path)
+            scratch.verify()
+        finally:
+            scratch.remove()
+        self.assertEqual(list(self.spool.iterdir()), [])
+
+    def test_a_scratch_directory_that_was_deleted_by_someone_else_is_not_an_error_to_clean_up(self):
+        scratch = M.create_scratch()
+        scratch.write(["a", "b.txt"], b"x")
+        shutil.rmtree(scratch.path)
+        with mock.patch.object(sys, "stderr", io.StringIO()) as err:
+            scratch.remove()
+        self.assertEqual(err.getvalue(), "")
+
+    def test_removing_twice_never_closes_a_descriptor_that_belongs_to_something_else(self):
+        scratch = M.create_scratch()
+        scratch.remove()
+        bystander = os.open(self.base, os.O_RDONLY)          # most likely reuses a number the scratch directory gave up
+        self.addCleanup(os.close, bystander)
+        scratch.remove()
+        os.fstat(bystander)                                   # still open
+        self.assertEqual(list(self.spool.iterdir()), [])
+
+    def test_cleanup_removes_symlinks_without_following_them(self):
+        victim = self.base / "victim-dir"
+        victim.mkdir()
+        (victim / "keep.txt").write_text("keep", encoding="utf-8")
+        scratch = M.create_scratch()
+        scratch.write(["sub", "f.txt"], b"x")
+        os.symlink(victim, scratch.path / "sub" / "evil")
+        os.symlink(victim, scratch.path / "evil2")
+        scratch.remove()
+        self.assertEqual(list(self.spool.iterdir()), [])
+        self.assertEqual((victim / "keep.txt").read_text(encoding="utf-8"), "keep")
+
+
+class TestTempParentTrust(unittest.TestCase):
+    """The scratch directory's parent has to be one nobody else can rename entries in."""
+
+    @staticmethod
+    def info(mode: int, uid: int | None = None, gid: int | None = None):
+        return types.SimpleNamespace(st_mode=mode, st_uid=os.geteuid() if uid is None else uid,
+                                     st_gid=os.getegid() if gid is None else gid)
+
+    def test_trusted_parents(self):
+        for mode in (stat.S_IFDIR | 0o700, stat.S_IFDIR | 0o755, stat.S_IFDIR | 0o1777,
+                     stat.S_IFDIR | 0o775):                              # group-writable, but the server's own group
+            with self.subTest(oct(mode)):
+                self.assertIsNone(M.trust_problem(self.info(mode)))
+        self.assertIsNone(M.trust_problem(self.info(stat.S_IFDIR | 0o1777, uid=0, gid=0)))      # /tmp
+
+    def test_untrusted_parents(self):
+        other = os.getegid() + 1
+        for label, info, needle in (
+                ("world-writable, not sticky", self.info(stat.S_IFDIR | 0o777), "not sticky"),
+                ("group-writable by another group", self.info(stat.S_IFDIR | 0o775, gid=other), "not sticky"),
+                ("owned by someone else", self.info(stat.S_IFDIR | 0o755, uid=os.geteuid() + 1), "owned by another user"),
+                ("not a directory", self.info(stat.S_IFREG | 0o644), "not a directory")):
+            with self.subTest(label):
+                self.assertIn(needle, M.trust_problem(info))
+
+    def test_the_candidates_are_explicit(self):
+        with mock.patch.dict(os.environ, {"TMPDIR": "/some/where"}):
+            self.assertEqual(M.temp_parent_candidates(), ["/some/where"])          # nothing is tried behind it
+        with mock.patch.dict(os.environ, {"TMPDIR": ""}):
+            self.assertEqual(M.temp_parent_candidates(), list(M.TEMP_PARENT_DEFAULTS))   # empty means unset
+        with mock.patch.dict(os.environ):
+            os.environ.pop("TMPDIR", None)
+            self.assertEqual(M.temp_parent_candidates(), list(M.TEMP_PARENT_DEFAULTS))
+        self.assertNotIn(os.getcwd(), M.TEMP_PARENT_DEFAULTS)
+        self.assertNotIn(".", M.TEMP_PARENT_DEFAULTS)
+
+    def test_a_symlinked_tmpdir_is_resolved_once_and_pinned(self):
+        tmp = Path(tempfile.mkdtemp(prefix="seed-mcp-linkparent-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        real = tmp / "real"
+        real.mkdir()
+        os.symlink(real, tmp / "link")
+        with mock.patch.dict(os.environ, {"TMPDIR": str(tmp / "link")}):
+            scratch = M.create_scratch()
+        try:
+            self.assertEqual(len(list(real.iterdir())), 1)
+            scratch.write(["f"], b"x")
+            os.unlink(tmp / "link")                                            # re-pointing the name changes nothing
+            os.symlink(tmp, tmp / "link")
+            scratch.write(["g"], b"y")
+        finally:
+            scratch.remove()
+        self.assertEqual(list(real.iterdir()), [])
+
+
+class TestTempDirSelection(unittest.TestCase):
+    """m4: what happens with an unusable TMPDIR, observed on a real server process (not by patching tempfile)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="seed-mcp-select-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.base = Path(self.tmp)
+        self.root = self.base / "root"
+        self.root.mkdir()
+
+    def run_with(self, tmpdir, action) -> tuple[dict, Server]:
+        server = Server(self.root, env={"TMPDIR": tmpdir})
+        self.addCleanup(server.close)
+        result = action(server)
+        self.assertEqual(server.request("ping")["result"], {})                 # the server is still serving
+        return result, server
+
+    def validate(self, server: Server) -> dict:
+        return server.call_tool("validate_zone_files", {"files": MINIMAL_FILES, "world_pack": MINIMAL_WORLD})
+
+    def scratch_dirs_in(self, directory) -> set[str]:
+        return {p.name for p in Path(directory).iterdir() if re.fullmatch(r"seed-mcp-[0-9a-f]{16}", p.name)}
+
+    def test_an_unusable_tmpdir_is_a_tool_error_and_never_falls_back_to_somewhere_else(self):
+        repo_before = self.scratch_dirs_in(REPO)
+        tmp_before = self.scratch_dirs_in("/tmp")
+        bad = str(self.base / "does" / "not" / "exist")
+        result, server = self.run_with(bad, self.validate)
+        self.assertTrue(result["isError"], result)
+        text = result["content"][0]["text"]
+        self.assertIn("cannot create the private temporary directory", text)
+        self.assertIn("TMPDIR", text)
+        self.assertIn(bad, text)
+        self.assertEqual(self.scratch_dirs_in(REPO), repo_before)               # not the working directory (the server's cwd)
+        self.assertEqual(self.scratch_dirs_in("/tmp") - tmp_before, set())      # and not /tmp behind the operator's back
+        self.assertEqual(server.proc.poll(), None)
+
+    def test_every_tool_that_writes_reports_it_the_same_way(self):
+        (self.root / "world-pack.yaml").write_text(MINIMAL_WORLD, encoding="utf-8")
+        zone_on_disk(self.root)
+        bad = str(self.base / "nope")
+
+        def all_three(server):
+            return [self.validate(server),
+                    server.call_tool("validate_zone", {"path": "zones/zone-a"}),
+                    server.call_tool("audit_pack", {"path": "."})]
+
+        results, _ = self.run_with(bad, all_three)
+        for result in results:
+            self.assertTrue(result["isError"])
+            self.assertIn("TMPDIR", result["content"][0]["text"])
+        self.assertEqual(results[2]["structuredContent"]["exit_status"], 2)
+
+    def test_a_relative_tmpdir_is_refused(self):
+        result, _ = self.run_with("relative/dir", self.validate)
+        self.assertTrue(result["isError"])
+        self.assertIn("absolute", result["content"][0]["text"])
+
+    def test_a_tmpdir_that_is_a_file_is_refused(self):
+        file = self.base / "afile"
+        file.write_text("x", encoding="utf-8")
+        result, _ = self.run_with(str(file), self.validate)
+        self.assertTrue(result["isError"])
+        self.assertIn("cannot be opened", result["content"][0]["text"])
+
+    def test_a_world_writable_tmpdir_without_the_sticky_bit_is_refused(self):
+        shared = self.base / "shared"
+        shared.mkdir()
+        os.chmod(shared, 0o777)
+        result, _ = self.run_with(str(shared), self.validate)
+        self.assertTrue(result["isError"])
+        self.assertIn("writable by other users", result["content"][0]["text"])
+        self.assertEqual(list(shared.iterdir()), [])
+
+    def test_a_sticky_world_writable_tmpdir_is_fine(self):
+        shared = self.base / "sticky"
+        shared.mkdir()
+        os.chmod(shared, 0o1777)
+        result, _ = self.run_with(str(shared), self.validate)
+        self.assertTrue(result["structuredContent"]["ok"], result)
+        self.assertEqual(list(shared.iterdir()), [])
+
+    @unittest.skipIf(os.geteuid() == 0, "root can write anywhere")
+    def test_a_tmpdir_the_server_cannot_write_to_is_refused(self):
+        locked = self.base / "locked"
+        locked.mkdir()
+        os.chmod(locked, 0o500)
+        self.addCleanup(os.chmod, locked, 0o700)
+        result, _ = self.run_with(str(locked), self.validate)
+        self.assertTrue(result["isError"])
+        self.assertIn("Permission denied", result["content"][0]["text"])
+
+    def test_without_tmpdir_the_system_default_is_used_and_cleaned_up(self):
+        before = self.scratch_dirs_in("/tmp") if Path("/tmp").is_dir() else set()
+        for value in (None, ""):
+            server = Server(self.root, env={"TMPDIR": value})
+            self.addCleanup(server.close)
+            result = self.validate(server)
+            self.assertTrue(result["structuredContent"]["ok"], (value, result))
+        self.assertEqual(self.scratch_dirs_in("/tmp") - before, set())
+
+    def test_the_documented_candidates_are_the_ones_in_the_code(self):
+        self.assertEqual(M.TEMP_PARENT_DEFAULTS, ("/tmp", "/var/tmp", "/usr/tmp"))
+
+
+# --------------------------------------------------------------------------- M5: case-insensitive lookups
+
+
+class FoldingOs(RecordingOs):
+    """Stands in for `os` inside seed_mcp only: a name looked up below a directory descriptor matches an
+    entry whose name differs only in case, the way it does on APFS and NTFS. (This machine's filesystem
+    is case-sensitive, so the behaviour is injected; creating files and listing are left exactly as they are.)"""
+
+    def __init__(self, real):
+        super().__init__(real, [])
+
+    def fold(self, dir_fd, name):
+        if dir_fd is None or "/" in name or name in (".", ".."):
+            return name
+        names = self._real.listdir(dir_fd)
+        if name in names:
+            return name
+        return next((n for n in names if n.casefold() == name.casefold()), name)
+
+    def stat(self, path, *, dir_fd=None, follow_symlinks=True):
+        return self._real.stat(self.fold(dir_fd, path), dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+    def open(self, path, flags, mode=0o777, *, dir_fd=None):
+        if not flags & self._real.O_CREAT:
+            path = self.fold(dir_fd, path)
+        return self._real.open(path, flags, mode, dir_fd=dir_fd)
+
+
+def folding_resolver(real):
+    """The kernel resolver as a case-folding filesystem would resolve a path: component by component."""
+    def resolve(dir_fd, path, flags):
+        actual, current, held = [], dir_fd, []
+        try:
+            for part in path.split("/"):
+                names = os.listdir(current)
+                name = part if part in names else next((n for n in names if n.casefold() == part.casefold()), part)
+                actual.append(name)
+                try:
+                    current = os.open(name, os.O_RDONLY | os.O_DIRECTORY, dir_fd=current)
+                except OSError:
+                    break
+                held.append(current)
+        finally:
+            for fd in held:
+                os.close(fd)
+        return real(dir_fd, "/".join(actual), flags)
+
+    return resolve
+
+
+class TestCaseInsensitiveParity(unittest.TestCase):
+    """M5: what the snapshot holds must be what the runtime would find, on a filesystem that folds case.
+
+    Differential: the same content once under the exact names the runtime uses (read directly by the
+    runtime, which is what a case-insensitive filesystem makes of the variant spelling) and once under
+    variant spellings (read through the MCP server with case-folding lookups injected): the errors agree.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="seed-mcp-fold-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.base = Path(self.tmp)
+
+    BAD_README = '---\nzone_id: "zone-x"\nname: "X"\nsurprise: 1\n---\n\n# X\n'
+    BAD_NPC = "```yaml\nnpc_id: npc-a\nname: A\n```\n"
+    BAD_QUEST = '---\nquest_id: "q-x"\nflag_rules:\n  r: 5\n---\n\n# q\n'
+    BAD_ENV = BROKEN_ENV
+    BAD_WORLD = "display_name: t\nruleset:\n  magic_system: none\nsurprise: 1\n"
+
+    def build(self, name: str, spelling: dict, content: dict) -> Path:
+        """A pack whose zone files carry the given spellings (`spelling` maps the runtime's name to the on-disk one)."""
+        root = self.base / name
+        zone = root / "zones" / "zone-a"
+        zone.mkdir(parents=True)
+        defaults = {"world-pack.yaml": MINIMAL_WORLD, "README.md": MINIMAL_FILES["README.md"],
+                    "environment.yaml": MINIMAL_FILES["environment.yaml"], "npcs": None, "quests": None}
+        defaults.update(content)
+        for runtime_name, text in defaults.items():
+            on_disk = spelling.get(runtime_name, runtime_name)
+            if runtime_name == "world-pack.yaml":
+                (root / on_disk).write_text(text, encoding="utf-8")
+            elif runtime_name == "npcs":
+                if "npcs" in content:
+                    (zone / on_disk).mkdir()
+                    (zone / on_disk / "a.md").write_text(content["npcs"], encoding="utf-8")
+            elif runtime_name == "quests":
+                if "quests" in content:
+                    (zone / on_disk).mkdir()
+                    (zone / on_disk / "q.md").write_text(content["quests"], encoding="utf-8")
+            else:
+                (zone / on_disk).write_text(text, encoding="utf-8")
+        return root
+
+    def direct(self, root: Path) -> list[str]:
+        return list(M.runtime.load_zone(root / "zones" / "zone-a", boundary=root).errors)
+
+    def through_mcp(self, root: Path, resolver_label: str, resolver, fold: bool = True):
+        server = M.SeedServer(root)
+        self.addCleanup(server.close)
+        patches = [mock.patch.object(M, "_OPENAT2", folding_resolver(resolver) if resolver else None)]
+        if fold:
+            patches.append(mock.patch.object(M, "os", FoldingOs(os)))
+        for patch in patches:
+            patch.start()
+        try:
+            return call(server, "validate_zone", path="zones/zone-a")
+        finally:
+            for patch in reversed(patches):
+                patch.stop()
+
+    SPELLINGS = {
+        "README.md": ("readme.md", "Readme.MD", "README.MD"),
+        "environment.yaml": ("Environment.yaml", "ENVIRONMENT.YAML"),
+        "npcs": ("NPCS", "Npcs"),
+        "quests": ("Quests", "QUESTS"),
+        "world-pack.yaml": ("World-Pack.yaml", "WORLD-PACK.YAML"),
+    }
+    BAD = {"README.md": ("README.md", BAD_README), "environment.yaml": ("environment.yaml", BAD_ENV),
+           "npcs": ("npcs", BAD_NPC), "quests": ("quests", BAD_QUEST), "world-pack.yaml": ("world-pack.yaml", BAD_WORLD)}
+
+    def test_an_invalid_runtime_file_does_not_disappear_when_its_name_differs_only_in_case(self):
+        for runtime_name, variants in self.SPELLINGS.items():
+            content_name, text = self.BAD[runtime_name]
+            for variant in variants:
+                for label, resolver in resolvers():
+                    with self.subTest(file=runtime_name, spelled=variant, resolver=label):
+                        exact = self.build(f"exact-{runtime_name}-{variant}-{label}", {}, {runtime_name: text})
+                        spelled = self.build(f"spelled-{runtime_name}-{variant}-{label}", {runtime_name: variant},
+                                             {runtime_name: text})
+                        expected = self.direct(exact)
+                        self.assertTrue(expected, "the control must be invalid")
+                        result = self.through_mcp(spelled, label, resolver)
+                        self.assertEqual(result["structuredContent"]["errors"], expected)
+                        self.assertTrue(result["isError"])
+
+    def test_without_case_folding_the_variant_is_simply_not_a_runtime_file(self):
+        """Control: on this (case-sensitive) filesystem the runtime itself does not see `readme.md`."""
+        spelled = self.build("plain", {"README.md": "readme.md"}, {"README.md": self.BAD_README})
+        self.assertEqual(self.direct(spelled), [])                                        # nothing found, nothing wrong
+        result = self.through_mcp(spelled, "descent", None, fold=False)
+        self.assertEqual(result["structuredContent"]["errors"], [])
+
+    def test_a_valid_pack_in_variant_spellings_validates_like_the_exact_one(self):
+        spellings = {name: variants[0] for name, variants in self.SPELLINGS.items()}
+        exact = self.build("exact-valid", {}, {"npcs": scaffold_npc(), "quests": MINIMAL_FILES["quests/q-x.md"]})
+        spelled = self.build("spelled-valid", spellings, {"npcs": scaffold_npc(), "quests": MINIMAL_FILES["quests/q-x.md"]})
+        self.assertEqual(self.direct(exact), [])
+        for label, resolver in resolvers():
+            with self.subTest(label):
+                result = self.through_mcp(spelled, label, resolver)
+                self.assertEqual(result["structuredContent"]["errors"], [])
+                self.assertTrue(result["structuredContent"]["ok"], result)
+                self.assertEqual(result["structuredContent"]["npcs"], ["npc-a"])
+                self.assertEqual(result["structuredContent"]["quests"], ["q-x"])
+
+    def test_a_wrong_type_under_a_variant_spelling_is_reproduced_not_hidden(self):
+        """A file where `npcs/` should be: the runtime says "must be a real directory", whatever the spelling."""
+        spelled = self.build("wrongtype", {}, {})
+        (spelled / "zones" / "zone-a" / "NPCS").write_text("not a directory", encoding="utf-8")
+        exact = self.build("wrongtype-exact", {}, {})
+        (exact / "zones" / "zone-a" / "npcs").write_text("not a directory", encoding="utf-8")
+        expected = self.direct(exact)
+        self.assertIn("npcs/: must be a real directory inside the pack root", expected)
+        for label, resolver in resolvers():
+            with self.subTest(label):
+                self.assertEqual(self.through_mcp(spelled, label, resolver)["structuredContent"]["errors"], expected)
+
+    def test_the_audit_copies_a_variant_spelling_under_the_name_the_runtime_looks_up(self):
+        """audit_pack copies by listing, and the runtime then reads the copy on a filesystem that may not fold."""
+        exact = self.build("audit-exact", {}, {"environment.yaml": self.BAD_ENV})
+        spelled = self.build("audit-spelled", {"environment.yaml": "Environment.yaml", "README.md": "Readme.md"},
+                             {"environment.yaml": self.BAD_ENV})
+        want, code = M.runtime.run_audit(exact, strict=True, limits=M.LIMITS)
+        self.assertEqual(code, 1)
+        for label, resolver in resolvers():
+            with self.subTest(label):
+                server = M.SeedServer(spelled)
+                self.addCleanup(server.close)
+                with mock.patch.object(M, "_OPENAT2", folding_resolver(resolver) if resolver else None), \
+                        mock.patch.object(M, "os", FoldingOs(os)):
+                    result = call(server, "audit_pack", path=".")
+                self.assertEqual(result["structuredContent"]["report"], want)
+                self.assertEqual(result["structuredContent"]["exit_status"], 1)
+
+    def test_the_audit_leaves_alone_a_name_that_only_looks_like_a_runtime_file(self):
+        """On a case-sensitive filesystem `Readme.md` is not README.md: it is not renamed, and it is not an error."""
+        spelled = self.build("audit-plain", {"README.md": "Readme.md"}, {"README.md": self.BAD_README})
+        server = M.SeedServer(spelled)
+        self.addCleanup(server.close)
+        result = call(server, "audit_pack", path=".")
+        self.assertEqual(result["structuredContent"]["exit_status"], 0, result["content"][0]["text"])
+
+    def test_a_folded_hard_link_is_not_renamed_over_a_real_entry(self):
+        zone = self.build("hardlink", {}, {})
+        os.link(zone / "zones" / "zone-a" / "README.md", zone / "zones" / "zone-a" / "readme.md")
+        server = M.SeedServer(zone)
+        self.addCleanup(server.close)
+        result = call(server, "audit_pack", path=".")                 # both names are entries of their own here
+        self.assertEqual(result["structuredContent"]["exit_status"], 0, result["content"][0]["text"])
+
+
+def scaffold_npc() -> str:
+    """A valid NPC card for the one-zone packs of the parity tests (flag-free, phase ids of the default day)."""
+    return ("```yaml\nnpc_id: npc-a\nname: A\npersona:\n  speech_style: s\n  knowledge_scope:\n    knows: [x]\n"
+            "    does_not_know: [y]\n  daily_routine:\n    morning: m\n```\n")
+
+
+# --------------------------------------------------------------------------- M6: names that are not text
+
+
+class TestUndecodableNames(ServerTestCase):
+    """M6: a file name is whatever bytes the filesystem holds; none of them may make a result fail to serialize."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="seed-mcp-names-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = Path(self.tmp)
+
+    BAD_NAME = b"q-\xff\xfe.md".decode("utf-8", "surrogateescape")
+
+    def test_an_in_memory_quest_with_an_undecodable_stem_is_a_result_and_the_server_keeps_serving(self):
+        server = local_server(self, self.root)
+        server.initialized = True
+        quest = M.runtime.Quest(Path(self.BAD_NAME), {}, "", ["some_flag"], {})
+        zone = M.runtime.Zone(Path("z"), Path("."), {}, {"zone_id": "zone-x"}, "", {}, [], [quest], [])
+        with mock.patch.object(server, "load_zone", return_value=zone):
+            response = server.process(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                "name": "validate_zone_files", "arguments": {"files": MINIMAL_FILES, "world_pack": MINIMAL_WORLD}}}).encode())
+        self.assertIn("result", response, response)                       # not -32603
+        structured = response["result"]["structuredContent"]
+        self.assertEqual(structured["quests"], ["q-??"])
+        len(M.encode_message(response))                                    # serializes
+        json.dumps(response, ensure_ascii=False).encode("utf-8")           # and is valid UTF-8 text
+        self.assertEqual(server.process(b'{"jsonrpc":"2.0","id":2,"method":"ping"}')["result"], {})
+
+    def test_serialized_size_cannot_raise_on_a_stray_surrogate(self):
+        self.assertGreater(M.serialized_size({"a": self.BAD_NAME}), 0)
+        result = M.build_result(local_server(self, REPO).tools["validate_zone"],
+                                {"ok": True, "errors": [self.BAD_NAME], "zone_id": self.BAD_NAME,
+                                 "npcs": [], "quests": [self.BAD_NAME], "flags": []}, self.BAD_NAME)
+        json.dumps(result, ensure_ascii=False).encode("utf-8")
+        self.assertNotIn("\udcff", json.dumps(result, ensure_ascii=False))
+
+    def test_sanitize_structure_cleans_keys_and_values_iteratively(self):
+        dirty = {"k" + self.BAD_NAME: [self.BAD_NAME, {"deeper": [1, self.BAD_NAME]}, 3, None, True], "n": 1.5}
+        clean = M.sanitize_structure(dirty)
+        self.assertEqual(list(clean), ["kq-??.md", "n"])
+        self.assertEqual(clean["kq-??.md"], ["q-??.md", {"deeper": [1, "q-??.md"]}, 3, None, True])
+        json.dumps(clean, ensure_ascii=False).encode("utf-8")
+        self.assertEqual(dirty["n"], 1.5)                                    # the original is not modified
+        text = "fine"
+        self.assertIs(M.sanitize_text(text), text)                           # sound text is returned as it is
+        deep: list = []
+        node = deep
+        for _ in range(50_000):
+            node.append([])
+            node = node[0]
+        node.append(self.BAD_NAME)
+        saved = sys.getrecursionlimit()
+        sys.setrecursionlimit(frames_here() + 60)
+        try:
+            M.sanitize_structure(deep)                                       # a recursive copy would not survive this
+        finally:
+            sys.setrecursionlimit(saved)
+
+    def make_named_file(self, directory: Path, name: bytes, text: str) -> bool:
+        try:
+            with open(os.path.join(os.fsencode(directory), name), "w", encoding="utf-8") as handle:
+                handle.write(text)
+            return True
+        except OSError:                                                      # a filesystem that insists on UTF-8 names
+            return False
+
+    def test_a_quest_file_with_an_undecodable_name_over_the_transport(self):
+        zone = zone_on_disk(self.root)
+        quests = self.root / zone / "quests"
+        (quests / "q-x.md").unlink()
+        text = '---\ntitle: "T"\nflag_rules:\n  named_by_file: {}\n---\n\n# Q\n'
+        if not self.make_named_file(quests, b"q-\xff\xfe.md", text):
+            self.skipTest("this filesystem refuses file names that are not UTF-8")
+        self.start()
+        result = self.server.call_tool("validate_zone", {"path": zone})
+        self.assertEqual(result["structuredContent"]["quests"], ["q-??"])
+        self.assertTrue(result["structuredContent"]["ok"], result)
+        self.assertEqual(self.server.request("ping")["result"], {})
+
+    def test_an_undecodable_name_inside_an_error_is_part_of_a_result_too(self):
+        zone = zone_on_disk(self.root)
+        npcs = self.root / zone / "npcs"
+        npcs.mkdir()
+        if not self.make_named_file(npcs, b"card-\xff.md", "no yaml block\n"):
+            self.skipTest("this filesystem refuses file names that are not UTF-8")
+        self.start()
+        result = self.server.call_tool("validate_zone", {"path": zone})
+        self.assertTrue(result["isError"])
+        self.assertTrue(any("card-?" in e for e in result["structuredContent"]["errors"]), result["structuredContent"])
+        audit = self.server.call_tool("audit_pack", {"path": "."})
+        self.assertIn("card-?", audit["structuredContent"]["report"])
+        self.assertEqual(self.server.request("ping")["result"], {})
+
+
+# --------------------------------------------------------------------------- m1: a null world_pack
+
+
+class TestWorldPackPresence(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="seed-mcp-wp-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = Path(self.tmp)
+        self.server = local_server(self, self.root)
+
+    def test_an_explicit_null_is_a_value_of_the_wrong_type_and_nothing_is_written(self):
+        entered = []
+
+        def scratch_must_not_be_made():
+            entered.append(True)
+            raise AssertionError("a temporary directory was created for a request that is invalid")
+
+        with mock.patch.object(M, "private_scratch", scratch_must_not_be_made):
+            for bad in (None, 5, 1.5, True, [], {}, [MINIMAL_WORLD]):
+                with self.subTest(world_pack=bad):
+                    result = call(self.server, "validate_zone_files", files=MINIMAL_FILES, world_pack=bad)
+                    self.assertTrue(result["isError"])
+                    self.assertIn("world_pack must be a string", result["content"][0]["text"])
+        self.assertEqual(entered, [])
+
+    def test_leaving_it_out_is_still_fine_and_a_string_still_works(self):
+        omitted = call(self.server, "validate_zone_files", files=MINIMAL_FILES)
+        self.assertEqual(omitted["structuredContent"]["errors"], ["world-pack.yaml: not found between the zone and the pack root"])
+        given = call(self.server, "validate_zone_files", files=MINIMAL_FILES, world_pack=MINIMAL_WORLD)
+        self.assertTrue(given["structuredContent"]["ok"], given)
+        empty = call(self.server, "validate_zone_files", files=MINIMAL_FILES, world_pack="")
+        self.assertTrue(empty["isError"])                                    # an empty manifest is a manifest, and invalid
+        self.assertNotEqual(empty["structuredContent"]["errors"], omitted["structuredContent"]["errors"])
+
+
+# --------------------------------------------------------------------------- B1 end to end
+
+
+class TestSharedManifestOverTheTransport(ServerTestCase):
+    """B1: an invalid manifest shared by many zones, through a real server process."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="seed-mcp-shared-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = Path(self.tmp)
+        (self.root / "world-pack.yaml").write_text(
+            MINIMAL_WORLD + "".join(f"junk_{i}: 1\n" for i in range(1000)), encoding="utf-8")
+        for index in range(300):
+            zone = self.root / "zones" / f"zone-{index:03d}"
+            zone.mkdir(parents=True)
+            (zone / "environment.yaml").write_text(MINIMAL_FILES["environment.yaml"], encoding="utf-8")
+        self.start()
+
+    def test_the_audit_stays_within_its_caps_and_answers_promptly(self):
+        started = time.monotonic()
+        response = self.server.request("tools/call", {"name": "audit_pack", "arguments": {"path": "."}})
+        took = time.monotonic() - started
+        self.assertIn("result", response)
+        result = response["result"]
+        self.assert_result_bytes(response)
+        self.assertLess(took, 20.0, f"{took:.1f}s")
+        self.assertTrue(result["isError"])
+        self.assertEqual(result["structuredContent"]["exit_status"], 1)
+        text = result["content"][0]["text"]
+        self.assertTrue(text.startswith("（報告已截斷；完整報告共 300 個失敗區塊）\n"), text[:80])   # all 300, not the ones listed
+        self.assertEqual(result["structuredContent"]["report"], text)
+        self.assertLess(text.count("unknown key 'junk_0'"), 300)                    # the tail was cut
+        self.assertEqual(self.server.request("ping")["result"], {})
+
+    def test_validating_one_zone_lists_a_few_keys_and_says_how_many_there_are(self):
+        result = self.server.call_tool("validate_zone", {"path": "zones/zone-007"})
+        errors = result["structuredContent"]["errors"]
+        self.assertEqual(len(errors), M.LIMITS.max_unknown_keys + 2)
+        self.assertIn("990 more unknown keys are not listed", errors[-2])
+        self.assertIn("共 1000 個", errors[-1])
+        self.assertIn("1000 個錯誤", result["content"][0]["text"].splitlines()[0])
+
+
+# --------------------------------------------------------------------------- m5: the stdout assertion itself
+
+
+class TestStdoutAssertion(unittest.TestCase):
+    """The check every subprocess test ends with has to reject what it claims to reject."""
+
+    @staticmethod
+    def lines(*messages) -> list[bytes]:
+        return [json.dumps(message).encode("utf-8") + b"\n" for message in messages]
+
+    OK = {"jsonrpc": "2.0", "id": 1, "result": {}}
+
+    def check(self, messages, asked=(1,), negotiated_at=0, version="2025-11-25"):
+        outstanding = collections.Counter(typed_id(i) for i in asked)
+        return check_stdout(self.lines(*messages), outstanding, negotiated_at, version)
+
+    def rejects(self, messages, **kwargs):
+        with self.assertRaises(AssertionError):
+            self.check(messages, **kwargs)
+
+    def test_a_well_formed_response_passes(self):
+        self.assertEqual(len(self.check([self.OK])), 1)
+        self.check([{"jsonrpc": "2.0", "id": 1, "error": {"code": -32601, "message": "x", "data": [1]}}])
+
+    def test_exactly_one_of_result_and_error(self):
+        self.rejects([{**self.OK, "error": {"code": -1, "message": "x"}}])
+        self.rejects([{"jsonrpc": "2.0", "id": 1}])
+
+    def test_the_error_object_is_checked(self):
+        for bad in ("oops", None, [], {"code": "-1", "message": "x"}, {"code": True, "message": "x"},
+                    {"code": 1}, {"code": 1, "message": ""}, {"code": 1, "message": 5},
+                    {"code": 1, "message": "x", "extra": 1}):
+            with self.subTest(error=bad):
+                self.rejects([{"jsonrpc": "2.0", "id": 1, "error": bad}])
+
+    def test_a_result_is_an_object_and_the_version_member_is_exact(self):
+        self.rejects([{"jsonrpc": "2.0", "id": 1, "result": 5}])
+        self.rejects([{"jsonrpc": "1.0", "id": 1, "result": {}}])
+        self.rejects([{"id": 1, "result": {}}])
+
+    def test_ids_must_correlate_with_what_was_asked(self):
+        self.rejects([{**self.OK, "id": 2}])                                  # nobody asked 2
+        self.rejects([self.OK, self.OK])                                       # answered twice
+        self.check([self.OK, {**self.OK, "id": "s"}], asked=(1, "s"))
+        self.rejects([{**self.OK, "id": True}])                                # True is not the id 1
+        self.rejects([{**self.OK, "id": 1.5}], asked=(1,))
+        self.check([self.OK, self.OK], asked=(1, 1))                           # asked twice, answered twice
+
+    def test_an_unreadable_id_depends_on_the_negotiated_version(self):
+        parse = {"jsonrpc": "2.0", "error": {"code": -32700, "message": "x"}}
+        self.check([parse], asked=(), version="2025-11-25")                   # omitted: allowed
+        self.rejects([{**parse, "id": None}], asked=(), version="2025-11-25")  # null is not
+        for version in ("2025-06-18", "2025-03-26", None):
+            self.check([{**parse, "id": None}], asked=(), version=version)     # null: allowed
+            self.rejects([parse], asked=(), version=version)                    # omitted is not
+        self.check([{**parse, "id": None}], asked=(), negotiated_at=5, version="2025-11-25")   # before negotiation: null
+        self.rejects([parse], asked=(), negotiated_at=5, version="2025-11-25")
+        self.rejects([{"jsonrpc": "2.0", "error": {"code": -32601, "message": "x"}}], asked=())  # only parse/invalid-request
+
+    def test_a_batch_response_is_checked_member_by_member(self):
+        batch = [self.OK, {**self.OK, "id": 2}]
+        self.assertEqual(len(check_stdout(self.lines(batch), collections.Counter([typed_id(1), typed_id(2)]), 0, "2025-03-26")), 2)
+        self.rejects([[]])
+        self.rejects([batch], asked=(1,))
+        self.rejects([[self.OK, {**self.OK, "id": 3}]], asked=(1, 2))
+
+    def test_the_lines_themselves(self):
+        with self.assertRaises(AssertionError):
+            check_stdout([b"\n"], collections.Counter(), 0, None)
+        with self.assertRaises(AssertionError):
+            check_stdout([b'{"jsonrpc":"2.0","id":1,"result":{}}\n\n'], collections.Counter([typed_id(1)]), 0, None)
+
+    def test_the_harness_records_what_it_sends(self):
+        tmp = Path(tempfile.mkdtemp(prefix="seed-mcp-harness-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        server = Server(tmp, handshake=False)
+        self.addCleanup(server.close)
+        server.send_raw(b'[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"x"},7,'
+                        b'{"jsonrpc":"2.0","id":true,"method":"ping"},{"id":4,"result":{}}]\n')
+        server.read()
+        self.assertEqual(dict(server.outstanding), {typed_id(1): 1})
+        server.handshake("2025-06-18")
+        self.assertEqual((server.version, server.negotiated_at), ("2025-06-18", server.consumed))
+        server.send_raw(b'{"jsonrpc":"2.0",\n')
+        self.assertEqual(server.read()["id"], None)
+        check_stdout(server.raw, server.outstanding, server.negotiated_at, server.version)
+
+
 # --------------------------------------------------------------------------- docs
 
 
@@ -3450,9 +4998,14 @@ class TestDocumentation(unittest.TestCase):
 
     def test_batches_are_documented_per_version_with_the_spec_deviation(self):
         self.assert_mentions("2025-03-26", "批次", "MUST support receiving JSON-RPC batches", "Spec B", "-32600",
-                             "與專案規格（Spec B）的差異", f"最多 {M.MAX_BATCH_ITEMS} 則")
+                             "與專案規格（Spec B）的差異", f"最多執行 {M.MAX_BATCH_ITEMS} 個請求")
         self.assertNotIn("只支援一部分", self.text)
         self.assertNotIn("批次陣列不收", self.text)
+
+    def test_batch_members_are_documented_as_independent(self):
+        self.assert_mentions("逐則獨立處理", "一個壞掉的元素不會讓其他元素的答覆跟著作廢",
+                             "17 則通知的批次什麼都不回", "工作量", "JSON-RPC §4.1")
+        self.assertNotIn("非空、最多 16 則", self.text)
 
     def test_error_ids_are_documented_per_version(self):
         self.assert_mentions("2025-11-25", "省略 `id` 成員", '"id": null', "id?: string | number")
@@ -3464,7 +5017,46 @@ class TestDocumentation(unittest.TestCase):
         self.assertNotIn("JSON-RPC 允許的 `null`、布林、浮點數", self.text)
 
     def test_cursor_and_task_behaviour_is_documented_with_the_spec_nuance(self):
-        self.assert_mentions("`cursor`", "-32602", "`params.task`", "-32601", "MUST 照一般請求處理", "SHOULD")
+        self.assert_mentions("`cursor`", "-32602", "`params.task`", "-32601", "MUST 照一般請求處理", "忽略 task 欄位")
+        self.assert_mentions("任務擴充（`params.task`）被忽略", "工具照常執行**一次**")
+        for stale in ("任務擴充（`params.task`）不支援", "帶 `task` 的 `tools/call`（內容不論，連 `null` 也算）回 `-32601`",
+                      "帶 `task` 的 `tools/call`）", "以及不支援的呼叫形式（`task`"):
+            self.assertNotIn(stale, self.text)
+
+    def test_the_temporary_directory_choice_and_anchoring_are_documented(self):
+        self.assert_mentions("`TMPDIR` 有設（非空字串）就**只**用它", "絕對路徑", "`/tmp`、`/var/tmp`、`/usr/tmp`",
+                             "**絕不會用目前工作目錄**", "sticky", "擁有者是伺服器的使用者或 root",
+                             "`O_CREAT|O_EXCL|O_NOFOLLOW`", "`os.fdopen`", "`mkdir(dir_fd=)`",
+                             "the private scratch directory was moved or replaced while the call was running",
+                             "`/proc/self/fd`", "`F_GETPATH`")
+        self.assertEqual(M.TEMP_PARENT_DEFAULTS, ("/tmp", "/var/tmp", "/usr/tmp"))
+        self.assertIn("the private scratch directory was moved or replaced while the call was running", M.MOVED_SCRATCH)
+        self.assertNotIn("暫存目錄建不起來（`TMPDIR` 不可寫）是一般的工具錯誤", self.text)
+
+    def test_whole_path_resolution_is_documented(self):
+        self.assert_mentions("**完整的相對路徑**", "`openat2()`", "`RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS`", "`..`", "**一路走回根目錄的描述符**",
+                             "無法證明在根目錄之下的結果一律拒絕", "描述符只用來**列舉**目錄")
+
+    def test_case_folding_lookups_are_documented(self):
+        self.assert_mentions("快照取的是 runtime 會「查到」的東西", "`readme.md`", "`Environment.yaml`", "`lstat`")
+
+    def test_bounded_diagnostics_and_the_aggregate_budget_are_documented(self):
+        limits = M.LIMITS
+        self.assert_mentions("診斷在產生的當下就有界，不是事後才截", "照實計數", "只描述前 10 個", "從不對全部的鍵呼叫 `str()`",
+                             "不是留下來的條數", "只解析一次", "整個驗證共用一份 YAML 工作預算",
+                             "audit stopped", "真正的總數")
+        self.assert_mentions(f"{limits.yaml_total_docs:,}", f"{limits.yaml_total_nodes:,}", "32 MiB",
+                             f"{limits.max_unknown_keys} 個未知鍵", f"最多留 {limits.max_file_errors} 則",
+                             f"一個區域最多留 {limits.max_zone_errors} 則", "256 KiB")
+        self.assertEqual(limits.yaml_total_bytes, 32 * 1024 * 1024)
+        self.assertEqual(limits.max_report_bytes, 256 * 1024)
+        for text in (self.text, self.runtime_text):
+            self.assertIn(f"{limits.yaml_total_docs:,}", text)
+            self.assertIn(f"{limits.yaml_total_nodes:,}", text)
+        self.assertNotIn("一份驗證裡所有 YAML 檔案的節點總數沒有彙總上限", self.text)
+
+    def test_the_truncated_audit_header_and_error_headings_are_documented(self):
+        self.assert_mentions("（報告已截斷；完整報告共 N 個失敗區塊）", "**最後序列化的大小**", "✗ 路徑：1000 個錯誤（僅列出前 199 個）")
 
     def test_the_platform_requirement_matches_the_startup_behaviour(self):
         self.assert_mentions("unsupported platform", "結束碼 2", "dir_fd=", "O_NONBLOCK", "scandir")
@@ -3479,6 +5071,7 @@ class TestDocumentation(unittest.TestCase):
 
     def test_the_sigterm_guarantee_is_qualified(self):
         self.assert_mentions("SIGKILL", "斷電", "只被記下", "這項保證有範圍", "SIGINT")
+        self.assert_mentions("另外被記下", "主迴圈在每則訊息之間也會先看這個記錄")
         self.assertNotIn("都會在呼叫結束時刪除。`SIGKILL` 與斷電沒有辦法保證。", self.text)
 
     def test_the_flag_normalization_is_documented(self):
