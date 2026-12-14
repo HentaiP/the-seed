@@ -223,8 +223,10 @@ Markdown report is a literal code span. The JSON report (`--json`) holds the sam
 `results`); escape its values for wherever you display them.
 
 `--out` and `--json` are checked before the first request: a symbolic link is refused, a directory below the pack root
-reached through a link is refused, and the two must name different files (`--out and --json must name different
-files`). Reports are written to a temporary file and moved into place in one step.
+reached through a link is refused (below the pack root by identity: another spelling of it, such as other capitals on
+a case-insensitive file system, is still the pack root), and the two must name different files (`--out and --json must
+name different files`). Reports are written to a temporary file and moved into place in one step, private to you
+(0600, a directory made for them 0700; on Windows an owner-only DACL).
 
 The same settings, run again, can give other answers: models are not deterministic, the judge can be wrong, and a pass
 only says "these questions, this time".

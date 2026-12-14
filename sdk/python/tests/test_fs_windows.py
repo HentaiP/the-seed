@@ -349,6 +349,23 @@ class ReportTests(WindowsTree):
             reports.write_report(pack / "reports" / "out.md", "evil", boundary=pack)
         self.assert_outside_untouched()
 
+    def test_a_junction_in_the_pack_is_refused_however_the_pack_root_is_spelled(self):
+        pack = self.base / "pack"
+        pack.mkdir()
+        junction(self.outside, pack / "reports")
+        for spelling in (self.base / "PACK", self.base / "Pack"):
+            with self.subTest(str(spelling)), self.assertRaises(reports.UnsafeReportPath):
+                reports.write_report(spelling / "reports" / "out.md", "evil", boundary=pack)
+        self.assert_outside_untouched()
+
+    def test_a_report_and_the_directories_made_for_it_are_private_to_this_user(self):
+        user = _windows.current_user_sid()
+        reports.write_report(self.base / "made" / "out.md", "x", boundary=self.base)
+        with _windows.open_root(self.base) as top, _windows.walk(top, ["made"]) as made, \
+                _windows.open_file(made, ["out.md"]) as written:
+            self.assertEqual(_windows.security_text(made), f"D:P(A;OICI;FA;;;{user})")
+            self.assertEqual(_windows.security_text(written), f"D:P(A;;FA;;;{user})")
+
     def test_a_report_is_written_and_replaced_through_handles(self):
         target = self.base / "a" / "b" / "out.md"
         reports.write_report(target, "第一版\n", boundary=self.base)

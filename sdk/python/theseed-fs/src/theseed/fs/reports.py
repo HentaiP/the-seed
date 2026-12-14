@@ -1,4 +1,9 @@
-"""Writing a report: to a path the user typed, never through a link planted in the pack, by one atomic replace."""
+"""Writing a report: to a path the user typed, never through a link planted in the pack, by one atomic replace.
+
+Whether a directory on the way is inside the pack is decided by what it is (its device and inode), never by how it is
+spelled: another spelling of the pack root (other capitals on a case-insensitive file system, a bind mount, a mapped
+drive) is still the pack root, and a link below it is refused. What is made is private: the report 0600, a directory made
+for it 0700, or on Windows the owner-only DACL a save uses."""
 
 from __future__ import annotations
 
@@ -29,20 +34,35 @@ class UnsafeReportPath(ValueError):
     special file, or no file name at all. The message names the problem, never file contents."""
 
 
-def _within(path: str, root: str) -> bool:
-    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+REPORT_MODE = 0o600              # the report: its owner alone reads it, as everything else the SDK makes
+REPORT_DIR_MODE = 0o700          # a directory made for it
+
+
+def _identity(path) -> tuple[int, int] | None:
+    """What a directory is, whatever its spelling: its device and inode (None when nothing is there to stat)."""
+    try:
+        info = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    return info.st_dev, info.st_ino
+
+
+def _chain(path: Path) -> list:
+    """The identities of `path` and of every directory above it, from the root down (`path` holds no link)."""
+    return [_identity(p) for p in reversed((path, *path.parents))]
 
 
 def report_target(path, boundary: Path | None = None) -> tuple[str, str]:
     """(directory, file name) that a report may be written to, or `UnsafeReportPath`. Nothing on disk changes.
 
     A pack is untrusted input and a report is written to a path the user typed, so a link planted in the pack must not
-    redirect that write. Walking the path from its root, a symlink below the pack root (`boundary`: `--pack-root`, else the
-    working directory, as for the zone) is refused; one outside it is the user's own and is followed. `..` means the
-    physical parent. The destination itself may not be a symlink anywhere, and must be absent or a regular file. The
-    root is spelled once (`//x` is `/x`), so the same place cannot pass for two when the walk compares it with the pack
-    root, and `report_identity` compares destinations by the directory they name, not by how it was typed."""
-    real_boundary = os.path.realpath(boundary if boundary is not None else os.getcwd())
+    redirect that write. Walking the path from its root, a link (a symlink, or on Windows any reparse point) below the
+    pack root (`boundary`: `--pack-root`, else the working directory, as for the zone) is refused; one outside it is the
+    user's own and is followed. Below the pack root means: the pack root itself, known by its device and inode, is one of
+    the directories the walk has reached, however they were spelled. `..` means the physical parent. The destination
+    itself may not be a link anywhere, and must be absent or a regular file. The root is spelled once (`//x` is `/x`),
+    and `report_identity` compares destinations by the directory they name, not by how it was typed."""
+    fence = _identity(boundary if boundary is not None else os.getcwd())
     raw = Path(os.fspath(path))
     absolute = single_root(raw if raw.is_absolute() else Path(os.getcwd()) / raw)
     parts = absolute.parts
@@ -50,20 +70,24 @@ def report_target(path, boundary: Path | None = None) -> tuple[str, str]:
     if name in ("", ".", ".."):
         raise UnsafeReportPath("the path must end in a file name")
     current = Path(absolute.anchor)
+    chain = _chain(current)                          # `current` and every directory above it, by identity
     for part in parts[1:-1]:
         if part == "..":
             current = current.parent               # `current` is never a link, so this is the physical parent
+            chain = chain[:-1] or chain
             continue
         step = current / part
         if _is_link(step):
-            if _within(str(current), real_boundary):
+            if fence is not None and fence in chain:
                 raise UnsafeReportPath(f"{safe_line(part)!r} is a symlink inside the pack root; "
                                        "a report is never written through a link in the pack")
             current = Path(os.path.realpath(step))       # the user's own link, outside the pack
+            chain = _chain(current)
             continue
         if os.path.lexists(step) and not os.path.isdir(step):
             raise UnsafeReportPath(f"{safe_line(part)!r} is not a directory")
         current = step
+        chain.append(_identity(step))
     destination = os.path.join(str(current), name)
     if _is_link(destination):
         raise UnsafeReportPath(f"{safe_line(name)!r} is a symlink; a report replaces a file, it does not follow a link")
@@ -92,7 +116,8 @@ def write_report(path, text: str, boundary: Path | None = None, *, temp_prefix: 
     planted at the destination is replaced, never opened: the file it pointed at is not touched. A failure leaves the previous
     report, or none, and removes the temporary file; it never leaves half of a new report. Where the platform has no
     descriptor-relative calls (HAVE_DIR_FD) the same steps are made by pathname. The temporary file is named
-    `<temp_prefix><random>.tmp`."""
+    `<temp_prefix><random>.tmp`. The report is private whatever the umask (0600; a directory made for it 0700; on Windows
+    the owner-only DACL), so replacing one never leaves it readable by others."""
     directory, name = report_target(path, boundary)
     data = text.encode("utf-8")
     if backend_name() == _windows.NAME:
@@ -101,9 +126,9 @@ def write_report(path, text: str, boundary: Path | None = None, *, temp_prefix: 
     pinned = _posix.HAVE_DIR_FD
     if pinned:
         parts = Path(directory).parts
-        dfd = open_beneath(parts[0], parts[1:], directory=True, create=True)
+        dfd = open_beneath(parts[0], parts[1:], directory=True, create=True, dir_mode=REPORT_DIR_MODE)
     else:
-        os.makedirs(directory, exist_ok=True)
+        os.makedirs(directory, mode=REPORT_DIR_MODE, exist_ok=True)
         dfd = None
 
     def at(entry: str) -> str:      # an entry of that directory: its bare name relative to the descriptor, else its path
@@ -114,7 +139,7 @@ def write_report(path, text: str, boundary: Path | None = None, *, temp_prefix: 
         for _ in range(16):
             candidate = temp_prefix + os.urandom(6).hex() + ".tmp"
             try:
-                fd = os.open(at(candidate), flags, 0o666, dir_fd=dfd)       # the process umask decides the permissions
+                fd = os.open(at(candidate), flags, REPORT_MODE, dir_fd=dfd)
             except FileExistsError:
                 continue
             temporary = candidate
@@ -150,12 +175,14 @@ def write_report(path, text: str, boundary: Path | None = None, *, temp_prefix: 
 
 def _write_report_windows(directory: Path, name: str, data: bytes, temp_prefix: str) -> None:
     """`write_report` on the windows backend: the directory is walked from its drive's root through handles (no reparse
-    point followed, missing directories made), the new file is created exclusively relative to the directory's handle,
-    written and flushed, and renamed over the destination through its own handle; a failure removes it."""
-    with _windows.open_root(directory.anchor) as top, _windows.walk(top, directory.parts[1:], create=True) as folder:
+    point followed, missing directories made with the owner-only DACL), the new file is created exclusively and privately
+    relative to the directory's handle, written and flushed, and renamed over the destination through its own handle; a
+    failure removes it."""
+    with _windows.open_root(directory.anchor) as top, \
+            _windows.walk(top, directory.parts[1:], create=True, private=True) as folder:
         for _ in range(16):
             try:
-                created = _windows.create_file(folder, temp_prefix + os.urandom(6).hex() + ".tmp", private=False)
+                created = _windows.create_file(folder, temp_prefix + os.urandom(6).hex() + ".tmp", private=True)
             except FileExistsError:
                 continue
             break

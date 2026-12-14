@@ -10,6 +10,8 @@ import json
 import os
 import re
 import shutil
+import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -2588,6 +2590,62 @@ class ReportWriteTests(unittest.TestCase):
         with self.assertRaises(B.UnsafeReportPath):
             B.write_report(self.base / "entry" / "inner" / "r.md", "OVERWRITTEN", self.pack)
         self.assertUntouched()
+
+    def case_alias(self) -> Path | None:
+        """The pack root spelled in capitals, when that names the same directory (a case-insensitive file system)."""
+        variant = self.pack.with_name(self.pack.name.upper())
+        try:
+            return variant if os.path.samefile(variant, self.pack) else None
+        except OSError:
+            return None
+
+    def test_a_link_in_the_pack_is_refused_however_the_pack_root_is_spelled(self):
+        """Being inside the pack is a matter of identity, not of spelling: on a case-insensitive file system the pack
+        root in other capitals is still the pack root, and a link below it is refused."""
+        variant = self.case_alias()
+        if variant is None:
+            self.skipTest("this file system tells capitals apart (the bind-mounted alias below covers Linux)")
+        os.symlink(self.outside, self.pack / "reports", target_is_directory=True)
+        for spelling in (variant / "reports" / "r.md", variant / "reports" / "x" / "r.md"):
+            with self.subTest(str(spelling)), self.assertRaises(B.UnsafeReportPath):
+                B.write_report(spelling, "OVERWRITTEN", self.pack)
+        self.assertUntouched()
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("unshare") and shutil.which("mount"),
+                         "a bind mount in a user namespace is Linux's")
+    def test_a_link_in_the_pack_is_refused_through_another_mount_of_the_pack_root(self):
+        """The same directory reached under another name (a bind mount, made in a user namespace of this test's own):
+        the walk knows the pack root by its device and inode, so the link below it is refused."""
+        if subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "true"], capture_output=True).returncode:
+            self.skipTest("unprivileged user namespaces are not available here")
+        alias = self.base / "alias"
+        alias.mkdir()
+        os.symlink(self.outside, self.pack / "reports", target_is_directory=True)
+        code = ("import sys\nfrom pathlib import Path\nfrom theseed.fs.reports import UnsafeReportPath, write_report\n"
+                "try:\n    write_report(Path(sys.argv[1]) / 'reports' / 'r.md', 'OVERWRITTEN', Path(sys.argv[2]))\n"
+                "except UnsafeReportPath:\n    print('refused')\nelse:\n    print('written')\n")
+        sources = os.pathsep.join(str(p) for p in sorted((HERE.parents[1] / "sdk" / "python").glob("*/src")))
+        done = subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "sh", "-c",
+                               'mount --bind "$1" "$2" && exec "$3" -c "$4" "$2" "$1"', "sh", str(self.pack), str(alias),
+                               sys.executable, code], capture_output=True, text=True, timeout=120,
+                              env={**os.environ, "PYTHONPATH": sources, "PYTHONDONTWRITEBYTECODE": "1"})
+        self.assertEqual(done.stdout.strip(), "refused", done.stderr)
+        self.assertUntouched()
+
+    @unittest.skipIf(WINDOWS, "POSIX modes (the windows backend's owner-only DACL: sdk/python/tests/test_fs_windows.py)")
+    def test_a_report_and_the_directories_made_for_it_are_private(self):
+        mask = os.umask(0o022)
+        self.addCleanup(os.umask, mask)
+        target = self.base / "made" / "deeper" / "r.md"
+        B.write_report(target, "x", self.pack)
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+        for made in (self.base / "made", self.base / "made" / "deeper"):
+            self.assertEqual(stat.S_IMODE(made.stat().st_mode), 0o700, made)
+        shared = self.pack / "shared.md"
+        shared.write_text("old", encoding="utf-8")
+        shared.chmod(0o644)
+        B.write_report(shared, "new", self.pack)
+        self.assertEqual(stat.S_IMODE(shared.stat().st_mode), 0o600)              # a replaced report is private too
 
     def test_a_hard_link_is_replaced_not_written_through(self):
         target = self.pack / "probe-report.md"
