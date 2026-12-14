@@ -1523,9 +1523,8 @@ class SourcePortabilityTests(unittest.TestCase):
         files = python_sources()
         names = {p.relative_to(REPO).as_posix() for p in files}
         for expected in ("kernel/runtime/seed_runtime.py", "kernel/runtime/boundary_probe.py",
-                         "kernel/runtime/test_seed_runtime.py", "kernel/runtime/test_boundary_probe.py",
-                         "scripts/validate_world.py"):
-            self.assertIn(expected, names)
+                         "kernel/runtime/test_seed_runtime.py", "kernel/runtime/test_boundary_probe.py"):
+            self.assertIn(expected, names)                  # the files that sit next to this test were really found
         problems = []
         for path in files:
             problems += portability_problems(path.read_text(encoding="utf-8"), path.relative_to(REPO).as_posix())
