@@ -4293,6 +4293,13 @@ class TestDocumentation(unittest.TestCase):
         self.assertNotIn("快照", self.text)                          # nothing is copied any more
         self.assertNotIn("openat2", self.text)
 
+    def test_reading_the_live_tree_and_what_that_allows_is_documented(self):
+        """No private copy is made: edits made during one call can show as a mix of two states, but no read leaves the
+        root and the per-call caps still hold."""
+        limits = M.LIMITS
+        self.assert_mentions("沒有私有複本", "兩個狀態", "不可能跑到 `--root` 之外",
+                             f"目錄項目 {limits.max_entries:,}、讀取 {limits.max_read_bytes // (1024 * 1024)} MiB")
+
     def test_bounded_diagnostics_and_the_aggregate_budget_are_documented(self):
         limits = M.LIMITS
         self.assert_mentions("診斷在產生的當下就有界，不是事後才截", "照實計數", "只描述前 10 個", "從不對全部的鍵呼叫 `str()`",
