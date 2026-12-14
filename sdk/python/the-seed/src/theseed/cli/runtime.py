@@ -25,6 +25,7 @@ from theseed.fs.access import PackRoot
 from theseed.fs.saves import SaveRoot
 from theseed.llm.client import (MAX_HEADERS, RESERVED_BODY_KEYS, USER_AGENT, OpenAICompatible, check_user_agent,
                                 error_category, parse_extra_body, parse_header_options, resolve_api_key)
+from theseed.llm.contracts import is_configured
 from theseed.llm.models import MAX_CONFIG_BYTES, ModelSet, parse_config
 from theseed.memory import InMemoryStore, SqliteStore
 from theseed.pack.auditing import run_audit
@@ -401,6 +402,12 @@ def play(args: argparse.Namespace, session: Session, zone, *, game: SaveGame | N
     if args.dry_run:
         print_preview(session.preview(first))
         return 0
+    if not is_configured(session.llm):
+        # say so before the banner, without a traceback: `seed play` has no --dry-run, `seed preview` is its dry run
+        command, hint = (("seed play", "`seed preview` shows the prompts") if getattr(args, "parser", None) is not None
+                         else ("seed_runtime.py", "--dry-run shows the prompts"))
+        print(f"{command}: --base-url and --model are required to play; {hint}", file=sys.stderr)
+        return 2
 
     print(f"⚡ {safe_line(zone.world_name)} — {safe_line(zone.name)}\n{HELP.format(m=args.minutes_per_turn)}\n")
     if resumed:

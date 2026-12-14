@@ -97,7 +97,9 @@ class SameOutputTests(unittest.TestCase):
         new, legacy = seed("play", str(ZONE), "--pack-root", str(EXAMPLE), "--script", os.devnull), \
             old(OLD_RUNTIME, "--zone", str(ZONE), "--pack-root", str(EXAMPLE), "--script", os.devnull)
         self.assertEqual((new[0], new[1]), (legacy[0], legacy[1]))
-        self.assertEqual(new[2].splitlines()[-1], legacy[2].splitlines()[-1])     # the traceback's frames moved, its message did not
+        shared = ": --base-url and --model are required to play; "      # each names its own way to see the prompts
+        self.assertEqual(new[2].count(shared), 1)
+        self.assertEqual(legacy[2].count(shared), 1)
 
     def test_probe(self):
         for extra in (["--dry-run"], ["--dry-run", "--npc", "npc-mw-ferry-girl", "--seed", "3"], ["--dry-run", "--npc", "nobody"]):
@@ -204,6 +206,25 @@ class SignalTests(unittest.TestCase):
                     for stream in (proc.stdin, proc.stdout, proc.stderr):
                         stream.close()
                 self.assertEqual(code, 128 + signum)
+
+
+class PlayWithoutAModelTests(unittest.TestCase):
+    def test_play_without_a_model_says_so_without_a_traceback(self):
+        env = environment()
+        for name in ("SEED_LLM_BASE_URL", "SEED_LLM_MODEL", "SEED_LLM_API_KEY"):
+            env.pop(name, None)
+        cases = (([sys.executable, "-B", "-c", SEED, "play", str(ZONE), "--pack-root", str(EXAMPLE)], "seed play", "seed preview"),
+                 ([sys.executable, "-B", str(OLD_RUNTIME), "--zone", str(ZONE), "--pack-root", str(EXAMPLE)],
+                  "seed_runtime.py", "--dry-run"))
+        for command, prog, hint in cases:
+            with self.subTest(prog=prog):
+                done = subprocess.run(command, input="", capture_output=True, encoding="utf-8", errors="replace",
+                                      timeout=120, env=env)
+                self.assertEqual(done.returncode, 2)
+                self.assertNotIn("Traceback", done.stderr)
+                self.assertIn(f"{prog}: --base-url and --model are required to play", done.stderr)
+                self.assertIn(hint, done.stderr)
+                self.assertNotIn("⚡", done.stdout)     # nothing printed before the refusal
 
 
 if __name__ == "__main__":
