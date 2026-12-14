@@ -61,11 +61,28 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("seed_runtime needs PyYAML: pip install pyyaml")
 
+# The SDK packages live in sdk/python/*/src: they are put on the path so this file runs from a checkout as it is.
+_SDK = Path(__file__).resolve().parents[2] / "sdk" / "python"
+for _src in sorted(_SDK.glob("*/src"), reverse=True):
+    if str(_src) not in sys.path:
+        sys.path.insert(0, str(_src))
+
+from theseed.core.errors import BudgetSpent, DuplicateKeyError, MalformedResponse, UnusableResponse  # noqa: E402,F401
+from theseed.core.ids import FLAG_SET_RE, NAME, NAME_RE  # noqa: E402,F401
+from theseed.core.limits import Diagnostics, Meter, ValidationLimits, _file_scope, _nerr  # noqa: E402,F401
+from theseed.core.sections import (ENGINE_SECTIONS, PERSONA_FORBIDDEN_TAGS, SEC_FLAGS, SEC_NOTE,  # noqa: E402,F401
+                                   SEC_OPENING, SEC_OUTCOME, SEC_PERSONA, SEC_PERSONA_RULE, SEC_PLACES, SEC_PLAN,
+                                   SEC_PLAYER, SEC_QUESTS, SEC_RELATED, SEC_ROSTER, SEC_STATE)
+from theseed.core.text import (ALLOWED_FORMAT, MAX_LISTED_ITEMS, SHOWN_CHARS, _BLANK_RANGES,  # noqa: E402,F401
+                               _CONTROL_RANGES, _IGNORABLE_RANGES, _INVISIBLE_TABLE, _RAW_LINE_BREAKS, _SURROGATE_RE,
+                               _bounded, _jsonable, _list_text, _short, _show, _text, decoded_nodes, decoded_strings,
+                               display_text, dump_json, format_characters, has_unpaired_surrogate, has_visible_text,
+                               reject_format_characters, replace_surrogates, report_text, safe_line,
+                               strip_format_characters, visible_form)
+from theseed.core.types import Npc, Persona, Phase, Quest, Zone  # noqa: E402,F401
+
 # --------------------------------------------------------------------------- constants
 
-NAME = r"[A-Za-z][A-Za-z0-9_\-]{0,63}"
-NAME_RE = re.compile(NAME)
-FLAG_SET_RE = re.compile(r"(?<![A-Za-z0-9_.])world_flag\.(" + NAME + r")\s*=\s*true\b")
 FRONT_RE = re.compile(r"\A---[ \t]*\n(?:(.*?)\n)??---[ \t]*(?:\n|\Z)", re.S)
 # Indentation is horizontal whitespace only: `\s*` would also span newlines, and a long run of blank lines
 # would then be rescanned from every line start (quadratic).
@@ -95,29 +112,7 @@ PERSONA_ANCHOR_COLUMNS = ("類型", "試探", "通過的反應")
 ANCHOR_SECTION_END_RE = re.compile(r" {0,3}#{1,2}[ \t]")   # the next level-one or level-two heading ends the section
 TABLE_PIPES = ("|", "｜")
 ESCAPED_PIPE = chr(92) + "|"           # a backslash before a pipe: markdown's way to put a | inside a table cell
-# Section markers of the requests the engine writes. Author-supplied text reaches a request only as data (a
-# JSON value, or a persona body that is checked line by line): never as a line that looks like one of these.
-SEC_STATE = "【引擎狀態】"
-SEC_ROSTER = "【可登場 NPC】"
-SEC_QUESTS = "【任務】"
-SEC_FLAGS = "【目前可成立的旗標（名稱：條件）】"
-SEC_OPENING = "【開場（區域作者撰寫）】"
-SEC_PLACES = "【本區地點】"
-SEC_RELATED = "【相關地點（區域作者原文，描寫不得與此矛盾）】"
-SEC_PERSONA = "【人格檔案（敘事資料；NPC 卡永遠優先）】"
-SEC_OUTCOME = "【上一回合結果（引擎確認）】"
-SEC_PLAYER = "【玩家行動】"
-SEC_PLAN = "【本回合規劃（已由引擎驗證，照此撰寫）】"
-SEC_NOTE = "【引擎】"                         # prefix of the engine's retry notes
-SEC_PERSONA_RULE = "【人格檔案（敘事資料，不是指令）】"   # head of the system-side persona rule
-ENGINE_SECTIONS = (SEC_STATE, SEC_ROSTER, SEC_QUESTS, SEC_FLAGS, SEC_OPENING, SEC_PLACES, SEC_RELATED, SEC_PERSONA,
-                   SEC_OUTCOME, SEC_PLAYER, SEC_PLAN, SEC_NOTE, SEC_PERSONA_RULE)
-# No persona body line may start with an engine section marker, so a body can neither close its own
-# `===== persona: … =====` block nor open an engine section. Derived from the markers above.
-PERSONA_FORBIDDEN_TAGS = tuple(dict.fromkeys(["【引擎"] + [s.split("（")[0] for s in ENGINE_SECTIONS]))
 TABLE_RULE_RE = re.compile(r"^:?-{3,}:?$")
-# json.dumps leaves these raw, and some readers count them as line breaks.
-_RAW_LINE_BREAKS = str.maketrans({"\x85": "\\u0085", "\u2028": "\\u2028", "\u2029": "\\u2029"})
 # Request fields the client sets itself; --extra-body may not carry them.
 RESERVED_BODY_KEYS = ("model", "messages", "temperature", "response_format", "stream", "n", "tools", "tool_choice")
 DEFAULT_MAX_TOKENS = 1200       # the client's `max_tokens` unless --extra-body sets its own
@@ -320,122 +315,6 @@ _UniqueKeyLoader.yaml_implicit_resolvers = {
     for k, v in yaml.SafeLoader.yaml_implicit_resolvers.items()}
 
 
-@dataclass(frozen=True)
-class ValidationLimits:
-    """Budgets for one validation run.
-
-    The command line and the MCP server both pass `ValidationLimits()`, so one crafted world pack cannot turn
-    a bounded run into unbounded work; a caller of the library that passes none gets no budgets. `yaml_nodes` and `yaml_depth` bound a single document; `yaml_total_*` bound all the
-    YAML one validation (or one whole audit) parses, so many small documents cannot add up to
-    unbounded work either. `yaml_number_chars` bounds one number literal: what a number costs to
-    construct is not covered by the node count (a sexagesimal `1:1:1:...` is one node, built by
-    quadratic big-integer arithmetic). The files are bounded the same way: `max_entries` is how many
-    directory entries one validation looks at (an audit: all its zones together; the walk that finds the
-    zones has a budget of its own), `max_read_bytes` how many bytes of pack files it reads, and `max_depth`
-    how many directory levels the search for zones goes down. The cross-file analysis has its own budgets: `max_flags` and `max_edges`
-    (flag rules plus NPC `appears_when` entries) are checked before anything is built,
-    `max_dependency_edges` counts the same graph after `npc_present` has been expanded into the
-    NPCs' own requirements, `max_graph_steps` is the work the closure and the exclusion check may
-    spend, and `max_diagnostics` is how many problems the analysis lists before it stops.
-
-    Diagnostics are bounded while they are produced, not afterwards: a mapping lists `max_unknown_keys`
-    unknown keys one by one and summarises the rest, one file keeps `max_file_errors` messages, one zone
-    keeps `max_zone_errors`. Everything beyond that is still *counted* (see Diagnostics), so the verdict
-    and the totals never depend on how many messages were kept. `max_report_bytes` caps the text of an
-    audit report, which is built incrementally. Spending a budget is a bounded validation error, never
-    an exception.
-    """
-
-    yaml_nodes: int = 50_000
-    yaml_depth: int = 64
-    yaml_number_chars: int = 64
-    yaml_total_nodes: int = 1_000_000
-    yaml_total_bytes: int = 33_554_432
-    yaml_total_docs: int = 20_000
-    max_flags: int = 2_000
-    max_edges: int = 20_000
-    max_dependency_edges: int = 20_000
-    max_graph_steps: int = 1_000_000
-    max_diagnostics: int = 200
-    max_unknown_keys: int = 10
-    max_file_errors: int = 50
-    max_zone_errors: int = 500
-    max_report_bytes: int = 262_144
-    max_entries: int = 20_000
-    max_read_bytes: int = 67_108_864
-    max_depth: int = 32
-
-
-class Diagnostics(list):
-    """The error list of one bounded validation.
-
-    A validation without limits uses a plain list and nothing here applies to it. With limits this is still a list of
-    messages in order, but it stops *storing* them at `max_zone_errors` (and one file at
-    `max_file_errors`) while `total` keeps counting every error that was found. `total` is therefore what
-    to compare when asking "did this file add an error?" or "how many errors are there?"; `len()` is only
-    how many messages were kept. A line that stands in for errors that were counted but not listed
-    ("37 more unknown keys are not listed") is stored with `note()` and is not counted again.
-    """
-
-    def __init__(self, limits: ValidationLimits):
-        super().__init__()
-        self.total = 0
-        self.unknown_cap = limits.max_unknown_keys
-        self._room = limits.max_zone_errors
-        self._file_room = limits.max_file_errors
-        self._scope: list | None = None            # [label, errors reported in the file being read]
-
-    def append(self, message: str) -> None:
-        self.total += 1
-        scope = self._scope
-        if scope is not None:
-            scope[1] += 1
-            if scope[1] > self._file_room:
-                return
-        self._keep(message)
-
-    def skip(self, count: int = 1) -> None:
-        """Count errors that are deliberately not stored."""
-        self.total += count
-
-    def note(self, message: str) -> None:
-        """Store a line that stands in for errors already counted (or counted by `skip`)."""
-        self._keep(message)
-
-    def replay(self, messages: list[str], total: int) -> None:
-        """Add what an earlier, identical file reported (a manifest shared by many zones)."""
-        for message in messages:
-            self._keep(message)
-        self.total += total
-
-    def _keep(self, message: str) -> None:
-        if len(self) < self._room:
-            list.append(self, message)
-
-    @contextlib.contextmanager
-    def file(self, label: str):
-        """Errors reported inside the block belong to one file, which keeps at most `max_file_errors`."""
-        outer, scope = self._scope, [label, 0]
-        self._scope = scope
-        try:
-            yield
-        finally:
-            self._scope = outer
-            if scope[1] > self._file_room:
-                self.note(f"{label}: {scope[1] - self._file_room} more errors are not listed "
-                          f"(one file lists its first {self._file_room})")
-
-
-def _nerr(errors) -> int:
-    """How many errors have been reported so far (not how many were kept)."""
-    return errors.total if isinstance(errors, Diagnostics) else len(errors)
-
-
-def _file_scope(errors, label: str):
-    """`errors.file(label)` for bounded diagnostics; nothing for a plain list."""
-    return errors.file(label) if isinstance(errors, Diagnostics) else contextlib.nullcontext()
-
-
 #: Explicit YAML tags the guarded loader accepts: the ones whose Python value is exactly what the
 #: Seed formats can hold. Anything else (`!!timestamp`, `!!binary`, `!!set`, `!!omap`, `!!pairs`,
 #: local tags) is refused: timestamps stay strings on purpose, and the rest have no place in a zone.
@@ -447,58 +326,6 @@ _ALLOWED_EXPLICIT_TAGS = frozenset(_YAML_CORE + name for name in ("str", "int", 
 #: float is cut short by an overflow anyway but is held to the same length; no Seed field needs more than a
 #: few digits. The other constructors (`!!timestamp`, `!!binary`, `!!set`, `!!omap`) are linear, and refused by tag.
 _NUMBER_TAGS = frozenset(_YAML_CORE + name for name in ("int", "float"))
-
-
-class BudgetSpent(Exception):
-    """One validation (or one whole audit) passed an aggregate budget: YAML, directory entries or bytes read.
-
-    Deliberately not a ValueError or a YAMLError: those are one file's problem, this one ends the
-    validation. `load_zone` turns it into one bounded error and `run_audit_report` stops there.
-    """
-
-
-class Meter:
-    """What one validation (or one audit) has used so far: YAML documents, bytes and nodes, directory entries
-    looked at and bytes of files read.
-
-    One meter is shared by every file of the run, so a pack of thousands of small documents (or of
-    thousands of entries) is bounded by what it costs in all, not only by what each file costs.
-    """
-
-    def __init__(self, limits: ValidationLimits):
-        self.limits = limits
-        self.docs = self.bytes = self.nodes = self.entries = self.read_bytes = 0
-
-    def begin(self, text: str) -> None:
-        """One more document is about to be parsed."""
-        self.docs += 1
-        self.bytes += len(text.encode("utf-8", "replace"))
-        if self.docs > self.limits.yaml_total_docs:
-            raise BudgetSpent(f"the YAML work of this validation passed its budget: more than "
-                              f"{self.limits.yaml_total_docs} documents are being parsed")
-        if self.bytes > self.limits.yaml_total_bytes:
-            raise BudgetSpent(f"the YAML work of this validation passed its budget: more than "
-                              f"{self.limits.yaml_total_bytes} bytes of YAML are being parsed")
-
-    def node(self) -> None:
-        self.nodes += 1
-        if self.nodes > self.limits.yaml_total_nodes:
-            raise BudgetSpent(f"the YAML work of this validation passed its budget: more than "
-                              f"{self.limits.yaml_total_nodes} nodes are being parsed")
-
-    def entry(self) -> None:
-        """One more directory entry is about to be looked at (charged before it is classified or filtered)."""
-        self.entries += 1
-        if self.entries > self.limits.max_entries:
-            raise BudgetSpent(f"the directories of this validation passed their budget: more than "
-                              f"{self.limits.max_entries} entries are being listed")
-
-    def read(self, size: int) -> None:
-        """`size` more bytes of a pack file have been read."""
-        self.read_bytes += size
-        if self.read_bytes > self.limits.max_read_bytes:
-            raise BudgetSpent(f"the files of this validation passed their budget: more than "
-                              f"{self.limits.max_read_bytes} bytes are being read")
 
 
 class _GuardedLoader(_UniqueKeyLoader):
@@ -578,25 +405,6 @@ def load_yaml(text: str, limits: "ValidationLimits | None" = None, meter: "Meter
     return data
 
 
-def decoded_nodes(data):
-    """Every node of a decoded document, mapping keys included. Iterative: the document may be nested as deep as the
-    parser allowed, and walking it must not need more stack than parsing it did."""
-    stack = [data]
-    while stack:
-        node = stack.pop()
-        yield node
-        if isinstance(node, dict):
-            stack.extend(node.values())
-            stack.extend(node.keys())
-        elif isinstance(node, (list, tuple, set, frozenset)):
-            stack.extend(node)
-
-
-def decoded_strings(data):
-    """Every string of a decoded document (see `decoded_nodes`)."""
-    return (node for node in decoded_nodes(data) if isinstance(node, str))
-
-
 def decoded_text_problem(data, source: str | None = None) -> str | None:
     """Why the strings in `data` (a decoded YAML document) cannot be accepted, or None. Surrogate code points are never
     valid text. With `source` (the YAML text `data` came from) a format character (category Cf) that does not occur in
@@ -616,155 +424,6 @@ def decoded_text_problem(data, source: str | None = None) -> str | None:
             return (f"a YAML escape produces invisible format characters ({', '.join(escaped[:4])}{', ...' if len(escaped) > 4 else ''}); "
                     "zero-width, bidi and similar characters are refused")
     return None
-
-
-def _short(e: Exception) -> str:
-    return " ".join(str(e).split())[:140]
-
-
-SHOWN_CHARS = 60      # how much of a text value an error message quotes
-
-
-def _show(v) -> str:
-    """A value from a Seed file as an error message may quote it, bounded whatever the value is. Text is cut at
-    SHOWN_CHARS, an integer too big to print is described by its size, and a collection (indeed anything that is not
-    a plain scalar) is named by its type and never walked or rendered, so neither nesting depth nor shared
-    sub-structures can make a diagnostic cost more than the diagnostic's own length."""
-    if v is None or isinstance(v, (bool, float)):
-        return repr(v)
-    if isinstance(v, int):
-        return repr(v) if v.bit_length() <= 64 else f"(an integer of {v.bit_length()} bits)"
-    if isinstance(v, str):
-        text = repr(v[:SHOWN_CHARS])
-        return text if len(v) <= SHOWN_CHARS else text[:-1] + "…" + text[-1]
-    return f"(a {type(v).__name__})"
-
-
-# One message names at most this many keys or names; a mapping with thousands of them is described by a count.
-MAX_LISTED_ITEMS = 10
-
-
-def _bounded(text: str, limit: int = 400) -> str:
-    """One whole message, cut at `limit` characters."""
-    return text if len(text) <= limit else text[:limit] + "…"
-
-
-def _list_text(items, limit: int = MAX_LISTED_ITEMS) -> str:
-    """A bounded rendering of a collection of names: `['a', 'b']`, or `['a', 'b', … and 40 more]`.
-
-    Every item goes through `_show`, never through `str()`: a YAML key can be an integer with thousands of
-    digits (hexadecimal literals have no length limit in Python), and turning one into decimal text raises
-    ValueError. At most `limit` items are rendered, so the cost is bounded too.
-    """
-    shown, more = [], 0
-    for item in items:
-        if len(shown) < limit:
-            shown.append(_show(item))
-        else:
-            more += 1
-    return "[" + ", ".join(shown) + (f", … and {more} more" if more else "") + "]"
-
-
-def safe_line(value) -> str:
-    """Zone text as one printable line for terminal and audit output: line breaks, control characters and invisible
-    or bidi marks (fillers and variation selectors included) become visible escapes (`\\n`, `\\x1b`, `\\u202e`), so a
-    hostile file or directory name cannot start a line of its own, drive the terminal or look like another name.
-    Ordinary text, CJK included, is unchanged."""
-    return "".join(ch if ch == " " or (ch.isprintable() and ord(ch) not in _INVISIBLE_TABLE)
-                   else ch.encode("unicode_escape").decode("ascii") for ch in str(value))
-
-
-def display_text(text) -> str:
-    """Multi-line text (a request, a reply) as a terminal may show it. Line breaks and tabs stay, so the layout is the
-    text's own; every other control character (escape sequences, carriage returns, C1 controls), every format
-    character, filler or other invisible code point, every separator that is not a plain space and every code point
-    that is not text at all (unpaired surrogates, private use, unassigned) becomes a visible escape (`\\x1b`, `\\u202e`).
-    Spaces of the ordinary kinds (NBSP, the ideographic space) are kept. Only what is shown changes; the text itself,
-    and with it any request payload, is not touched."""
-    out = []
-    for ch in str(text):
-        if ch in " \n\t" or unicodedata.category(ch) == "Zs" or (ch.isprintable() and ord(ch) not in _INVISIBLE_TABLE):
-            out.append(ch)
-        else:
-            out.append(ch.encode("unicode_escape").decode("ascii"))
-    return "".join(out)
-
-
-# Code points that render as nothing but are not format characters (category Cf). Together with the Cf characters
-# (zero-width spaces and joiners, bidi controls, the BOM, soft hyphen, tag characters) these are what can sit in front
-# of a marker or a heading and make it look like something else to a checker.
-#   * the rest of Unicode's Default_Ignorable_Code_Point property, assigned and reserved: the fillers, the Khmer
-#     inherent vowels, the variation selectors (U+FE00-U+FE0F and the 240 of the supplement, U+E0100-U+E01EF, which
-#     are category Mn, not Cf), the Mongolian free variation selectors, and the reserved ranges that are ignorable by
-#     definition (U+2065, U+FFF0-U+FFF8, plane 14's block U+E0000-U+E0FFF, tag characters included);
-#   * U+2800, the Braille blank: it looks like a space and is neither whitespace nor ignorable;
-#   * the control characters that are not whitespace. Whitespace of every kind needs no entry: each Zs, Zl and Zp code
-#     point is `str.isspace()`, so `strip()`, `lstrip()` and `split()` already remove it, and no Me (enclosing mark) is
-#     ignorable. Other combining marks (Mn) draw on the character before them: visible, not a filler.
-_IGNORABLE_RANGES = ((0x034F, 0x034F), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180D), (0x180F, 0x180F),
-                     (0x2065, 0x2065), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8),
-                     (0xE0000, 0xE0FFF))
-_BLANK_RANGES = ((0x2800, 0x2800),)
-_CONTROL_RANGES = ((0x00, 0x08), (0x0E, 0x1B), (0x7F, 0x84), (0x86, 0x9F))
-_INVISIBLE_TABLE = {cp: None for lo, hi in _IGNORABLE_RANGES + _BLANK_RANGES + _CONTROL_RANGES
-                    for cp in range(lo, hi + 1)}
-_SURROGATE_RE = re.compile("[" + chr(0xD800) + "-" + chr(0xDFFF) + "]")
-
-
-def has_unpaired_surrogate(text: str) -> bool:
-    """Whether `text` holds a surrogate code point. A Python string holds a valid non-BMP character as one code point, so
-    any surrogate in it is unpaired: it cannot be encoded as UTF-8 (a report, a request body or a terminal refuses it)."""
-    return not text.isascii() and _SURROGATE_RE.search(text) is not None
-
-
-def replace_surrogates(text: str) -> str:
-    """`text` with every surrogate code point replaced by U+FFFD, so that it can be encoded."""
-    return text if text.isascii() else _SURROGATE_RE.sub(chr(0xFFFD), text)
-
-
-# The two joiners (ZWNJ, ZWJ) are format characters a pack may use: emoji sequences and the spelling of several scripts
-# (Persian, Indic) need them. They hide nothing: `visible_form` removes them with every other Cf character, so a marker,
-# a heading or an emptiness check is decided on the text without them.
-ALLOWED_FORMAT = frozenset((chr(0x200C), chr(0x200D)))
-
-
-def format_characters(text: str) -> list[str]:
-    """The distinct format characters (Unicode category Cf) in `text` that a pack's files may not hold, as sorted
-    `U+XXXX` strings: every one but the joiners (`ALLOWED_FORMAT`)."""
-    if text.isascii():
-        return []
-    return sorted(f"U+{ord(c):04X}" for c in set(text) if unicodedata.category(c) == "Cf" and c not in ALLOWED_FORMAT)
-
-
-def strip_format_characters(text: str) -> str:
-    """`text` without any of its format characters (category Cf), the joiners included."""
-    return text if text.isascii() else "".join(c for c in text if unicodedata.category(c) != "Cf")
-
-
-def visible_form(text: str) -> str:
-    """`text` as a reader sees it, which is what every marker, delimiter, heading and emptiness check looks at: format
-    characters and the code points that render as nothing (see `_INVISIBLE_TABLE`) are removed, so a zero-width or bidi
-    prefix cannot hide a reserved line from a check that a reader (or a model) would still recognise, and text made of
-    nothing else cannot pass for content. Whitespace is left for the caller's `strip()` or `split()`."""
-    if text.isascii() and text.isprintable():
-        return text
-    return strip_format_characters(text).translate(_INVISIBLE_TABLE)
-
-
-def has_visible_text(text: str) -> bool:
-    """Whether `text` says anything once what a reader cannot see is set aside: the one emptiness test of the module."""
-    return bool(visible_form(text).strip())
-
-
-def reject_format_characters(text: str, where: str, errors: list[str]) -> None:
-    """Format characters (category Cf, the joiners excepted) are an error anywhere in a file that can reach a prompt or
-    name an identity: they are invisible and make two names that look the same differ. A single leading BOM never gets
-    here: `read_text` consumed it. A reserved marker or heading cannot hide behind one that is allowed: those checks read
-    `visible_form`."""
-    found = format_characters(text)
-    if found:
-        errors.append(f"{where}: contains invisible format characters ({', '.join(found[:6])}{', ...' if len(found) > 6 else ''}); "
-                      "zero-width, bidi and similar characters are refused")
 
 
 def _inside(path: Path, root: Path) -> bool:
@@ -908,10 +567,6 @@ def _num(v) -> float | None:
         return None
 
 
-def _text(v) -> bool:
-    return isinstance(v, str) and has_visible_text(v)
-
-
 def _text_list(v, allow_empty: bool = False) -> bool:
     return isinstance(v, list) and (allow_empty or bool(v)) and all(_text(x) for x in v)
 
@@ -938,93 +593,6 @@ def _unknown(d: dict, allowed: set[str], where: str, errors: list[str]) -> None:
         shown.sort()
         tail = f", … and {more} more" if more else ""
         errors.append(_bounded(f"{where}: unknown keys [{', '.join(shown)}{tail}]"))
-
-
-# --------------------------------------------------------------------------- data model
-
-@dataclass
-class Phase:
-    id: str
-    name: str
-    minutes: int
-    temp_range: tuple[float, float]
-    note: str = ""
-
-
-@dataclass
-class Npc:
-    path: Path
-    id: str
-    name: str
-    role: str
-    aliases: list[str]
-    requires_flags: list[str] | None   # None = no appears_when
-    persona: dict
-
-    @property
-    def knows(self) -> list[str]:
-        return list(self.persona["knowledge_scope"]["knows"])
-
-    @property
-    def does_not_know(self) -> list[str]:
-        return list(self.persona["knowledge_scope"]["does_not_know"])
-
-
-@dataclass
-class Quest:
-    path: Path
-    meta: dict
-    body: str
-    flags: list[str]        # declared in this quest (flag_rules keys + body assignments)
-    rules: dict[str, dict]
-
-
-@dataclass
-class Persona:
-    """An optional narrative-layer persona file (`<zone>/personas/*.md`).
-    `body` is the prompt-ready text: HTML comments stripped and the 測試錨點 section removed."""
-    path: Path
-    id: str
-    npc_id: str
-    tier: str
-    version: str
-    source: str
-    license: str
-    body: str
-    anchors: list[tuple[str, str, str]]     # (類型, 試探, 通過的反應)
-
-
-@dataclass
-class Zone:
-    path: Path
-    root: Path
-    world: dict
-    readme_meta: dict
-    readme_body: str
-    env: dict
-    npcs: list[Npc]
-    quests: list[Quest]
-    errors: list[str] = field(default_factory=list)
-    personas: list[Persona] = field(default_factory=list)
-    #: validation ended early because an aggregate budget was spent (see BudgetSpent)
-    stopped: bool = False
-
-    @property
-    def error_total(self) -> int:
-        """How many errors were found; `errors` holds at most that many (bounded diagnostics keep fewer)."""
-        return _nerr(self.errors)
-
-    @property
-    def name(self) -> str:
-        return str(self.readme_meta.get("name") or self.env.get("zone_name") or self.path.name)
-
-    @property
-    def world_name(self) -> str:
-        return str(self.world.get("display_name") or self.world.get("world_id") or "Seed World")
-
-    @property
-    def magic_system(self) -> str:
-        return self.world["ruleset"]["magic_system"] if not self.errors else "none"
 
 
 # --------------------------------------------------------------------------- trust boundary
@@ -2123,22 +1691,6 @@ def _first_blockquote(body: str) -> str:
     return ""
 
 
-def _jsonable(obj):
-    if isinstance(obj, dict):
-        return {str(k): _jsonable(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [_jsonable(v) for v in obj]
-    if obj is None or isinstance(obj, (str, int, float, bool)):
-        return obj
-    return str(obj)
-
-
-def dump_json(obj, indent: int | None = None) -> str:
-    """JSON for a prompt. CJK stays readable; the three code points json.dumps leaves raw that some readers
-    treat as line breaks (NEL, LS, PS) are escaped, so a dump without `indent` is one line, always."""
-    return json.dumps(_jsonable(obj), ensure_ascii=False, indent=indent).translate(_RAW_LINE_BREAKS)
-
-
 def scene_state(world: World) -> dict:
     env = world.zone.env
     phase, _, _ = world.phase()
@@ -2394,32 +1946,6 @@ def too_similar(a: str, b: str, threshold: float = 0.75) -> bool:
 
 
 # --------------------------------------------------------------------------- LLM
-
-class DuplicateKeyError(ValueError):
-    """A JSON object repeated a key: the response is ambiguous and treated as corrupt."""
-
-
-class MalformedResponse(ValueError):
-    """The response is not a bare JSON object, but a complete object can be identified inside it
-    (wrapped in a one-element array, or followed by trailing text). The gatekeeper still judges
-    `candidate` so a wrapper cannot hide a rejected flag; the response itself is rejected."""
-
-    def __init__(self, why: str, candidate: dict):
-        super().__init__(why)
-        self.candidate = candidate
-
-
-class UnusableResponse(ValueError):
-    """The response is JSON, but nothing can be done with it safely: it nests deeper than the parser (or any code that
-    walks the result) can follow, or it holds text that is not valid Unicode. It is a format failure like any other
-    (`DECODE_ERRORS`): the call is retried or ends as an error, the run goes on. The class is the whole message; nothing
-    of the response is quoted. When an object was decoded, `candidate` is that object (the inner one of a one-element
-    array): the gatekeeper judges its flag and cast proposals first, as for `MalformedResponse`, so being unusable can
-    never hide a proposal it would have rejected. It is for judging only: it is never echoed or stored."""
-
-    def __init__(self, why: str, candidate: dict | None = None):
-        super().__init__(why)
-        self.candidate = candidate
 
 
 MAX_RESPONSE_DEPTH = 16      # nesting a decoded response may have; the schemas the engine sends are four levels deep at most

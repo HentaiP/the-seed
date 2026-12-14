@@ -1,0 +1,119 @@
+"""The data model of a validated zone.
+
+File paths in these records are `pathlib.Path` objects made by `theseed.pack`; this package does no IO and imports
+no path library, so `Path` appears in the annotations as a name only."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from .limits import _nerr
+
+
+@dataclass
+class Phase:
+    id: str
+    name: str
+    minutes: int
+    temp_range: tuple[float, float]
+    note: str = ""
+
+
+@dataclass
+class Npc:
+    path: Path
+    id: str
+    name: str
+    role: str
+    aliases: list[str]
+    requires_flags: list[str] | None   # None = no appears_when
+    persona: dict
+
+    @property
+    def knows(self) -> list[str]:
+        return list(self.persona["knowledge_scope"]["knows"])
+
+    @property
+    def does_not_know(self) -> list[str]:
+        return list(self.persona["knowledge_scope"]["does_not_know"])
+
+
+@dataclass
+class Quest:
+    path: Path
+    meta: dict
+    body: str
+    flags: list[str]        # declared in this quest (flag_rules keys + body assignments)
+    rules: dict[str, dict]
+
+
+@dataclass
+class Persona:
+    """An optional narrative-layer persona file (`<zone>/personas/*.md`).
+    `body` is the prompt-ready text: HTML comments stripped and the 測試錨點 section removed."""
+    path: Path
+    id: str
+    npc_id: str
+    tier: str
+    version: str
+    source: str
+    license: str
+    body: str
+    anchors: list[tuple[str, str, str]]     # (類型, 試探, 通過的反應)
+
+
+@dataclass
+class Zone:
+    path: Path
+    root: Path
+    world: dict
+    readme_meta: dict
+    readme_body: str
+    env: dict
+    npcs: list[Npc]
+    quests: list[Quest]
+    errors: list[str] = field(default_factory=list)
+    personas: list[Persona] = field(default_factory=list)
+    #: validation ended early because an aggregate budget was spent (see BudgetSpent)
+    stopped: bool = False
+
+    @property
+    def error_total(self) -> int:
+        """How many errors were found; `errors` holds at most that many (bounded diagnostics keep fewer)."""
+        return _nerr(self.errors)
+
+    @property
+    def name(self) -> str:
+        return str(self.readme_meta.get("name") or self.env.get("zone_name") or self.path.name)
+
+    @property
+    def world_name(self) -> str:
+        return str(self.world.get("display_name") or self.world.get("world_id") or "Seed World")
+
+    @property
+    def magic_system(self) -> str:
+        return self.world["ruleset"]["magic_system"] if not self.errors else "none"
+
+
+@dataclass(frozen=True)
+class ValidationResult:
+    """What validating a zone found, without raising: the zone as far as it could be read and whether it validates
+    (`theseed.pack.validate_zone`)."""
+
+    zone: Zone
+
+    @property
+    def ok(self) -> bool:
+        return self.zone.error_total == 0
+
+    @property
+    def errors(self) -> list[str]:
+        return self.zone.errors
+
+    @property
+    def error_total(self) -> int:
+        return self.zone.error_total
+
+    @property
+    def stopped(self) -> bool:
+        return self.zone.stopped

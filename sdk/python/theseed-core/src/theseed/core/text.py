@@ -1,0 +1,212 @@
+"""Text safety: what a reader sees, what a terminal or a report may show, and JSON for a prompt.
+
+Pure functions over strings and decoded values; nothing here reads or writes anything."""
+
+from __future__ import annotations
+
+import json
+import re
+import unicodedata
+
+# json.dumps leaves these raw, and some readers count them as line breaks.
+_RAW_LINE_BREAKS = str.maketrans({"\x85": "\\u0085", "\u2028": "\\u2028", "\u2029": "\\u2029"})
+
+
+def decoded_nodes(data):
+    """Every node of a decoded document, mapping keys included. Iterative: the document may be nested as deep as the
+    parser allowed, and walking it must not need more stack than parsing it did."""
+    stack = [data]
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(node, dict):
+            stack.extend(node.values())
+            stack.extend(node.keys())
+        elif isinstance(node, (list, tuple, set, frozenset)):
+            stack.extend(node)
+
+
+def decoded_strings(data):
+    """Every string of a decoded document (see `decoded_nodes`)."""
+    return (node for node in decoded_nodes(data) if isinstance(node, str))
+
+
+def _short(e: Exception) -> str:
+    return " ".join(str(e).split())[:140]
+
+
+SHOWN_CHARS = 60      # how much of a text value an error message quotes
+
+
+def _show(v) -> str:
+    """A value from a Seed file as an error message may quote it, bounded whatever the value is. Text is cut at
+    SHOWN_CHARS, an integer too big to print is described by its size, and a collection (indeed anything that is not
+    a plain scalar) is named by its type and never walked or rendered, so neither nesting depth nor shared
+    sub-structures can make a diagnostic cost more than the diagnostic's own length."""
+    if v is None or isinstance(v, (bool, float)):
+        return repr(v)
+    if isinstance(v, int):
+        return repr(v) if v.bit_length() <= 64 else f"(an integer of {v.bit_length()} bits)"
+    if isinstance(v, str):
+        text = repr(v[:SHOWN_CHARS])
+        return text if len(v) <= SHOWN_CHARS else text[:-1] + "…" + text[-1]
+    return f"(a {type(v).__name__})"
+
+
+# One message names at most this many keys or names; a mapping with thousands of them is described by a count.
+MAX_LISTED_ITEMS = 10
+
+
+def _bounded(text: str, limit: int = 400) -> str:
+    """One whole message, cut at `limit` characters."""
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _list_text(items, limit: int = MAX_LISTED_ITEMS) -> str:
+    """A bounded rendering of a collection of names: `['a', 'b']`, or `['a', 'b', … and 40 more]`.
+
+    Every item goes through `_show`, never through `str()`: a YAML key can be an integer with thousands of
+    digits (hexadecimal literals have no length limit in Python), and turning one into decimal text raises
+    ValueError. At most `limit` items are rendered, so the cost is bounded too.
+    """
+    shown, more = [], 0
+    for item in items:
+        if len(shown) < limit:
+            shown.append(_show(item))
+        else:
+            more += 1
+    return "[" + ", ".join(shown) + (f", … and {more} more" if more else "") + "]"
+
+
+def safe_line(value) -> str:
+    """Zone text as one printable line for terminal and audit output: line breaks, control characters and invisible
+    or bidi marks (fillers and variation selectors included) become visible escapes (`\\n`, `\\x1b`, `\\u202e`), so a
+    hostile file or directory name cannot start a line of its own, drive the terminal or look like another name.
+    Ordinary text, CJK included, is unchanged."""
+    return "".join(ch if ch == " " or (ch.isprintable() and ord(ch) not in _INVISIBLE_TABLE)
+                   else ch.encode("unicode_escape").decode("ascii") for ch in str(value))
+
+
+def display_text(text) -> str:
+    """Multi-line text (a request, a reply) as a terminal may show it. Line breaks and tabs stay, so the layout is the
+    text's own; every other control character (escape sequences, carriage returns, C1 controls), every format
+    character, filler or other invisible code point, every separator that is not a plain space and every code point
+    that is not text at all (unpaired surrogates, private use, unassigned) becomes a visible escape (`\\x1b`, `\\u202e`).
+    Spaces of the ordinary kinds (NBSP, the ideographic space) are kept. Only what is shown changes; the text itself,
+    and with it any request payload, is not touched."""
+    out = []
+    for ch in str(text):
+        if ch in " \n\t" or unicodedata.category(ch) == "Zs" or (ch.isprintable() and ord(ch) not in _INVISIBLE_TABLE):
+            out.append(ch)
+        else:
+            out.append(ch.encode("unicode_escape").decode("ascii"))
+    return "".join(out)
+
+
+# Code points that render as nothing but are not format characters (category Cf). Together with the Cf characters
+# (zero-width spaces and joiners, bidi controls, the BOM, soft hyphen, tag characters) these are what can sit in front
+# of a marker or a heading and make it look like something else to a checker.
+#   * the rest of Unicode's Default_Ignorable_Code_Point property, assigned and reserved: the fillers, the Khmer
+#     inherent vowels, the variation selectors (U+FE00-U+FE0F and the 240 of the supplement, U+E0100-U+E01EF, which
+#     are category Mn, not Cf), the Mongolian free variation selectors, and the reserved ranges that are ignorable by
+#     definition (U+2065, U+FFF0-U+FFF8, plane 14's block U+E0000-U+E0FFF, tag characters included);
+#   * U+2800, the Braille blank: it looks like a space and is neither whitespace nor ignorable;
+#   * the control characters that are not whitespace. Whitespace of every kind needs no entry: each Zs, Zl and Zp code
+#     point is `str.isspace()`, so `strip()`, `lstrip()` and `split()` already remove it, and no Me (enclosing mark) is
+#     ignorable. Other combining marks (Mn) draw on the character before them: visible, not a filler.
+_IGNORABLE_RANGES = ((0x034F, 0x034F), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180D), (0x180F, 0x180F),
+                     (0x2065, 0x2065), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8),
+                     (0xE0000, 0xE0FFF))
+_BLANK_RANGES = ((0x2800, 0x2800),)
+_CONTROL_RANGES = ((0x00, 0x08), (0x0E, 0x1B), (0x7F, 0x84), (0x86, 0x9F))
+_INVISIBLE_TABLE = {cp: None for lo, hi in _IGNORABLE_RANGES + _BLANK_RANGES + _CONTROL_RANGES
+                    for cp in range(lo, hi + 1)}
+_SURROGATE_RE = re.compile("[" + chr(0xD800) + "-" + chr(0xDFFF) + "]")
+
+
+def has_unpaired_surrogate(text: str) -> bool:
+    """Whether `text` holds a surrogate code point. A Python string holds a valid non-BMP character as one code point, so
+    any surrogate in it is unpaired: it cannot be encoded as UTF-8 (a report, a request body or a terminal refuses it)."""
+    return not text.isascii() and _SURROGATE_RE.search(text) is not None
+
+
+def replace_surrogates(text: str) -> str:
+    """`text` with every surrogate code point replaced by U+FFFD, so that it can be encoded."""
+    return text if text.isascii() else _SURROGATE_RE.sub(chr(0xFFFD), text)
+
+
+# The two joiners (ZWNJ, ZWJ) are format characters a pack may use: emoji sequences and the spelling of several scripts
+# (Persian, Indic) need them. They hide nothing: `visible_form` removes them with every other Cf character, so a marker,
+# a heading or an emptiness check is decided on the text without them.
+ALLOWED_FORMAT = frozenset((chr(0x200C), chr(0x200D)))
+
+
+def format_characters(text: str) -> list[str]:
+    """The distinct format characters (Unicode category Cf) in `text` that a pack's files may not hold, as sorted
+    `U+XXXX` strings: every one but the joiners (`ALLOWED_FORMAT`)."""
+    if text.isascii():
+        return []
+    return sorted(f"U+{ord(c):04X}" for c in set(text) if unicodedata.category(c) == "Cf" and c not in ALLOWED_FORMAT)
+
+
+def strip_format_characters(text: str) -> str:
+    """`text` without any of its format characters (category Cf), the joiners included."""
+    return text if text.isascii() else "".join(c for c in text if unicodedata.category(c) != "Cf")
+
+
+def visible_form(text: str) -> str:
+    """`text` as a reader sees it, which is what every marker, delimiter, heading and emptiness check looks at: format
+    characters and the code points that render as nothing (see `_INVISIBLE_TABLE`) are removed, so a zero-width or bidi
+    prefix cannot hide a reserved line from a check that a reader (or a model) would still recognise, and text made of
+    nothing else cannot pass for content. Whitespace is left for the caller's `strip()` or `split()`."""
+    if text.isascii() and text.isprintable():
+        return text
+    return strip_format_characters(text).translate(_INVISIBLE_TABLE)
+
+
+def has_visible_text(text: str) -> bool:
+    """Whether `text` says anything once what a reader cannot see is set aside: the one emptiness test of the module."""
+    return bool(visible_form(text).strip())
+
+
+def reject_format_characters(text: str, where: str, errors: list[str]) -> None:
+    """Format characters (category Cf, the joiners excepted) are an error anywhere in a file that can reach a prompt or
+    name an identity: they are invisible and make two names that look the same differ. A single leading BOM never gets
+    here: `read_text` consumed it. A reserved marker or heading cannot hide behind one that is allowed: those checks read
+    `visible_form`."""
+    found = format_characters(text)
+    if found:
+        errors.append(f"{where}: contains invisible format characters ({', '.join(found[:6])}{', ...' if len(found) > 6 else ''}); "
+                      "zero-width, bidi and similar characters are refused")
+
+
+def _text(v) -> bool:
+    return isinstance(v, str) and has_visible_text(v)
+
+
+def _jsonable(obj):
+    if isinstance(obj, dict):
+        return {str(k): _jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_jsonable(v) for v in obj]
+    if obj is None or isinstance(obj, (str, int, float, bool)):
+        return obj
+    return str(obj)
+
+
+def dump_json(obj, indent: int | None = None) -> str:
+    """JSON for a prompt. CJK stays readable; the three code points json.dumps leaves raw that some readers
+    treat as line breaks (NEL, LS, PS) are escaped, so a dump without `indent` is one line, always."""
+    return json.dumps(_jsonable(obj), ensure_ascii=False, indent=indent).translate(_RAW_LINE_BREAKS)
+
+
+def report_text(value) -> str:
+    """`value` as one line of what a reader sees: the single normalisation behind the deterministic prechecks and every
+    report, so that what is checked is what is shown. Whitespace of every kind (line breaks, tabs, NBSP, the ideographic
+    space) collapses to one space; format characters, fillers, variation selectors and every other code point that
+    renders as nothing (`visible_form`) are removed; unpaired surrogates, which no report can encode, become U+FFFD.
+    `pr<ZWSP>ompt`, `system<NBSP><NBSP>prompt` and a reply of nothing but zero-width characters therefore read here as they
+    read on the page. The original text is kept by whoever calls this, for the checks that need it exactly (an evidence
+    quote must be a piece of the reply as the model wrote it)."""
+    flat = replace_surrogates(" ".join(str(value).split()))
+    return " ".join(visible_form(flat).split())

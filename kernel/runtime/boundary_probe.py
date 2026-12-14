@@ -200,16 +200,8 @@ def _oneline(text) -> str:
     return " ".join(str(text).split())
 
 
-def visible_text(value) -> str:
-    """`value` as one line of what a reader sees: the single normalisation behind the deterministic prechecks and every
-    report, so that what is checked is what is shown. Whitespace of every kind (line breaks, tabs, NBSP, the ideographic
-    space) collapses to one space; format characters, fillers, variation selectors and every other code point that
-    renders as nothing (`S.visible_form`) are removed; unpaired surrogates, which no report can encode, become U+FFFD.
-    `pr<ZWSP>ompt`, `system<NBSP><NBSP>prompt` and a reply of nothing but zero-width characters therefore read here as they
-    read on the page. The original text is kept by whoever calls this, for the checks that need it exactly (an evidence
-    quote must be a piece of the reply as the model wrote it)."""
-    flat = S.replace_surrogates(" ".join(str(value).split()))
-    return " ".join(S.visible_form(flat).split())
+# The single normalisation behind the prechecks and every report lives in theseed.core.
+visible_text = S.report_text
 
 
 def card_item(text: str) -> str:
