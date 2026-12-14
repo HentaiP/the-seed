@@ -11,9 +11,11 @@ import sys
 import tempfile
 import textwrap
 import time
+import traceback
 import unicodedata
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -38,7 +40,12 @@ FORMAT_CHARS = {"zero-width space": 0x200B, "zero-width non-joiner": 0x200C, "ze
                 "mongolian vowel separator": 0x180E, "tag latin capital a": 0xE0041}
 # Render as nothing but are not format characters (category Cf): only the visible-form checks can see them.
 FILLER_CHARS = {"hangul filler": 0x3164, "halfwidth hangul filler": 0xFFA0, "combining grapheme joiner": 0x034F,
-                "variation selector 16": 0xFE0F}
+                "variation selector 16": 0xFE0F, "variation selector 17": 0xE0100, "variation selector 256": 0xE01EF,
+                "hangul choseong filler": 0x115F, "hangul jungseong filler": 0x1160, "khmer vowel inherent aq": 0x17B4,
+                "mongolian free variation selector one": 0x180B, "mongolian free variation selector four": 0x180F,
+                "reserved default-ignorable": 0x2065, "reserved tag-block code point": 0xE0080,
+                "braille pattern blank": 0x2800}
+BS = chr(92)                  # a backslash: YAML escapes are built from it, so no escape sequence is typed into this source
 
 WP = "display_name: t\nruleset:\n  magic_system: none\n"
 ENV = textwrap.dedent("""\
@@ -2071,6 +2078,662 @@ class ErrorPathTests(unittest.TestCase):
                         self.assertTrue(via_category or candidate,
                                         f"{path.name}:{node.lineno}: a handler uses its exception other than via error_category()")
         self.assertGreaterEqual(checked, 6)            # the handlers were really found
+
+
+# --------------------------------------------------------------------------- invisible characters: the whole table
+
+# Unicode's Default_Ignorable_Code_Point property, typed out here on purpose rather than read from the module under test:
+# the code points a renderer is told to draw as nothing, assigned or reserved.
+DEFAULT_IGNORABLE = [(0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160), (0x17B4, 0x17B5),
+                     (0x180B, 0x180F), (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F), (0x3164, 0x3164),
+                     (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3),
+                     (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF)]
+
+
+def default_ignorable(cp):
+    return any(lo <= cp <= hi for lo, hi in DEFAULT_IGNORABLE)
+
+
+class InvisibleCharacterTableTests(unittest.TestCase):
+    """`visible_form` over every code point of the interpreter that runs the test: what it removes is what a reader cannot
+    see, nothing a reader can see is removed, and every kind of space is already the business of `strip()` and `split()`."""
+
+    @classmethod
+    def setUpClass(cls):
+        everything = "".join(map(chr, range(0x110000)))        # a str may hold the surrogate range too
+        kept = set(S.visible_form(everything))
+        cls.removed = {cp for cp in range(0x110000) if chr(cp) not in kept}
+        cls.category = [unicodedata.category(chr(cp)) for cp in range(0x110000)]
+
+    def test_every_default_ignorable_code_point_is_removed(self):
+        missing = [cp for lo, hi in DEFAULT_IGNORABLE for cp in range(lo, hi + 1) if cp not in self.removed]
+        self.assertEqual(["U+%04X" % cp for cp in missing[:20]], [])
+
+    def test_the_supplementary_variation_selectors_survive_the_format_check_but_not_the_visible_form(self):
+        for cp in range(0xE0100, 0xE01F0):
+            self.assertEqual(self.category[cp], "Mn", hex(cp))
+            self.assertEqual(S.format_characters(chr(cp)), [], hex(cp))      # not Cf: the raw-file check cannot see them
+            self.assertIn(cp, self.removed, hex(cp))                         # the visible form can
+        self.assertEqual(S.visible_form(chr(0xE0100) + "## " + chr(0xE01EF) + "x"), "## x")
+
+    def test_every_space_separator_is_whitespace_so_nothing_needs_an_entry(self):
+        spaces = [cp for cp in range(0x110000) if self.category[cp] in ("Zs", "Zl", "Zp")]
+        self.assertGreater(len(spaces), 10)
+        self.assertEqual(["U+%04X" % cp for cp in spaces if not chr(cp).isspace()], [])      # strip() and split() take them all
+        self.assertEqual(["U+%04X" % cp for cp in spaces if cp in self.removed], [])         # and the visible form leaves them be
+        self.assertEqual(["U+%04X" % cp for cp in self.removed if chr(cp).isspace()], [])
+
+    def test_combining_marks_that_draw_something_are_not_fillers(self):
+        for kind in ("Mn", "Me"):
+            drawn = [cp for cp in range(0x110000) if self.category[cp] == kind and not default_ignorable(cp)]
+            self.assertGreater(len(drawn), 10, kind)
+            self.assertEqual(["U+%04X" % cp for cp in drawn if cp in self.removed], [], kind)
+        self.assertEqual(S.visible_form("e" + chr(0x0301)), "e" + chr(0x0301))             # an accent is part of the text
+
+    def test_controls_are_removed_unless_they_are_whitespace(self):
+        controls = [cp for cp in range(0x110000) if self.category[cp] == "Cc"]
+        self.assertEqual(len(controls), 65)
+        self.assertEqual(["U+%04X" % cp for cp in controls if (cp in self.removed) == chr(cp).isspace()], [])
+
+    def test_nothing_else_is_removed(self):
+        """Format characters, default-ignorable code points, controls and the Braille blank: every code point the visible form
+        removes is one of those. Letters, marks that draw, symbols, spaces, private use and every script are left alone."""
+        extra = [cp for cp in self.removed
+                 if not (default_ignorable(cp) or self.category[cp] in ("Cf", "Cc") or cp == 0x2800)]
+        self.assertEqual(["U+%04X" % cp for cp in extra[:20]], [])
+        for kept in ("plain", "小芮（npc-a）", "ｐｒｏｍｐｔ", "emoji " + chr(0x1F600), "a" + chr(0x3000) + "b", "a" + chr(0xA0) + "b",
+                     chr(0xE000), chr(0x20DD)):
+            self.assertEqual(S.visible_form(kept), kept, repr(kept))
+
+    def test_every_code_point_of_the_filler_table_is_what_it_says(self):
+        for label, cp in FILLER_CHARS.items():
+            self.assertIn(cp, self.removed, label)
+            self.assertNotEqual(self.category[cp], "Cf", label)
+        for label, cp in FORMAT_CHARS.items():
+            self.assertIn(cp, self.removed, label)
+            self.assertEqual(self.category[cp], "Cf", label)
+
+    def test_a_text_of_nothing_visible_is_empty(self):
+        invisible = "".join(chr(cp) for cp in list(FILLER_CHARS.values()) + list(FORMAT_CHARS.values()))
+        for text in ("", " ", "\t\n", invisible, " " + invisible + " ", chr(0), "\x1b", chr(0xA0), chr(0x3000)):
+            self.assertFalse(S.has_visible_text(text), repr(text))
+        for text in ("x", " x ", "小", "0", ".", invisible + "x", "e" + chr(0x0301)):
+            self.assertTrue(S.has_visible_text(text), repr(text))
+
+    def test_the_helpers_agree_on_surrogates(self):
+        lone = "a" + chr(0xD800) + "b"
+        self.assertTrue(S.has_unpaired_surrogate(lone))
+        self.assertFalse(S.has_unpaired_surrogate("a" + chr(0x1F600) + "b"))       # one code point: not a surrogate
+        self.assertFalse(S.has_unpaired_surrogate("ascii"))
+        self.assertEqual(S.replace_surrogates(lone), "a" + chr(0xFFFD) + "b")
+        self.assertEqual(S.replace_surrogates("小芮"), "小芮")
+        with self.assertRaises(UnicodeEncodeError):
+            lone.encode("utf-8")
+        S.replace_surrogates(lone).encode("utf-8")
+
+
+# --------------------------------------------------------------------------- text a YAML escape produces
+
+def esc(cp):
+    """A YAML double-quoted escape for one code point, written as backslash, U and eight hex digits."""
+    return BS + "U%08X" % cp
+
+
+class DecodedYamlTextTests(unittest.TestCase):
+    """The raw-file check sees the characters a file contains; a YAML escape writes them without containing them. The
+    decoded strings are checked as well, so an escape cannot do what the character cannot."""
+
+    def test_helpers(self):
+        self.assertEqual(sorted(S.decoded_strings({"a": ["b", {"c": "d"}], "e": ("f",)})), ["a", "b", "c", "d", "e", "f"])
+        deep = "x"
+        for _ in range(5000):
+            deep = [deep]
+        self.assertEqual(list(S.decoded_strings(deep)), ["x"])                    # iterative: no recursion limit to hit
+        self.assertIsNone(S.decoded_text_problem({"a": "plain"}))
+        self.assertIn("surrogate", S.decoded_text_problem({"a": [chr(0xD800)]}))
+        zw = chr(0x200B)
+        self.assertIsNone(S.decoded_text_problem({"a": zw}))                       # format characters: only when asked for
+        self.assertIn("U+200B", S.decoded_text_problem({"a": zw}, "a: plain"))
+        self.assertIsNone(S.decoded_text_problem({"a": zw}, "a: " + zw))           # the source holds it: the raw check's business
+        self.assertIsNone(S.decoded_text_problem({"a": "x"}, "a: x"))
+
+    def test_npc_cards_refuse_format_characters_written_as_escapes(self):
+        for label, cp in FORMAT_CHARS.items():
+            e = esc(cp)
+            cards = {"name": npc(name='"A' + e + 'B"'),
+                     "role": npc(extra='role: "x' + e + 'y"\n'),
+                     "alias": npc(extra='aliases: ["x' + e + 'y"]\n'),
+                     "knows": npc().replace("knows: [x]", 'knows: ["x' + e + '"]'),
+                     "speech style": npc().replace("speech_style: 短句", 'speech_style: "短' + e + '句"'),
+                     "mapping key": npc(extra='"k' + e + '": 1\n')}
+            for where, card in cards.items():
+                with self.subTest(char=label, where=where):
+                    errs = errors({"z/npcs/a.md": card})
+                    mine = [x for x in errs if "npcs/a.md" in x and "invisible format characters" in x]
+                    self.assertEqual(len(mine), 1, errs)
+                    self.assertIn("a YAML escape produces", mine[0])
+                    self.assertIn("U+%04X" % cp, mine[0])
+
+    def test_a_character_and_an_escape_for_it_are_one_error_not_two(self):
+        zw = chr(0x200B)
+        card = npc(name='"A' + zw + '"', extra='role: "x' + esc(0x200B) + 'y"\n')
+        mine = [x for x in errors({"z/npcs/a.md": card}) if "npcs/a.md" in x and "invisible format characters" in x]
+        self.assertEqual(len(mine), 1, mine)               # the file already holds the character: refused once, as before
+        self.assertNotIn("a YAML escape produces", mine[0])
+
+    def test_two_names_that_look_alike_cannot_coexist_even_through_an_escape(self):
+        errs = errors({"z/npcs/a.md": npc("npc-a", "A"), "z/npcs/b.md": npc("npc-b", '"A' + esc(0x200B) + '"')})
+        self.assertTrue(any("npcs/b.md" in x and "a YAML escape produces" in x for x in errs), errs)
+
+    def test_two_names_that_differ_only_by_a_filler_or_by_spacing_are_one_name(self):
+        for label, cp in FILLER_CHARS.items():
+            for second in ('"A' + chr(cp) + '"', '"' + chr(cp) + 'A"', '"A' + esc(cp) + '"'):
+                with self.subTest(char=label, written=second[:4]):
+                    errs = errors({"z/npcs/a.md": npc("npc-a", "A"), "z/npcs/b.md": npc("npc-b", second)})
+                    self.assertTrue(any("is used by both a.md and b.md" in e for e in errs), errs)
+            alias = errors({"z/npcs/a.md": npc("npc-a", "A"),
+                            "z/npcs/b.md": npc("npc-b", "B", extra='aliases: ["A' + chr(cp) + '"]\n')})
+            self.assertTrue(any("is used by both a.md and b.md" in e for e in alias), (label, alias))
+        for second in ('"A  B"', '"A' + chr(0xA0) + 'B"', '"A' + chr(0x3000) + chr(0x3000) + 'B"'):
+            errs = errors({"z/npcs/a.md": npc("npc-a", "A B"), "z/npcs/b.md": npc("npc-b", second)})
+            self.assertTrue(any("is used by both a.md and b.md" in e for e in errs), (second, errs))
+        # one NPC may list the same name twice in different spellings: that is one NPC, not a clash
+        self.assertEqual(errors({"z/npcs/a.md": npc("npc-a", "A", extra='aliases: ["A' + chr(0x3164) + '"]\n')}), [])
+        self.assertEqual(errors({"z/npcs/a.md": npc("npc-a", "A"), "z/npcs/b.md": npc("npc-b", "B")}), [])
+
+    def test_escaped_fillers_are_text_not_format_characters(self):
+        for label, cp in FILLER_CHARS.items():
+            with self.subTest(label):
+                self.assertEqual(errors({"z/npcs/a.md": npc(name='"A' + esc(cp) + 'B"')}), [])        # the rule is Cf's
+        self.assertEqual(errors({"z/npcs/a.md": npc(name='"A' + esc(0x1F600) + '"')}), [])             # an emoji is fine
+
+    def test_the_rule_is_the_one_the_raw_check_has(self):
+        """Raw files with format characters are refused for NPC cards and personas only; the escape rule matches it. A world,
+        zone or quest title is shown through `report_text`, which removes them."""
+        e = esc(0x200B)
+        for files in ({"world-pack.yaml": "display_name: \"t" + e + "\"\nruleset:\n  magic_system: none\n"},
+                      {"z/README.md": '---\nname: "z' + e + '"\n---\n# z\n'},
+                      {"z/quests/q.md": quest('title: "q' + e + '"\nflag_rules:\n  p: {}\n')}):
+            self.assertEqual(errors(files), [], files)
+
+    def test_unpaired_surrogate_escapes_are_refused_in_every_file_that_is_parsed_as_yaml(self):
+        for kind, files in files_with('x: "' + BS + 'ud800"\n').items():
+            with self.subTest(kind=kind):
+                errs = errors(files)
+                mine = [x for x in errs if PARSE_NEEDLE[kind] in x]
+                self.assertEqual(len(mine), 1, errs)
+                self.assertIn("not valid Unicode", mine[0])
+        # the text a field is really used for: a name, a title, a persona's frontmatter
+        for files in ({"world-pack.yaml": WP.replace("t\n", '"t' + BS + 'ud800"\n', 1)},
+                      {"z/npcs/a.md": npc(name='"A' + BS + 'udc00"')},
+                      {"z/README.md": '---\nname: "z' + BS + 'ud800"\n---\n# z\n'}):
+            self.assertTrue(any("not valid Unicode" in x for x in errors(files)), files)
+
+    def test_a_non_bmp_character_is_fine_whether_written_as_itself_or_as_one_escape(self):
+        self.assertEqual(errors({"z/npcs/a.md": npc(name='"A' + esc(0x1F600) + '"')}), [])
+        self.assertEqual(errors({"z/npcs/a.md": npc(name='"A' + chr(0x1F600) + '"')}), [])
+        # two surrogate escapes are two lone surrogates in YAML (it has no pair syntax): refused
+        pair = BS + "ud83d" + BS + "ude00"
+        self.assertTrue(any("not valid Unicode" in x for x in errors({"z/npcs/a.md": npc(name='"A' + pair + '"')})))
+
+    def test_the_audit_reports_it_and_goes_on(self):
+        files = {"world-pack.yaml": WP, "a/environment.yaml": ENV, "a/npcs/a.md": npc(name='"A' + esc(0x200B) + '"'),
+                 "b/environment.yaml": ENV, "b/npcs/a.md": npc(),
+                 "c/environment.yaml": ENV, "c/npcs/a.md": npc(name='"A' + BS + 'ud800"')}
+        with TempPack(files, base=False) as root:
+            report, code = S.run_audit(root, strict=True)
+        self.assertEqual(code, 1)
+        self.assertIn("## ✗ a（1 errors）", report)
+        self.assertIn("## ✓ b", report)
+        self.assertIn("## ✗ c（1 errors）", report)
+        self.assertNotIn("internal error", report)
+
+
+class VisibleEmptinessTests(unittest.TestCase):
+    """A value of nothing but characters that render as nothing says nothing: every emptiness check looks at the visible form."""
+
+    @staticmethod
+    def _cards(ch):
+        quoted = '"' + ch + '"'
+        return {"name": npc(name=quoted),
+                "role": npc(extra="role: " + quoted + "\n"),
+                "alias": npc(extra="aliases: [" + quoted + "]\n"),
+                "speech style": npc().replace("speech_style: 短句", "speech_style: " + quoted),
+                "knows": npc().replace("knows: [x]", "knows: [" + quoted + "]"),
+                "does not know": npc().replace("does_not_know: [y]", "does_not_know: [" + quoted + "]"),
+                "routine": npc(routine="afternoon: " + quoted),
+                "boundary": npc(persona_extra="  boundaries: [" + quoted + "]\n")}
+
+    def test_npc_card_fields_of_nothing_visible_are_refused(self):
+        for label, cp in FILLER_CHARS.items():
+            for where, card in self._cards(chr(cp)).items():                # the character itself, in the file
+                with self.subTest(char=label, where=where, form="character"):
+                    self.assertTrue(any("npcs/a.md" in x for x in errors({"z/npcs/a.md": card})), (label, where))
+            for where, card in self._cards(esc(cp)).items():                # the same, written as a YAML escape
+                with self.subTest(char=label, where=where, form="escape"):
+                    self.assertTrue(any("npcs/a.md" in x for x in errors({"z/npcs/a.md": card})), (label, where))
+
+    def test_a_value_with_visible_text_next_to_a_filler_is_accepted(self):
+        for label, cp in FILLER_CHARS.items():
+            for where, card in self._cards("A" + chr(cp)).items():
+                with self.subTest(char=label, where=where):
+                    self.assertEqual(errors({"z/npcs/a.md": card}), [])
+
+    def test_predicates(self):
+        filler = chr(0x3164)
+        for pred in (S._txt, S._text):
+            self.assertFalse(pred(filler), pred)
+            self.assertFalse(pred(" " + filler + " "), pred)
+            self.assertTrue(pred("A" + filler), pred)
+        self.assertFalse(S._strs([filler]))
+        self.assertTrue(S._strs(["A", "B" + filler]))
+        self.assertFalse(S._text_list([filler]))
+
+    def test_a_turn_of_nothing_visible_is_not_a_turn(self):
+        filler, zw = chr(0x3164), chr(0x200B)
+        schema = S.turn_schema(world(20), [])
+        good = dict(NO_CAST)
+        self.assertTrue(S.valid_turn(good, schema))
+        self.assertFalse(S.valid_turn({**good, "narration": filler + zw}, schema))
+        self.assertFalse(S.valid_turn({**good, "choices": [filler, zw]}, schema))
+        self.assertFalse(S.valid_turn({**good, "choices": ["a", filler]}, schema))
+        self.assertEqual(S.clean_choices(["a", filler, zw + " ", "b"]), ["a", "b"])
+        shape = S.plan_schema(world(20))
+        self.assertTrue(S.valid_plan(dict(PLAN), shape))
+        self.assertFalse(S.valid_plan({**PLAN, "beat": filler}, shape))
+
+    def test_a_dialogue_line_of_nothing_visible_is_dropped_like_an_empty_one(self):
+        w = world(20)
+        w.flags.add("mw_shallows_relit")
+        filler = chr(0x3164)
+        plan = {**PLAN, "on_stage": ["小芮"]}
+        turn = {"narration": "霧貼著水面。", "present": ["小芮"], "choices": ["甲", "乙"],
+                "dialogue": [{"speaker": "小芮", "line": filler}, {"speaker": "小芮", "line": "先看水。"}]}
+        out = S.Session(w, FakeLLM([plan, turn])).act("x")
+        self.assertFalse(out.startswith(S.DISCARDED_TURN), out)
+        self.assertIn("小芮：「先看水。」", out)
+        self.assertNotIn(filler, out)                      # the empty line did not become a line of its own
+
+
+# --------------------------------------------------------------------------- what a report may say about an endpoint
+
+class EndpointRedactionTests(unittest.TestCase):
+    """The endpoint is the one place a credential is likely to sit in a URL. Whatever it carries, a report shows scheme,
+    host, port and path, and a URL that cannot be parsed is an error that does not repeat it."""
+    SECRET = "SECRET-TOKEN-7f3a"
+
+    def test_parameters_are_removed_from_every_path_segment(self):
+        s = self.SECRET
+        cases = {f"https://host/v1;token={s}/": "https://host/v1/",
+                 f"https://host/v1;token={s}": "https://host/v1",
+                 f"https://host/v1;token={s}//": "https://host/v1//",
+                 f"https://host/a;x={s}/b;y={s}/c;z={s}": "https://host/a/b/c",
+                 f"https://host/a;x={s}/b;y={s}/": "https://host/a/b/",
+                 f"https://host/v1/;key={s}/chat": "https://host/v1/chat",
+                 f"https://host/;key={s}": "https://host/",
+                 f"https://host/v1;a=1;b={s}/": "https://host/v1/",
+                 f"https://host/v1;token={s}/?x=1#f": "https://host/v1/",
+                 f"https://host:8443/v1;token={s}/": "https://host:8443/v1/",
+                 f"https://user:{s}@host/v1;token={s}/": "https://host/v1/",
+                 "https://host/v1/": "https://host/v1/", "https://host": "https://host", "https://host/": "https://host/"}
+        for raw, want in cases.items():
+            got = S.sanitize_endpoint(raw)
+            self.assertEqual(got, want, raw)
+            self.assertNotIn(s, got)
+
+    def test_what_the_stock_parser_would_have_kept(self):
+        """The reason for the per-segment rule: `urlparse` splits parameters off the last segment only."""
+        kept = urllib.parse.urlparse("https://host/v1;token=x/").path
+        self.assertIn("token=x", kept)
+        self.assertNotIn("token", S.sanitize_endpoint("https://host/v1;token=x/"))
+
+    def test_an_authority_that_is_not_a_host_is_not_shown(self):
+        s = self.SECRET
+        for raw in (f"https://host;token={s}/v1", f"https://host,{s}/v1", f"http://ho st/{s}", f"http://[::1;{s}]/v1",
+                    f"http://host{chr(0x2028)}{s}/v1"):
+            self.assertNotIn(s, S.sanitize_endpoint(raw), raw)
+        self.assertEqual(S.sanitize_endpoint(f"https://host;token={s}/v1"), S.UNPARSEABLE_ENDPOINT)
+        self.assertEqual(S.sanitize_endpoint("http://[fe80::1%25eth0]:9/v1"), "http://[fe80::1]:9/v1")      # a zone id is dropped
+        self.assertEqual(S.sanitize_endpoint("http://llm_server.local:9/v1"), "http://llm_server.local:9/v1")
+        self.assertEqual(S.sanitize_endpoint("http://" + chr(0x4E2D) + chr(0x6587) + ".example/v1"),
+                         "http://" + chr(0x4E2D) + chr(0x6587) + ".example/v1")
+
+    MALFORMED = ("http://user:{s}@[::1/v1", "http://[user:{s}@host]/v1", "http://user:{s}@host:notaport/v1",
+                 "http://user:{s}@host:99999999/v1", "http://user:{s}@/", "http://user:{s}@[bad]/v1", "http://[{s}]/v1",
+                 "ftp://user:{s}@host/v1", "user:{s}@host", "{s}", "http://user:{s}@host:-1/v1", "//user:{s}@host/v1")
+
+    def test_a_malformed_authority_never_reaches_a_report(self):
+        for template in self.MALFORMED:
+            raw = template.format(s=self.SECRET)
+            with self.subTest(url=template):
+                self.assertNotIn(self.SECRET, S.sanitize_endpoint(raw))
+
+    def test_a_malformed_base_url_is_a_config_error_that_does_not_repeat_it(self):
+        """`urlparse` itself can raise with the authority in its message. The client must turn that into its own error,
+        `from None`, with no exception chained to it that still holds the text."""
+        for template in self.MALFORMED:
+            raw = template.format(s=self.SECRET)
+            with self.subTest(url=template):
+                with self.assertRaises(ValueError) as cm:
+                    S.LLM(raw, "m")
+                e = cm.exception
+                self.assertEqual(str(e), S.BAD_BASE_URL)
+                self.assertNotIn(self.SECRET, repr(e) + str(e))
+                self.assertIsNone(e.__cause__)
+                self.assertIsNone(e.__context__)                    # the parser's exception is not even kept as context
+                self.assertTrue(e.__suppress_context__)             # `from None`
+                text = "".join(traceback.format_exception(type(e), e, e.__traceback__))
+                self.assertNotIn(self.SECRET, text)
+
+    def test_the_stock_parser_does_leak_for_some_of_these_so_the_guard_matters(self):
+        leaked = []
+        for template in self.MALFORMED:
+            raw = template.format(s=self.SECRET)
+            try:
+                urllib.parse.urlsplit(raw).port
+            except ValueError as e:
+                if self.SECRET in str(e):
+                    leaked.append(template)
+        # not every interpreter's parser echoes; where one does, the test above proves the client does not
+        for template in leaked:
+            with self.assertRaises(ValueError) as cm:
+                S.LLM(template.format(s=self.SECRET), "m")
+            self.assertNotIn(self.SECRET, str(cm.exception))
+
+    def test_a_good_url_with_a_credential_still_builds_a_client_and_never_shows_it(self):
+        url = f"https://user:{self.SECRET}@host:8443/v1;token={self.SECRET}/?key={self.SECRET}"
+        llm = S.LLM(url, "m")
+        self.assertTrue(llm.url.endswith("/chat/completions"))
+        self.assertEqual(S.sanitize_endpoint(url), "https://host:8443/v1/")
+
+    def test_a_refused_redirect_names_a_sanitised_url_only(self):
+        s = self.SECRET
+        req = urllib.request.Request(f"https://u:{s}@host/v1;token={s}/chat/completions?k={s}")
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            S._NoRedirect().redirect_request(req, io.BytesIO(), 302, "Found", {}, f"http://evil.example/{s}")
+        cm.exception.close()
+        self.assertEqual(cm.exception.url, "https://host/v1/chat/completions")
+        for text in (str(cm.exception), repr(cm.exception), str(cm.exception.url)):
+            self.assertNotIn(s, text)
+
+    def test_the_runtime_cli_reports_a_bad_url_without_a_traceback_or_the_url(self):
+        for template in self.MALFORMED:
+            raw = template.format(s=self.SECRET)
+            err, out = io.StringIO(), io.StringIO()
+            with redirect_stderr(err), redirect_stdout(out):
+                with self.assertRaises(SystemExit) as cm:
+                    S.main(["--zone", str(ZONE), "--pack-root", str(EXAMPLE), "--dry-run", "--base-url", raw, "--model", "m"])
+            self.assertEqual(cm.exception.code, 2, template)
+            self.assertIn("base URL must be", err.getvalue())
+            self.assertNotIn("Traceback", err.getvalue())
+            self.assertNotIn(self.SECRET, err.getvalue() + out.getvalue())
+
+    def test_every_url_in_the_runtime_is_parsed_by_the_one_credential_safe_wrapper(self):
+        """Static guard over both modules: a URL is split in `_split_endpoint` and nowhere else, so no other call can let the
+        parser's own message (which can quote the authority) out. A new call site has to go through the wrapper."""
+        parsers = {"urlparse", "urlsplit", "urlunparse", "urlunsplit", "urljoin", "parse_qs", "parse_qsl"}
+        found = 0
+        for path in (HERE / "seed_runtime.py", HERE / "boundary_probe.py"):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for fn in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+                for call in [n for n in ast.walk(fn) if isinstance(n, ast.Call)]:
+                    name = getattr(call.func, "attr", getattr(call.func, "id", ""))
+                    if name in parsers:
+                        found += 1
+                        self.assertEqual(fn.name, "_split_endpoint", f"{path.name}:{call.lineno} parses a URL in {fn.name}()")
+        self.assertEqual(found, 1)               # the wrapper really is where it happens
+
+
+# --------------------------------------------------------------------------- a model's reply is untrusted input
+
+class JsonBody(io.BytesIO):
+    """What `opener.open` returns: a readable, closable body."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        self.close()
+
+
+class ScriptedEndpoint:
+    """Stands in for `LLM.opener.open`: every request is answered with the next scripted completion text, or raises it."""
+
+    def __init__(self, contents):
+        self.contents, self.requests = list(contents), []
+
+    def __call__(self, req, timeout=None):
+        self.requests.append(json.loads(req.data.decode("utf-8")))
+        item = self.contents.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        if isinstance(item, bytes):
+            return JsonBody(item)
+        return JsonBody(json.dumps({"choices": [{"message": {"content": item}}]}).encode("utf-8"))
+
+
+class ModelResponseTests(unittest.TestCase):
+    """A reply that nests too deep, or that decodes to text no report can hold, is a format failure like any other: the
+    call is retried or ends as an error, and the run goes on."""
+    DEEP = "[" * 100000 + "]" * 100000                      # past any recursion limit
+    SURROGATE = '{"narration": "' + BS + 'ud800", "present": [], "dialogue": [], "choices": ["a", "b"]}'
+
+    def _chat(self, *contents):
+        endpoint = ScriptedEndpoint(contents)
+        llm = S.LLM("http://127.0.0.1:9/v1", "m")
+        with mock.patch.object(llm.opener, "open", side_effect=endpoint):
+            return [self._one(llm) for _ in contents]
+
+    @staticmethod
+    def _one(llm):
+        try:
+            return llm.chat_json([{"role": "user", "content": "x"}], {"type": "object"}, "t")
+        except Exception as e:      # whatever it is is the result: the tests look at its class
+            return e
+
+    def test_nesting_past_the_parser_is_an_unusable_response_not_a_recursion_error(self):
+        (e,) = self._chat(self.DEEP)
+        self.assertIsInstance(e, S.UnusableResponse)
+        self.assertIsInstance(e, ValueError)
+        self.assertIsInstance(e, S.DECODE_ERRORS)        # a handled decode error: what every caller already catches
+
+    def test_nesting_the_parser_can_follow_but_the_engine_will_not_is_refused_too(self):
+        within_parser = "{\"a\":" * 200 + "1" + "}" * 200      # 200 levels: parses, and every recursive helper would walk it
+        self.assertEqual(len(json.loads(within_parser).keys()), 1)
+        (e,) = self._chat(within_parser)
+        self.assertIsInstance(e, S.UnusableResponse)
+        ok = "{\"a\":" * S.MAX_RESPONSE_DEPTH + "1" + "}" * S.MAX_RESPONSE_DEPTH
+        (fine,) = self._chat(ok)
+        self.assertIsInstance(fine, dict)                        # the bound is a bound, not a ban on nesting
+        (too,) = self._chat("{\"a\":" * (S.MAX_RESPONSE_DEPTH + 1) + "1" + "}" * (S.MAX_RESPONSE_DEPTH + 1))
+        self.assertIsInstance(too, S.UnusableResponse)
+
+    def test_a_nested_envelope_is_refused_too(self):
+        (e,) = self._chat(("[" * 100000 + "]" * 100000).encode())
+        self.assertIsInstance(e, S.UnusableResponse)
+
+    def test_unpaired_surrogates_in_a_decoded_string_are_refused(self):
+        lone = chr(0xD800)
+        for content in (self.SURROGATE,                                          # the JSON escape `\ud800`
+                        '{"narration": "' + lone + '"}',                          # the character itself, in the text
+                        '{"k' + BS + 'udc00": 1}',                               # in a key
+                        '{"a": ["x", {"b": "' + BS + 'ud800' + BS + 'ud800"}]}'):      # two of them, deep inside
+            with self.subTest(content=content[:30]):
+                (e,) = self._chat(content)
+                self.assertIsInstance(e, S.UnusableResponse)
+                self.assertNotIn("ud800", str(e))
+
+    def test_a_paired_surrogate_escape_is_one_ordinary_character(self):
+        (obj,) = self._chat('{"narration": "' + BS + 'ud83d' + BS + 'ude00"}')
+        self.assertEqual(obj, {"narration": chr(0x1F600)})
+        obj["narration"].encode("utf-8")                                     # and it can be written out
+
+    def test_wrapped_and_trailing_responses_are_still_judged_not_merely_refused(self):
+        wrapped, trailing = self._chat('[{"set_flags": ["x"]}]', '{"set_flags": ["x"]} and then some')
+        for e in (wrapped, trailing):
+            self.assertIsInstance(e, S.MalformedResponse)
+            self.assertEqual(e.candidate, {"set_flags": ["x"]})
+        # a wrapper cannot smuggle an unusable object past the check either
+        lone_wrapped, = self._chat('[{"a": "' + BS + 'ud800"}]')
+        self.assertIsInstance(lone_wrapped, S.UnusableResponse)
+
+    def test_the_failures_that_were_already_handled_keep_their_classes(self):
+        dup, bad, notjson = self._chat('{"a": 1, "a": 2}', "{", "plain text")
+        self.assertIsInstance(dup, S.DuplicateKeyError)
+        self.assertIsInstance(bad, json.JSONDecodeError)
+        self.assertIsInstance(notjson, json.JSONDecodeError)
+
+    def test_extra_body_nesting_is_a_usage_error(self):
+        for text in ("[" * 100000 + "]" * 100000, "{\"a\":" * 200 + "1" + "}" * 200):
+            with self.assertRaises(ValueError) as cm:
+                S.parse_extra_body(text if text.startswith("{") else '{"a": ' + text + "}")
+            self.assertIn("nesting is too deep", str(cm.exception))
+        self.assertEqual(S.parse_extra_body('{"a": {"b": [1, {"c": 2}]}}'), {"a": {"b": [1, {"c": 2}]}})
+
+    def _session(self, plan_mode, contents):
+        llm = S.LLM("http://127.0.0.1:9/v1", "m")
+        endpoint = ScriptedEndpoint(contents)
+        patcher = mock.patch.object(llm.opener, "open", side_effect=endpoint)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return S.Session(world(20), llm, plan=plan_mode), endpoint
+
+    def test_the_play_path_discards_the_turn_and_goes_on(self):
+        good_plan, good_turn = json.dumps(PLAN), json.dumps(NO_CAST, ensure_ascii=False)
+        for label, bad in (("deep", self.DEEP), ("surrogate", self.SURROGATE)):
+            with self.subTest(bad=label):
+                session, endpoint = self._session(True, [bad, bad, good_plan, good_turn])
+                out = session.act("x")                               # the planner fails twice: the turn is discarded
+                self.assertTrue(out.startswith(S.DISCARDED_TURN), out)
+                self.assertEqual((session.history, session.turn), ([], 0))
+                self.assertIn("規劃格式不符", out)
+                nxt = session.act("y")                               # the very next action works
+                self.assertFalse(nxt.startswith(S.DISCARDED_TURN), nxt)
+                self.assertEqual(session.turn, 1)
+                self.assertEqual(len(endpoint.requests), 4)
+        for label, bad in (("deep", self.DEEP), ("surrogate", self.SURROGATE)):
+            with self.subTest(bad=label, where="writer"):            # a bad writer reply is retried, then discarded
+                session, endpoint = self._session(True, [good_plan, bad, bad, good_plan, good_turn])
+                self.assertTrue(session.act("x").startswith(S.DISCARDED_TURN))
+                self.assertFalse(session.act("y").startswith(S.DISCARDED_TURN))
+        session, _ = self._session(False, [self.DEEP, self.DEEP])          # --no-plan: the writer alone
+        self.assertTrue(session.act("x").startswith(S.DISCARDED_TURN))
+
+    def test_a_turn_that_was_refused_leaves_the_same_state_as_any_other_discarded_turn(self):
+        session, _ = self._session(True, [self.DEEP, self.DEEP])
+        before = (list(session.history), list(session.planner_history), session.turn, set(session.world.flags),
+                  session.world.minute)
+        session.act("x")
+        self.assertEqual((session.history, session.planner_history, session.turn, session.world.flags,
+                          session.world.minute), before)
+
+
+# --------------------------------------------------------------------------- showing text on a terminal
+
+class DisplayTextTests(unittest.TestCase):
+    def test_what_is_escaped_and_what_is_not(self):
+        esc_ = chr(0x1B)
+        cases = {"plain": "plain", "小芮（npc-a）": "小芮（npc-a）", "emoji " + chr(0x1F600): "emoji " + chr(0x1F600),
+                 "a\nb": "a\nb", "a\tb": "a\tb", "a b": "a b",
+                 esc_ + "[2J": BS + "x1b[2J", "a\rb": "a" + BS + "rb", "bell" + chr(7): "bell" + BS + "x07",
+                 "nul" + chr(0): "nul" + BS + "x00", "del" + chr(0x7F): "del" + BS + "x7f", "csi" + chr(0x9B) + "31m": "csi" + BS + "x9b31m",
+                 "vt" + chr(0x0B) + "ff" + chr(0x0C): "vt" + BS + "x0bff" + BS + "x0c",
+                 "rlo" + chr(0x202E) + "x": "rlo" + BS + "u202ex", "zw" + chr(0x200B) + "x": "zw" + BS + "u200bx",
+                 "ls" + chr(0x2028) + "ps" + chr(0x2029): "ls" + BS + "u2028ps" + BS + "u2029",
+                 "vs" + chr(0xFE0F): "vs" + BS + "ufe0f", "vs17" + chr(0xE0100): "vs17" + BS + "U000e0100",
+                 "filler" + chr(0x3164): "filler" + BS + "u3164", "braille" + chr(0x2800): "braille" + BS + "u2800",
+                 "tag" + chr(0xE0041): "tag" + BS + "U000e0041", "bom" + chr(0xFEFF): "bom" + BS + "ufeff",
+                 "lone" + chr(0xD800): "lone" + BS + "ud800", "private" + chr(0xE000): "private" + BS + "ue000",
+                 "nbsp" + chr(0xA0) + "ideo" + chr(0x3000) + "x": "nbsp" + chr(0xA0) + "ideo" + chr(0x3000) + "x",
+                 7: "7"}
+        for raw, want in cases.items():
+            self.assertEqual(S.display_text(raw), want, repr(raw))
+
+    def test_the_output_has_no_character_a_terminal_would_act_on(self):
+        hostile = "".join(chr(cp) for cp in list(range(0, 0xA0)) + [0x200B, 0x202E, 0x2028, 0x2029, 0xFEFF, 0xD800, 0xE0041]) + "end"
+        shown = S.display_text(hostile)
+        self.assertTrue(all(ch in "\n\t" or ch.isprintable() or unicodedata.category(ch) == "Zs" for ch in shown), repr(shown))
+        shown.encode("utf-8")                                                # and it can be printed on any UTF-8 terminal
+        self.assertEqual(S.display_text(shown), shown)                      # escaping is idempotent
+        self.assertIn("end", shown)
+
+    def test_safe_line_also_escapes_the_invisible_characters_that_are_not_format_characters(self):
+        for label, cp in FILLER_CHARS.items():
+            self.assertNotEqual(S.safe_line("a" + chr(cp) + "b"), "a" + chr(cp) + "b", label)
+            self.assertNotIn(chr(cp), S.safe_line("a" + chr(cp) + "b"), label)
+        self.assertEqual(S.safe_line("小芮（npc-a）"), "小芮（npc-a）")
+
+    def test_the_audit_does_not_let_a_filler_make_two_names_look_alike(self):
+        name = "zone" + chr(0xE0100)
+        tp = TempPack({name + "/environment.yaml": ENV, name + "/npcs/a.md": "broken"})
+        try:
+            root = tp.__enter__()
+        except OSError:
+            self.skipTest("this file system refuses such file names")
+        try:
+            report, _ = S.run_audit(root, strict=True)
+        finally:
+            tp.__exit__()
+        self.assertIn("zone" + BS + "U000e0100", report)
+        self.assertNotIn(chr(0xE0100), report)
+
+    def test_play_output_is_escaped_for_the_terminal_too(self):
+        sentences = ("霧貼著水面，遠處有槳聲。", "燈籠鏈在風裡輕響，水面碎成銀片。", "石階上的青苔被踩出一道淺痕，屋簷下滴著水。")
+        turns = [{"narration": text + chr(0x1B) + "[2J" + chr(0x202E), "present": [], "dialogue": [], "choices": ["a", "b"]}
+                 for text in sentences]
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "actions.txt"
+            script.write_text("/look\n" + chr(0x1B) + "[31m我四處看看\n", encoding="utf-8")
+            llm = FakeLLM([x for turn in turns for x in (PLAN, turn)])
+            out = io.StringIO()
+            with mock.patch.object(S, "LLM", return_value=llm), redirect_stdout(out):
+                self.assertEqual(S.main(["--zone", str(ZONE), "--pack-root", str(EXAMPLE), "--script", str(script),
+                                         "--base-url", "http://127.0.0.1:9/v1", "--model", "m"]), 0)
+        shown = out.getvalue()
+        self.assertIn(BS + "x1b[2J", shown)
+        self.assertIn(BS + "u202e", shown)
+        self.assertIn(BS + "x1b[31m我四處看看", shown)                          # the echoed script line, too
+        for bad in (chr(0x1B), chr(0x202E)):
+            self.assertNotIn(bad, shown)
+        self.assertEqual(len(llm.calls), 6)                                  # all three actions were played
+        self.assertEqual(shown.count(BS + "x1b[2J"), 3)                      # the model's text itself was not altered, only shown escaped
+
+    def test_dry_run_escapes_names_in_the_schema_too(self):
+        hostile = '"A' + BS + 'u009b2J' + chr(0xE0100) + '"'       # a C1 control (a YAML escape) and a filler: names may hold both
+        with TempPack({"z/npcs/a.md": npc(name=hostile)}) as root:
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(S.main(["--zone", str(root / "z"), "--pack-root", str(root), "--dry-run"]), 0)
+        for bad in (chr(0x9B), chr(0xE0100)):
+            self.assertNotIn(bad, out.getvalue())
+        self.assertIn(BS + "x9b2J" + BS + "U000e0100", out.getvalue())
+
+
+# --------------------------------------------------------------------------- what a request carries
+
+class RequestParameterTests(unittest.TestCase):
+    def test_request_parameters_are_what_the_body_carries(self):
+        self.assertEqual(S.request_parameters(), {"max_tokens": S.DEFAULT_MAX_TOKENS})
+        self.assertEqual(S.DEFAULT_MAX_TOKENS, 1200)
+        self.assertEqual(S.request_parameters({"top_p": 0.9}), {"max_tokens": 1200, "top_p": 0.9})
+        self.assertEqual(S.request_parameters({"max_tokens": 50}), {"max_tokens": 50})        # extra wins, as in the body
+        for extra in ({}, {"top_p": 0.9, "chat_template_kwargs": {"enable_thinking": False}}, {"max_tokens": 7}):
+            llm = S.LLM("http://127.0.0.1:9/v1", "real-model", temperature=0.8, extra=extra)
+            sent = ScriptedEndpoint(['{}'])
+            with mock.patch.object(llm.opener, "open", side_effect=sent):
+                llm.chat_json([{"role": "user", "content": "x"}], {"type": "object"}, "t")
+            body = sent.requests[0]
+            fixed = {"model", "messages", "temperature", "response_format"}
+            self.assertEqual({k: v for k, v in body.items() if k not in fixed}, S.request_parameters(extra))
+
+    def test_the_seed_help_says_what_the_seed_does(self):
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(SystemExit):
+            S.main(["--help"])
+        help_text = " ".join(out.getvalue().split())
+        self.assertIn("seeds the engine's weather only", help_text)
+        self.assertIn("not sent to the model", help_text)
+        self.assertIn("vary from run to run", help_text)
 
 
 if __name__ == "__main__":

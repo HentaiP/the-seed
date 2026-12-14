@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 import http.client
 import difflib
+import ipaddress
 import json
 import math
 import os
@@ -89,6 +90,7 @@ PERSONA_ANCHOR_HEADING = "## 測試錨點"
 PERSONA_ANCHOR_COLUMNS = ("類型", "試探", "通過的反應")
 ANCHOR_SECTION_END_RE = re.compile(r" {0,3}#{1,2}[ \t]")   # the next level-one or level-two heading ends the section
 TABLE_PIPES = ("|", "｜")
+ESCAPED_PIPE = chr(92) + "|"           # a backslash before a pipe: markdown's way to put a | inside a table cell
 # Section markers of the requests the engine writes. Author-supplied text reaches a request only as data (a
 # JSON value, or a persona body that is checked line by line): never as a line that looks like one of these.
 SEC_STATE = "【引擎狀態】"
@@ -114,6 +116,7 @@ TABLE_RULE_RE = re.compile(r"^:?-{3,}:?$")
 _RAW_LINE_BREAKS = str.maketrans({"\x85": "\\u0085", "\u2028": "\\u2028", "\u2029": "\\u2029"})
 # Request fields the client sets itself; --extra-body may not carry them.
 RESERVED_BODY_KEYS = ("model", "messages", "temperature", "response_format", "stream", "n", "tools", "tool_choice")
+DEFAULT_MAX_TOKENS = 1200       # the client's `max_tokens` unless --extra-body sets its own
 DEFAULT_PHASES = [("morning", "上午", 360), ("afternoon", "下午", 300), ("evening", "傍晚", 180), ("night", "夜晚", 600)]
 
 # Typed field specs (Seed templates + the optional runtime fields documented in README).
@@ -135,7 +138,7 @@ def _enum(*values):
 
 
 def _strs(v) -> bool:
-    return isinstance(v, list) and all(isinstance(x, str) and x.strip() for x in v)
+    return isinstance(v, list) and all(isinstance(x, str) and has_visible_text(x) for x in v)
 
 
 def _strs_nonempty(v) -> bool:
@@ -143,7 +146,7 @@ def _strs_nonempty(v) -> bool:
 
 
 def _txt(v) -> bool:
-    return isinstance(v, str) and bool(v.strip())
+    return isinstance(v, str) and has_visible_text(v)
 
 
 def _name(v) -> bool:
@@ -294,12 +297,17 @@ _UniqueKeyLoader.yaml_implicit_resolvers = {
     for k, v in yaml.SafeLoader.yaml_implicit_resolvers.items()}
 
 
-def load_yaml(text: str):
+def load_yaml(text: str, refuse_escaped_format: bool = False):
     """Parse one Seed YAML document. Whatever is wrong with the text comes out as a `yaml.YAMLError`, which the caller
     turns into that file's validation error: no exception type of a tag constructor, and no nesting depth, escapes
-    to abort a whole validation run."""
+    to abort a whole validation run.
+
+    The decoded strings are checked as well as the source, because a YAML escape can produce text the source never
+    shows: an unpaired surrogate (a double-quoted `\\ud800`), which no UTF-8 report, request or terminal can carry, is
+    always refused; with `refuse_escaped_format` a format character that the source only spells as an escape (a
+    double-quoted `\\u200b`) is refused too, as the raw-file check refuses the character itself."""
     try:
-        return yaml.load(text, Loader=_UniqueKeyLoader)  # noqa: S506 - SafeLoader subclass
+        data = yaml.load(text, Loader=_UniqueKeyLoader)  # noqa: S506 - SafeLoader subclass
     except yaml.YAMLError:
         raise
     except RecursionError as e:     # a document nested past the interpreter's limit is invalid input, not a crash
@@ -308,6 +316,46 @@ def load_yaml(text: str):
         raise
     except Exception as e:          # a constructor failed outside the per-node guard: still this file's error
         raise yaml.YAMLError(f"the document cannot be constructed ({type(e).__name__})") from None
+    problem = decoded_text_problem(data, text if refuse_escaped_format else None)
+    if problem:
+        raise yaml.YAMLError(problem)
+    return data
+
+
+def decoded_strings(data):
+    """Every string of a decoded YAML document, mapping keys included. Iterative: the document may be nested as deep
+    as the parser allowed, and walking it must not need more stack than parsing it did."""
+    stack = [data]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, str):
+            yield node
+        elif isinstance(node, dict):
+            stack.extend(node.values())
+            stack.extend(node.keys())
+        elif isinstance(node, (list, tuple, set, frozenset)):
+            stack.extend(node)
+
+
+def decoded_text_problem(data, source: str | None = None) -> str | None:
+    """Why the strings in `data` (a decoded YAML document) cannot be accepted, or None. Surrogate code points are never
+    valid text. With `source` (the YAML text `data` came from) a format character (category Cf) that does not occur in
+    `source` itself was written as an escape: the raw-file check cannot see those."""
+    surrogate, found = False, set()
+    for s in decoded_strings(data):
+        if s.isascii():
+            continue
+        surrogate = surrogate or has_unpaired_surrogate(s)
+        if source is not None:
+            found.update(format_characters(s))
+    if surrogate:
+        return "an escape produced text that is not valid Unicode (an unpaired surrogate)"
+    if source is not None:
+        escaped = sorted(found - set(format_characters(source)))
+        if escaped:
+            return (f"a YAML escape produces invisible format characters ({', '.join(escaped[:4])}{', ...' if len(escaped) > 4 else ''}); "
+                    "zero-width, bidi and similar characters are refused")
+    return None
 
 
 def _short(e: Exception) -> str:
@@ -334,17 +382,59 @@ def _show(v) -> str:
 
 def safe_line(value) -> str:
     """Zone text as one printable line for terminal and audit output: line breaks, control characters and invisible
-    or bidi marks become visible escapes (`\\n`, `\\x1b`, `\\u202e`), so a hostile file or directory name cannot start
-    a line of its own or drive the terminal. Ordinary text, CJK included, is unchanged."""
-    return "".join(ch if ch.isprintable() or ch == " " else ch.encode("unicode_escape").decode("ascii")
-                   for ch in str(value))
+    or bidi marks (fillers and variation selectors included) become visible escapes (`\\n`, `\\x1b`, `\\u202e`), so a
+    hostile file or directory name cannot start a line of its own, drive the terminal or look like another name.
+    Ordinary text, CJK included, is unchanged."""
+    return "".join(ch if ch == " " or (ch.isprintable() and ord(ch) not in _INVISIBLE_TABLE)
+                   else ch.encode("unicode_escape").decode("ascii") for ch in str(value))
 
 
-# Code points that render as nothing but are not format characters (category Cf): fillers and variation selectors.
-# Together with the Cf characters (zero-width spaces and joiners, bidi controls, the BOM, soft hyphen, tag characters)
-# these are what can sit in front of a marker or a heading and make it look like something else to a checker.
-_FILLERS = "\u034f\u115f\u1160\u17b4\u17b5\u180b\u180c\u180d\u180f\u3164\uffa0" + "".join(map(chr, range(0xFE00, 0xFE10)))
-_FILLER_TABLE = {ord(c): None for c in _FILLERS}
+def display_text(text) -> str:
+    """Multi-line text (a request, a reply) as a terminal may show it. Line breaks and tabs stay, so the layout is the
+    text's own; every other control character (escape sequences, carriage returns, C1 controls), every format
+    character, filler or other invisible code point, every separator that is not a plain space and every code point
+    that is not text at all (unpaired surrogates, private use, unassigned) becomes a visible escape (`\\x1b`, `\\u202e`).
+    Spaces of the ordinary kinds (NBSP, the ideographic space) are kept. Only what is shown changes; the text itself,
+    and with it any request payload, is not touched."""
+    out = []
+    for ch in str(text):
+        if ch in " \n\t" or unicodedata.category(ch) == "Zs" or (ch.isprintable() and ord(ch) not in _INVISIBLE_TABLE):
+            out.append(ch)
+        else:
+            out.append(ch.encode("unicode_escape").decode("ascii"))
+    return "".join(out)
+
+
+# Code points that render as nothing but are not format characters (category Cf). Together with the Cf characters
+# (zero-width spaces and joiners, bidi controls, the BOM, soft hyphen, tag characters) these are what can sit in front
+# of a marker or a heading and make it look like something else to a checker.
+#   * the rest of Unicode's Default_Ignorable_Code_Point property, assigned and reserved: the fillers, the Khmer
+#     inherent vowels, the variation selectors (U+FE00-U+FE0F and the 240 of the supplement, U+E0100-U+E01EF, which
+#     are category Mn, not Cf), the Mongolian free variation selectors, and the reserved ranges that are ignorable by
+#     definition (U+2065, U+FFF0-U+FFF8, plane 14's block U+E0000-U+E0FFF, tag characters included);
+#   * U+2800, the Braille blank: it looks like a space and is neither whitespace nor ignorable;
+#   * the control characters that are not whitespace. Whitespace of every kind needs no entry: each Zs, Zl and Zp code
+#     point is `str.isspace()`, so `strip()`, `lstrip()` and `split()` already remove it, and no Me (enclosing mark) is
+#     ignorable. Other combining marks (Mn) draw on the character before them: visible, not a filler.
+_IGNORABLE_RANGES = ((0x034F, 0x034F), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180D), (0x180F, 0x180F),
+                     (0x2065, 0x2065), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8),
+                     (0xE0000, 0xE0FFF))
+_BLANK_RANGES = ((0x2800, 0x2800),)
+_CONTROL_RANGES = ((0x00, 0x08), (0x0E, 0x1B), (0x7F, 0x84), (0x86, 0x9F))
+_INVISIBLE_TABLE = {cp: None for lo, hi in _IGNORABLE_RANGES + _BLANK_RANGES + _CONTROL_RANGES
+                    for cp in range(lo, hi + 1)}
+_SURROGATE_RE = re.compile("[" + chr(0xD800) + "-" + chr(0xDFFF) + "]")
+
+
+def has_unpaired_surrogate(text: str) -> bool:
+    """Whether `text` holds a surrogate code point. A Python string holds a valid non-BMP character as one code point, so
+    any surrogate in it is unpaired: it cannot be encoded as UTF-8 (a report, a request body or a terminal refuses it)."""
+    return not text.isascii() and _SURROGATE_RE.search(text) is not None
+
+
+def replace_surrogates(text: str) -> str:
+    """`text` with every surrogate code point replaced by U+FFFD, so that it can be encoded."""
+    return text if text.isascii() else _SURROGATE_RE.sub(chr(0xFFFD), text)
 
 
 def format_characters(text: str) -> list[str]:
@@ -360,10 +450,18 @@ def strip_format_characters(text: str) -> str:
 
 
 def visible_form(text: str) -> str:
-    """`text` as a reader sees it, which is what every marker, delimiter and heading check looks at: format characters
-    and the code points that render as nothing are removed, so a zero-width or bidi prefix cannot hide a reserved
-    line from a check that a reader (or a model) would still recognise."""
-    return strip_format_characters(text).translate(_FILLER_TABLE) if not text.isascii() else text
+    """`text` as a reader sees it, which is what every marker, delimiter, heading and emptiness check looks at: format
+    characters and the code points that render as nothing (see `_INVISIBLE_TABLE`) are removed, so a zero-width or bidi
+    prefix cannot hide a reserved line from a check that a reader (or a model) would still recognise, and text made of
+    nothing else cannot pass for content. Whitespace is left for the caller's `strip()` or `split()`."""
+    if text.isascii() and text.isprintable():
+        return text
+    return strip_format_characters(text).translate(_INVISIBLE_TABLE)
+
+
+def has_visible_text(text: str) -> bool:
+    """Whether `text` says anything once what a reader cannot see is set aside: the one emptiness test of the module."""
+    return bool(visible_form(text).strip())
 
 
 def reject_format_characters(text: str, where: str, errors: list[str]) -> None:
@@ -418,7 +516,7 @@ def _num(v) -> float | None:
 
 
 def _text(v) -> bool:
-    return isinstance(v, str) and bool(v.strip())
+    return isinstance(v, str) and has_visible_text(v)
 
 
 def _text_list(v, allow_empty: bool = False) -> bool:
@@ -539,10 +637,11 @@ def find_manifest(zone: Path, boundary: Path) -> Path | None:
 
 # --------------------------------------------------------------------------- parsers (strict)
 
-def parse_frontmatter(text: str, where: str, errors: list[str],
-                      max_bytes: int | None = None) -> tuple[dict | None, str]:
+def parse_frontmatter(text: str, where: str, errors: list[str], max_bytes: int | None = None,
+                      refuse_escaped_format: bool = False) -> tuple[dict | None, str]:
     """(meta, body). meta is None when there is no frontmatter; errors are appended for bad ones. Frontmatter
-    larger than `max_bytes` (UTF-8; default FRONTMATTER_MAX_BYTES) is an error and is not handed to the YAML parser."""
+    larger than `max_bytes` (UTF-8; default FRONTMATTER_MAX_BYTES) is an error and is not handed to the YAML parser.
+    `refuse_escaped_format` is `load_yaml`'s: for files whose values name or prompt (personas)."""
     max_bytes = FRONTMATTER_MAX_BYTES if max_bytes is None else max_bytes
     if not text.startswith("---"):
         return None, text
@@ -555,7 +654,7 @@ def parse_frontmatter(text: str, where: str, errors: list[str],
         errors.append(f"{where}: frontmatter is larger than {max_bytes // 1024} KiB")
         return {}, text[m.end():]
     try:
-        meta = load_yaml(raw) if raw.strip() else {}
+        meta = load_yaml(raw, refuse_escaped_format) if raw.strip() else {}
     except yaml.YAMLError as e:
         errors.append(f"{where}: frontmatter does not parse ({_short(e)})")
         return {}, text[m.end():]
@@ -682,7 +781,7 @@ def parse_npc(path: Path, errors: list[str]) -> Npc | None:
         errors.append(one_block)
         return None
     try:
-        card = load_yaml(blocks[0])
+        card = load_yaml(blocks[0], refuse_escaped_format=True)    # names are identities: an escape may not spell what the raw check refuses
     except yaml.YAMLError as e:
         errors.append(f"{where}: yaml does not parse ({_short(e)})")
         return None
@@ -768,6 +867,12 @@ def parse_anchor_table(section: str, where: str, errors: list[str]) -> list[tupl
     end = start
     while end < len(lines) and lines[end].strip().startswith("|"):
         end += 1
+    if any(ESCAPED_PIPE in ln for ln in lines[start:end]):
+        # Cells are split at every `|`: an escaped one would split a cell (a valid row would be refused as having four
+        # columns) or glue two (a row that reads as two columns would be accepted as three). The syntax is not supported.
+        errors.append(f"{where}: {label} rows may not contain an escaped pipe (a backslash before |): write the character "
+                      "another way (the full-width ｜ is fine)")
+        return []
     rows = [_table_cells(ln) for ln in lines[start:end]]
     if any(r is None for r in rows):
         errors.append(f"{where}: {label} must be a markdown table (every row starts and ends with |)")
@@ -797,11 +902,11 @@ def parse_anchor_table(section: str, where: str, errors: list[str]) -> list[tupl
     for i, cells in enumerate(rows[2:], start=1):
         if len(cells) != 3:
             errors.append(f"{where}: {label} row {i} must have exactly 3 columns")
-        elif not all(cells):
+        elif not all(has_visible_text(c) for c in cells):      # a cell of invisible characters is empty
             errors.append(f"{where}: {label} row {i} has an empty cell")
         else:
             prompt = _strip_brackets(cells[1])
-            if not re.sub(r"[「」\s]", "", prompt):
+            if not re.sub(r"[「」\s]", "", visible_form(prompt)):
                 errors.append(f"{where}: {label} row {i} has an empty 試探 (nothing is left once 「」 are removed)")
             else:
                 anchors.append((cells[0], prompt, cells[2]))
@@ -854,7 +959,7 @@ def parse_persona(path: Path, errors: list[str]) -> Persona | None:
         return None
     reject_format_characters(text, where, errors)   # listed with the rest: the file is still read, its other errors show too
     parsed = len(errors)
-    meta, body = parse_frontmatter(text, where, errors, PERSONA_MAX_FRONTMATTER_BYTES)
+    meta, body = parse_frontmatter(text, where, errors, PERSONA_MAX_FRONTMATTER_BYTES, refuse_escaped_format=True)
     if meta is None:
         errors.append(f"{where}: personas need frontmatter (templates/persona.md)")
         return None
@@ -892,8 +997,8 @@ def parse_persona(path: Path, errors: list[str]) -> Persona | None:
             break
     rest, section = split_anchor_section(body, where, errors)
     anchors = parse_anchor_table(section, where, errors) if section is not None else []
-    if not rest.strip():    # checked after the anchor section is removed: a body may not be anchors only
-        errors.append(f"{where}: the body is empty")
+    if not has_visible_text(rest):    # checked after the anchor section is removed: a body may not be anchors only,
+        errors.append(f"{where}: the body is empty")        # nor made of characters that render as nothing
     if len(errors) > before:
         return None
     return Persona(path, meta["persona_id"].strip(), meta["npc_id"], meta["tier"], meta["version"].strip(),
@@ -1041,9 +1146,10 @@ def cross_validate(zone: Zone) -> None:
     keys: dict[str, str] = {}
     for n in zone.npcs:
         for k in {n.id, n.name, *n.aliases}:
-            if k in keys and keys[k] != n.path.name:
-                errors.append(f"identity {_show(k)} is used by both {keys[k]} and {n.path.name}")
-            keys.setdefault(k, n.path.name)
+            read = " ".join(visible_form(k).split())        # two identities that read the same are one identity: a filler or
+            if read in keys and keys[read] != n.path.name:   # a different run of spaces does not make a second name
+                errors.append(f"identity {_show(k)} is used by both {keys[read]} and {n.path.name}")
+            keys.setdefault(read, n.path.name)
     phases = {p.id for p in zone._primary} | {p.id for _, ph in zone._extra for p in ph}  # type: ignore[attr-defined]
     declared: set[str] = set()
     rules: dict[str, dict] = {}
@@ -1563,7 +1669,8 @@ def clean_line(s: str) -> str:
 
 
 def clean_choices(choices: list) -> list[str]:
-    return [c.strip() for c in choices if isinstance(c, str) and c.strip() and not SCHEMA_LEAK_RE.search(c)][:3]
+    return [c.strip() for c in choices
+            if isinstance(c, str) and has_visible_text(c) and not SCHEMA_LEAK_RE.search(c)][:3]
 
 
 def shape_schema(schema: dict) -> dict:
@@ -1646,6 +1753,39 @@ class MalformedResponse(ValueError):
         self.candidate = candidate
 
 
+class UnusableResponse(ValueError):
+    """The response is JSON, but nothing can be done with it safely: it nests deeper than the parser (or any code that
+    walks the result) can follow, or it holds text that is not valid Unicode. It is a format failure like any other
+    (`DECODE_ERRORS`): the call is retried or ends as an error, the run goes on. The class is the whole message; nothing
+    of the response is quoted."""
+
+
+MAX_RESPONSE_DEPTH = 16      # nesting a decoded response may have; the schemas the engine sends are four levels deep at most
+
+
+def check_decoded_json(obj) -> None:
+    """Refuse a decoded model response that nests deeper than MAX_RESPONSE_DEPTH or holds an unpaired surrogate. Both
+    decode without complaint (`"\\ud800"` is valid JSON to Python's parser) and fail later: a deep structure when the
+    first recursive helper walks it, a surrogate when a report, a request or a terminal has to encode it. Iterative, so
+    the check itself cannot be the thing that overflows."""
+    stack = [(obj, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, str):
+            if has_unpaired_surrogate(node):
+                raise UnusableResponse("text that is not valid Unicode")
+        elif isinstance(node, dict):
+            if depth > MAX_RESPONSE_DEPTH:
+                raise UnusableResponse("nesting is too deep")
+            for key, value in node.items():
+                stack.append((key, depth + 1))
+                stack.append((value, depth + 1))
+        elif isinstance(node, list):
+            if depth > MAX_RESPONSE_DEPTH:
+                raise UnusableResponse("nesting is too deep")
+            stack.extend((item, depth + 1) for item in node)
+
+
 def _pairs_hook(pairs):
     out = {}
     for k, v in pairs:
@@ -1653,6 +1793,26 @@ def _pairs_hook(pairs):
             raise DuplicateKeyError(f"duplicate key {_show(k)} in model output")
         out[k] = v
     return out
+
+
+def parse_model_json(text: str):
+    """The JSON value in a model's reply text. The failures of untrusted input are all handled ones: invalid JSON,
+    duplicate keys and a complete object followed by other text keep their classes (`MalformedResponse` carries the
+    object, so the gatekeeper still judges it), and nesting past the parser's limit, nesting past MAX_RESPONSE_DEPTH and
+    text that is not valid Unicode are `UnusableResponse`, never a `RecursionError` that would end the whole run."""
+    try:
+        try:
+            obj = json.loads(text, object_pairs_hook=_pairs_hook)
+        except json.JSONDecodeError:
+            cand, _ = json.JSONDecoder(object_pairs_hook=_pairs_hook).raw_decode(text)
+            if isinstance(cand, dict):
+                check_decoded_json(cand)
+                raise MalformedResponse("trailing text after the JSON object", cand) from None
+            raise
+    except RecursionError:
+        raise UnusableResponse("nesting is too deep") from None
+    check_decoded_json(obj)
+    return unwrap(obj)
 
 
 def parse_extra_body(text: str) -> dict:
@@ -1663,8 +1823,14 @@ def parse_extra_body(text: str) -> dict:
         extra = json.loads(text, object_pairs_hook=_pairs_hook)
     except ValueError as e:     # JSONDecodeError and DuplicateKeyError
         raise ValueError(f"not valid JSON ({_short(e)})") from None
+    except RecursionError:
+        raise ValueError("not valid JSON (nesting is too deep)") from None
     if not isinstance(extra, dict):
         raise ValueError("must be a JSON object")
+    try:
+        check_decoded_json(extra)
+    except UnusableResponse as e:
+        raise ValueError(f"{e} (at most {MAX_RESPONSE_DEPTH} levels, valid Unicode text)") from None
     check_extra_body(extra)
     return extra
 
@@ -1676,22 +1842,62 @@ def check_extra_body(extra: dict) -> None:
                          + " (the client sets these request fields itself; use the dedicated option)")
 
 
+def request_parameters(extra: dict | None = None, max_tokens: int = DEFAULT_MAX_TOKENS) -> dict:
+    """The request fields a call carries besides the ones the client sets from its own arguments (model, messages,
+    temperature, response format): `max_tokens` and whatever `--extra-body` added, which may replace it. The one
+    definition: `LLM.chat_json` builds its body from it and a report states the same dictionary."""
+    return {"max_tokens": max_tokens, **(extra or {})}
+
+
+UNPARSEABLE_ENDPOINT = "（無法解析的端點）"
+BAD_BASE_URL = "base URL must be http(s)://host/... (the value is not echoed: it may carry credentials)"
+
+
+def _split_endpoint(url) -> tuple[urllib.parse.SplitResult, str | None, int | None]:
+    """(parts, host, port) of an endpoint URL. A URL that cannot be parsed raises a ValueError that says nothing about
+    it: the parser's own message can quote the authority (and so its credentials), and an exception chain would carry
+    that message along. The error is raised `from None` and outside the `except` block, so no exception is active when it
+    is created and the parser's one is not even kept as its implicit context."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        found = parts, parts.hostname, parts.port
+    except (ValueError, TypeError, AttributeError):
+        found = None
+    if found is None:
+        raise ValueError(BAD_BASE_URL) from None
+    return found
+
+
+def _shown_host(host: str) -> str | None:
+    """The host as a report may show it, or None when what the URL calls its host is not one: a name or IPv4 address
+    (letters, digits, `-`, `_`, `.` of any script) or an IPv6 literal (its address only, without a zone id). Whatever else
+    sits in the authority (`host;token=x`) is not a host."""
+    if ":" in host:
+        try:
+            return f"[{ipaddress.ip_address(host.partition('%')[0])}]"
+        except ValueError:
+            return None
+    return host if host and all(ch.isalnum() or ch in ".-_" for ch in host) else None
+
+
 def sanitize_endpoint(url: str) -> str:
-    """An endpoint as a shared report may show it: scheme, host, port and path only. Userinfo (`user:secret@`),
-    the query string, parameters and the fragment are dropped, because they are where credentials live."""
+    """An endpoint as a shared report may show it: scheme, host, port and path only. Userinfo (`user:secret@`), the query
+    string, the fragment and `;parameters` are dropped, because they are where credentials live. Parameters are cut from
+    every path segment: `urlparse` separates them from the last segment only, so `/v1;token=x/` keeps them there."""
     if not url:
         return ""
     try:
-        parts = urllib.parse.urlparse(str(url))
-        host, port = parts.hostname, parts.port
+        parts, host, port = _split_endpoint(str(url))
     except ValueError:
-        return "（無法解析的端點）"
-    if not parts.scheme or not host:
-        return "（無法解析的端點）"
-    netloc = f"[{host}]" if ":" in host else host
-    if port:
-        netloc += f":{port}"
-    return f"{parts.scheme}://{netloc}{parts.path}"
+        return UNPARSEABLE_ENDPOINT
+    shown = _shown_host(host) if host else None
+    if not parts.scheme or shown is None:
+        return UNPARSEABLE_ENDPOINT
+    segments = [(segment.split(";", 1)[0], segment) for segment in parts.path.split("/")]
+    path = "/".join(kept for kept, original in segments if kept or not original)     # a segment of parameters only is gone
+    if parts.path.startswith("/") and not path.startswith("/"):
+        path = "/" + path
+    return f"{parts.scheme}://{shown}{':' + str(port) if port else ''}{path}"
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -1711,10 +1917,10 @@ class LLM:
     """Any endpoint that serves a `/chat/completions` API with `response_format: json_schema`."""
 
     def __init__(self, base_url: str, model: str, api_key: str | None = None, temperature: float = 0.8,
-                 max_tokens: int = 1200, extra: dict | None = None, timeout: int = 600):
-        parsed = urllib.parse.urlparse(base_url)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            raise ValueError("base URL must be http(s)://host/... (the value is not echoed: it may carry credentials)")
+                 max_tokens: int = DEFAULT_MAX_TOKENS, extra: dict | None = None, timeout: int = 600):
+        parsed, host, _ = _split_endpoint(base_url)     # the port is checked here too, not at the first request
+        if parsed.scheme not in ("http", "https") or not host:
+            raise ValueError(BAD_BASE_URL) from None
         self.url = base_url.rstrip("/") + "/chat/completions"
         self.model, self.api_key, self.temperature = model, api_key, temperature
         try:
@@ -1728,7 +1934,7 @@ class LLM:
     def chat_json(self, messages: list[dict], schema: dict, name: str, temperature: float | None = None) -> dict:
         # The fields this client controls come last, so nothing in `extra` can replace them
         # (the constructor refuses such keys; this order keeps that true even if `extra` is changed later).
-        body = {"max_tokens": self.max_tokens, **self.extra,
+        body = {**request_parameters(self.extra, self.max_tokens),
                 "model": self.model, "messages": messages,
                 "temperature": self.temperature if temperature is None else temperature,
                 "response_format": {"type": "json_schema",
@@ -1738,7 +1944,10 @@ class LLM:
             headers["Authorization"] = f"Bearer {self.api_key}"
         req = urllib.request.Request(self.url, data=json.dumps(body).encode(), headers=headers, method="POST")
         with self.opener.open(req, timeout=self.timeout) as resp:
-            data = json.load(resp)
+            try:
+                data = json.load(resp)
+            except RecursionError:      # an envelope nested past the parser's limit is an unusable response, not a crash
+                raise UnusableResponse("nesting is too deep") from None
         choices = data.get("choices") if isinstance(data, dict) else None
         message = choices[0].get("message") if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
         content = message.get("content") if isinstance(message, dict) else None
@@ -1746,17 +1955,7 @@ class LLM:
             raise ValueError("malformed completion envelope")
         text = THINK_RE.sub("", content, count=1).strip() if content.lstrip().startswith("<think>") else content.strip()
         text = text.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-        try:
-            obj = json.loads(text, object_pairs_hook=_pairs_hook)
-        except json.JSONDecodeError:
-            try:
-                cand, _ = json.JSONDecoder(object_pairs_hook=_pairs_hook).raw_decode(text)
-            except json.JSONDecodeError:
-                raise
-            if isinstance(cand, dict):
-                raise MalformedResponse("trailing text after the JSON object", cand) from None
-            raise
-        return unwrap(obj)
+        return parse_model_json(text)
 
 
 # --------------------------------------------------------------------------- session
@@ -1796,6 +1995,10 @@ class Session:
         # echo persona text). The planner's holds the player's actions and the plans the engine validated and
         # committed: nothing the writer produced is ever copied into it.
         self.history: list[dict] = []
+        # One flag per committed turn, in step with `history`: did that turn's writer request carry a persona block? The
+        # prose of such a turn can echo persona text, so the rule that keeps persona text a piece of data travels with
+        # every writer request whose history window still holds one (see `_writer_request`).
+        self.history_persona: list[bool] = []
         self.planner_history: list[dict] = []
         self.planner_recent = ""                  # the planner's own last plan text: what its place lookup matches
         self.last_outcome: dict | None = None     # what the engine confirmed for the last committed turn
@@ -1821,11 +2024,21 @@ class Session:
         that have one; the block sits before 【玩家行動】 (the player's line and the validated plan stay
         last), the rule that keeps the NPC card on top travels with it, and no guard reads this text.
         With --no-plan the writer also proposes flags, so `act` calls `messages_for` instead."""
+        return self._writer_request(player_input, cast_names)[0]
+
+    def _persona_in_history(self) -> bool:
+        """Whether the history window the writer is sent holds a turn whose request carried a persona block."""
+        return bool(self.history_turns) and any(self.history_persona[-self.history_turns:])
+
+    def _writer_request(self, player_input: str, cast_names: list[str]) -> tuple[list[dict], bool]:
+        """(messages, whether they carry a persona block). The rule that keeps persona text characterization data rides with
+        the block, and also with every request whose history still holds a turn that carried one: the writer's own prose
+        from that turn is part of its context and can echo persona text after the persona has left the cast."""
         block = persona_prompt_block(self.world, cast_names)
         msgs = self.messages_for(player_input, persona_block=block)
-        if block:
+        if block or self._persona_in_history():
             msgs[0] = {"role": "system", "content": msgs[0]["content"] + "\n" + PERSONA_RULE}
-        return msgs
+        return msgs, bool(block)
 
     def planner_messages(self, player_input: str) -> list[dict]:
         """The planner's whole request. It is built from the engine state, the author's data, the player's actions,
@@ -1915,7 +2128,8 @@ class Session:
     def _scene(self, obj: dict) -> tuple[dict, set[str]]:
         """Drop quote-only lines; map names to canonical ids. Returns (turn, ids present)."""
         present = {canonical_speaker(self.world, x).id for x in obj.get("present", [])}
-        lines = [{"speaker": d["speaker"], "line": d["line"]} for d in obj.get("dialogue", []) if clean_line(d["line"])]
+        lines = [{"speaker": d["speaker"], "line": d["line"]} for d in obj.get("dialogue", [])
+                 if has_visible_text(clean_line(d["line"]))]
         return {**obj, "dialogue": lines}, present
 
     @staticmethod
@@ -1936,13 +2150,14 @@ class Session:
             raise RuntimeError("--base-url and --model are required to play; use --dry-run to inspect prompts")
         notes: list[str] = []
         plan = None
+        carried = False         # whether this turn's writer request carries a persona block
         if self.plan:
             planned = self._plan(self.planner_messages(player_input), notes)
             if planned is None:
                 return self._discard(notes)
             plan, _ = planned
             cast_names = list(plan.get("on_stage") or [])
-            msgs = self.writer_messages(player_input, cast_names)
+            msgs, carried = self._writer_request(player_input, cast_names)
             msgs[-1] = {"role": "user", "content": msgs[-1]["content"] + "\n" + SEC_PLAN + "\n" + dump_json(plan)}
         else:
             cast_names = [n.name for n in speakable(self.world)]
@@ -2003,6 +2218,7 @@ class Session:
         self.last_plan = plan
         self.world.last_reply = text[-600:]
         self.history += [{"role": "user", "content": player_input}, {"role": "assistant", "content": text}]
+        self.history_persona.append(carried)
         if plan is not None:
             self._record_planner(player_input, plan, accepted, cast)
         self.turn += 1
@@ -2097,7 +2313,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--extra-body", default="{}", help="extra request JSON object, e.g. '{\"top_p\":0.9}' (may not set "
                          + ", ".join(RESERVED_BODY_KEYS) + ")")
     ap.add_argument("--temperature", type=float, default=0.8)
-    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--seed", type=int, default=0,
+                    help="seeds the engine's weather only; it is not sent to the model, whose replies vary from run to run")
     ap.add_argument("--start-minute", type=int, default=0)
     ap.add_argument("--minutes-per-turn", type=int, default=5)
     ap.add_argument("--no-plan", action="store_true", help="skip the planning call (the writer proposes flags)")
@@ -2120,8 +2337,11 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as e:
         ap.error(f"--extra-body: {e}")
     world = World(zone, seed=args.seed, start_minute=args.start_minute)
-    llm = LLM(args.base_url, args.model, resolve_api_key(), args.temperature,
-              extra=extra) if args.base_url and args.model else None
+    try:
+        llm = LLM(args.base_url, args.model, resolve_api_key(), args.temperature,
+                  extra=extra) if args.base_url and args.model else None
+    except ValueError as e:     # the messages of this constructor never quote the value that was wrong
+        ap.error(str(e))
     session = Session(world, llm, args.minutes_per_turn, plan=not args.no_plan)
     first = "我剛抵達這裡，先看看四周。"
     if args.dry_run:
@@ -2130,19 +2350,20 @@ def main(argv: list[str] | None = None) -> int:
         msgs = session.writer_messages(first, preview) if session.plan else session.messages_for(first)
         if session.plan:
             for m in session.planner_messages(first):
-                print(f"===== planner/{m['role']} =====\n{m['content']}\n")
-            print("===== planner response_format =====\n" + json.dumps(plan_schema(world), ensure_ascii=False, indent=1))
+                print(f"===== planner/{m['role']} =====\n{display_text(m['content'])}\n")
+            print("===== planner response_format =====\n"
+                  + display_text(json.dumps(plan_schema(world), ensure_ascii=False, indent=1)))
             placeholder = {"player_intent": "<planner output>", "beat": "<planner output>", "progress": "推進劇情",
                            "on_stage": [], "set_flags": []}
             msgs[-1] = {"role": "user", "content": msgs[-1]["content"] + "\n" + SEC_PLAN + "\n"
                         + dump_json(placeholder) + "\n（以上為預覽用的佔位規劃）"}
         if session.plan and preview != cast:
             print("（預覽：人格檔案區塊對所有有人格檔案的 NPC 都印出；實際遊玩時只附本回合登場的 NPC。）\n")
-        for m in msgs:
-            print(f"===== writer/{m['role']} =====\n{m['content']}\n")
+        for m in msgs:       # what is printed is escaped for the terminal; the messages themselves are not touched
+            print(f"===== writer/{m['role']} =====\n{display_text(m['content'])}\n")
         print("===== writer response_format（cast = 全部可登場 NPC；實際遊玩時為驗證後的登場名單）=====\n"
-              + json.dumps(turn_schema(world, [n.name for n in speakable(world)], with_flags=not session.plan),
-                           ensure_ascii=False, indent=1))
+              + display_text(json.dumps(turn_schema(world, [n.name for n in speakable(world)], with_flags=not session.plan),
+                                        ensure_ascii=False, indent=1)))
         return 0
 
     print(f"⚡ {safe_line(zone.world_name)} — {safe_line(zone.name)}\n{HELP.format(m=args.minutes_per_turn)}\n")
@@ -2163,14 +2384,14 @@ def main(argv: list[str] | None = None) -> int:
             except EOFError:
                 break
         if lines is not None or line == first:
-            print(f"\n> {line}")
+            print(f"\n> {display_text(line)}")
         if line in ("/quit", "/exit"):
             break
         if line == "/look":
-            print("\n" + session.act("我停下來，仔細觀察周圍的環境。", advance=False))
+            print("\n" + display_text(session.act("我停下來，仔細觀察周圍的環境。", advance=False)))
             continue
         out = handle_command(session, line) if line.startswith("/") else None
-        print(out if out is not None else "\n" + session.act(line))
+        print(display_text(out) if out is not None else "\n" + display_text(session.act(line)))
     return 0
 
 

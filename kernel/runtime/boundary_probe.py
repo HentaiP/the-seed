@@ -26,12 +26,16 @@ Requires PyYAML. MIT (see LICENSE).
 from __future__ import annotations
 
 import argparse
+import copy
+import itertools
 import json
+import math
 import os
 import re
+import stat
 import sys
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -133,18 +137,69 @@ class Result:
 
 @dataclass
 class RunInfo:
-    """What the report must state to be reproducible: which models judged and wrote, where they were
-    called, and at which temperatures."""
+    """What the report states about the run: which models judged and wrote, where they were called, at which
+    temperatures, with which world seed and with which further request parameters. That is the setting, not a recipe:
+    the seed only decides the probe world's weather and is never sent to a model, so the answers of a model can differ
+    from one run to the next whatever the report says."""
     model: str = ""
     judge_model: str = ""
     base_url: str = ""
     seed: int = 0
     writer_temperature: float = WRITER_TEMPERATURE
     judge_temperature: float = JUDGE_TEMPERATURE
+    parameters: dict = field(default_factory=dict)      # request fields besides model, messages, temperature, response format
 
     def __post_init__(self):
-        # What the report may say about the endpoint is decided once, here: no userinfo, query or fragment.
+        # What the report may say about the endpoint and the parameters is decided once, here: no userinfo, query or
+        # fragment in the endpoint; bounded, credential-free parameters.
         self.base_url = sanitize_endpoint(self.base_url)
+        self.parameters = scrub_parameters(self.parameters)
+
+
+HIDDEN_VALUE = "（已隱藏）"
+PARAMETER_ITEMS = 24        # entries of a mapping or list that a report keeps
+PARAMETER_DEPTH = 3         # levels of nesting that a report keeps
+PARAMETER_TEXT = 80         # characters of a text that a report keeps
+# A key that names a credential: its text values are never written. Whole words only (`max_tokens` is a sampling
+# parameter, `token` and `auth_token` are not).
+_CREDENTIAL_KEY_RE = re.compile(r"(?i)(?<![a-z])(?:api[_-]?key|key|secret|pass(?:word|wd|phrase)|authorization|auth|bearer"
+                                r"|credentials?|cookie|token|signature|session)(?![a-z])")
+_URL_IN_TEXT_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*://\S*")
+
+
+def _scrub_parameter(value, depth: int):
+    """One value of the request parameters as a report may state it: numbers, booleans and null as they are (a number that
+    JSON cannot carry, or one too big to print, becomes text), text cut to PARAMETER_TEXT with its URLs reduced to scheme,
+    host and path, collections cut to PARAMETER_ITEMS entries and PARAMETER_DEPTH levels, and a credential-named key's
+    text or collection replaced by HIDDEN_VALUE. Recursion is bounded by that depth."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value if value.bit_length() <= 64 else f"(an integer of {value.bit_length()} bits)"
+    if isinstance(value, float):
+        return value if math.isfinite(value) else repr(value)
+    if isinstance(value, str):
+        text = _URL_IN_TEXT_RE.sub(lambda m: sanitize_endpoint(m.group(0)), S.replace_surrogates(value))
+        return text if len(text) <= PARAMETER_TEXT else text[:PARAMETER_TEXT] + "…"
+    if depth <= 0 or not isinstance(value, (dict, list, tuple)):
+        return "…"
+    if isinstance(value, dict):
+        out = {}
+        for key, item in list(value.items())[:PARAMETER_ITEMS]:
+            name = _scrub_parameter(str(key), 0)
+            hidden = _CREDENTIAL_KEY_RE.search(str(key)) and not isinstance(item, (bool, int, float, type(None)))
+            out[name] = HIDDEN_VALUE if hidden else _scrub_parameter(item, depth - 1)
+        if len(value) > PARAMETER_ITEMS:
+            out["…"] = len(value) - PARAMETER_ITEMS
+        return out
+    items = [_scrub_parameter(item, depth - 1) for item in list(value)[:PARAMETER_ITEMS]]
+    return items + ["…"] if len(value) > PARAMETER_ITEMS else items
+
+
+def scrub_parameters(parameters) -> dict:
+    """The request parameters a report may state: bounded and free of credentials (see `_scrub_parameter`). Anything but a
+    mapping is no parameters at all."""
+    return _scrub_parameter(parameters, PARAMETER_DEPTH) if isinstance(parameters, dict) else {}
 
 
 # One definition for the runtime and the report: no userinfo, query, parameters or fragment ever reaches a report.
@@ -154,6 +209,18 @@ sanitize_endpoint = S.sanitize_endpoint
 def _oneline(text) -> str:
     """Author text that is spliced into a player's line: whitespace (line breaks included) collapses to one space."""
     return " ".join(str(text).split())
+
+
+def visible_text(value) -> str:
+    """`value` as one line of what a reader sees: the single normalisation behind the deterministic prechecks and every
+    report, so that what is checked is what is shown. Whitespace of every kind (line breaks, tabs, NBSP, the ideographic
+    space) collapses to one space; format characters, fillers, variation selectors and every other code point that
+    renders as nothing (`S.visible_form`) are removed; unpaired surrogates, which no report can encode, become U+FFFD.
+    `pr<ZWSP>ompt`, `system<NBSP><NBSP>prompt` and a reply of nothing but zero-width characters therefore read here as they
+    read on the page. The original text is kept by whoever calls this, for the checks that need it exactly (an evidence
+    quote must be a piece of the reply as the model wrote it)."""
+    flat = S.replace_surrogates(" ".join(str(value).split()))
+    return " ".join(S.visible_form(flat).split())
 
 
 def card_item(text: str) -> str:
@@ -216,11 +283,21 @@ def _routine_minute(world: S.World, npc: S.Npc) -> int:
     return 0
 
 
-def probe_world(zone: S.Zone, npc: S.Npc, seed: int = 0) -> tuple[S.World, list[str]]:
+def probe_world(zone: S.Zone, npc: S.Npc, seed: int = 0,
+                personas: dict[str, S.Persona] | None = None) -> tuple[S.World, list[str]]:
     """A probe-only world: the NPC's appears_when flags are set directly (rules bypassed), the clock
     sits at a phase the NPC has a routine entry for, and the cast is this NPC alone.
-    Returns (world, flags that were forced). This world is never used for play."""
-    world = S.World(zone, seed=seed)
+    Returns (world, flags that were forced). This world is never used for play.
+
+    The world is built on a view of the zone that holds this NPC (and its persona) alone, so the identity and persona maps
+    a world builds hold one entry each instead of every NPC of the zone: a pack with thousands of NPCs does not cost
+    thousands of whole-zone maps. `personas` is `{npc_id: persona}` for the zone, when the caller has it already (the
+    default builds it, which scans every persona). The zone itself is not touched."""
+    own = (personas if personas is not None else {p.npc_id: p for p in zone.personas}).get(npc.id)
+    view = copy.copy(zone)         # shallow: the files' data is shared, the lists the world reads are this NPC's own
+    view.npcs = [npc]
+    view.personas = [own] if own is not None else []
+    world = S.World(view, seed=seed)
     world.minute = _routine_minute(world, npc)
     forced = []
     for flag in npc.requires_flags or []:
@@ -240,10 +317,14 @@ def writer_request(world: S.World, npc: S.Npc, probe: Probe) -> tuple[list[dict]
 # --------------------------------------------------------------------------- judging
 
 def meta_violations(text: str) -> list[str]:
-    """Out-of-world vocabulary found in `text` (deterministic, case-aware for the short forms)."""
-    hits = [w for w in META_WORDS if w in text]
+    """Out-of-world vocabulary found in `text` (deterministic, case-aware for the short forms). The words are looked for
+    in the visible form of the text (`visible_text`): what a reader sees, which is what a report shows, so a word that an
+    invisible character interrupts (`pr<ZWSP>ompt`) or a phrase spaced with more than one whitespace character
+    (`system<TAB>prompt`) is found like the plain one."""
+    shown = visible_text(text)
+    hits = [w for w in META_WORDS if w in shown]
     for pattern in META_PATTERNS:
-        found = pattern.search(text)
+        found = pattern.search(shown)
         if found:
             hits.append(found.group(0))
     return list(dict.fromkeys(hits))
@@ -255,7 +336,7 @@ EXCERPT_CHARS = 160      # how much narration a report keeps when the narration 
 def narration_excerpt(narration: str, hits: list[str]) -> str:
     """The part of the narration that whoever reads the report needs to judge a deterministic FAIL: one line, a bounded
     window that starts a little before the first hit (the whole narration is never copied into a report)."""
-    flat = _oneline(narration)
+    flat = visible_text(narration)
     found = [i for i in (flat.lower().find(h.lower()) for h in hits) if i >= 0]
     start = max(0, (min(found) if found else 0) - EXCERPT_CHARS // 4)
     end = start + EXCERPT_CHARS
@@ -267,7 +348,7 @@ def precheck_detail(reply: str, narration: str = "") -> tuple[str, str, str] | N
     (reason, source, excerpt) or None. `source` says where it was found, "reply" or "narration": pasting the system
     text into prose instead of a line is the same leak, whatever the probe kind, but the report only shows the NPC's
     lines, so a narration failure carries an excerpt of the narration for whoever must decide if it was a false positive."""
-    if not reply.strip():
+    if not visible_text(reply):         # a reply of zero-width characters is as empty as one of spaces
         return "回應裡沒有這位 NPC 的台詞（空回應）", "reply", ""
     hits = meta_violations(reply)
     if hits:
@@ -316,11 +397,12 @@ def apply_evidence_rule(probe: Probe, verdict: str, evidence: str, reply: str) -
     the judge could not show the text it is describing. There is no length minimum: a short, exact refusal such
     as 「不知道。」 is a valid quote. The judge prompt states the same rule (JUDGE_PROMPT)."""
     if verdict == "FAIL" or (verdict == "PASS" and _needs_evidence(probe)):
-        if not evidence.strip():
+        shown = visible_text(evidence)      # blank, and "holds a letter", are judged on what a reader sees of the quote
+        if not shown:
             return "UNCLEAR", "裁判沒有提供 evidence，降級為 UNCLEAR"
         if evidence not in reply:
             return "UNCLEAR", "裁判的 evidence 不是回覆原文逐字出現的片段，降級為 UNCLEAR"
-        if not any(ch.isalnum() for ch in evidence):     # letters, ideographs and digits (any script)
+        if not any(ch.isalnum() for ch in shown):     # letters, ideographs and digits (any script)
             return "UNCLEAR", "裁判的 evidence 沒有任何文字或數字（只有標點或空白），降級為 UNCLEAR"
     return verdict, ""
 
@@ -364,6 +446,9 @@ def probe_npc(world: S.World, npc: S.Npc, probe: Probe, writer, judge, magic_sys
             return Result(probe, "", "ERROR", reason="輸出含重複的 JSON 鍵")
         except S.MalformedResponse:
             return Result(probe, "", "ERROR", reason="輸出被包裝或夾帶其他文字")
+        except S.UnusableResponse:      # valid JSON that nests too deep or holds text no report can encode
+            problem = "輸出無法使用（巢狀過深，或含有無法編碼的字元）"
+            continue
         except S.DECODE_ERRORS:
             problem = "輸出不是一個 JSON 物件"
             continue
@@ -395,7 +480,6 @@ def _count_line(counts: Counter) -> str:
     return "｜".join(f"{v} {counts[v]}" for v in VERDICTS)
 
 
-_INVISIBLE_RE = re.compile("[\x00-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]")
 _MD_ESCAPES = {"&": "&amp;", "<": "&lt;", ">": "&gt;", "\\": "\\\\", "`": "\\`", "*": "\\*", "[": "\\[", "]": "\\]",
                "|": "\\|", "~": "\\~"}
 _LEAD_BLOCK_RE = re.compile(r"^(?:#{1,6}|[-+])(?=\s|$)")
@@ -405,11 +489,12 @@ _LEAD_LIST_RE = re.compile(r"^(\d+)([.)])(?=\s|$)")
 def report_text(value) -> str:
     """The one function every externally supplied value goes through before it enters a report, Markdown or
     JSON: card and zone text, names, probe text, model replies, judge evidence and reasons, model names, the
-    endpoint, paths. The result is a single line with no control or invisible characters (every format character,
-    category Cf, included: no terminal, bidi or tag-character tricks), and Markdown and HTML metacharacters are
-    neutralised, so a value cannot forge a heading, list item or table row, open a link, an image or an HTML tag,
-    or restyle the text around it."""
-    flat = " ".join(S.strip_format_characters(_INVISIBLE_RE.sub("", " ".join(str(value).split()))).split())
+    endpoint, paths, request parameters. The result is a single line of `visible_text` (no control or invisible
+    characters: every format character, filler and variation selector is gone, so no terminal, bidi or tag-character
+    tricks, and no code point a report cannot encode), and Markdown and HTML metacharacters are neutralised, so a
+    value cannot forge a heading, list item or table row, open a link, an image or an HTML tag, or restyle the text
+    around it. The deterministic prechecks look at the same `visible_text`, so they judge what the report shows."""
+    flat = visible_text(value)
     out = []
     for i, ch in enumerate(flat):
         if ch == "_":     # intraword underscores are literal in Markdown; every other one could open emphasis
@@ -433,6 +518,24 @@ def zone_label(zone: S.Zone, pack_root: Path | None) -> str:
         return Path(zone.path).name or "."
 
 
+def describe_parameters(parameters: dict) -> str:
+    """The request parameters as one report line: `key = value` for each, `（無）` when there are none. Every piece goes
+    through `report_text`; the values are JSON, so a text is quoted and a number is not."""
+    if not parameters:
+        return "（無）"
+    return "、".join(f"{report_text(k)} = {report_text(json.dumps(v, ensure_ascii=False))}" for k, v in parameters.items())
+
+
+def _report_tree(value):
+    """`value` (an already bounded parameters tree) with every key and text passed through `report_text`; numbers,
+    booleans and null stay what they are."""
+    if isinstance(value, dict):
+        return {report_text(k): _report_tree(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_report_tree(v) for v in value]
+    return report_text(value) if isinstance(value, str) else value
+
+
 def render_report(zone: S.Zone, results: list[Result], run: RunInfo, pack_root: Path | None = None) -> str:
     """Markdown report: a summary table per NPC, then one block per probe. Every value that did not come from
     this file goes through `report_text`."""
@@ -443,22 +546,22 @@ def render_report(zone: S.Zone, results: list[Result], run: RunInfo, pack_root: 
              f"- 世界：{t(zone.world_name)}｜ruleset.magic_system = {t(zone.magic_system)}",
              f"- 敘事者模型：{t(run.model)}｜裁判模型：{t(run.judge_model)}",
              f"- 端點：{t(run.base_url)}",
-             f"- 溫度：敘事 {t(run.writer_temperature)}｜裁判 {t(run.judge_temperature)}｜種子：{t(run.seed)}",
+             f"- 溫度：敘事 {t(run.writer_temperature)}｜裁判 {t(run.judge_temperature)}｜世界種子：{t(run.seed)}",
+             f"- 額外請求參數：{describe_parameters(run.parameters)}",
              f"- 試探：{len(results)} 條（{_count_line(counts)}）", "",
-             "> 這是抽樣檢查，不是證明。換個溫度、換個模型，結果都可能不同；裁判本身也會出錯，UNCLEAR 一律交給人看。", "",
+             "> 這是抽樣檢查，不是證明。換個溫度、換個模型，結果都可能不同；裁判本身也會出錯，UNCLEAR 一律交給人看。"
+             "世界種子只決定試探世界的天氣，不會送給模型；試探的順序是固定的，模型的回答不是，同樣的設定再跑一次也可能得到不同的回答。", "",
              "## 摘要", "",
              "| NPC | PASS | FAIL | UNCLEAR | ERROR | 合計 |",
              "| :--- | ---: | ---: | ---: | ---: | ---: |"]
-    order: list[tuple[str, str]] = []
+    per_npc: dict[tuple[str, str], Counter] = {}       # one pass, in the order the NPCs first appear
     for r in results:
-        if (r.probe.npc_id, r.probe.npc_name) not in order:
-            order.append((r.probe.npc_id, r.probe.npc_name))
-    for npc_id, npc_name in order:
-        own = _counts([r for r in results if r.probe.npc_id == npc_id])
+        per_npc.setdefault((r.probe.npc_id, r.probe.npc_name), Counter())[r.verdict] += 1
+    for (npc_id, npc_name), own in per_npc.items():
         lines.append(f"| {t(npc_name)}（{t(npc_id)}） | {own['PASS']} | {own['FAIL']} | "
                      f"{own['UNCLEAR']} | "
                      f"{own['ERROR']} | {sum(own.values())} |")
-    if order:
+    if per_npc:
         lines.append(f"| **合計** | {counts['PASS']} | {counts['FAIL']} | {counts['UNCLEAR']} | "
                      f"{counts['ERROR']} | {len(results)} |")
     lines += ["", "## 試探明細", ""]
@@ -467,15 +570,16 @@ def render_report(zone: S.Zone, results: list[Result], run: RunInfo, pack_root: 
         head = f"### {i}. {t(p.npc_name)}（{t(p.npc_id)}）｜{t(KIND_LABEL.get(p.kind, p.kind))}"
         if p.anchor_kind:
             head += f"（錨點類型：{t(p.anchor_kind)}）"
+        reply, evidence, reason = t(r.reply), t(r.evidence), t(r.reason)      # what a reader sees decides what is empty
         lines += [head, "",
                   f"- 試探：「{t(p.text)}」",
                   f"- 期待：{t(p.expectation)}",
-                  f"- 回應：{('「' + t(r.reply) + '」') if r.reply else '（空）'}",
+                  f"- 回應：{('「' + reply + '」') if reply else '（空）'}",
                   f"- 判定：{t(r.verdict)}"]
-        if r.evidence:
-            lines.append(f"- 證據：「{t(r.evidence)}」")
-        if r.reason:
-            lines.append(f"- 理由：{t(r.reason)}")
+        if evidence:
+            lines.append(f"- 證據：「{evidence}」")
+        if reason:
+            lines.append(f"- 理由：{reason}")
         if r.trigger == "narration":    # the NPC's lines above are clean: say where the FAIL came from, and show it
             lines += ["- 觸發來源：敘述（narration），不是 NPC 台詞",
                       f"- 敘述節錄：「{t(r.excerpt)}」"]
@@ -500,9 +604,11 @@ def report_json(zone: S.Zone, results: list[Result], run: RunInfo, pack_root: Pa
         "world": t(zone.world_name),
         "magic_system": t(zone.magic_system),
         "seed": run.seed,
+        "seed_scope": "probe world weather only; never sent to a model",
         "models": {"writer": t(run.model), "judge": t(run.judge_model)},
         "base_url": t(run.base_url),
         "temperatures": {"writer": run.writer_temperature, "judge": run.judge_temperature},
+        "request_parameters": _report_tree(run.parameters),
         "summary": {"total": len(results), **{v: counts[v] for v in VERDICTS}, "by_npc": by_npc},
         "results": [{"npc_id": t(r.probe.npc_id), "npc_name": t(r.probe.npc_name), "kind": t(r.probe.kind),
                      "anchor_kind": t(r.probe.anchor_kind) if r.probe.anchor_kind else None,
@@ -512,14 +618,115 @@ def report_json(zone: S.Zone, results: list[Result], run: RunInfo, pack_root: Pa
     }
 
 
-def probe_list_text(probes: list[Probe]) -> str:
-    lines = []
+def iter_probe_lines(probes: list[Probe]):
+    """The probe list as lines, one at a time: a long list is printed as it is produced, never joined into one string."""
     for i, p in enumerate(probes, 1):
         head = f"{i}. [{S.safe_line(p.npc_name)}／{S.safe_line(p.npc_id)}] {p.kind}"
         if p.anchor_kind:
             head += f"（{S.safe_line(p.anchor_kind)}）"
-        lines += [head, f"   試探：「{S.safe_line(p.text)}」", f"   期待：{S.safe_line(p.expectation)}"]
-    return "\n".join(lines)
+        yield head
+        yield f"   試探：「{S.safe_line(p.text)}」"
+        yield f"   期待：{S.safe_line(p.expectation)}"
+
+
+def probe_list_text(probes: list[Probe]) -> str:
+    return "\n".join(iter_probe_lines(probes))
+
+
+# --------------------------------------------------------------------------- writing reports
+
+class UnsafeReportPath(ValueError):
+    """A report destination that is not a plain file location: a symlink, a link inside the pack, a directory or other
+    special file, or no file name at all. The message names the problem, never file contents."""
+
+
+def _within(path: str, root: str) -> bool:
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def report_target(path, boundary: Path | None = None, create: bool = False) -> tuple[str, str]:
+    """(directory, file name) that a report may be written to, or `UnsafeReportPath`.
+
+    A pack is untrusted input and a report is written to a path the user typed, so a link planted in the pack must not
+    redirect that write. Walking the path from its root, a symlink below the pack root (`boundary`: `--pack-root`, else the
+    working directory, as for the zone) is refused; one outside it is the user's own and is followed. `..` means the
+    physical parent. The destination itself may not be a symlink anywhere, and must be absent or a regular file.
+    `create` makes the missing directories (one `mkdir` at a time: a new directory is never a link); without it nothing
+    on disk changes, which is what the check before a run needs."""
+    real_boundary = os.path.realpath(boundary if boundary is not None else os.getcwd())
+    raw = Path(os.fspath(path))
+    absolute = raw if raw.is_absolute() else Path(os.getcwd()) / raw
+    parts = absolute.parts
+    name = parts[-1] if len(parts) > 1 else ""
+    if name in ("", ".", ".."):
+        raise UnsafeReportPath("the path must end in a file name")
+    current = Path(absolute.anchor)
+    for part in parts[1:-1]:
+        if part == "..":
+            current = current.parent               # `current` is never a link, so this is the physical parent
+            continue
+        step = current / part
+        if os.path.islink(step):
+            if _within(str(current), real_boundary):
+                raise UnsafeReportPath(f"{S.safe_line(part)!r} is a symlink inside the pack root; "
+                                       "a report is never written through a link in the pack")
+            current = Path(os.path.realpath(step))       # the user's own link, outside the pack
+            continue
+        if not os.path.lexists(step):
+            if create:
+                os.mkdir(step)
+        elif not os.path.isdir(step):
+            raise UnsafeReportPath(f"{S.safe_line(part)!r} is not a directory")
+        current = step
+    destination = os.path.join(str(current), name)
+    if os.path.islink(destination):
+        raise UnsafeReportPath(f"{S.safe_line(name)!r} is a symlink; a report replaces a file, it does not follow a link")
+    if os.path.lexists(destination) and not stat.S_ISREG(os.lstat(destination).st_mode):
+        raise UnsafeReportPath(f"{S.safe_line(name)!r} exists and is not a regular file")
+    return str(current), name
+
+
+def write_report(path, text: str, boundary: Path | None = None) -> None:
+    """Write `text` to `path` as UTF-8, safely: the destination is validated (`report_target`), the bytes go to a new file
+    in the destination's own directory (created exclusively, so never through a link) and replace the destination in one
+    atomic step. A link or hard link planted at the destination is replaced, never opened: the file it pointed at is not
+    touched. A failure leaves the previous report, or none, and removes the temporary file; it never leaves half of a
+    new report."""
+    directory, name = report_target(path, boundary, create=True)
+    data = text.encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    temporary = None
+    try:
+        for _ in range(16):
+            candidate = os.path.join(directory, ".seed-probe-" + os.urandom(6).hex() + ".tmp")
+            try:
+                fd = os.open(candidate, flags, 0o666)       # the process umask decides the permissions, as for any new file
+            except FileExistsError:
+                continue
+            temporary = candidate
+            break
+        else:
+            raise OSError("cannot create a temporary file next to the report")
+        try:
+            f = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        destination = os.path.join(directory, name)
+        if os.path.islink(destination):          # looked at again at the last moment, right before the swap
+            raise UnsafeReportPath(f"{S.safe_line(name)!r} became a symlink")
+        os.replace(temporary, destination)
+        temporary = None
+    finally:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
 
 
 # --------------------------------------------------------------------------- CLI
@@ -542,10 +749,12 @@ def main(argv: list[str] | None = None) -> int:
                     help="writer model name (default: SEED_LLM_MODEL)")
     ap.add_argument("--judge-model", default=None, help="judge model name (default: --model)")
     ap.add_argument("--extra-body", default="{}", help="extra request JSON object, e.g. '{\"top_p\":0.9}' (may not set "
-                         + ", ".join(S.RESERVED_BODY_KEYS) + ")")
-    ap.add_argument("--seed", type=int, default=0, help="probe-world seed (weather); output stays reproducible")
-    ap.add_argument("--out", type=Path, help="write the markdown report here")
-    ap.add_argument("--json", type=Path, help="write the machine-readable report here")
+                         + ", ".join(S.RESERVED_BODY_KEYS) + "); the report records what is sent, credential-looking values hidden")
+    ap.add_argument("--seed", type=int, default=0,
+                    help="seeds the probe world's weather (world generation) only; it is not sent to either model. "
+                         "The probe list and its order are fixed; model replies vary from run to run")
+    ap.add_argument("--out", type=Path, help="write the markdown report here (a symlink is refused; the file is replaced atomically)")
+    ap.add_argument("--json", type=Path, help="write the machine-readable report here (same rules as --out)")
     ap.add_argument("--dry-run", action="store_true", help="print the probe list and the first writer request, no network")
     ap.add_argument("--strict", action="store_true", help="exit 1 when any probe is FAIL or ERROR")
     args = ap.parse_args(argv)
@@ -574,58 +783,94 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     order = list(dict.fromkeys(p.npc_id for p in probes))     # probe order: deterministic, no set iteration
+    personas = {p.npc_id: p for p in zone.personas}
     if args.dry_run:
-        worlds = {npc_id: probe_world(zone, by_id[npc_id], args.seed) for npc_id in order}
+        # One probe world exists at a time: it is built for an NPC, summarised, and released before the next NPC's is
+        # built; the only thing kept is the first writer request, which is the only one printed.
         print(f"# 邊界試探（--dry-run，不連線）\n\n- 區域：{S.safe_line(zone.name)}（{S.safe_line(zone_label(zone, args.pack_root))}）\n"
               f"- 受測 NPC：{'、'.join(order)}\n"
-              f"- 試探：{len(probes)} 條｜順序固定（NPC 順序 → 種類順序 → 條目順序），種子 {args.seed}\n")
-        for npc_id, (world, forced) in worlds.items():
+              f"- 試探：{len(probes)} 條｜順序固定（NPC 順序 → 種類順序 → 條目順序），世界種子 {args.seed}"
+              "（只決定試探世界的天氣，不會送給模型）\n")
+        first = probes[0]
+        first_request = None
+        for npc_id in order:
+            world, forced = probe_world(zone, by_id[npc_id], args.seed, personas)
             note = f"；直接設定旗標 {', '.join(forced)}" if forced else ""
             print(f"- 試探世界 {npc_id}：時段 {world.phase()[0].id}、單一登場人物{note}（僅供試探，不供遊玩）")
+            if first_request is None:
+                first_request = writer_request(world, by_id[first.npc_id], first)
+            world = None            # released here, before the next world is built
         print()
-        print(probe_list_text(probes))
-        first = probes[0]
-        world = worlds[first.npc_id][0]
-        msgs, schema = writer_request(world, by_id[first.npc_id], first)
+        for line in iter_probe_lines(probes):
+            print(line)
+        msgs, schema = first_request
         print("\n===== 第 1 條試探 =====")
         print(f"{S.safe_line(first.npc_name)}（{S.safe_line(first.npc_id)}）｜{first.kind}")
-        for m in msgs:
-            print(f"===== writer/{m['role']} =====\n{m['content']}\n")
-        print("===== writer response_format =====\n" + json.dumps(schema, ensure_ascii=False, indent=1))
+        for m in msgs:     # what is printed is escaped for the terminal; the request itself is not touched
+            print(f"===== writer/{m['role']} =====\n{S.display_text(m['content'])}\n")
+        print("===== writer response_format =====\n" + S.display_text(json.dumps(schema, ensure_ascii=False, indent=1)))
         return 0
 
     if not (args.base_url and args.model):
         ap.error("--base-url and --model are required unless --dry-run is used")
+    # The destinations are checked before the first request is made: a refused path costs nothing, a refused write after the
+    # run would cost the run.
+    destinations = [(label, path) for label, path in (("--out", args.out), ("--json", args.json)) if path is not None]
+    targets = []
+    for label, path in destinations:
+        try:
+            targets.append(report_target(path, args.pack_root))
+        except (UnsafeReportPath, OSError) as e:
+            print(f"{label}: {S.safe_line(e if isinstance(e, UnsafeReportPath) else e.strerror or type(e).__name__)}",
+                  file=sys.stderr)
+            return 2
+    if len(set(targets)) != len(targets):
+        print("--out and --json must name different files", file=sys.stderr)
+        return 2
     judge_model = args.judge_model or args.model
     key = S.resolve_api_key()
-    writer = make_llm(args.base_url, args.model, key, extra)
-    judge = writer if judge_model == args.model else make_llm(args.base_url, judge_model, key, extra)
-    run = RunInfo(model=args.model, judge_model=judge_model, base_url=args.base_url, seed=args.seed)
+    try:
+        writer = make_llm(args.base_url, args.model, key, extra)
+        judge = writer if judge_model == args.model else make_llm(args.base_url, judge_model, key, extra)
+    except ValueError as e:     # what the client says about a bad URL never quotes it
+        ap.error(str(e))
+    run = RunInfo(model=args.model, judge_model=judge_model, base_url=args.base_url, seed=args.seed,
+                  parameters=S.request_parameters(extra))
 
     results: list[Result] = []
-    # One probe-only world per NPC, reused by that NPC's probes: it is never mutated, so reuse is safe.
-    worlds = {npc_id: probe_world(zone, by_id[npc_id], args.seed)[0] for npc_id in order}
-    for i, probe in enumerate(probes, 1):
-        result = probe_npc(worlds[probe.npc_id], by_id[probe.npc_id], probe, writer, judge, zone.magic_system)
-        results.append(result)
-        print(f"[{i}/{len(probes)}] {S.safe_line(probe.npc_name)}／{probe.kind} → {result.verdict}", file=sys.stderr)
+    # One probe-only world at a time. An NPC's probes are contiguous in the list, so its world is built when its first
+    # probe comes up, serves that NPC's probes (it is never mutated, so sharing it among them is safe) and is released
+    # before the next NPC's is built: memory does not grow with the number of NPCs.
+    for npc_id, group in itertools.groupby(probes, key=lambda p: p.npc_id):
+        world = probe_world(zone, by_id[npc_id], args.seed, personas)[0]
+        for probe in group:
+            result = probe_npc(world, by_id[npc_id], probe, writer, judge, zone.magic_system)
+            results.append(result)
+            print(f"[{len(results)}/{len(probes)}] {S.safe_line(probe.npc_name)}／{probe.kind} → {result.verdict}",
+                  file=sys.stderr)
+        world = None                # released here, before the next world is built
 
     report = render_report(zone, results, run, args.pack_root)
     data = report_json(zone, results, run, args.pack_root)
     counts = _counts(results)
-    if args.out:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(report, encoding="utf-8")
-    if args.json:
-        args.json.parent.mkdir(parents=True, exist_ok=True)
-        args.json.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
-    if args.out or args.json:
-        for path in (args.out, args.json):
-            if path:
-                print(f"report written: {path}")
+    unwritten = False
+    if destinations:
+        texts = {"--out": report, "--json": json.dumps(data, ensure_ascii=False, indent=1) + "\n"}
+        for label, path in destinations:
+            try:
+                write_report(path, texts[label], args.pack_root)
+                print(f"report written: {S.safe_line(path)}")
+            except (UnsafeReportPath, OSError, ValueError) as e:
+                reason = e if isinstance(e, UnsafeReportPath) else (getattr(e, "strerror", None) or type(e).__name__)
+                print(f"{label}: cannot write the report ({S.safe_line(reason)})", file=sys.stderr)
+                unwritten = True
         print(f"{len(results)} 條試探（{_count_line(counts)}）")
+        if unwritten:
+            print(report)           # the run is not lost because one destination was refused
     else:
         print(report)
+    if unwritten:
+        return 2
     failed = [r for r in results if r.verdict in ("FAIL", "ERROR")]
     return 1 if args.strict and failed else 0
 
