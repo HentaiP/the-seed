@@ -3,6 +3,11 @@
 The engine owns the state and the models only propose. A plan is gatekept before the writer sees anything; any flag or
 cast rejection discards the whole turn at once (a rejected outcome never gets a second attempt), while format, prose and
 transport problems are retried within a small budget. A discarded turn changes nothing.
+
+With a memory store the session also remembers (`theseed.session.memory`): the plan-mode writer gets one block per NPC on
+stage with what it recalls, a committed turn records what the validated cast witnessed and was told, and when the world's
+main cycle completes a loop every NPC that keeps memory is consolidated. The planner never sees memory, and a memory
+failure never blocks a turn: the turn goes on without it and a note says so.
 """
 
 from __future__ import annotations
@@ -16,12 +21,14 @@ from theseed.core.text import _jsonable, dump_json, has_visible_text
 from theseed.llm.client import DECODE_ERRORS, TRANSPORT_ERRORS, error_category
 from theseed.llm.contracts import is_configured
 from theseed.llm.replies import unwrap
-from theseed.world.state import World, canonical_speaker, speakable
+from theseed.memory import RecallQuery, TierPolicy
+from theseed.world.state import LAST_REPLY_CHARS, World, canonical_speaker, speakable
 
 from .gate import (clean_line, magic_violations, normalize_names, plan_schema, render_turn, shape_schema, too_similar,
                    turn_schema, valid_plan, valid_turn)
-from .prompts import (MAGIC_RULES, PERSONA_RULE, PLANNER_PROMPT, SYSTEM_RULES, WRITER_FLAG_RULE, build_turn_message,
-                      persona_prompt_block)
+from .memory import memory_block, recall_text, turn_events
+from .prompts import (MAGIC_RULES, MEMORY_RULE, PERSONA_RULE, PLANNER_PROMPT, SYSTEM_RULES, WRITER_FLAG_RULE,
+                      build_turn_message, persona_prompt_block)
 
 DISCARDED_TURN = "（引擎：本回合不符合世界規則，已作廢，世界狀態沒有改變。請換一個行動。）"
 
@@ -55,16 +62,28 @@ class Session:
     """One play session over one world: planner → gatekeeper → writer → gatekeeper → commit, a turn at a time.
 
     `models` is the text model (a `TextGeneration`, or any object with its `chat_json`), or an object that carries one as
-    `.text`; None or an unconfigured model can preview a turn but not play one. `plan=False` skips the planner (the
-    writer then proposes flags itself and never sees persona text). `memory` is reserved for NPC memory and is accepted
-    and ignored for now. `act()` plays a turn and returns a TurnResult; `preview()` returns the requests a turn would
-    send, without sending anything.
+    `.text` (a `ModelSet`, whose `embedding` and `decision` then serve the optional second lane of memory recall); None
+    or an unconfigured model can preview a turn but not play one. `plan=False` skips the planner (the writer then
+    proposes flags itself and never sees persona text or memory). `memory` is a MemoryStore (None: no memory, and every
+    request is what it was without one); a store without a tier policy takes this zone's. `act()` plays a turn and
+    returns a TurnResult; `preview()` returns the requests a turn would send, without sending anything; `advance()`
+    moves the clock outside a turn (and consolidates when a day ends); `resume()` sets the session to a saved state.
     """
 
     def __init__(self, world: World, models, *, memory=None, plan: bool = True, attempts: int = 2,
                  history_turns: int = 6, minutes_per_turn: int = 5):
         llm = models if models is None or hasattr(models, "chat_json") else getattr(models, "text", None)
         self.models, self.memory = models, memory
+        self.memory_policy: TierPolicy | None = None
+        self.memory_reports: list = []            # every consolidation report, in order
+        self._day = world.phase()[2]              # the main cycle the last end-of-day check saw
+        self._recalled: list[str] = []            # what was recalled into this turn's request: the echo guard
+        if memory is not None:
+            held = getattr(memory, "policy", None)
+            self.memory_policy = held if held is not None else TierPolicy()
+            self.memory_policy.add_zone(world.zone)
+            if held is None and hasattr(memory, "policy"):
+                memory.policy = self.memory_policy
         self.world, self.llm, self.plan = world, llm, plan
         self.minutes_per_turn, self.history_turns = minutes_per_turn, max(0, history_turns)
         self.attempts = max(1, attempts)
@@ -87,31 +106,41 @@ class Session:
         base = SYSTEM_RULES.format(world=dump_json(self.world.zone.world_name), magic_rule=self.magic_rule())
         return base if self.plan else base + WRITER_FLAG_RULE
 
-    def messages_for(self, player_input: str, persona_block: str = "") -> list[dict]:
+    def remembers(self) -> bool:
+        """Whether this session keeps memory for any NPC of its zone."""
+        return self.memory is not None and any(self.memory_policy.records(n.id) for n in self.world.npcs)
+
+    def messages_for(self, player_input: str, persona_block: str = "", memory_block: str = "") -> list[dict]:
         hist = self.history[-2 * self.history_turns:] if self.history_turns else []
         return ([{"role": "system", "content": self.system_prompt()}] + hist
-                + [{"role": "user",
-                    "content": build_turn_message(self.world, player_input, self.turn == 0, persona_block)}])
+                + [{"role": "user", "content": build_turn_message(self.world, player_input, self.turn == 0, persona_block,
+                                                                   memory_block=memory_block)}])
 
-    def writer_messages(self, player_input: str, cast_names: list[str]) -> list[dict]:
+    def writer_messages(self, player_input: str, cast_names: list[str], memory_block: str = "") -> list[dict]:
         """The plan-mode writer's messages. Persona bodies are characterization data for the cast members
         that have one; the block sits before 【玩家行動】 (the player's line and the validated plan stay
         last), and no guard reads this text. In a zone that has personas every such request carries the rule that keeps
         the NPC card on top, block or not: the writer's earlier prose is in its history and can echo persona text
         after the persona has left the cast. With --no-plan the writer also proposes flags, so `act` calls
-        `messages_for` instead."""
-        msgs = self.messages_for(player_input, persona_block=persona_prompt_block(self.world, cast_names))
+        `messages_for` instead. `memory_block` is what the NPCs on stage recall (`_recall`); a session that keeps memory
+        adds its rule to every writer request, block or not, for the same reason as the persona rule."""
+        msgs = self.messages_for(player_input, persona_block=persona_prompt_block(self.world, cast_names),
+                                 memory_block=memory_block)
         if self.world.personas:
             msgs[0] = {"role": "system", "content": msgs[0]["content"] + "\n" + PERSONA_RULE}
+        if self.remembers():
+            msgs[0] = {"role": "system", "content": msgs[0]["content"] + "\n" + MEMORY_RULE}
         return msgs
 
     def planner_messages(self, player_input: str) -> list[dict]:
         """The planner's whole request. Without personas it is what it always was: the engine state, the writer's history
         and the player's line. With personas it is built from the engine state, the author's data, the player's actions,
         the plans the engine validated and what the engine confirmed: never from the writer's history or reply (the
-        writer may echo persona text, and persona text is for the writer only), and never with a persona block."""
+        writer may echo persona text, and persona text is for the writer only), and never with a persona block. A session
+        that keeps memory builds it the same way in any zone: the writer's history can echo memory, which the planner
+        never sees."""
         head = [{"role": "system", "content": PLANNER_PROMPT + "\n世界規則：" + self.magic_rule()}]
-        if not self.world.personas:
+        if not self.world.personas and not self.remembers():
             return head + self.messages_for(player_input)[1:]
         hist = self.planner_history[-2 * self.history_turns:] if self.history_turns else []
         outcome = dump_json(self.last_outcome) if self.last_outcome and self.history_turns else ""
@@ -203,6 +232,91 @@ class Session:
     def _discard(self, notes: list[str]) -> "TurnResult":
         return TurnResult("discarded", "", (), tuple(notes), self.world.snapshot())
 
+    # ------------------------------------------------------------------ memory
+
+    def _recall_query(self, text: str, lanes: bool) -> RecallQuery:
+        return RecallQuery(text, now_minute=self.world.minute, half_life=max(1, self.world.cycle_minutes()),
+                           embedding=getattr(self.models, "embedding", None) if lanes else None,
+                           decision=getattr(self.models, "decision", None) if lanes else None)
+
+    def _recall(self, ids: list[str], query: RecallQuery, notes: list[str] | None) -> str:
+        """The memory block of the NPCs `ids` (those that keep memory) for one writer request, and the texts it holds
+        kept for the echo guard. Any failure: no memory this turn, and a note (when `notes` is given)."""
+        self._recalled = []
+        by_id = {n.id: n for n in self.world.npcs}
+        wanted = [by_id[i] for i in ids if i in by_id and self.memory_policy.records(i)]
+        if self.memory is None or not wanted:
+            return ""
+        blocks, recalled = [], []
+        try:
+            for npc in wanted:
+                core = self.memory.core(npc.id)
+                found = self.memory.recall(npc.id, query)
+                if notes is not None:
+                    notes.extend(getattr(found, "notes", []))
+                if core.strip() or found:
+                    blocks.append(memory_block(self.world, npc, core, found))
+                    recalled += [item.text for item in found] + [line for line in core.splitlines() if line.strip()]
+        except Exception as failure:              # memory is an aid: the turn goes on without it
+            if notes is not None:
+                notes.append(f"（記憶：本回合不帶記憶（{error_category(failure)}））")
+            return ""
+        self._recalled = recalled
+        return "\n\n".join(blocks)
+
+    def _remember(self, player_input: str, plan: dict | None, scene: dict, cast: set[str], flags: list[str],
+                  notes: list[str]) -> None:
+        """Record what a committed turn's cast witnessed and was told (`turn_events`)."""
+        if not self.remembers():
+            return
+        events = turn_events(self.world, turn=self.turn, minute=self.world.minute, cast=cast,
+                             records=self.memory_policy.records, player_input=player_input, plan=plan, scene=scene,
+                             flags=flags, recalled=self._recalled)
+        try:
+            for event in events:
+                self.memory.record(event)
+        except Exception as failure:              # the turn is committed whatever the memory does
+            notes.append(f"（記憶：本回合沒有寫入記憶（{error_category(failure)}））")
+
+    def _end_of_day(self, notes: list[str]) -> None:
+        """When the world's main cycle has completed a loop since the last look, consolidate every NPC that keeps memory
+        (a store skips one with nothing new)."""
+        day = self.world.phase()[2]
+        if day <= self._day:
+            self._day = day
+            return
+        self._day = day
+        if not self.remembers():
+            return
+        for npc in sorted(self.world.npcs, key=lambda n: n.id):
+            if not self.memory_policy.records(npc.id):
+                continue
+            try:
+                report = self.memory.consolidate(npc.id, now_minute=self.world.minute, models=self.models,
+                                                 half_life=max(1, self.world.cycle_minutes()))
+            except Exception as failure:
+                notes.append(f"（記憶：{npc.name}的記憶整理失敗（{error_category(failure)}））")
+                continue
+            self.memory_reports.append(report)
+            if getattr(report, "status", None) == "conflict":
+                notes.append(f"（記憶：{npc.name}的記憶檔在整理時被改動，留待下一次整理）")
+
+    def advance(self, minutes: int) -> list[str]:
+        """Move the clock on outside a turn (a wait); the notes of the end of a day, when one ended."""
+        notes: list[str] = []
+        self.world.advance(minutes)
+        self._end_of_day(notes)
+        return notes
+
+    def resume(self, snapshot: dict, turn: int) -> None:
+        """Set the session to a saved state: the world restored from `snapshot` (ValueError when it does not fit) and
+        `turn` turns played. The histories start empty; the day the world is in counts as already looked at."""
+        if isinstance(turn, bool) or not isinstance(turn, int) or turn < 0:
+            raise ValueError("turn must be an integer that is not negative")
+        self.world.restore(snapshot)
+        self.turn = turn
+        self._day = self.world.phase()[2]
+
     def _violation(self, text: str, prev: str) -> str | None:
         if self.world.zone.magic_system == "none":
             hits = magic_violations(text)
@@ -233,7 +347,11 @@ class Session:
         world = self.world
         cast = [n.name for n in speakable(world)]
         shown = cast + [n.name for n in world.npcs if n.id in world.personas and n.name not in cast]
-        msgs = self.writer_messages(player_input, shown) if self.plan else self.messages_for(player_input)
+        recalled = ""
+        if self.plan and self.memory is not None:     # the first lane only: a dry run calls no model
+            ids = [canonical_speaker(world, name).id for name in shown]
+            recalled = self._recall(ids, self._recall_query(recall_text(player_input, None, shown), lanes=False), None)
+        msgs = self.writer_messages(player_input, shown, recalled) if self.plan else self.messages_for(player_input)
         planner = None
         if self.plan:
             planner = {"messages": self.planner_messages(player_input), "schema": plan_schema(world)}
@@ -252,6 +370,8 @@ class Session:
         if not is_configured(self.llm):
             raise RuntimeError("--base-url and --model are required to play; use --dry-run to inspect prompts")
         notes: list[str] = []
+        self._recalled = []
+        self._end_of_day(notes)     # a day may have ended outside a turn
         plan, stage = None, None    # stage: the cast the planner was validated for; with a plan it alone decides who is present
         if self.plan:
             planned = self._plan(self.planner_messages(player_input), notes)
@@ -259,7 +379,12 @@ class Session:
                 return self._discard(notes)
             plan, stage = planned
             cast_names = list(plan.get("on_stage") or [])
-            msgs = self.writer_messages(player_input, cast_names)
+            recalled = ""
+            if self.memory is not None:
+                ids = [canonical_speaker(self.world, name).id for name in cast_names]
+                recalled = self._recall(ids, self._recall_query(recall_text(player_input, plan, cast_names), lanes=True),
+                                        notes)
+            msgs = self.writer_messages(player_input, cast_names, recalled)
             msgs[-1] = {"role": "user", "content": msgs[-1]["content"] + "\n" + SEC_PLAN + "\n" + dump_json(plan)}
         else:
             cast_names = [n.name for n in speakable(self.world)]
@@ -327,11 +452,14 @@ class Session:
         if accepted:
             notes.append("✅ 旗標成立：" + ", ".join(accepted))
         self.last_plan = plan
-        self.world.last_reply = text[-600:]
+        self.world.last_reply = text[-LAST_REPLY_CHARS:]
         self.history += [{"role": "user", "content": player_input}, {"role": "assistant", "content": text}]
-        if plan is not None and self.world.personas:
+        if plan is not None and (self.world.personas or self.remembers()):
             self._record_planner(player_input, plan, accepted, cast)
         self.turn += 1
+        if self.memory is not None:
+            self._remember(player_input, plan, obj, cast, accepted, notes)
         if advance:
             self.world.advance(self.minutes_per_turn)
+        self._end_of_day(notes)
         return TurnResult("committed", text, tuple(accepted), tuple(notes), self.world.snapshot())

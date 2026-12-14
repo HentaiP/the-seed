@@ -105,6 +105,9 @@ class TierPolicyTests(Stores):
         self.assertEqual((policy.records(FERRY), policy.records(WARDEN)), (True, False))
         self.assertEqual((policy.zone_of(FERRY), policy.scoped_to("zone-001"), policy.scoped_to("zone-002")),
                          ("zone-001", [FERRY], []))
+        given = TierPolicy({WARDEN: "COMPANION"}, {WARDEN: "elsewhere"})
+        given.add_zone(ZONE)                                                    # what was given stays
+        self.assertEqual((given.tier(WARDEN), given.zone_of(WARDEN), given.tier(FERRY)), ("COMPANION", "elsewhere", "VENDOR"))
         rules = POLICY.TIER_RULES
         self.assertFalse(rules["AMBIENT"].records or rules["QUEST_GIVER"].records)
         self.assertTrue(rules["VENDOR"].zone_scoped and not rules["VENDOR"].core)

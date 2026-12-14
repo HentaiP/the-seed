@@ -68,14 +68,15 @@ class TierPolicy:
         return policy
 
     def add_zone(self, zone) -> None:
-        """Learn the NPCs of `zone`: their persona's tier (AMBIENT without one) and this zone as theirs."""
+        """Learn the NPCs of `zone` that the policy does not know yet: their persona's tier (AMBIENT without one) and this
+        zone as theirs. A tier or zone the policy was given stays as it was given."""
         tiers = {persona.npc_id: persona.tier for persona in getattr(zone, "personas", [])}
         where = zone_id_of(zone)
         for npc in getattr(zone, "npcs", []):
             tier = tiers.get(npc.id, "AMBIENT")
-            self._tiers[npc.id] = tier if tier in TIERS else "AMBIENT"
+            self._tiers.setdefault(npc.id, tier if tier in TIERS else "AMBIENT")
             if where is not None:
-                self._zones[npc.id] = where
+                self._zones.setdefault(npc.id, where)
 
     def tier(self, npc_id: str) -> str:
         return self._tiers.get(npc_id, "AMBIENT")

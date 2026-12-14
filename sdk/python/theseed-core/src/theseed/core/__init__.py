@@ -9,9 +9,9 @@ network or YAML access happens here.
 from .errors import BudgetSpent, DuplicateKeyError, MalformedResponse, PackError, UnusableResponse
 from .ids import FLAG_SET_RE, NAME, NAME_RE
 from .limits import Diagnostics, Meter, ValidationLimits
-from .sections import (ENGINE_SECTIONS, PERSONA_FORBIDDEN_TAGS, SEC_FLAGS, SEC_NOTE, SEC_OPENING, SEC_OUTCOME,
-                       SEC_PERSONA, SEC_PERSONA_RULE, SEC_PLACES, SEC_PLAN, SEC_PLAYER, SEC_QUESTS, SEC_RELATED,
-                       SEC_ROSTER, SEC_STATE)
+from .sections import (ENGINE_SECTIONS, MEMORY_SECTIONS, PERSONA_FORBIDDEN_TAGS, SEC_FLAGS, SEC_MEMORY,
+                       SEC_MEMORY_RULE, SEC_NOTE, SEC_OPENING, SEC_OUTCOME, SEC_PERSONA, SEC_PERSONA_RULE, SEC_PLACES,
+                       SEC_PLAN, SEC_PLAYER, SEC_QUESTS, SEC_RELATED, SEC_ROSTER, SEC_STATE)
 from .text import (ALLOWED_FORMAT, bounded_repr, decoded_nodes, decoded_strings, display_text, dump_json, format_characters,
                    has_unpaired_surrogate, has_visible_text, reject_format_characters, replace_surrogates, report_text,
                    safe_line, strip_format_characters, visible_form)
@@ -19,8 +19,8 @@ from .types import Npc, Persona, Phase, Quest, ValidationResult, Zone
 
 __all__ = [
     "ALLOWED_FORMAT", "BudgetSpent", "Diagnostics", "DuplicateKeyError", "ENGINE_SECTIONS", "FLAG_SET_RE",
-    "MalformedResponse", "Meter", "NAME", "NAME_RE", "Npc", "PERSONA_FORBIDDEN_TAGS", "PackError", "Persona", "Phase",
-    "Quest", "SEC_FLAGS", "SEC_NOTE", "SEC_OPENING", "SEC_OUTCOME", "SEC_PERSONA", "SEC_PERSONA_RULE", "SEC_PLACES",
+    "MEMORY_SECTIONS", "MalformedResponse", "Meter", "NAME", "NAME_RE", "Npc", "PERSONA_FORBIDDEN_TAGS", "PackError",
+    "Persona", "Phase", "Quest", "SEC_FLAGS", "SEC_MEMORY", "SEC_MEMORY_RULE", "SEC_NOTE", "SEC_OPENING", "SEC_OUTCOME", "SEC_PERSONA", "SEC_PERSONA_RULE", "SEC_PLACES",
     "SEC_PLAN", "SEC_PLAYER", "SEC_QUESTS", "SEC_RELATED", "SEC_ROSTER", "SEC_STATE", "UnusableResponse",
     "ValidationLimits", "ValidationResult", "Zone", "bounded_repr", "decoded_nodes", "decoded_strings", "display_text", "dump_json",
     "format_characters", "has_unpaired_surrogate", "has_visible_text", "reject_format_characters", "replace_surrogates",
