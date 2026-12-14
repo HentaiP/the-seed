@@ -74,6 +74,35 @@ class SessionTests(unittest.TestCase):
         self.assertEqual((session.turn, session.world.minute, session.world.flags), (0, 0, set()))
         self.assertEqual(result.world_snapshot, session.world.snapshot())             # the unchanged state
 
+    def test_a_wrapped_reply_with_trailing_text_is_still_judged_once_and_never_retried(self):
+        """A one-object array followed by other text: two defects at once. The object is still identified and its flag
+        proposal judged first: an illegal one discards the turn on the first answer, the second answer is never asked
+        for (it would have been valid and committed the turn)."""
+        from theseed.llm import FakeText
+        slain = {**PLAN, "on_stage": [], "set_flags": ["mw_beast_slain"]}
+        valid = {**PLAN, "on_stage": [], "set_flags": ["mw_shallows_relit"]}
+        writer_flag = {**SCENE, "present": [], "dialogue": [], "set_flags": ["mw_beast_slain"]}
+        import json as _json
+
+        def wrapped(obj) -> dict:
+            return {"reply": "[" + _json.dumps(obj, ensure_ascii=False) + "] 以上是這回合的安排。"}
+        cases = [("planner", True, [wrapped(slain), {"reply": valid}, {"reply": {**SCENE, "present": [], "dialogue": []}}]),
+                 ("writer without a plan", False, [wrapped(writer_flag), {"reply": {**SCENE, "present": [], "dialogue": [],
+                                                                                     "set_flags": []}}]),
+                 ("writer with a plan", True, [{"reply": {**PLAN, "on_stage": []}},
+                                               wrapped({**SCENE, "present": [], "dialogue": [],
+                                                        "set_flags": ["mw_shallows_relit"]}),
+                                               {"reply": {**SCENE, "present": [], "dialogue": []}}])]
+        for label, plan_mode, script in cases:
+            with self.subTest(label):
+                model = FakeText(script)
+                session = Session(world(), model, plan=plan_mode)
+                before = session.world.snapshot()
+                result = session.act("我把水獸殺了。")
+                self.assertEqual((result.status, result.cause), ("discarded", "refused"), result.notes)
+                self.assertEqual(len(model.calls), len(script) - (2 if label == "planner" else 1))   # one try, no retry
+                self.assertEqual((session.world.snapshot(), session.turn), (before, 0))
+
     def test_a_turn_the_model_service_failed_says_so_and_not_that_it_broke_a_rule(self):
         cases = [("planner never answers", (refused(), refused()), "service"),
                  ("writer never answers", (PLAN, TimeoutError("timed out"), refused()), "service"),

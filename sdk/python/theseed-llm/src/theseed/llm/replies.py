@@ -48,30 +48,38 @@ def _pairs_hook(pairs):
     return out
 
 
+def _wrapped(obj):
+    """The object a reply holds: the value itself, or the object a one-element array wraps (what `unwrap` judges)."""
+    return obj[0] if isinstance(obj, list) and len(obj) == 1 and isinstance(obj[0], dict) else obj
+
+
 def parse_model_json(text: str):
     """The JSON value in a model's reply text. The failures of untrusted input are all handled ones: invalid JSON,
     duplicate keys and a complete object followed by other text keep their classes (`MalformedResponse` carries the
     object, so the gatekeeper still judges it), and nesting past the parser's limit, nesting past MAX_RESPONSE_DEPTH and
-    text that is not valid Unicode are `UnusableResponse`, never a `RecursionError` that would end the whole run."""
+    text that is not valid Unicode are `UnusableResponse`, never a `RecursionError` that would end the whole run. The
+    defects may come together: an object wrapped in a one-element array *and* followed by other text is still that
+    object, judged the same way, so no combination of wrappers turns a proposal the gatekeeper would refuse into a
+    decoding failure that earns a retry."""
     trailing = False
     try:
         try:
             obj = json.loads(text, object_pairs_hook=_pairs_hook)
         except json.JSONDecodeError:
             obj, _ = json.JSONDecoder(object_pairs_hook=_pairs_hook).raw_decode(text)
-            if not isinstance(obj, dict):
+            if not isinstance(_wrapped(obj), dict):
                 raise
             trailing = True
     except RecursionError:      # nothing was decoded: there is no object to judge
         raise UnusableResponse("nesting is too deep") from None
+    candidate = _wrapped(obj)
     try:
         check_decoded_json(obj)
     except UnusableResponse as e:
-        inner = obj[0] if isinstance(obj, list) and len(obj) == 1 else obj      # what `unwrap` would have judged
-        e.candidate = inner if isinstance(inner, dict) else None
+        e.candidate = candidate if isinstance(candidate, dict) else None
         raise
     if trailing:
-        raise MalformedResponse("trailing text after the JSON object", obj)
+        raise MalformedResponse("trailing text after the JSON value", candidate)
     return unwrap(obj)
 
 

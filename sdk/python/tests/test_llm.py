@@ -123,6 +123,23 @@ class FakeTests(unittest.TestCase):
         self.assertEqual([c["name"] for c in model.calls], ["turn_plan", "turn", "turn", "turn"])
         self.assertEqual(model.calls[0]["temperature"], 0.3)
 
+    def test_a_wrapped_object_with_trailing_text_is_found_and_judged(self):
+        """Two defects at once (a one-object array, then other text) still give the object, for the gatekeeper."""
+        from theseed.llm.replies import parse_model_json
+        for text in ('[{"set_flags": ["mw_beast_slain"]}] 以上', '[{"set_flags": ["mw_beast_slain"]}]\n\n補充說明',
+                     '{"set_flags": ["mw_beast_slain"]} 以上', '[{"set_flags": ["mw_beast_slain"]}]'):
+            with self.subTest(text), self.assertRaises(MalformedResponse) as caught:
+                parse_model_json(text)
+            self.assertEqual(caught.exception.candidate, {"set_flags": ["mw_beast_slain"]})
+        deep = '[{"set_flags": ["mw_beast_slain"], "x": ' + "[" * 40 + "]" * 40 + "}] 以上"
+        with self.assertRaises(UnusableResponse) as caught:                 # too deep, wrapped and followed by text
+            parse_model_json(deep)
+        self.assertEqual(caught.exception.candidate["set_flags"], ["mw_beast_slain"])
+        for text in ("[1, 2] 以上", "[[{}]] x", "[] x", '"text" x'):         # no object to find: a plain decode failure
+            with self.subTest(text), self.assertRaises(ValueError) as caught:
+                parse_model_json(text)
+            self.assertNotIsInstance(caught.exception, MalformedResponse)
+
     def test_fake_text_refuses_a_script_that_does_not_fit(self):
         with self.assertRaises(ScriptError):
             FakeText('{"name": "turn_plan", "reply": {}}').chat_json([], {}, "turn")

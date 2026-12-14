@@ -59,8 +59,9 @@ validated `on_stage`: the writer's `present` can only narrow who speaks, and nev
 
 Two more prose checks retry the same way; their notes are built by `Session._violation` and begin
 `（引擎退回：上一段出現了魔法描寫（` (magic in a world without it) and `（引擎退回：這段和上一回合幾乎相同` (a near
-repeat). A reply wrapped in an array, followed by other text, too deeply nested or holding invalid Unicode is a format
-failure, but the object found inside it is judged for flags and cast first: a wrapper cannot hide a rejected proposal.
+repeat). A reply wrapped in an array, followed by other text, too deeply nested or holding invalid Unicode (one of these
+or several at once) is a format failure, but the object found inside it is judged for flags and cast first: a wrapper
+cannot hide a rejected proposal, nor turn it into a decoding failure that earns a retry.
 
 A discarded turn changes nothing (no flag, no history, no time, no memory) and says why. `TurnResult.cause` is
 `"refused"` (the gatekeeper) or `"service"` (the last attempt could not reach the model), and the first line differs:
