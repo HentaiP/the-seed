@@ -60,7 +60,12 @@ session.act("小芮，燈籠線是哪裡被撞熄的？")             # 在場�
 SaveGame(store.root).write(session, lock)              # saves/one/world.json（lock：PackRoot.record_reads() 的結果）
 ```
 
-誰會記憶由 persona 的 `tier` 決定：沒有 persona 就是 AMBIENT（不記）；VENDOR 只記在本區、區域重置就清空；QUEST_GIVER 不另記；COMPANION 與 WORLD_UNIQUE 另有核心印象。玩家說的話是「有人說過」，整理時永遠不會變成 NPC 認定的事實。
+誰會記憶由 persona 的 `tier` 決定：沒有 persona 就是 AMBIENT（不記）；VENDOR 只記在本區、區域重置就清空，不留核心印象（只有事件帳）；QUEST_GIVER 不另記；COMPANION 與 WORLD_UNIQUE 另有核心印象。玩家的每一句輸入都照原話記成「有人說過」（`玩家說：「…」`），整理時永遠不會變成 NPC 認定的事實。
+
+還沒接上的部分：
+
+- **語音與聽寫**：`seed play` 的 `--speech-model`、`--speech-base-url`、`--transcription-model`、`--transcription-base-url`（以及 `--models` 裡的 `speech`／`transcription`）會照規則檢查、放進 `ModelSet`，但 `seed play` 還是純文字的，目前沒有任何流程呼叫它們；要用語音或聽寫，在程式裡從 `ModelSet.speech`／`ModelSet.transcription` 取用（`theseed.llm`）。用到的是決策與向量模型（記憶召回的第二條路線）。
+- **區域重置**：`MemoryStore.reset_zone(zone_id)`（清空 VENDOR 在某個區域的記憶）只有 API。引擎還沒有跨區移動，`seed play` 不會呼叫它；區域之間怎麼移動等 RFC 定案後才接上。
 
 ```bash
 seed validate kernel/runtime/examples/mistweir/zones/zone-001 --pack-root kernel/runtime/examples/mistweir

@@ -104,7 +104,8 @@ def add_capability_options(ap: argparse.ArgumentParser) -> None:
     group.add_argument("--models", type=Path, metavar="FILE",
                        help="a JSON configuration of the capabilities (theseed.llm.models); the options below override it")
     for capability in SIDE_CAPABILITIES:
-        group.add_argument(f"--{capability}-model", metavar="NAME", help=f"the {capability} model")
+        unused = " (configured, but seed play does not use it yet)" if capability in ("speech", "transcription") else ""
+        group.add_argument(f"--{capability}-model", metavar="NAME", help=f"the {capability} model{unused}")
         group.add_argument(f"--{capability}-base-url", metavar="URL",
                            help=f"the {capability} endpoint (default: --base-url)")
     group.add_argument("--decision-via-text", action="store_true",
