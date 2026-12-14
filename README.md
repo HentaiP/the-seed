@@ -158,6 +158,7 @@ the-seed/
 │   ├── nexus_convert.py                      # Seed Nexus 跨世界化身轉換 CLI + 單元測試
 │   └── generate_nexus_card.py                # 建築師動態 SVG 通行證生成器
 │
+├── skills/the-seed/                          # 給 AI 代理（與人）的操作技能：SKILL.md＋references/（建世界包、驗證、遊玩、MCP、伺服器、SDK 規則）
 └── docs/                                     # 榮譽規範、名冊資料與動態 SVG 卡片
     ├── REWARDS.md
     ├── builders.json
