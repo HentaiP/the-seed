@@ -329,7 +329,10 @@ class ValidationLimits:
     YAML one validation (or one whole audit) parses, so many small documents cannot add up to
     unbounded work either. `yaml_number_chars` bounds one number literal: what a number costs to
     construct is not covered by the node count (a sexagesimal `1:1:1:...` is one node, built by
-    quadratic big-integer arithmetic). The cross-file analysis has its own budgets: `max_flags` and `max_edges`
+    quadratic big-integer arithmetic). The files are bounded the same way: `max_entries` is how many
+    directory entries one validation looks at (an audit: all its zones together; the walk that finds the
+    zones has a budget of its own), `max_read_bytes` how many bytes of pack files it reads, and `max_depth`
+    how many directory levels the search for zones goes down. The cross-file analysis has its own budgets: `max_flags` and `max_edges`
     (flag rules plus NPC `appears_when` entries) are checked before anything is built,
     `max_dependency_edges` counts the same graph after `npc_present` has been expanded into the
     NPCs' own requirements, `max_graph_steps` is the work the closure and the exclusion check may
@@ -358,6 +361,9 @@ class ValidationLimits:
     max_file_errors: int = 50
     max_zone_errors: int = 500
     max_report_bytes: int = 262_144
+    max_entries: int = 20_000
+    max_read_bytes: int = 67_108_864
+    max_depth: int = 32
 
 
 class Diagnostics(list):
@@ -443,41 +449,56 @@ _ALLOWED_EXPLICIT_TAGS = frozenset(_YAML_CORE + name for name in ("str", "int", 
 _NUMBER_TAGS = frozenset(_YAML_CORE + name for name in ("int", "float"))
 
 
-class YamlBudgetSpent(Exception):
-    """The YAML work of one validation (or one whole audit) passed its aggregate budget.
+class BudgetSpent(Exception):
+    """One validation (or one whole audit) passed an aggregate budget: YAML, directory entries or bytes read.
 
     Deliberately not a ValueError or a YAMLError: those are one file's problem, this one ends the
     validation. `load_zone` turns it into one bounded error and `run_audit_report` stops there.
     """
 
 
-class YamlMeter:
-    """The YAML one validation (or one audit) has parsed so far: documents, bytes and nodes.
+class Meter:
+    """What one validation (or one audit) has used so far: YAML documents, bytes and nodes, directory entries
+    looked at and bytes of files read.
 
-    One meter is shared by every file of the run, so a pack of thousands of small documents is bounded
-    by what it costs in all, not only by what each document costs.
+    One meter is shared by every file of the run, so a pack of thousands of small documents (or of
+    thousands of entries) is bounded by what it costs in all, not only by what each file costs.
     """
 
     def __init__(self, limits: ValidationLimits):
         self.limits = limits
-        self.docs = self.bytes = self.nodes = 0
+        self.docs = self.bytes = self.nodes = self.entries = self.read_bytes = 0
 
     def begin(self, text: str) -> None:
         """One more document is about to be parsed."""
         self.docs += 1
         self.bytes += len(text.encode("utf-8", "replace"))
         if self.docs > self.limits.yaml_total_docs:
-            raise YamlBudgetSpent(f"the YAML work of this validation passed its budget: more than "
-                                  f"{self.limits.yaml_total_docs} documents are being parsed")
+            raise BudgetSpent(f"the YAML work of this validation passed its budget: more than "
+                              f"{self.limits.yaml_total_docs} documents are being parsed")
         if self.bytes > self.limits.yaml_total_bytes:
-            raise YamlBudgetSpent(f"the YAML work of this validation passed its budget: more than "
-                                  f"{self.limits.yaml_total_bytes} bytes of YAML are being parsed")
+            raise BudgetSpent(f"the YAML work of this validation passed its budget: more than "
+                              f"{self.limits.yaml_total_bytes} bytes of YAML are being parsed")
 
     def node(self) -> None:
         self.nodes += 1
         if self.nodes > self.limits.yaml_total_nodes:
-            raise YamlBudgetSpent(f"the YAML work of this validation passed its budget: more than "
-                                  f"{self.limits.yaml_total_nodes} nodes are being parsed")
+            raise BudgetSpent(f"the YAML work of this validation passed its budget: more than "
+                              f"{self.limits.yaml_total_nodes} nodes are being parsed")
+
+    def entry(self) -> None:
+        """One more directory entry is about to be looked at (charged before it is classified or filtered)."""
+        self.entries += 1
+        if self.entries > self.limits.max_entries:
+            raise BudgetSpent(f"the directories of this validation passed their budget: more than "
+                              f"{self.limits.max_entries} entries are being listed")
+
+    def read(self, size: int) -> None:
+        """`size` more bytes of a pack file have been read."""
+        self.read_bytes += size
+        if self.read_bytes > self.limits.max_read_bytes:
+            raise BudgetSpent(f"the files of this validation passed their budget: more than "
+                              f"{self.limits.max_read_bytes} bytes are being read")
 
 
 class _GuardedLoader(_UniqueKeyLoader):
@@ -524,14 +545,14 @@ class _GuardedLoader(_UniqueKeyLoader):
         return node
 
 
-def load_yaml(text: str, limits: "ValidationLimits | None" = None, meter: "YamlMeter | None" = None,
+def load_yaml(text: str, limits: "ValidationLimits | None" = None, meter: "Meter | None" = None,
               refuse_escaped_format: bool = False):
     """Parse one Seed YAML document. Whatever is wrong with the text comes out as a `yaml.YAMLError`, which the caller
     turns into that file's validation error: no exception type of a tag constructor, and no nesting depth, escapes
     to abort a whole validation run. Duplicate keys, anchors and aliases are always refused.
 
     With `limits` the document is also bounded before it can cost anything: explicit tags, nesting depth, node count
-    and the length of a number literal. With a `meter` the work is charged to the run it belongs to (YamlBudgetSpent
+    and the length of a number literal. With a `meter` the work is charged to the run it belongs to (BudgetSpent
     when that budget is spent, which ends the run and is not this file's error).
 
     The decoded strings are checked as well as the source, because a YAML escape can produce text the source never
@@ -547,7 +568,7 @@ def load_yaml(text: str, limits: "ValidationLimits | None" = None, meter: "YamlM
         raise
     except RecursionError as e:     # a document nested past the interpreter's limit is invalid input, not a crash
         raise yaml.YAMLError("nesting is too deep") from e
-    except (MemoryError, YamlBudgetSpent):
+    except (MemoryError, BudgetSpent):
         raise
     except Exception as e:          # a constructor failed outside the per-node guard: still this file's error
         raise yaml.YAMLError(f"the document cannot be constructed ({type(e).__name__})") from None
@@ -796,13 +817,60 @@ def open_beneath(root, parts, directory: bool = False, create: bool = False) -> 
         raise
 
 
-def read_text(path: Path, where: str, errors: list[str], limit: int | None = None, root: Path | None = None) -> str | None:
+def _kind(entry: os.DirEntry) -> str:
+    """"link", "dir", "file" or "other" for one directory entry, as lstat sees it: a link is a link, whatever it points to."""
+    try:
+        if entry.is_symlink():
+            return "link"
+        if entry.is_dir(follow_symlinks=False):
+            return "dir"
+        if entry.is_file(follow_symlinks=False):
+            return "file"
+    except OSError:
+        pass
+    return "other"
+
+
+def scan_beneath(root, parts, meter: "Meter | None" = None) -> list[tuple[str, str]]:
+    """(name, kind) of every entry of the directory `root/parts[0]/...`, sorted by name; kind is "dir", "file", "link"
+    or "other" (see `_kind`). Where the platform has descriptor-relative calls the directory is opened by
+    `open_beneath` and listed through that descriptor, so no link on the way is followed; elsewhere it is listed by path.
+    Every entry is charged to `meter` before it is looked at, and the listing is lazy: a directory of millions of
+    entries stops at the budget (BudgetSpent) without ever being read into memory. Raises OSError."""
+    fd = None
+    if HAVE_DIR_FD and os.scandir in os.supports_fd:
+        fd = open_beneath(root, parts, directory=True)
+    found = []
+    try:
+        with os.scandir(fd if fd is not None else Path(root).joinpath(*parts)) as entries:
+            for entry in entries:
+                if meter is not None:
+                    meter.entry()
+                found.append((entry.name, _kind(entry)))
+    finally:
+        if fd is not None:
+            os.close(fd)
+    found.sort()
+    return found
+
+
+def _link_below(path: Path, root: Path) -> bool:
+    """Whether `path` or a directory between it and `root` is a symlink. The kernel says ELOOP for a link as the
+    last component and ENOTDIR for one above it: a failed open asks this to say what it was."""
+    try:
+        return any(p.is_symlink() for p in (path, *path.parents) if root in p.parents)
+    except OSError:
+        return False
+
+
+def read_text(path: Path, where: str, errors: list[str], limit: int | None = None, root: Path | None = None,
+              meter: "Meter | None" = None) -> str | None:
     """The file's text. At most `limit` bytes (default MAX_FILE_BYTES) are read, as bytes, before anything is
     decoded or parsed; a longer file is an error and nothing more of it is touched. With `root` (the trusted pack root,
     which `path` must lie below) the file is opened by `open_beneath`: containment is enforced by the open itself, not
     by an earlier look at the path, so a file or directory replaced after that look cannot redirect the read outside the
     pack. Where the platform has no such calls (not HAVE_DIR_FD) the read is a plain open and the caller's checks are
-    all there is."""
+    all there is. The bytes read are charged to `meter` (BudgetSpent when its budget is spent)."""
     limit = MAX_FILE_BYTES if limit is None else limit
     try:
         if root is not None and HAVE_DIR_FD:
@@ -814,8 +882,11 @@ def read_text(path: Path, where: str, errors: list[str], limit: int | None = Non
         with f:
             raw = f.read(limit + 1)
     except OSError as e:
-        errors.append(f"{where}: cannot be read ({e.strerror or type(e).__name__})")
+        linked = e.errno in (errno.ELOOP, errno.ENOTDIR) and root is not None and _link_below(path, root)
+        errors.append(f"{where}: cannot be read ({'symlinks are refused' if linked else e.strerror or type(e).__name__})")
         return None
+    if meter is not None:
+        meter.read(len(raw))
     if len(raw) > limit:
         errors.append(f"{where}: is larger than {limit // 1024} KiB")
         return None
@@ -935,7 +1006,7 @@ class Zone:
     quests: list[Quest]
     errors: list[str] = field(default_factory=list)
     personas: list[Persona] = field(default_factory=list)
-    #: validation ended early because the aggregate YAML budget was spent (see YamlBudgetSpent)
+    #: validation ended early because an aggregate budget was spent (see BudgetSpent)
     stopped: bool = False
 
     @property
@@ -1010,7 +1081,7 @@ def parse_frontmatter(text: str, where: str, errors: list[str], session: "Valida
 
 def parse_manifest(path: Path, errors: list[str], root: Path | None, session: "ValidationSession") -> dict:
     where = "world-pack.yaml"
-    text = read_text(path, where, errors, root=root)
+    text = read_text(path, where, errors, root=root, meter=session.meter)
     if text is None:
         return {}
     try:
@@ -1059,7 +1130,7 @@ def parse_phases(items, where: str, errors: list[str]) -> list[Phase]:
 def parse_environment(path: Path, errors: list[str], root: Path | None, session: "ValidationSession"
                       ) -> tuple[dict, list[Phase], list[tuple[str, list[Phase]]]]:
     where = "environment.yaml"
-    text = read_text(path, where, errors, root=root)
+    text = read_text(path, where, errors, root=root, meter=session.meter)
     if text is None:
         return {}, [], []
     try:
@@ -1109,7 +1180,7 @@ def parse_environment(path: Path, errors: list[str], root: Path | None, session:
 def parse_npc(path: Path, errors: list[str], root: Path | None, session: "ValidationSession") -> Npc | None:
     where = f"npcs/{path.name}"
     before = _nerr(errors)
-    text = read_text(path, where, errors, root=root)
+    text = read_text(path, where, errors, root=root, meter=session.meter)
     if text is None:
         return None
     reject_format_characters(text, where, errors)    # names are identities: two that look alike must not differ
@@ -1299,7 +1370,7 @@ def strip_html_comments(text: str) -> tuple[str, bool]:
 def parse_persona(path: Path, errors: list[str], root: Path | None, session: "ValidationSession") -> Persona | None:
     where = f"personas/{path.name}"
     before = _nerr(errors)
-    text = read_text(path, where, errors, root=root)      # bounded binary read: nothing larger than MAX_FILE_BYTES is decoded
+    text = read_text(path, where, errors, root=root, meter=session.meter)      # bounded binary read: nothing larger than MAX_FILE_BYTES is decoded
     if text is None:
         return None
     reject_format_characters(text, where, errors)   # listed with the rest: the file is still read, its other errors show too
@@ -1370,7 +1441,7 @@ def validate_rule(name: str, rule, where: str, errors: list[str]) -> dict | None
 def parse_quest(path: Path, errors: list[str], root: Path | None, session: "ValidationSession") -> Quest | None:
     where = f"quests/{path.name}"
     before = _nerr(errors)
-    text = read_text(path, where, errors, root=root)
+    text = read_text(path, where, errors, root=root, meter=session.meter)
     if text is None:
         return None
     meta, body = parse_frontmatter(text, where, errors, session)
@@ -1394,24 +1465,31 @@ def parse_quest(path: Path, errors: list[str], root: Path | None, session: "Vali
     return Quest(path, meta, body, flags, rules)
 
 
-def _files(folder: Path, root: Path, errors: list[str]) -> list[Path]:
+def _files(folder: Path, root: Path, errors: list[str], boundary: Path | None = None,
+           meter: "Meter | None" = None) -> list[Path]:
+    """The `*.md` files directly inside `folder` (a zone's npcs/, personas/ or quests/), sorted; a folder that is
+    not there is no files. `root` is the directory the checks hold the folder to, `boundary` the trusted pack root the
+    listing is anchored at (see `scan_beneath`; default `root`), and every entry is charged to `meter`."""
     if not os.path.lexists(folder):
         return []
     try:
-        bad = folder.is_symlink() or not folder.is_dir() or not _inside(folder, root)
+        link = folder.is_symlink()
+        bad = link or not folder.is_dir() or not _inside(folder, root)
     except OSError as e:
         errors.append(f"{folder.name}/: cannot be inspected ({e.strerror or type(e).__name__})")
         return []
     if bad:
-        errors.append(f"{folder.name}/: must be a real directory inside the pack root")
+        errors.append(f"{folder.name}/: must be a real directory inside the pack root" + (" (symlinks are refused)" if link else ""))
         return []
-    out = []
+    anchor = root if boundary is None else boundary
     try:
-        entries = sorted(folder.iterdir())
+        entries = scan_beneath(anchor, folder.relative_to(anchor).parts, meter)
     except OSError as e:
         errors.append(f"{folder.name}/: cannot be listed ({e.strerror or type(e).__name__})")
         return []
-    for p in entries:
+    out = []
+    for name, _ in entries:
+        p = folder / name
         if p.suffix != ".md":
             continue
         try:
@@ -1443,7 +1521,7 @@ class ValidationSession:
 
     def __init__(self, limits: ValidationLimits | None = None):
         self.limits = limits
-        self.meter = YamlMeter(limits) if limits is not None else None
+        self.meter = Meter(limits) if limits is not None else None
         self.parsed_manifests = 0
         self._manifests: dict[str, tuple[dict, list[str], int]] = {}
 
@@ -1516,7 +1594,7 @@ def load_zone(path: Path, boundary: Path | None = None,
         if os.path.lexists(path / "README.md"):
             if safe_file(path / "README.md", root):
                 with _file_scope(errors, "README.md"):
-                    text = read_text(path / "README.md", "README.md", errors, root=boundary)
+                    text = read_text(path / "README.md", "README.md", errors, root=boundary, meter=session.meter)
                     if text is not None:
                         m, readme_body = parse_frontmatter(text, "README.md", errors, session)
                         readme_meta = m or {}
@@ -1531,12 +1609,12 @@ def load_zone(path: Path, boundary: Path | None = None,
         for folder, parse, found in (("npcs", parse_npc, npcs), ("personas", parse_persona, personas),
                                      ("quests", parse_quest, quests)):
             with _file_scope(errors, f"{folder}/"):
-                files = _files(path / folder, root, errors)
+                files = _files(path / folder, root, errors, boundary, session.meter)
             for p in files:
                 with _file_scope(errors, f"{folder}/{p.name}"):
                     if (item := parse(p, errors, boundary, session)):
                         found.append(item)
-    except YamlBudgetSpent as spent:
+    except BudgetSpent as spent:
         # The YAML of this validation (or of the whole audit it belongs to) is more than the budget
         # allows: what is left is not parsed and the cross-file analysis, which would be running on
         # half a zone, is skipped. One bounded error says so.
@@ -1816,28 +1894,46 @@ def _analyse_prerequisites(zone: Zone, rules: dict[str, dict], npc_req: dict[str
                 "(the NPC can never appear)")
 
 
-def find_zone_dirs(root: Path, errors: list[str] | None = None, max_zones: int | None = None) -> list[Path]:
+def find_zone_dirs(root: Path, errors: list[str] | None = None, max_zones: int | None = None,
+                   meter: "Meter | None" = None) -> list[Path]:
     """Directories (below ROOT, excluding .git/ and templates/) that hold an environment.yaml.
-    Directories that cannot be read are reported in `errors` instead of being skipped silently.
-    `max_zones` stops the walk at that many zones and reports the truncation in `errors`."""
+    Directories that cannot be read, and links to directories (never followed, so a zone behind one would silently
+    never be audited), are reported in `errors` instead of being skipped silently.
+    `max_zones` stops the walk at that many zones and reports the truncation in `errors`.
+
+    The walk is iterative and every directory is listed by `scan_beneath`. With a `meter` each entry is charged to it
+    and the walk goes at most `meter.limits.max_depth` levels down: a walk that stopped half-way would be an audit of
+    something else, so passing either budget is BudgetSpent, not a shorter list."""
     root = root if Path(root).is_absolute() else Path(os.getcwd()) / root
-    out = []
-
-    def onerror(e: OSError) -> None:
-        if errors is not None:
-            errors.append(f"{e.filename}: cannot be read during discovery ({e.strerror or type(e).__name__})")
-
-    for dirpath, dirnames, filenames in os.walk(root, onerror=onerror, followlinks=False):
-        rel = Path(dirpath).relative_to(root).parts
-        dirnames[:] = sorted(d for d in dirnames if not (not rel and d in (".git", "templates")) and d != ".git")
-        if "environment.yaml" in filenames or os.path.lexists(Path(dirpath) / "environment.yaml"):
-            out.append(Path(dirpath))
+    depth_cap = meter.limits.max_depth if meter is not None else None
+    out: list[Path] = []
+    pending: list[tuple[str, ...]] = [()]
+    while pending:
+        parts = pending.pop()
+        here = root.joinpath(*parts)
+        try:
+            entries = scan_beneath(root, parts, meter)
+        except OSError as e:
+            if errors is not None:
+                errors.append(f"{here}: cannot be read during discovery ({e.strerror or type(e).__name__})")
+            continue
+        if any(name == "environment.yaml" for name, _ in entries) or os.path.lexists(here / "environment.yaml"):
+            out.append(here)
             if max_zones is not None and len(out) > max_zones:
                 out = out[:max_zones]
                 if errors is not None:
                     errors.append(f"more than {max_zones} zones below {Path(root).name or root}: "
                                   "the walk stopped at the cap")
                 break
+        for name, kind in reversed(entries):        # reversed: the stack then hands the subdirectories back in name order
+            if name == ".git" or (not parts and name == "templates"):
+                continue
+            if kind == "dir":
+                if depth_cap is not None and len(parts) + 1 > depth_cap:
+                    raise BudgetSpent(f"directories below the audit target are nested more than {depth_cap} levels deep")
+                pending.append(parts + (name,))
+            elif kind == "link" and errors is not None and os.path.isdir(here / name):
+                errors.append(f"{here / name}: a symlinked directory is not followed (a zone behind it would not be audited)")
     return sorted(out)
 
 
@@ -2867,14 +2963,20 @@ def run_audit_report(root: Path, strict: bool = False, max_zones: int | None = N
                      limits: ValidationLimits | None = None) -> AuditReport:
     """Validate every zone below `root`: the report and the counters (see AuditReport).
 
-    The zones of one audit share a ValidationSession, so a manifest is parsed once and the YAML of the
-    whole audit is bounded by one budget. With limits the report is accumulated under a byte cap while
-    the counters keep the full totals; without them (the command line) nothing is capped.
+    The zones of one audit share a ValidationSession, so a manifest is parsed once and the YAML, the entries
+    and the bytes of the whole audit are bounded by one budget each (the walk that finds the zones has an
+    entry budget of its own; spending it, or the depth cap, is an audit that could not run: status 2). With
+    limits the report is accumulated under a byte cap while the counters keep the full totals; without them
+    (the command line) nothing is capped.
     """
     if not root.is_dir():
         return AuditReport(f"audit root not found: {safe_line(root)}", 2)
     discovery: list[str] = []
-    zone_dirs = find_zone_dirs(root, discovery, max_zones=max_zones)
+    try:
+        zone_dirs = find_zone_dirs(root, discovery, max_zones=max_zones,
+                                   meter=Meter(limits) if limits is not None else None)
+    except BudgetSpent as spent:
+        return AuditReport(f"audit could not run: {spent}", 2)
     session = ValidationSession(limits)
     out = _ReportBuffer(limits.max_report_bytes if limits is not None else None)
     for line in ("# World-pack validation", "",
@@ -2917,7 +3019,7 @@ def run_audit_report(root: Path, strict: bool = False, max_zones: int | None = N
         failed += 1
         found += 1
         out.add("## ✗ audit stopped")
-        out.add(f"- the YAML work of this audit passed its budget; {left} more zones were not validated")
+        out.add(f"- the work of this audit passed its budget; {left} more zones were not validated")
         out.add("")
     if discovery:
         failed += 1

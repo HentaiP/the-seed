@@ -8,6 +8,8 @@ import json
 import os
 import random
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -670,13 +672,13 @@ class ParsingEdgeCasesTests(unittest.TestCase):
 
     def test_unlistable_directory_reported(self):
         with TempPack({"z/npcs/a.md": npc()}) as root:
-            real = Path.iterdir
+            real = S.scan_beneath
 
-            def boom(self):
-                if self.name == "npcs":
+            def boom(base, parts, meter=None):
+                if parts and parts[-1] == "npcs":
                     raise PermissionError(13, "Permission denied")
-                return real(self)
-            with mock.patch.object(Path, "iterdir", boom):
+                return real(base, parts, meter)
+            with mock.patch.object(S, "scan_beneath", boom):
                 report, code = S.run_audit(root, strict=True)
             self.assertEqual(code, 1)
             self.assertIn("cannot be listed", report)
@@ -3921,18 +3923,18 @@ class AggregateYamlBudgetTests(unittest.TestCase):
 
     @staticmethod
     def nodes_of(text: str) -> int:
-        meter = S.YamlMeter(S.ValidationLimits())
+        meter = S.Meter(S.ValidationLimits())
         S.load_yaml(text, S.ValidationLimits(), meter)
         return meter.nodes
 
     def test_the_budget_ends_the_validation_and_is_not_one_files_yaml_error(self):
-        self.assertFalse(issubclass(S.YamlBudgetSpent, (S.yaml.YAMLError, ValueError, LookupError)))
+        self.assertFalse(issubclass(S.BudgetSpent, (S.yaml.YAMLError, ValueError, LookupError)))
         for field, text in (("yaml_total_docs", "a: 1"), ("yaml_total_bytes", "a: 12345"),
                             ("yaml_total_nodes", "a: [1, 2, 3]")):
             with self.subTest(field):
                 limits = S.ValidationLimits(**{field: 8 if field == "yaml_total_bytes" else 2})
-                meter = S.YamlMeter(limits)
-                with self.assertRaises(S.YamlBudgetSpent) as caught:
+                meter = S.Meter(limits)
+                with self.assertRaises(S.BudgetSpent) as caught:
                     for _ in range(3):
                         S.load_yaml(text, S.ValidationLimits(), meter)
                 self.assertIn(field.replace("yaml_total_", ""), str(caught.exception).replace("documents", "docs"))
@@ -3955,7 +3957,7 @@ class AggregateYamlBudgetTests(unittest.TestCase):
         self.assertIn("## ✓ zones/zone-004", report.text)
         self.assertIn("## ✗ zones/zone-005（1 errors）", report.text)
         self.assertIn("more than ", report.text)
-        self.assertIn("## ✗ audit stopped\n- the YAML work of this audit passed its budget; 6 more zones were not validated",
+        self.assertIn("## ✗ audit stopped\n- the work of this audit passed its budget; 6 more zones were not validated",
                       report.text)
 
     def test_one_zone_is_bounded_by_the_same_budget(self):
@@ -4039,6 +4041,331 @@ class UnknownKeyRenderingTests(unittest.TestCase):
         message = next(e for e in errs if "daily_routine keys" in e)
         self.assertIn("… and 290 more", message)
         self.assertLess(len(message), 400)
+
+
+class FakeEntry:
+    def __init__(self, name: str, kind: str = "file"):
+        self.name, self.kind = name, kind
+
+    def is_symlink(self):
+        return self.kind == "symlink"
+
+    def is_dir(self, follow_symlinks=True):
+        return self.kind == "dir"
+
+    def is_file(self, follow_symlinks=True):
+        return self.kind == "file"
+
+
+class FakeScandir:
+    """An endless directory that counts how many entries the caller actually pulled out of it."""
+
+    def __init__(self, total: int, reverse: bool = False):
+        self.total, self.pulled, self.reverse = total, 0, reverse
+        self.closed = False
+
+    def __call__(self, where):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.closed = True
+        return False
+
+    def __iter__(self):
+        for index in range(self.total):
+            self.pulled += 1
+            number = (self.total - index) if self.reverse else index
+            yield FakeEntry(f"f{number:09d}")
+
+
+def write_tree(root: Path, files: dict) -> None:
+    for rel, text in files.items():
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+
+
+class RecordingOs:
+    """Stands in for `os` inside seed_runtime only and logs every open() call."""
+
+    def __init__(self, real, log):
+        self._real, self._log = real, log
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def open(self, path, flags, mode=0o777, *, dir_fd=None):
+        self._log.append((path, dir_fd))
+        return self._real.open(path, flags, mode, dir_fd=dir_fd)
+
+
+class EntryBudgetTests(unittest.TestCase):
+    """Directory entries are charged to the run's meter as they are listed, so a hostile directory costs what the
+    budget allows and not what it holds. The same listing serves a zone's folders and the search for zones."""
+
+    def test_a_huge_directory_stops_at_the_budget_without_being_materialised(self):
+        fake = FakeScandir(10_000_000)
+        meter = S.Meter(S.ValidationLimits(max_entries=50))
+        with mock.patch.object(S.os, "scandir", fake):
+            with self.assertRaises(S.BudgetSpent) as caught:
+                S.scan_beneath(Path("/nonexistent"), ["huge"], meter)
+        self.assertIn("more than 50 entries", str(caught.exception))
+        self.assertEqual(fake.pulled, 51)                    # never the other 9,999,949
+        self.assertTrue(fake.closed)
+
+    def test_only_the_bounded_collection_is_sorted(self):
+        fake = FakeScandir(200, reverse=True)
+        with mock.patch.object(S.os, "scandir", fake):
+            found = S.scan_beneath(Path("/nonexistent"), [], S.Meter(S.ValidationLimits(max_entries=200)))
+        names = [name for name, _ in found]
+        self.assertEqual((names, len(names)), (sorted(names), 200))
+
+    def test_kinds_are_what_lstat_says_and_a_link_is_a_link(self):
+        with TempPack({"d/file.txt": "x", "d/sub/inner.txt": "x"}, base=False) as root:
+            os.symlink(root / "d" / "sub", root / "d" / "linked")
+            os.mkfifo(root / "d" / "pipe")
+            self.assertEqual(S.scan_beneath(root, ["d"]), [("file.txt", "file"), ("linked", "link"),
+                                                           ("pipe", "other"), ("sub", "dir")])
+            with self.assertRaises(OSError):                 # no link on the way is followed
+                S.scan_beneath(root, ["d", "linked"])
+            with self.assertRaises(OSError):
+                S.scan_beneath(root, ["d", ".."])
+
+    def test_every_entry_of_a_zone_folder_is_charged_before_it_is_filtered(self):
+        files = {"z/npcs/a.md": npc(), "z/quests/q.md": quest("flag_rules:\n  p: {}\n")}
+        files |= {f"z/npcs/junk-{i}.txt": "x" for i in range(20)}          # never parsed, but listed
+        visited = 21 + 1                                                    # npcs/ (21 entries), quests/ (1)
+        self.assertEqual(zone_of(files, S.ValidationLimits(max_entries=visited)).errors, [])
+        zone = zone_of(files, S.ValidationLimits(max_entries=visited - 1))
+        self.assertTrue(zone.stopped)
+        self.assertEqual(len(zone.errors), 1)
+        self.assertIn(f"more than {visited - 1} entries", zone.errors[0])
+
+    def test_a_real_directory_with_thousands_of_entries_is_cut_off_early(self):
+        files = {"z/npcs/a.md": npc()} | {f"z/npcs/n{i}.txt": "" for i in range(5000)}
+        started = time.monotonic()
+        zone = zone_of(files, S.ValidationLimits(max_entries=100))
+        self.assertLess(time.monotonic() - started, 5.0)
+        self.assertTrue(zone.stopped)
+        self.assertIn("more than 100 entries", zone.errors[0])
+
+    def test_the_search_for_zones_charges_each_entry_and_does_not_enter_git(self):
+        files = {"a.txt": "", "README.md": "", "b/c.txt": "", "b/d/e.txt": "", "b/d/environment.yaml": "",
+                 ".git/one": "", ".git/two": "", ".git/three": ""}
+        entries = 8                  # a.txt README.md b .git | c.txt d | e.txt environment.yaml: .git is not entered
+        with TempPack(files, base=False) as root:
+            found = S.find_zone_dirs(root, meter=S.Meter(S.ValidationLimits(max_entries=entries)))
+            self.assertEqual([p.relative_to(root).as_posix() for p in found], ["b/d"])
+            with self.assertRaises(S.BudgetSpent):
+                S.find_zone_dirs(root, meter=S.Meter(S.ValidationLimits(max_entries=entries - 1)))
+
+    def nest(self, root: Path, depth: int) -> None:
+        deep = root.joinpath(*["d"] * depth)
+        deep.mkdir(parents=True)
+        (deep / "environment.yaml").write_text("x", encoding="utf-8")
+
+    def test_the_walk_is_iterative_and_depth_limited(self):
+        limits = S.ValidationLimits()
+        with TempPack({}, base=False) as root:
+            self.nest(root, limits.max_depth)
+            before = len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else None
+            saved = sys.getrecursionlimit()
+            sys.setrecursionlimit(frames_here() + 40)        # a recursive walk needs several frames per level
+            try:
+                found = S.find_zone_dirs(root, meter=S.Meter(limits))
+            finally:
+                sys.setrecursionlimit(saved)
+            self.assertEqual(len(found), 1)
+            if before is not None:
+                self.assertEqual(len(os.listdir("/proc/self/fd")), before)     # no descriptor left open
+
+    def test_a_tree_below_the_depth_limit_is_an_audit_that_could_not_run(self):
+        limits = S.ValidationLimits()
+        with TempPack({}, base=False) as root:
+            self.nest(root, limits.max_depth + 1)
+            with self.assertRaises(S.BudgetSpent) as caught:
+                S.find_zone_dirs(root, meter=S.Meter(limits))
+            self.assertIn(f"more than {limits.max_depth} levels deep", str(caught.exception))
+            report = S.run_audit_report(root, strict=True, limits=limits)
+            self.assertEqual(report.code, 2)
+            self.assertIn("audit could not run", report.text)
+            self.assertIn("levels deep", report.text)
+            self.assertLess(len(report.text), 400)
+
+    def test_a_very_deep_tree_does_not_recurse_with_or_without_limits(self):
+        with TempPack({}, base=False) as root:
+            deep = root.joinpath(*["n"] * 300)
+            deep.mkdir(parents=True)
+            started = time.monotonic()
+            self.assertEqual(S.run_audit_report(root, strict=True, limits=S.ValidationLimits()).code, 2)
+            self.assertEqual(S.find_zone_dirs(root), [])                          # no budget: the whole tree, no error
+            self.assertLess(time.monotonic() - started, 5.0)
+
+    def test_a_linked_directory_is_named_and_never_followed(self):
+        with TempPack(zones_pack(1), base=False) as root:
+            os.symlink(root / "zones", root / "again")
+            errors_found: list[str] = []
+            self.assertEqual([p.name for p in S.find_zone_dirs(root, errors_found)], ["zone-000"])
+            self.assertEqual(errors_found, [f"{root / 'again'}: a symlinked directory is not followed "
+                                            "(a zone behind it would not be audited)"])
+            report, code = S.run_audit(root, strict=True)
+            self.assertEqual(code, 1)
+            self.assertIn("## ✗ discovery", report)
+            self.assertEqual(report.count("## ✓ zones/zone-000"), 1)             # the zone is not audited twice
+
+    def test_a_link_that_does_not_point_at_a_directory_is_ignored(self):
+        with TempPack(zones_pack(1), base=False) as root:
+            os.symlink(root / "world-pack.yaml", root / "zones" / "alias.yaml")
+            os.symlink(root / "missing", root / "zones" / "dangling")
+            self.assertEqual(S.run_audit(root, strict=True)[1], 0)
+
+
+class ReadBudgetTests(unittest.TestCase):
+    """What a validation reads is charged too, and nothing is read beyond the budget."""
+
+    def test_the_bytes_read_are_charged_to_the_meter(self):
+        with TempPack({"z/a.txt": "x" * 100}) as root:
+            meter = S.Meter(S.ValidationLimits(max_read_bytes=150))
+            problems: list[str] = []
+            self.assertEqual(S.read_text(root / "z" / "a.txt", "a", problems, root=root, meter=meter), "x" * 100)
+            with self.assertRaises(S.BudgetSpent) as caught:
+                S.read_text(root / "z" / "a.txt", "a", problems, root=root, meter=meter)
+            self.assertIn("more than 150 bytes", str(caught.exception))
+
+    def test_a_zone_that_reads_more_than_the_budget_is_stopped_with_one_bounded_error(self):
+        files = {"z/README.md": "---\nname: z\n---\n\n# z\n" + "x" * 5000, "z/npcs/a.md": npc()}
+        self.assertEqual(zone_of(files, S.ValidationLimits(max_read_bytes=64 * 1024)).errors, [])
+        zone = zone_of(files, S.ValidationLimits(max_read_bytes=3000))
+        self.assertTrue(zone.stopped)
+        self.assertEqual(len(zone.errors), 1)
+        self.assertIn("more than 3000 bytes", zone.errors[0])
+
+    def test_files_the_runtime_never_opens_cost_nothing(self):
+        big = "x" * (2 * S.MAX_FILE_BYTES)
+        files = zones_pack(1, extra={"portrait.png": big, "npcs/face.png": big, "quests/map.json": "{}"})
+        files |= {"assets/model.glb": big, "docs/notes.md": big}
+        with TempPack(files, base=False) as root:
+            report = S.run_audit_report(root, strict=True, limits=S.ValidationLimits(max_read_bytes=4096))
+        self.assertEqual((report.code, report.stopped), (0, False), report.text)
+
+    def test_a_file_over_the_size_limit_is_that_files_error_and_nothing_more_of_it_is_read(self):
+        files = {"z/npcs/huge.md": "x" * (3 * S.MAX_FILE_BYTES)}
+        session = S.ValidationSession(S.ValidationLimits())
+        with TempPack(files) as root:
+            zone = S.load_zone(root / "z", root, session=session)
+        self.assertTrue(any("npcs/huge.md: is larger than" in e for e in zone.errors), zone.errors)
+        self.assertLess(session.meter.read_bytes, S.MAX_FILE_BYTES + 4096)           # one byte past the cap, not the file
+
+
+class DescriptorReadTests(unittest.TestCase):
+    """Every file and directory is reached by descending from the trusted root, one `O_NOFOLLOW` open per
+    component: nothing below the root is opened by its name, a swap cannot redirect a read, and a FIFO cannot hang one."""
+
+    def test_nothing_below_the_pack_root_is_ever_opened_by_name(self):
+        files = zones_pack(2, extra={"README.md": "---\nzone_id: z\n---\n\n# z\n", "npcs/a.md": npc(),
+                                      "quests/q.md": quest("flag_rules:\n  p: {}\n")})
+        with TempPack(files, base=False) as root:
+            opened: list = []
+            with mock.patch.object(S, "os", RecordingOs(os, opened)):
+                S.run_audit_report(root, strict=True, limits=S.ValidationLimits())
+                S.load_zone(root / "zones" / "zone-000", root)
+            self.assertGreater(len(opened), 40)
+            by_name = {str(path) for path, dir_fd in opened if dir_fd is None}
+            self.assertEqual(by_name, {str(root)}, "something below the root was opened by a pathname")
+            for path, dir_fd in opened:
+                if dir_fd is not None:
+                    self.assertNotIn("/", str(path))              # one component at a time
+
+    def test_a_file_swapped_for_a_link_after_it_was_inspected_is_refused(self):
+        files = {"z/npcs/a.md": npc()}
+        with TempPack(files) as root:
+            secret = root.parent / (root.name + "-secret.md")
+            secret.write_text(npc("npc-secret", "Secret"), encoding="utf-8")
+            self.addCleanup(secret.unlink)
+            real = S.read_text
+
+            def swapping(path, where, errors, limit=None, root=None, meter=None):
+                if path.name == "a.md":
+                    path.unlink()
+                    os.symlink(secret, path)                      # regular when listed, a link when opened
+                return real(path, where, errors, limit, root, meter)
+
+            with mock.patch.object(S, "read_text", swapping):
+                zone = S.load_zone(root / "z", root)
+        self.assertTrue(any("npcs/a.md: cannot be read (symlinks are refused)" in e for e in zone.errors), zone.errors)
+        self.assertEqual(zone.npcs, [])
+
+    def test_a_directory_moved_out_after_it_was_listed_is_never_read_through(self):
+        files = {"z/npcs/a.md": npc()}
+        with TempPack(files) as root:
+            away = Path(tempfile.mkdtemp(prefix="seed-away-", dir=root.parent))
+            self.addCleanup(shutil.rmtree, away, True)
+            real = S.scan_beneath
+
+            def moving(base, parts, meter=None):
+                found = real(base, parts, meter)
+                if list(parts)[-1:] == ["npcs"]:
+                    os.rename(root / "z", away / "z")                                  # the listing is of a directory
+                    (away / "z" / "npcs" / "planted.md").write_text(                    # that is no longer in the tree
+                        npc("npc-planted", "Planted"), encoding="utf-8")
+                return found
+
+            with mock.patch.object(S, "scan_beneath", moving):
+                zone = S.load_zone(root / "z", root)
+            self.assertTrue((away / "z" / "npcs" / "planted.md").is_file())
+        self.assertTrue(any(e.startswith("npcs/a.md: ") for e in zone.errors), zone.errors)      # gone, said either way
+        self.assertEqual([n.id for n in zone.npcs], [])                                          # and the planted card unread
+
+    def run_snippet(self, code: str, *args: str) -> subprocess.CompletedProcess:
+        prelude = f"import os, sys\nsys.dont_write_bytecode = True\nsys.path.insert(0, {str(HERE)!r})\nimport seed_runtime as S\n"
+        return subprocess.run([sys.executable, "-c", prelude + textwrap.dedent(code), *args], capture_output=True,
+                              text=True, timeout=30, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+
+    def test_a_fifo_where_a_file_is_expected_is_reported_and_never_waited_for(self):
+        with TempPack({"z/npcs/a.md": npc()}) as root:
+            os.mkfifo(root / "z" / "npcs" / "pipe.md")
+            (root / "z" / "environment.yaml").unlink()
+            os.mkfifo(root / "z" / "environment.yaml")
+            completed = self.run_snippet('''
+                from pathlib import Path
+                root = Path(sys.argv[1])
+                zone = S.load_zone(root / "z", root)
+                print("\\n".join(zone.errors))
+                try:
+                    S.open_beneath(root, ["z", "npcs", "pipe.md"])
+                except OSError as exc:
+                    print("refused:", exc.strerror)
+            ''', str(root))
+        self.assertEqual(completed.returncode, 0, completed.stderr)                  # a timeout would have raised
+        self.assertIn("environment.yaml: missing, or not a regular file inside the pack root", completed.stdout)
+        self.assertIn("npcs/pipe.md: must be a regular file inside the pack root", completed.stdout)
+        self.assertIn("refused:", completed.stdout)
+
+    def test_a_pipe_nobody_looks_at_is_ignored(self):
+        with TempPack(zones_pack(1), base=False) as root:
+            os.mkfifo(root / "zones" / "zone-000" / "pipe")
+            os.mkfifo(root / "zones" / "stray")
+            self.assertEqual(S.run_audit(root, strict=True)[1], 0)
+
+    def test_a_link_in_the_middle_of_a_path_is_named_when_a_read_fails(self):
+        with TempPack({"z/npcs/a.md": npc()}) as root:
+            outside = root.parent / (root.name + "-outside")
+            shutil.copytree(root / "z" / "npcs", outside)
+            self.addCleanup(shutil.rmtree, outside, True)
+            shutil.rmtree(root / "z" / "npcs")
+            os.symlink(outside, root / "z" / "npcs")
+            problems: list[str] = []
+            self.assertIsNone(S.read_text(root / "z" / "npcs" / "a.md", "a", problems, root=root))
+            self.assertEqual(problems, ["a: cannot be read (symlinks are refused)"])
+            zone = S.load_zone(root / "z", root)
+            self.assertIn("npcs/: must be a real directory inside the pack root (symlinks are refused)", zone.errors)
+
+    def test_a_directory_that_is_not_a_link_says_only_that_it_is_not_a_directory(self):
+        zone = zone_of({"z/npcs": "a file where the folder belongs"})
+        self.assertIn("npcs/: must be a real directory inside the pack root", zone.errors)
 
 
 if __name__ == "__main__":
