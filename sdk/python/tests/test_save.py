@@ -254,7 +254,8 @@ class PlayCommandTests(CommandHarness):
         world = json.loads((save / "world.json").read_text(encoding="utf-8"))
         self.assertEqual((world["turn"], world["world"]["flags"]), (2, ["mw_shallows_relit"]))
         ledger = (save / "memory" / "npc-mw-ferry-girl" / "events.jsonl").read_text(encoding="utf-8").splitlines()
-        self.assertEqual([json.loads(l)["kind"] for l in ledger], ["scene", "said", "utterance"])
+        self.assertEqual([(json.loads(l)["origin"], json.loads(l)["kind"]) for l in ledger],
+                         [("witnessed", "scene"), ("narrated", "scene"), ("narrated", "said"), ("told", "utterance")])
         self.assertFalse((save / "memory" / "npc-mw-lamp-warden").exists())
         stub2 = StubChat(self, SCRIPT[4:])
         code, out, err = self.play(stub2, ["燈桿在哪？"], "--memory", str(save))
@@ -263,7 +264,9 @@ class PlayCommandTests(CommandHarness):
         self.assertEqual(len(stub2.requests), 2)                         # no opening turn on a resumed save
         writer = stub2.requests[1]["messages"][-1]["content"]
         self.assertIn("===== memory: npc-mw-ferry-girl =====", writer)
-        self.assertIn('{"來源": "親眼所見", "時間": "第 1 輪・白晝", "內容": "小芮撐船靠岸"}', writer)
+        self.assertIn('{"來源": "敘事", "時間": "第 1 輪・白晝", "內容": "小芮撐船靠岸"}', writer)
+        self.assertIn('{"來源": "親眼所見", "時間": "第 1 輪・白晝", "內容": "第 1 輪・白晝，霧堰村與燈守塔：在場的有玩家、小芮。"}',
+                      writer)
         self.assertIn('{"來源": "有人說過", "時間": "第 1 輪・白晝", "內容": "玩家說：「小芮你好。」"}', writer)
         self.assertEqual(json.loads((save / "world.json").read_text(encoding="utf-8"))["turn"], 3)
 
@@ -333,7 +336,7 @@ class PreviewCommandTests(CommandHarness):
         code, out, err = self.preview("--memory", str(save))
         self.assertEqual((code, err), (0, ""))
         self.assertIn("===== memory: npc-mw-ferry-girl =====", out)
-        self.assertIn('{"來源": "親眼所見", "時間": "第 1 輪・白晝", "內容": "小芮撐船靠岸"}', out)
+        self.assertIn('{"來源": "敘事", "時間": "第 1 輪・白晝", "內容": "小芮撐船靠岸"}', out)
         self.assertIn('{"來源": "有人說過", "時間": "第 1 輪・白晝", "內容": "玩家說：「小芮你好。」"}', out)
         self.assertNotIn("===== memory: npc-mw-lamp-warden =====", out)       # it keeps no memory
         self.assertEqual(self.snapshot(save), before)                          # not one byte, not one new file

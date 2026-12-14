@@ -3,18 +3,25 @@
 Recording (`turn_events`), for every NPC of the validated cast whose tier keeps memory, when a turn commits:
 
 * `witnessed`, kind "flag" when the turn established a flag (importance IMPORTANCE_FLAG), else "scene" (IMPORTANCE_SPOKE
-  when the NPC spoke, IMPORTANCE_SILENT when it did not): what happened, as the validated plan's beat (without a plan,
-  the narration, cut at SCENE_CHARS);
-* `witnessed`, kind "said": its own lines (IMPORTANCE_SAID);
+  when the NPC spoke, IMPORTANCE_SILENT when it did not): only what the engine itself confirmed, `engine_facts`: when
+  (the clock's day and phase), where (the zone), who was on stage (the validated cast) and each flag the turn
+  established, with the trigger its quest file declares (the pack author's text). Never a planner's beat, a narration
+  or a line a model wrote;
+* `narrated`, kind "scene": what the model wrote about the scene, the validated plan's beat (without a plan, the
+  narration, cut at SCENE_CHARS), at most NARRATED_MAX_IMPORTANCE (IMPORTANCE_NARRATED_FLAG when a flag was established,
+  else IMPORTANCE_NARRATED_SPOKE or IMPORTANCE_NARRATED_SILENT); and kind "said": its own lines (IMPORTANCE_SAID). Both
+  are prose a model wrote: recalled as 「敘事」, never consolidated into a fact;
 * `told`, kind "utterance": "玩家說：「…」" for the player's input (IMPORTANCE_TOLD_NAMED when it names the NPC, else
   IMPORTANCE_TOLD) and "<name>說：「…」" for every line another NPC of the scene spoke (IMPORTANCE_TOLD).
 
-Importance comes from these rules alone, never from a model. A candidate that repeats what was recalled into this turn's
-request (`theseed.memory.is_echo`) is recorded with `recalled: true`: kept for the record, never recalled again.
+Importance comes from these rules alone, never from a model. A narrated or told candidate that repeats what was recalled
+into this turn's request (`theseed.memory.is_echo`) is recorded with `recalled: true`: kept for the record, never recalled
+again (what the engine confirmed is no echo of anything).
 
 Recall (`recall_text`, `memory_block`): the query is the player's input, the validated beat and the names on stage; each
 NPC on stage that keeps memory gets one block, its core impressions and recalled memories as one-line JSON values, each
-labelled with where it came from ("有人說過" for what someone said). The planner never sees any of it.
+labelled with where it came from ("有人說過" for what someone said, "敘事" for what a model narrated). The planner never
+sees any of it.
 """
 
 from __future__ import annotations
@@ -22,15 +29,18 @@ from __future__ import annotations
 from theseed.core.ids import NAME_RE
 from theseed.core.text import dump_json, has_visible_text, report_text
 from theseed.memory import MAX_TEXT_CHARS, MemoryEvent, is_echo
-from theseed.memory.events import MAX_ACTORS
+from theseed.memory.events import MAX_ACTORS, MAX_FLAGS, NARRATED_MAX_IMPORTANCE
 from theseed.world.state import World, canonical_speaker, phase_at
 
 from .gate import clean_line
 
-IMPORTANCE_FLAG = 8          # the NPC saw a world flag established
+IMPORTANCE_FLAG = 8          # the NPC saw the engine establish a world flag
 IMPORTANCE_SPOKE = 4         # on stage, and it spoke
 IMPORTANCE_SILENT = 2        # on stage, silent
-IMPORTANCE_SAID = 3          # its own words
+IMPORTANCE_NARRATED_FLAG = NARRATED_MAX_IMPORTANCE     # what was narrated of a turn that established a flag
+IMPORTANCE_NARRATED_SPOKE = 3                          # ... of a turn it spoke in
+IMPORTANCE_NARRATED_SILENT = 2                         # ... of a turn it was silent in
+IMPORTANCE_SAID = 3          # its own words (narrated: a model wrote them)
 IMPORTANCE_TOLD_NAMED = 4    # the player's words, when they name it
 IMPORTANCE_TOLD = 3          # words it heard
 SCENE_CHARS = 200            # how much of the narration a scene keeps without a plan
@@ -49,6 +59,19 @@ def _names(npc) -> tuple[str, ...]:
     return (npc.id, npc.name, *npc.aliases)
 
 
+def engine_facts(world: World, *, minute: int, cast: set[str], flags: list[str]) -> str:
+    """What the engine itself confirmed of a committed turn, as one line: when (the day and phase of `minute`), where (the
+    zone), who was on stage (the player and the validated cast, by their card names) and each flag it established, by its
+    id with the trigger its quest file declares. Nothing a model wrote is in it."""
+    by_id = {n.id: n for n in world.npcs}
+    names = "、".join(["玩家"] + [by_id[i].name for i in sorted(cast) if i in by_id])
+    text = f"{time_label(world, minute)}，{world.zone.name}：在場的有{names}。"
+    for flag in flags:
+        trigger = world.rules.get(flag, {}).get("trigger")
+        text += f"引擎確認成立：{flag}" + (f"（{trigger}）" if isinstance(trigger, str) and trigger.strip() else "") + "。"
+    return text
+
+
 def turn_events(world: World, *, turn: int, minute: int, cast: set[str], records, player_input: str, plan: dict | None,
                 scene: dict, flags: list[str], recalled: list[str]) -> list[MemoryEvent]:
     """The events a committed turn records (see the module docstring). `cast` is the validated cast (NPC ids),
@@ -61,7 +84,8 @@ def turn_events(world: World, *, turn: int, minute: int, cast: set[str], records
         line = clean_line(entry.get("line", "")) if isinstance(entry.get("line"), str) else ""
         if npc is not None and has_visible_text(line):
             spoken.setdefault(npc.id, []).append(line)
-    happened = plan.get("beat", "") if plan else report_text(scene.get("narration", ""))[:SCENE_CHARS]
+    narrated = plan.get("beat", "") if plan else report_text(scene.get("narration", ""))[:SCENE_CHARS]
+    confirmed = _text(engine_facts(world, minute=minute, cast=cast, flags=flags))
     player = _text(f"玩家說：「{player_input}」")
     out: list[MemoryEvent] = []
 
@@ -69,8 +93,9 @@ def turn_events(world: World, *, turn: int, minute: int, cast: set[str], records
             established: tuple[str, ...] = ()) -> None:
         if text is None or not NAME_RE.fullmatch(npc_id):
             return
+        echo = origin != "witnessed" and is_echo(text, recalled)      # what the engine confirmed echoes nothing
         out.append(MemoryEvent(npc_id, minute, turn, origin, kind, text, actors=actors[:MAX_ACTORS], flags=established,
-                               importance=importance, recalled=is_echo(text, recalled)))
+                               importance=importance, recalled=echo))
 
     for npc_id in sorted(cast):
         npc = by_id.get(npc_id)
@@ -78,13 +103,16 @@ def turn_events(world: World, *, turn: int, minute: int, cast: set[str], records
             continue
         mine = spoken.get(npc_id, [])
         if flags:
-            add(npc_id, "witnessed", "flag", _text(happened), IMPORTANCE_FLAG, ("player", *sorted(cast)),
-                tuple(flags[:8]))
+            add(npc_id, "witnessed", "flag", confirmed, IMPORTANCE_FLAG, ("player", *sorted(cast)),
+                tuple(flags[:MAX_FLAGS]))
+            add(npc_id, "narrated", "scene", _text(narrated), IMPORTANCE_NARRATED_FLAG, ("player", *sorted(cast)))
         else:
-            add(npc_id, "witnessed", "scene", _text(happened), IMPORTANCE_SPOKE if mine else IMPORTANCE_SILENT,
+            add(npc_id, "witnessed", "scene", confirmed, IMPORTANCE_SPOKE if mine else IMPORTANCE_SILENT,
                 ("player", *sorted(cast)))
+            add(npc_id, "narrated", "scene", _text(narrated),
+                IMPORTANCE_NARRATED_SPOKE if mine else IMPORTANCE_NARRATED_SILENT, ("player", *sorted(cast)))
         if mine:
-            add(npc_id, "witnessed", "said", _text("我說：" + "".join(f"「{line}」" for line in mine)), IMPORTANCE_SAID,
+            add(npc_id, "narrated", "said", _text("我說：" + "".join(f"「{line}」" for line in mine)), IMPORTANCE_SAID,
                 (npc_id,))
         named = any(name and name in player_input for name in _names(npc))
         add(npc_id, "told", "utterance", player, IMPORTANCE_TOLD_NAMED if named else IMPORTANCE_TOLD, ("player", npc_id))

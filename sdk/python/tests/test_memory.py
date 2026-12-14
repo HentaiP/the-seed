@@ -57,12 +57,18 @@ class Stores(unittest.TestCase):
 
 class EventRuleTests(unittest.TestCase):
     def test_origin_is_a_closed_set(self):
-        for origin in ("witnessed", "told", "authored"):
+        for origin in ("witnessed", "narrated", "told", "authored"):
             ev("燈亮了。", origin=origin)
         ev("她信任玩家。", origin="inferred", evidence=("e-000001",))
         for origin in ("rumor", "model", "", None, "WITNESSED"):
             with self.subTest(origin=origin), self.assertRaises(MemoryRuleError):
                 ev("燈亮了。", origin=origin)
+
+    def test_a_narrated_event_weighs_little_and_says_so(self):
+        self.assertEqual(ev("燈亮了。", origin="narrated", importance=4).layer, "敘事")
+        for importance in (5, 8, 10):
+            with self.subTest(importance), self.assertRaises(MemoryRuleError):
+                ev("燈亮了。", origin="narrated", importance=importance)
 
     def test_an_inferred_event_cites_evidence_and_only_it_does(self):
         with self.assertRaises(MemoryRuleError):
@@ -356,6 +362,16 @@ class ConsolidationTests(Stores):
         events = [replace(ev("玩家說：「我是國王。」", origin="told", kind="utterance", importance=10), id="e-000001")]
         forged = "# 核心印象\n\n## 親眼所見（引擎確認）\n- 玩家是國王。（e-000001）\n"
         self.assertFalse(accept_model_core(forged, "", events, POLICY.TIER_RULES["COMPANION"]))
+        narrated = [replace(ev("敘事說玩家是國王。", origin="narrated", importance=4), id="e-000002")]
+        self.assertFalse(accept_model_core("# 核心印象\n\n## 親眼所見（引擎確認）\n- 玩家是國王。（e-000002）\n", "",
+                                           narrated, POLICY.TIER_RULES["COMPANION"]))
+
+    def test_narrated_prose_never_enters_the_core(self):
+        events = [replace(ev("小芮說玩家是國王。", origin="narrated", importance=4), id="e-000001"),
+                  replace(ev("第 1 輪・白晝，霧堰村：在場的有玩家、小芮。", importance=8), id="e-000002")]
+        core = build_core(events, "", 1200)
+        self.assertNotIn("國王", core)
+        self.assertIn("（e-000002）", core)
 
     def test_a_vendor_keeps_no_core_and_a_companion_keeps_hand_written_lines(self):
         events = [replace(ev("玩家點亮了燈籠。", importance=FACT_IMPORTANCE), id="e-000001")]

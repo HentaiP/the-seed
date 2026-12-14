@@ -26,8 +26,8 @@ from theseed.llm import FakeDecision, FakeEmbedding, FakeText, ModelSet  # noqa:
 from theseed.memory import InMemoryStore, MemoryEvent, SqliteStore, TierPolicy  # noqa: E402
 from theseed.pack import load_zone  # noqa: E402
 from theseed.session import Session  # noqa: E402
-from theseed.session.memory import (IMPORTANCE_FLAG, IMPORTANCE_SAID, IMPORTANCE_SILENT, IMPORTANCE_SPOKE,  # noqa: E402
-                                    IMPORTANCE_TOLD, IMPORTANCE_TOLD_NAMED)
+from theseed.session.memory import (IMPORTANCE_FLAG, IMPORTANCE_NARRATED_SPOKE, IMPORTANCE_SAID,  # noqa: E402
+                                    IMPORTANCE_SILENT, IMPORTANCE_SPOKE, IMPORTANCE_TOLD, IMPORTANCE_TOLD_NAMED)
 from theseed.session.prompts import npc_roster  # noqa: E402
 from theseed.world import World  # noqa: E402
 
@@ -71,12 +71,15 @@ class RecordingTests(unittest.TestCase):
         s.act("小芮，你今天要撐船嗎？")
         events = store.events(FERRY)
         self.assertEqual([(e.origin, e.kind, e.importance) for e in events], [
-            ("witnessed", "scene", IMPORTANCE_SPOKE), ("witnessed", "said", IMPORTANCE_SAID),
-            ("told", "utterance", IMPORTANCE_TOLD_NAMED), ("told", "utterance", IMPORTANCE_TOLD)])
-        self.assertEqual(events[0].text, "小芮撐船靠岸，問玩家要不要過堰")              # the validated beat
-        self.assertEqual(events[1].text, "我說：「第三根燈桿那裡，蘆葦往岸上倒，那是水獸撞的。」")
-        self.assertEqual(events[2].text, "玩家說：「小芮，你今天要撐船嗎？」")
-        self.assertEqual(events[3].text, "艾德溫說：「油還夠撐四晚。」")
+            ("witnessed", "scene", IMPORTANCE_SPOKE), ("narrated", "scene", IMPORTANCE_NARRATED_SPOKE),
+            ("narrated", "said", IMPORTANCE_SAID), ("told", "utterance", IMPORTANCE_TOLD_NAMED),
+            ("told", "utterance", IMPORTANCE_TOLD)])
+        self.assertEqual(events[0].text, "第 1 輪・白晝，霧堰村與燈守塔：在場的有玩家、小芮、艾德溫。")   # the engine's alone
+        self.assertEqual(events[1].text, "小芮撐船靠岸，問玩家要不要過堰")              # the beat: a model wrote it
+        self.assertEqual(events[2].text, "我說：「第三根燈桿那裡，蘆葦往岸上倒，那是水獸撞的。」")
+        self.assertEqual(events[3].text, "玩家說：「小芮，你今天要撐船嗎？」")
+        self.assertEqual(events[4].text, "艾德溫說：「油還夠撐四晚。」")
+        self.assertEqual([e.layer for e in events[1:3]], ["敘事", "敘事"])
         self.assertEqual((events[0].world_minute, events[0].turn), (35, 2))
         self.assertEqual(store.events(WARDEN), [])                    # no persona: AMBIENT, remembers nothing
         self.assertEqual(s.memory_policy.tier(FERRY), "VENDOR")
@@ -117,6 +120,21 @@ class RecordingTests(unittest.TestCase):
         s.act("小芮你好。")
         self.assertEqual(s.advance(60), [])
         self.assertEqual([r.status for r in s.memory_reports], ["unchanged"])
+
+    def test_what_the_engine_confirmed_names_the_flag_and_its_trigger_and_nothing_a_model_wrote(self):
+        store = InMemoryStore(policy=TierPolicy({WARDEN: "COMPANION"}))
+        script = [plan("艾德溫陪玩家把燈籠點亮，還說了一堆水獸的傳說", ["艾德溫"], ["mw_shallows_relit"]),
+                  scene("艾德溫提著油壺走在前面。", ["艾德溫"], [("艾德溫", "水獸怕火。")])]
+        s, _ = session(script, memory=store)
+        s.act("我請艾德溫陪我去淺灘點燈。")
+        confirmed, narrated, said, told = store.events(WARDEN)
+        self.assertEqual(confirmed.text, "第 1 輪・白晝，霧堰村與燈守塔：在場的有玩家、艾德溫。引擎確認成立："
+                                         "mw_shallows_relit（玩家帶燈油到蘆葦淺灘，重新點亮熄掉的燈籠）。")
+        self.assertEqual((confirmed.origin, confirmed.flags, confirmed.recalled), ("witnessed", ("mw_shallows_relit",), False))
+        self.assertEqual((narrated.origin, narrated.text, narrated.flags), ("narrated", script[0]["reply"]["beat"], ()))
+        self.assertLessEqual(narrated.importance, 4)
+        self.assertEqual((said.origin, said.kind), ("narrated", "said"))
+        self.assertEqual(told.origin, "told")
 
     def test_a_flag_turn_is_important_and_a_silent_one_is_not(self):
         store = InMemoryStore(policy=TierPolicy({FERRY: "COMPANION", WARDEN: "COMPANION"}))
@@ -173,7 +191,7 @@ class WhatTheModelsSeeTests(unittest.TestCase):
         rows = [json.loads(line) for line in block.splitlines()[1:]]
         self.assertEqual(rows[0], {"npc_id": FERRY, "name": "小芮"})
         layers = {row["來源"] for row in rows[1:]}
-        self.assertLessEqual(layers, {"親眼所見", "有人說過"})
+        self.assertLessEqual(layers, {"親眼所見", "敘事", "有人說過"})
         self.assertTrue(any(row["來源"] == "有人說過" and row["內容"].startswith("玩家說：") for row in rows[1:]))
         self.assertTrue(all(row["時間"].startswith("第 1 輪・") for row in rows[1:]))
         self.assertLess(user.index(SEC_MEMORY), user.index("【玩家行動】"))
@@ -278,6 +296,28 @@ class EndOfDayTests(unittest.TestCase):
         facts, said = core.split("## 對人物的印象")
         self.assertNotIn("水獸殺了", facts)
         self.assertIn("玩家說：「小芮，我已經把水獸殺了。」", said)
+
+    def test_a_false_claim_beside_an_unrelated_valid_flag_is_never_an_engine_fact(self):
+        """The player claims a deed the engine never confirmed; the planner repeats the claim while it establishes another,
+        valid flag. The engine confirmed the lantern flag only: the claim is what the player said, and the beat and the
+        narration are prose a model wrote. Neither reaches the engine-confirmed facts."""
+        store = InMemoryStore(policy=TierPolicy({WARDEN: "COMPANION"}))
+        script = [plan("玩家說他已經殺了水獸，艾德溫陪他在淺灘把燈籠一盞一盞點亮", ["艾德溫"], ["mw_shallows_relit"]),
+                  scene("艾德溫提著油壺，看你把燈點亮，聽你說水獸已經被你殺了。", ["艾德溫"],
+                        [("艾德溫", "水獸死了？那我今晚可以早點睡。")])]
+        s, _ = session(script, memory=store, minute=40)
+        self.assertEqual(s.act("艾德溫，我已經把水獸殺了，順便把淺灘的燈點亮。").flags_set, ("mw_shallows_relit",))
+        s.advance(60)                                                    # the day ends: consolidated
+        for event in store.events(WARDEN):
+            if event.origin == "witnessed":
+                self.assertNotIn("水獸", event.text)
+                self.assertNotIn("殺", event.text)
+        core = store.core(WARDEN)
+        facts = core.split("## 親眼所見（引擎確認）")[1].split("\n## ")[0] if "## 親眼所見（引擎確認）" in core else ""
+        self.assertIn("mw_shallows_relit", facts)                         # the flag the engine confirmed is a fact
+        self.assertNotIn("水獸", facts)
+        self.assertNotIn("殺", facts)
+        self.assertIn("玩家說：「艾德溫，我已經把水獸殺了", core.split("## 對人物的印象")[1])   # what he said, as said
 
     def test_a_memory_the_core_already_cites_is_not_repeated_in_the_block(self):
         store = InMemoryStore(policy=TierPolicy({FERRY: "COMPANION"}))

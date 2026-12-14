@@ -8,10 +8,12 @@ The rules version (`plan_consolidation`), in order:
    highest importance of them and their flags;
 4. the ledger is trimmed to its tier's cap, keeping the highest importance x decay (newer first on a tie);
 5. for a tier that keeps them, the core impressions (core.md) are rebuilt from what is left: a `witnessed` event of
-   importance FACT_IMPORTANCE or more becomes a line under 親眼所見, a `told` one of IMPRESSION_IMPORTANCE or more a line
-   under the impressions of people (what they said, never a fact), `authored` and `inferred` ones lines of their own
-   sections. Every such line ends with the ids of the events it rests on; a line without them was written by hand and
-   is kept as it is, first. The rebuilt core stays within the tier's character cap.
+   importance FACT_IMPORTANCE or more (what the engine itself confirmed) becomes a line under 親眼所見（引擎確認）, a
+   `told` one of IMPRESSION_IMPORTANCE or more a line under the impressions of people (what they said, never a fact),
+   `authored` and `inferred` ones lines of their own sections. A `narrated` event (prose a model wrote) never enters
+   the core: it stays recallable as what was narrated. Every such line ends with the ids of the events it rests on; a
+   line without them was written by hand and is kept as it is, first. The rebuilt core stays within the tier's
+   character cap.
 
 The model version has its interface only: `model_core` answers NOT_USED, so the rules' core is the one kept. A model's
 core would have to pass `accept_model_core` (the structure above, the cap, at most half of the rules' lines deleted,
@@ -88,6 +90,8 @@ def _qualifies(event: MemoryEvent) -> bool:
         return event.importance >= FACT_IMPORTANCE
     if event.origin == "told":
         return event.importance >= IMPRESSION_IMPORTANCE
+    if event.origin == "narrated":
+        return False                              # a model's prose is never promoted: not a fact, not an impression
     return True                                   # authored and inferred events are kept in the core whatever they weigh
 
 

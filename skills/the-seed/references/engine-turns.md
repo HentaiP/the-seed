@@ -34,8 +34,9 @@ player's line
    retried.
 5. **Commit.** The flag is checked once more with the validated cast, then set; the writer's text becomes the last
    reply (its last 600 characters are kept for the place lookup), both histories grow, the turn counter goes up, the
-   NPCs on stage that keep memory record the turn, the clock moves on, and if the main cycle completed a loop every
-   NPC that keeps memory is consolidated.
+   NPCs on stage that keep memory record the turn (what the engine confirmed as `witnessed`, the beat and their lines
+   as `narrated`, what was said to them as `told`: [memory-and-saves.md](memory-and-saves.md)), the clock moves on,
+   and if the main cycle completed a loop every NPC that keeps memory is consolidated.
 
 `attempts=2` is the budget of tries **for each of the two calls** (plan, then write). The cast with a planner is the
 validated `on_stage`: the writer's `present` can only narrow who speaks, and never decides a flag.

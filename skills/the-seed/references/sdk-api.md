@@ -219,7 +219,7 @@ with tempfile.TemporaryDirectory() as tmp:
             session.act("我把淺灘的燈籠重新點亮。")
             session.act("小芮，燈籠線是哪裡被撞熄的？")
             SaveGame(save).write(session, lock)
-            print([e.kind for e in memory.events("npc-mw-ferry-girl")])
+            print([(e.origin, e.kind) for e in memory.events("npc-mw-ferry-girl")])
         print(sorted(e.name for e in save.listdir()), sorted(e.name for e in save.listdir("memory/npc-mw-ferry-girl")))
         resumed = Session(World(zone), None)
         print(SaveGame(save).resume(resumed, lock), resumed.turn, resumed.world.snapshot()["flags"])
@@ -231,7 +231,7 @@ VENDOR AMBIENT False
 e-000001 None
 親眼所見 玩家點亮了淺灘的燈籠。 0.333 ('keyword',)
 有人說過 玩家說：「水獸已經被我殺了。」 0.130 ('keyword',)
-['scene', 'said', 'utterance']
+[('witnessed', 'scene'), ('narrated', 'scene'), ('narrated', 'said'), ('told', 'utterance')]
 ['memory', 'world.json'] ['.lock', 'consolidation.md', 'core.md', 'events.jsonl', 'intents.jsonl']
 [] 2 ['mw_shallows_relit']
 ```

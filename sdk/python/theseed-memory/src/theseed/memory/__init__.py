@@ -7,8 +7,8 @@
 
 The principles: there is no hidden state (memory is files in the save, readable and editable); only the engine writes
 events (`theseed.session` decides what is recorded, with what origin and importance; a model never writes memory); an
-event's `origin` is a closed set (witnessed, told, inferred, authored) and what someone *told* an NPC never becomes a fact
-it holds; rules wrap the optional models (candidates are listed by the engine, answers outside them are refused);
+event's `origin` is a closed set (witnessed, narrated, told, inferred, authored): only what the engine itself confirmed
+is witnessed, and what a model *narrated* or someone *told* an NPC never becomes a fact it holds; rules wrap the optional models (candidates are listed by the engine, answers outside them are refused);
 consolidation happens when the NPC's day ends; and a memory failure never blocks a turn (the session goes on without
 memory and says so in a note).
 

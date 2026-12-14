@@ -6,10 +6,13 @@ An event is a line of `events.jsonl`, written by the engine only (a model never 
      "origin": "witnessed", "kind": "scene", "text": "...", "actors": ["player", "npc-mw-ferry-girl"],
      "flags": ["mw_shallows_relit"], "importance": 6, "supersedes": null, "recalled": false}
 
-`origin` is a closed set: `witnessed` (it happened while the engine had the NPC in the validated cast), `told` (someone
-said it: kept as "X 說：…", never a fact the NPC holds), `inferred` (a conclusion of consolidation; it must cite the
-events it rests on in `evidence`) and `authored` (written by the pack's author). `importance` is 1-10, given by engine
-rules. `recalled` marks text that came back from a recall (an echo): it is kept for the record and never recalled or
+`origin` is a closed set: `witnessed` (what the engine itself confirmed while the NPC was in the validated cast: the
+flags it established, with their author's trigger text, who was on stage, where; never a model's words), `narrated`
+(prose a model wrote about the scene: the planner's beat, the narration, the NPC's own lines; recallable as what was
+narrated, labelled so, weighing at most NARRATED_MAX_IMPORTANCE and never a fact the NPC holds), `told` (someone said
+it: kept as "X 說：…", never a fact the NPC holds), `inferred` (a conclusion of consolidation; it must cite the events
+it rests on in `evidence`) and `authored` (written by the pack's author). `importance` is 1-10, given by engine rules.
+`recalled` marks text that came back from a recall (an echo): it is kept for the record and never recalled or
 consolidated into anything again.
 """
 
@@ -22,8 +25,9 @@ from dataclasses import dataclass, field
 from theseed.core.ids import NAME_RE
 from theseed.core.text import has_unpaired_surrogate, has_visible_text
 
-ORIGINS = ("witnessed", "told", "inferred", "authored")
-ORIGIN_LABELS = {"witnessed": "親眼所見", "told": "有人說過", "inferred": "推論", "authored": "作者設定"}
+ORIGINS = ("witnessed", "narrated", "told", "inferred", "authored")
+ORIGIN_LABELS = {"witnessed": "親眼所見", "narrated": "敘事", "told": "有人說過", "inferred": "推論", "authored": "作者設定"}
+NARRATED_MAX_IMPORTANCE = 4     # model prose weighs little, whatever flags the turn established
 EVENT_ID_RE = re.compile(r"\Ae-\d{6,9}\Z")
 KIND_RE = re.compile(r"\A[a-z][a-z_]{0,31}\Z")
 ACTOR_RE = re.compile(r"\A[A-Za-z][A-Za-z0-9_\-]{0,63}\Z")
@@ -98,6 +102,8 @@ class MemoryEvent:
                     isinstance(v, str) and (pattern.match(v) if pattern else NAME_RE.fullmatch(v)) for v in values):
                 raise MemoryRuleError(f"{label} is a tuple of at most {limit} valid names")
         _int(self.importance, "importance", 1, 10)
+        if self.origin == "narrated" and self.importance > NARRATED_MAX_IMPORTANCE:
+            raise MemoryRuleError(f"a narrated event weighs at most {NARRATED_MAX_IMPORTANCE}: it is prose a model wrote")
         if self.supersedes is not None and (not isinstance(self.supersedes, str) or not EVENT_ID_RE.match(self.supersedes)):
             raise MemoryRuleError("supersedes is an event id or null")
         if not isinstance(self.recalled, bool):
