@@ -108,13 +108,17 @@ class HandleWalkTests(WindowsTree):
         self.root = self.tree(self.base / "pack", {"zone/card.md": b"ORIGINAL", "zone/npcs/a.md": b"A"})
 
     def test_every_open_below_the_root_is_one_component_relative_to_a_handle(self):
+        junction(self.outside, self.root / "zone" / "linked")
         pack = self.opened(self.root)
         recorder = Recorder()
         with mock.patch.object(_windows, "_nt_open", recorder):
             self.assertEqual(pack.read_bytes("zone/card.md", limit=100), b"ORIGINAL")
-            self.assertEqual(pack.listdir("zone"), [("card.md", "file"), ("npcs", "dir")])
+            self.assertEqual(pack.listdir("zone"), [("card.md", "file"), ("linked", "link"), ("npcs", "dir")])
             self.assertEqual(pack.kind("zone/npcs/a.md"), "file")
             self.assertTrue(fs.safe_file(pack.path / "zone" / "npcs" / "a.md", pack))
+            self.assertTrue(pack.is_dir("zone/npcs"))
+            self.assertFalse(pack.is_dir("zone/linked"))
+            self.assertFalse(pack.is_dir("zone/linked/inner"))
         self.assertGreater(len(recorder.opens), 6)
         for relative, name, follow in recorder.opens:
             self.assertTrue(relative, name)                    # nothing below the root is opened by path
@@ -142,7 +146,7 @@ class HandleWalkTests(WindowsTree):
             with self.assertRaises(OSError):
                 act()
         self.assertFalse(fs.safe_file(pack.path / "zone" / "linked" / "card.md", pack))
-        self.assertTrue(pack.is_dir("zone/linked"))            # a look follows, as Path.is_dir does
+        self.assertFalse(pack.is_dir("zone/linked"))           # a reparse point is never resolved, not even to look
 
     @unittest.skipUnless(SYMLINKS, NO_SYMLINKS)
     def test_a_symbolic_link_to_a_file_is_refused(self):

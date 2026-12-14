@@ -9,7 +9,7 @@ from pathlib import Path
 from theseed.core.errors import BudgetSpent
 from theseed.core.limits import Meter, ValidationLimits
 from theseed.core.text import safe_line
-from theseed.fs.access import PackRoot, is_dir_beneath, lexists_beneath, scan_beneath
+from theseed.fs.access import PackRoot, lexists_beneath, scan_beneath
 
 from .loader import ValidationSession, load_zone_at
 
@@ -17,8 +17,9 @@ from .loader import ValidationSession, load_zone_at
 def find_zone_dirs(root, errors: list[str] | None = None, max_zones: int | None = None,
                    meter: "Meter | None" = None, *, pack: PackRoot | None = None) -> list[Path]:
     """Directories (below ROOT, excluding .git/ and templates/) that hold an environment.yaml.
-    Directories that cannot be read, and links to directories (never followed, so a zone behind one would silently
-    never be audited), are reported in `errors` instead of being skipped silently.
+    Directories that cannot be read, and links (never followed and never resolved, so a zone behind one would silently
+    never be audited; every link alike, whatever it points to), are reported in `errors` instead of being skipped
+    silently.
     `max_zones` stops the walk at that many zones and reports the truncation in `errors`.
 
     The walk is iterative and every directory is listed by `scan_beneath`. With a `meter` each entry is charged to it
@@ -79,9 +80,11 @@ def _find_zone_dirs(root: Path, pack: PackRoot, errors: list[str] | None, max_zo
                 if depth_cap is not None and len(parts) + 1 > depth_cap:
                     raise BudgetSpent(f"directories below the audit target are nested more than {depth_cap} levels deep")
                 pending.append(parts + (name,))
-            elif kind == "link" and errors is not None and is_dir_beneath(pack, parts + (name,)):
-                errors.append(f"{_spelled(root, parts + (name,))}: a symlinked directory is not followed "
-                              "(a zone behind it would not be audited)")
+            elif kind == "link" and errors is not None:
+                # Every link alike, whatever it points to: it is never resolved, not even to see whether a directory is
+                # behind it, so the report says nothing about its target.
+                errors.append(f"{_spelled(root, parts + (name,))}: a link is not followed (what it points to is never "
+                              "looked at; a zone behind it would not be audited)")
     return sorted(out)
 
 

@@ -541,19 +541,6 @@ if _LOADED:        # pragma: no cover - exercised on Windows only
         with _parent(start, parts[:-1]) as parent:
             return _entry_kind(parent, parts[-1])
 
-    def is_dir(start: Handle, parts) -> bool:
-        """Whether `start/parts...` is a directory, links on the way and at the end followed (a look, as Path.is_dir)."""
-        parts = list(parts)
-        try:
-            if not parts:
-                return not deleted(start)
-            for part in parts:
-                check_name(part)
-            with _nt_open(start, "\\".join(parts), LOOK_ACCESS, follow=True) as handle:
-                return bool(attributes(handle)[0] & FILE_ATTRIBUTE_DIRECTORY)
-        except (OSError, ValueError):
-            return False
-
     def _directory_entries(handle: Handle):
         """(name, attributes) of every entry of an open directory, read in batches as they are wanted."""
         size = 64 * 1024

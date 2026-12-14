@@ -1549,7 +1549,7 @@ class TestContainment(ServerTestCase):
         os.symlink(self.outside / "zones", self.root / "zones" / "linked")
         result = self.server.call_tool("audit_pack", {"path": "."})
         text = self.assert_is_error(result)
-        self.assertIn("zones/linked: a symlinked directory is not followed", text)
+        self.assertIn("zones/linked: a link is not followed (what it points to is never looked at", text)
         self.assertEqual(text.count("✓ zones/zone-001"), 1)                 # the linked copy was not audited as well
         self.assertEqual(result["structuredContent"]["exit_status"], 1)
 
@@ -1563,8 +1563,7 @@ class TestContainment(ServerTestCase):
 
     def test_audit_names_the_top_level_symlink_when_that_is_the_one_it_meets(self):
         text = self.assert_is_error(self.server.call_tool("audit_pack", {"path": "."}))
-        self.assertIn("escape", text)
-        self.assertIn("symlink", text)
+        self.assertIn("escape: a link is not followed", text)
 
     def test_valid_zone_still_works_next_to_a_symlink(self):
         summary = self.assert_ok(self.server.call_tool("validate_zone", {"path": EXAMPLE_ZONE}))
@@ -2573,7 +2572,7 @@ class TestWrongTypes(unittest.TestCase):
         with mock.patch.object(TOOLS, "LIMITS", small):
             self.assertEqual(self.assert_audit_agrees()[0], 0)
 
-    def test_a_link_to_a_directory_is_reported_and_never_followed_and_other_links_and_pipes_are_ignored(self):
+    def test_every_link_is_reported_alike_and_never_followed_and_pipes_are_ignored(self):
         (self.root / "assets").mkdir()
         os.symlink(self.root / "world-pack.yaml", self.root / "assets" / "link.glb")      # not something the runtime opens
         if hasattr(os, "mkfifo"):                                                     # Windows has no FIFOs
@@ -2582,8 +2581,8 @@ class TestWrongTypes(unittest.TestCase):
         result = call(local_server(self, self.root), "audit_pack", path=".")
         self.assertTrue(result["isError"], result)
         text = result["content"][0]["text"]
-        self.assertIn("assets/again: a symlinked directory is not followed", text)
-        self.assertNotIn("link.glb", text)
+        for name in ("again", "link.glb"):          # never resolved: a link to a file reads like one to a directory
+            self.assertIn(f"assets/{name}: a link is not followed (what it points to is never looked at", text)
         self.assertNotIn("pipe.wav", text)
         self.assertEqual(text.count("✓ zones/zone-a"), 1)
         self.assertEqual(result["structuredContent"]["exit_status"], 1)
@@ -4523,7 +4522,7 @@ class TestDocumentation(unittest.TestCase):
 
     def test_enumeration_policies_are_documented(self):
         limits = TOOLS.LIMITS
-        self.assert_mentions("os.scandir()", "計入預算", f"最多 {limits.max_depth} 層", "a symlinked directory is not followed",
+        self.assert_mentions("os.scandir()", "計入預算", f"最多 {limits.max_depth} 層", "a link is not followed",
                              f"項目預算 {limits.max_entries:,}")
         self.assertEqual((limits.max_entries, limits.max_read_bytes, limits.max_depth), (20_000, 64 * 1024 * 1024, 32))
 

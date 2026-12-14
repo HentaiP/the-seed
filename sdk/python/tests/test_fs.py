@@ -170,9 +170,24 @@ class PackRootTests(TempTree):
         self.assertTrue(pack.exists("dirlink") and pack.exists("d/e/c.txt") and not pack.exists("nope"))
         self.assertEqual((pack.kind("a.txt"), pack.kind("d"), pack.kind("dirlink"), pack.kind("nope")),
                          ("file", "dir", "link", None))
-        self.assertTrue(pack.is_dir() and pack.is_dir("d") and pack.is_dir("dirlink") and not pack.is_dir("a.txt"))
+        self.assertTrue(pack.is_dir() and pack.is_dir("d") and not pack.is_dir("a.txt"))
+        self.assertFalse(pack.is_dir("dirlink"))                                     # a link is not a directory
         with self.assertRaises(OSError):                                             # no link on the way is followed
             pack.listdir("dirlink")
+
+    @unittest.skipUnless(SYMLINKS, NO_SYMLINKS)
+    def test_a_link_is_never_a_directory_whatever_it_points_to(self):
+        """The look is the walk a read makes: a link at the end or on the way is not resolved, so where it points (a
+        directory outside the root, a missing one) cannot change the answer."""
+        outside = self.tree(self.base / "outside", {"inner/x.txt": "X"})
+        os.symlink(outside, self.root / "out", target_is_directory=True)
+        os.symlink(self.base / "nowhere", self.root / "dangling", target_is_directory=True)
+        for pinned in (True, False):
+            with self.subTest(pinned=pinned):
+                root = self.opened(self.root) if pinned else self.root
+                for rel in (("out",), ("out", "inner"), ("dangling",)):
+                    self.assertFalse(fs.is_dir_beneath(root, rel), rel)
+                self.assertTrue(fs.is_dir_beneath(root, ("d", "e")))
 
     def test_a_listing_is_bounded(self):
         pack = self.opened(self.root)

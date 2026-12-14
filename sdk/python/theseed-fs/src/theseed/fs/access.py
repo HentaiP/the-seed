@@ -163,7 +163,8 @@ class PackRoot:
             return None
 
     def is_dir(self, rel=".") -> bool:
-        """Whether `rel` is a directory (a link to one included, as `Path.is_dir` says)."""
+        """Whether `rel` is a directory itself, reached without following a link: a link is never one, whatever it
+        points to (`is_dir_beneath`)."""
         return is_dir_beneath(self, _plain_parts(rel))
 
     def close(self) -> None:
@@ -196,6 +197,14 @@ def _pinned(root) -> bool:
     return isinstance(root, PackRoot) and (root.fd is not None or root.handle is not None)
 
 
+def _descriptors(root) -> bool:
+    """Whether a walk below `root` goes from a descriptor: a pinned PackRoot's own, or, for a root given as a path, one
+    opened for the call where the platform has descriptor-relative calls."""
+    if isinstance(root, PackRoot):
+        return root.fd is not None
+    return root is not None and _posix.HAVE_DIR_FD
+
+
 def _base(root) -> Path:
     return root.path if isinstance(root, PackRoot) else Path(root)
 
@@ -212,8 +221,9 @@ def _mode_kind(mode: int) -> str:
 
 def kind_beneath(root, parts) -> str | None:
     """"dir", "file", "link" or "other" for the entry `root/parts...` as lstat sees it, None when there is none. Below a
-    pinned root the directories on the way are walked from its descriptor without following a link (one that is a link or
-    not a directory raises OSError) and the entry is looked at relative to its parent's descriptor; the root itself, once
+    pinned root (or a root given as a path, opened for the call, where the platform has descriptor-relative calls) the
+    directories on the way are walked from its descriptor without following a link (one that is a link or not a
+    directory raises OSError) and the entry is looked at relative to its parent's descriptor; the root itself, once
     removed, is no directory any more. Elsewhere it is an lstat of the path."""
     parts = _plain_parts(parts)
     if _pinned(root) and root.handle is not None:
@@ -221,7 +231,7 @@ def kind_beneath(root, parts) -> str | None:
     if _windows_path(root):
         with _windows.open_root(_base(root)) as handle:
             return _windows.kind(handle, parts)
-    if _pinned(root):
+    if _descriptors(root) and (parts or _pinned(root)):
         if not parts:
             return "dir" if os.fstat(root.fd).st_nlink > 0 else None
         parent = open_beneath(root, parts[:-1], directory=True)
@@ -255,21 +265,14 @@ def is_link_beneath(root, parts) -> bool:
 
 
 def is_dir_beneath(root, parts) -> bool:
-    """Whether `root/parts...` is a directory, a link to one included (what `Path.is_dir` says). This is a look, never an
-    open: below a pinned root the kernel resolves the path from the root's descriptor."""
+    """Whether `root/parts...` is a directory itself. It is the look a read makes (`kind_beneath`): the directories on the
+    way are walked without following a link and the entry is looked at as itself, so a link, at the end or on the way, is
+    never a directory and is never resolved: where it points (outside the root, a network location behind a reparse
+    point, nowhere) cannot be reached by asking, nor change the answer."""
     parts = _plain_parts(parts)
     try:
-        if _pinned(root) and root.handle is not None:
-            return _windows.is_dir(root.handle, parts)
-        if _windows_path(root):
-            with _windows.open_root(_base(root)) as handle:
-                return _windows.is_dir(handle, parts)
-        if _pinned(root):
-            if not parts:
-                return os.fstat(root.fd).st_nlink > 0
-            return stat.S_ISDIR(os.stat("/".join(parts), dir_fd=root.fd).st_mode)
-        return os.path.isdir(_base(root).joinpath(*parts))
-    except (OSError, ValueError):
+        return kind_beneath(root, parts) == "dir"
+    except OSError:
         return False
 
 

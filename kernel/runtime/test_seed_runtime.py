@@ -4276,18 +4276,26 @@ class EntryBudgetTests(unittest.TestCase):
             os.symlink(root / "zones", root / "again")
             errors_found: list[str] = []
             self.assertEqual([p.name for p in S.find_zone_dirs(root, errors_found)], ["zone-000"])
-            self.assertEqual(errors_found, [f"{root}/again: a symlinked directory is not followed "
-                                            "(a zone behind it would not be audited)"])
+            self.assertEqual(errors_found, [f"{root}/again: a link is not followed (what it points to is never looked "
+                                            "at; a zone behind it would not be audited)"])
             report, code = S.run_audit(root, strict=True)
             self.assertEqual(code, 1)
             self.assertIn("## ✗ discovery", report)
             self.assertEqual(report.count("## ✓ zones/zone-000"), 1)             # the zone is not audited twice
 
-    def test_a_link_that_does_not_point_at_a_directory_is_ignored(self):
-        with TempPack(zones_pack(1), base=False) as root:
+    def test_every_link_is_named_the_same_way_whatever_it_points_to(self):
+        """A link is never resolved, not even to see whether it leads to a directory: one to a file, one to nothing and
+        one to a directory outside the pack are named alike, so the report says nothing about where they point."""
+        with TempPack(zones_pack(1), base=False) as root, tempfile.TemporaryDirectory() as outside:
             os.symlink(root / "world-pack.yaml", root / "zones" / "alias.yaml")
             os.symlink(root / "missing", root / "zones" / "dangling")
-            self.assertEqual(S.run_audit(root, strict=True)[1], 0)
+            os.symlink(outside, root / "zones" / "elsewhere", target_is_directory=True)
+            errors_found: list[str] = []
+            self.assertEqual([p.name for p in S.find_zone_dirs(root, errors_found)], ["zone-000"])
+            self.assertEqual(sorted(errors_found), [f"{root}/zones/{name}: a link is not followed (what it points to is never "
+                                            "looked at; a zone behind it would not be audited)"
+                                            for name in ("alias.yaml", "dangling", "elsewhere")])
+            self.assertEqual(S.run_audit(root, strict=True)[1], 1)
 
 
 class ReadBudgetTests(unittest.TestCase):

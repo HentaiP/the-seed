@@ -640,9 +640,9 @@ def load_zone_at(path: Path, boundary=None,
 def _load_zone(path: Path, pack: PackRoot, limits: ValidationLimits | None,
                session: ValidationSession | None) -> Zone:
     """`load_zone` once the zone path is known to lie below the open pack root `pack`."""
+    check_chain(path, pack)              # a link on the way is named as one; the look below never resolves it
     if not is_dir_beneath(pack, pack.parts(path)):
         raise SystemExit(f"zone directory not found: {safe_line(path)}")
-    check_chain(path, pack)
     session = session if session is not None else ValidationSession(limits)
     meter = session.meter
     errors: list[str] = Diagnostics(limits) if limits is not None else []

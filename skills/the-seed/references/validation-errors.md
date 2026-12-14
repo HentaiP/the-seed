@@ -257,7 +257,7 @@ run (also the status the MCP tool `audit_pack` reports for a bad `path`).
 | `no zones found (a zone is a directory with environment.yaml)` | nothing below ROOT has an `environment.yaml` (`--strict` exits 1) | point ROOT at the pack root |
 | `audit root not found: no-such-dir` | ROOT does not exist (exit 2) | fix the path |
 | `- the work of this audit passed its budget; <n> more zones were not validated` | under `## ✗ audit stopped`: the shared YAML budget ran out | audit fewer zones at a time |
-| `<path>: a symlinked directory is not followed (a zone behind it would not be audited)` | under `## ✗ discovery`: a linked directory | audit the link's target directly |
+| `<path>: a link is not followed (what it points to is never looked at; a zone behind it would not be audited)` | under `## ✗ discovery`: any link below the audited root (a symlink, a junction), whatever it points to; it is never resolved | replace the link with the real files, or audit the link's target directly |
 | `<path>: cannot be read during discovery (<reason>)` | under `## ✗ discovery`: a directory could not be listed | fix the permissions |
 | `audit could not run: directories below the audit target are nested more than 32 levels deep` | the walk went past 32 levels (exit 2) | flatten the tree, or audit a subdirectory |
 | `more than <n> zones below <root>: the walk stopped at the cap` | (MCP `audit_pack`: at most 500 zones) | audit a subdirectory |
