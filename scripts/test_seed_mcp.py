@@ -313,6 +313,11 @@ class Server:
         finally:
             self._out.join(timeout=5)
             self._err.join(timeout=5)
+            for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):     # the pipes are this side's to close
+                try:
+                    stream.close()
+                except (OSError, ValueError):
+                    pass
 
 
 class ServerTestCase(unittest.TestCase):
