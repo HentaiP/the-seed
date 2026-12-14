@@ -21,7 +21,7 @@ from theseed.core.text import _jsonable, dump_json, has_visible_text
 from theseed.llm.client import DECODE_ERRORS, TRANSPORT_ERRORS, error_category
 from theseed.llm.contracts import is_configured
 from theseed.llm.replies import unwrap
-from theseed.memory import RecallQuery, TierPolicy
+from theseed.memory import RecallQuery, TierPolicy, cited
 from theseed.world.state import LAST_REPLY_CHARS, World, canonical_speaker, speakable
 
 from .gate import (clean_line, magic_violations, normalize_names, plan_schema, render_turn, shape_schema, too_similar,
@@ -254,6 +254,8 @@ class Session:
                 found = self.memory.recall(npc.id, query)
                 if notes is not None:
                     notes.extend(getattr(found, "notes", []))
+                in_core = cited(core)
+                found = [item for item in found if item.event.id not in in_core]     # the core already says it
                 if core.strip() or found:
                     blocks.append(memory_block(self.world, npc, core, found))
                     recalled += [item.text for item in found] + [line for line in core.splitlines() if line.strip()]

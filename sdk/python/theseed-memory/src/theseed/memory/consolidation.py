@@ -57,6 +57,11 @@ def _sources(line: str) -> list[str] | None:
     return match.group(1).split("、") if match else None
 
 
+def cited(core: str) -> set[str]:
+    """The ids of the events the lines of `core` rest on."""
+    return {source for line in core.splitlines() for source in (_sources(line.strip()) or [])}
+
+
 def hand_lines(core: str) -> list[str]:
     """The lines of `core` written by hand: not a heading this module writes and not ending in event ids."""
     out = []
@@ -199,7 +204,7 @@ def log_entry(plan: Plan, old_core: str, *, now_minute: int) -> str:
              f"- 事件：{r.before} 筆 → {r.kept} 筆（重複 {r.duplicates}、被取代 {r.superseded}、截去 {r.trimmed}、回音 {r.echoes}）",
              f"- 核心印象：{'已更新' if r.core_changed else '未變'}",
              f"- 方式：規則（模型版：{NOT_USED}）"]
-    if r.core_changed:
+    if r.core_changed and old_core.strip():
         lines += ["", "### 改前備份：core.md", _fence(old_core, "markdown")]
     if plan.removed:
         lines += ["", "### 改前備份：移除的事件", _fence("".join(e.line() for e in plan.removed), "jsonl")]

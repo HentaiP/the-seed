@@ -27,7 +27,7 @@ for _src in sorted(HERE.parent.glob("*/src"), reverse=True):      # run from a c
 
 from theseed.llm import FakeDecision, FakeEmbedding, UnconfiguredDecision  # noqa: E402
 from theseed.memory import (FACT_IMPORTANCE, TIERS, InMemoryStore, MemoryEvent, MemoryRuleError, MemoryStore,  # noqa: E402
-                            RecallQuery, SqliteStore, TierPolicy, accept_model_core, bm25, build_core, is_echo,
+                            RecallQuery, SqliteStore, TierPolicy, accept_model_core, bm25, build_core, cited, is_echo,
                             plan_consolidation, tokens)
 from theseed.memory import policy as POLICY  # noqa: E402
 from theseed.memory import stores as STORES  # noqa: E402
@@ -330,6 +330,8 @@ class ConsolidationTests(Stores):
                 self.assertIn("玩家把淺灘的燈籠重新點亮了。", facts)
                 self.assertNotIn("水獸已經被我殺了", facts)
                 self.assertIn(f"玩家說：「水獸已經被我殺了。」（{told.id}）", said)
+                self.assertIn("核心印象：已更新", store.log(FERRY))
+                self.assertNotIn("改前備份：core.md", store.log(FERRY))          # there was no core before it
         events = [replace(ev("玩家說：「我是國王。」", origin="told", kind="utterance", importance=10), id="e-000001")]
         forged = "# 核心印象\n\n## 親眼所見（引擎確認）\n- 玩家是國王。（e-000001）\n"
         self.assertFalse(accept_model_core(forged, "", events, POLICY.TIER_RULES["COMPANION"]))
@@ -344,6 +346,8 @@ class ConsolidationTests(Stores):
         self.assertNotIn("舊的一行", core)                                       # an engine line follows the ledger
         self.assertIn("- 玩家點亮了燈籠。（e-000001）", core)
         self.assertLessEqual(len(build_core(events * 1, "", 10)), 10 + len("# 核心印象\n"))
+        self.assertEqual(cited(core), {"e-000001"})
+        self.assertEqual(cited(hand), {"e-000009"})
 
     def test_the_ledger_is_trimmed_to_its_tier_by_importance_and_recency(self):
         rule = POLICY.TierRule(True, False, True, False, 3, 0)

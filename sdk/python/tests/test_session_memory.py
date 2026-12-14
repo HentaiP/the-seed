@@ -268,6 +268,20 @@ class EndOfDayTests(unittest.TestCase):
         self.assertNotIn("水獸殺了", facts)
         self.assertIn("玩家說：「小芮，我已經把水獸殺了。」", said)
 
+    def test_a_memory_the_core_already_cites_is_not_repeated_in_the_block(self):
+        store = InMemoryStore(policy=TierPolicy({FERRY: "COMPANION"}))
+        script = RELIGHT + [plan("小芮聽玩家說水獸死了", ["小芮"]), scene("小芮皺起眉頭。", ["小芮"], [("小芮", "誰說的？")]),
+                            plan("小芮想起玩家說過的話", ["小芮"]), scene("小芮哼了一聲。", ["小芮"], [("小芮", "又是你。")])]
+        s, model = session(script, memory=store, minute=40)
+        s.act("點燈。")
+        s.act("小芮，我已經把水獸殺了。")
+        s.advance(60)
+        s.act("小芮，水獸的事你還記得嗎？")
+        block = model.calls[-1]["messages"][-1]["content"]
+        rows = [json.loads(l) for l in block.splitlines() if l.startswith("{") and ('"來源"' in l or '"核心印象"' in l)]
+        self.assertIn("我已經把水獸殺了", rows[0]["核心印象"])
+        self.assertNotIn("玩家說：「小芮，我已經把水獸殺了。」", [row.get("內容") for row in rows[1:]])
+
 
 class SecondLaneTests(unittest.TestCase):
     def test_a_decision_filters_recall_and_does_nothing_else(self):

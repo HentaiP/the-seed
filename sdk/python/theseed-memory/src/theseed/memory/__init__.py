@@ -19,8 +19,8 @@ interface that answers "not used"), `stores` (the MemoryStore contract, InMemory
 with the query and are used through their protocols.
 """
 
-from .consolidation import (FACT_IMPORTANCE, IMPRESSION_IMPORTANCE, NOT_USED, accept_model_core, build_core, model_core,
-                            plan_consolidation)
+from .consolidation import (FACT_IMPORTANCE, IMPRESSION_IMPORTANCE, NOT_USED, accept_model_core, build_core, cited,
+                            model_core, plan_consolidation)
 from .events import (MAX_TEXT_CHARS, ORIGIN_LABELS, ORIGINS, ConsolidationReport, MemoryEvent, MemoryRuleError,
                      RecallQuery, Recalled, Recollection)
 from .policy import TIER_RULES, TIERS, TierPolicy, TierRule, zone_id_of
@@ -30,5 +30,5 @@ from .stores import InMemoryStore, MemoryStore, SqliteStore, check_npc_id, parse
 __all__ = ["ConsolidationReport", "FACT_IMPORTANCE", "IMPRESSION_IMPORTANCE", "InMemoryStore", "MAX_TEXT_CHARS",
            "MemoryEvent", "MemoryRuleError", "MemoryStore", "NOT_USED", "ORIGINS", "ORIGIN_LABELS", "RecallQuery",
            "Recalled", "Recollection", "SqliteStore", "TIERS", "TIER_RULES", "TierPolicy", "TierRule",
-           "accept_model_core", "bm25", "build_core", "check_npc_id", "compact", "cosine", "decay", "is_echo",
+           "accept_model_core", "bm25", "build_core", "check_npc_id", "cited", "compact", "cosine", "decay", "is_echo",
            "model_core", "parse_ledger", "plan_consolidation", "query_tokens", "tokens", "zone_id_of"]
