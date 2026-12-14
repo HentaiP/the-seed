@@ -19,6 +19,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
@@ -236,6 +237,87 @@ class CapabilityOptionTests(unittest.TestCase):
         under_base = self.configure("--embedding-model", "vec").embedding
         self.assertEqual(under_base.endpoint.url(under_base.route), "http://127.0.0.1:9/v1/embeddings")
         self.assertIn("do not go together", self.refused("--embedding-endpoint", url, "--embedding-base-url", url))
+
+
+class PrecedenceTests(unittest.TestCase):
+    """Explicit options, then the models file, then the environment's defaults; and a key variable the file names for a
+    host never goes to another host unless the key for that one is named too."""
+
+    FILE = {"text": {"model": "m-file", "base_url": "http://file.invalid:8001/v1", "api_key_env": "SEED_PRIVATE_KEY",
+                     "headers": {"X-Tenant": "private-tenant"}}}
+    ENV = {"SEED_LLM_BASE_URL": "http://stale.invalid:9/v1", "SEED_LLM_MODEL": "m-env", "SEED_PRIVATE_KEY": "private-key",
+           "SEED_OTHER_KEY": "other-key", "SEED_SHARED_KEY": "shared-key", "SEED_LLM_API_KEY": "default-key"}
+
+    def configure(self, *argv: str, models: dict | None = None, env: dict | None = None):
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("SEED_")}
+        with mock.patch.dict(os.environ, {**clean, **(self.ENV if env is None else env)}, clear=True):
+            ap = commands.build_parser()
+            with tempfile.TemporaryDirectory() as tmp:
+                if models is not None:
+                    path = Path(tmp) / "models.json"
+                    path.write_text(json.dumps(models), encoding="utf-8")
+                    argv = (*argv, "--models", str(path))
+                args = ap.parse_args(["play", str(ZONE), *argv])
+                config = runtime.capability_config(args, args.parser, None, ())
+            return ModelSet.from_config(config, environ=dict(os.environ))
+
+    def refused(self, *argv: str, models: dict | None = None, env: dict | None = None) -> str:
+        err = io.StringIO()
+        with self.assertRaises(SystemExit) as caught, contextlib.redirect_stderr(err):
+            self.configure(*argv, models=models, env=env)
+        self.assertEqual(caught.exception.code, 2)
+        return err.getvalue()
+
+    @staticmethod
+    def text(models: ModelSet) -> tuple:
+        endpoint = models.text.endpoint
+        return endpoint.url("chat/completions"), models.text.model, endpoint.api_key, endpoint.header_names
+
+    def test_the_file_goes_over_the_environments_defaults(self):
+        self.assertEqual(self.text(self.configure(models=self.FILE)),
+                         ("http://file.invalid:8001/v1/chat/completions", "m-file", "private-key", ("X-Tenant",)))
+
+    def test_another_host_on_the_command_line_needs_the_key_named_for_it(self):
+        why = self.refused("--base-url", "http://other.invalid:9/v1", models=self.FILE)
+        self.assertIn("--api-key-env", why)
+        self.assertNotIn("private", why)
+        moved = self.configure("--base-url", "http://other.invalid:9/v1", "--api-key-env", "SEED_OTHER_KEY",
+                               models=self.FILE)
+        self.assertEqual(self.text(moved), ("http://other.invalid:9/v1/chat/completions", "m-file", "other-key", ()))
+
+    def test_the_same_host_elsewhere_keeps_the_key_and_the_headers(self):
+        same = self.configure("--base-url", "http://file.invalid:8001/v2", "--model", "m-cli", models=self.FILE)
+        self.assertEqual(self.text(same), ("http://file.invalid:8001/v2/chat/completions", "m-cli", "private-key",
+                                           ("X-Tenant",)))
+
+    def test_the_files_own_entry_for_the_new_host_names_its_key(self):
+        shared = {"base_url": "http://shared.invalid/v1", "api_key_env": "SEED_SHARED_KEY", **self.FILE}
+        moved = self.configure("--base-url", "http://shared.invalid/v9", models=shared)
+        self.assertEqual(self.text(moved), ("http://shared.invalid/v9/chat/completions", "m-file", "shared-key", ()))
+
+    def test_the_environment_never_chooses_where_a_key_the_file_names_goes(self):
+        why = self.refused(models={"text": {"model": "m", "api_key_env": "SEED_PRIVATE_KEY"}})
+        self.assertIn("base_url", why)
+        self.assertEqual(self.text(self.configure(models={"text": {"model": "m"}})),        # the default key: allowed
+                         ("http://stale.invalid:9/v1/chat/completions", "m", "default-key", ()))
+
+    def test_another_host_for_a_side_capability_needs_its_key_named_too(self):
+        models = {**self.FILE, "decision": {"model": "d", "base_url": "http://decide.invalid/v1",
+                                            "api_key_env": "SEED_PRIVATE_KEY", "headers": {"X-Tenant": "private"}}}
+        self.assertIn("--api-key-env", self.refused("--decision-base-url", "http://else.invalid/v1", models=models))
+        moved = self.configure("--decision-base-url", "http://else.invalid/v1", "--api-key-env", "SEED_OTHER_KEY",
+                               models=models)
+        self.assertEqual((moved.decision.endpoint.url("decide"), moved.decision.endpoint.api_key,
+                          moved.decision.endpoint.header_names), ("http://else.invalid/v1/decide", "other-key", ()))
+        self.assertEqual(self.text(moved)[2], "private-key")                     # the text model was not moved
+
+    def test_without_a_file_the_environments_defaults_still_serve(self):
+        args = commands.build_parser().parse_args(["play", str(ZONE)])
+        with mock.patch.dict(os.environ, {"SEED_LLM_BASE_URL": "http://env.invalid/v1", "SEED_LLM_MODEL": "m-env"}):
+            self.assertEqual(runtime.text_model_options(args), ("http://env.invalid/v1", "m-env"))
+        args = commands.build_parser().parse_args(["play", str(ZONE), "--base-url", "http://cli.invalid/v1"])
+        with mock.patch.dict(os.environ, {"SEED_LLM_BASE_URL": "http://env.invalid/v1", "SEED_LLM_MODEL": "m-env"}):
+            self.assertEqual(runtime.text_model_options(args), ("http://cli.invalid/v1", "m-env"))
 
 
 if __name__ == "__main__":

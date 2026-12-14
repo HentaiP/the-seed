@@ -50,8 +50,8 @@ error (for example `（模型服務錯誤：HTTPError, HTTP 400）`).
 Options of `seed play`, `seed preview` and `seed probe`:
 
 ```bash
-export SEED_LLM_BASE_URL=http://127.0.0.1:8000/v1    # the default of --base-url
-export SEED_LLM_MODEL=your-model                     # the default of --model
+export SEED_LLM_BASE_URL=http://127.0.0.1:8000/v1    # the default of --base-url (after a models file's)
+export SEED_LLM_MODEL=your-model                     # the default of --model (after a models file's)
 export SEED_LLM_API_KEY=...                          # the key, read from the environment only
 seed play pack/zones/zone-001 --pack-root pack --base-url http://127.0.0.1:8000/v1 --model your-model --temperature 0.8 --extra-body '{"top_p":0.9}'
 seed probe pack/zones/zone-001 --pack-root pack --base-url http://127.0.0.1:8000/v1 --model your-model --judge-model your-judge-model
@@ -65,8 +65,17 @@ model that writes out its reasoning can be given the endpoint's own switch to tu
 
 - The key comes from the environment variable `SEED_LLM_API_KEY`, never from an option. It is sent as
   `Authorization: Bearer <key>` and never printed, logged or written to a report.
-- A capability can name another variable with `api_key_env` in the models file; it must be named `SEED_<NAME>`
-  (capital letters, digits, `_`), so a file can never make the SDK read another program's secret.
+- A capability can name another variable with `api_key_env` in the models file, and `--api-key-env SEED_<NAME>` names
+  it on the command line (for every capability whose endpoint an option gives, or the text model when none does); it
+  must be named `SEED_<NAME>` (capital letters, digits, `_`), so neither can make the SDK read another program's
+  secret.
+- A key goes only where it was meant to. When an option (`--base-url`, `--<capability>-base-url`,
+  `--<capability>-endpoint`) sends a capability to another host (scheme, host and port) than the models file gives it,
+  the key for that host must be named too, by `--api-key-env` or by the file's own entry for that host, and the file's
+  headers of that capability are not sent there; otherwise `seed play` stops (`--base-url sends the text requests to
+  another host than the models file gives them; name the variable that holds the key for that host with --api-key-env
+  SEED_<NAME>, or give that host in the models file`). `SEED_LLM_BASE_URL` never decides where a key variable the file
+  names is sent.
 - A key never appears in a configuration file: `api_key` there is refused.
 - A local endpoint without authentication needs no key: leave the variable unset.
 
@@ -151,10 +160,12 @@ the text model's headers), then the writer. `ModelSet.from_config(...).configure
 | `embedding` | also `dimensions` (1-16384), `endpoint` |
 | `speech` | also `voice` |
 
-A section without `model` (and a `decision` without `via: text`) leaves that capability unconfigured. The options
-override the file: `--base-url` with `--model` set the text section; `--<capability>-model` and
-`--<capability>-base-url` set those sections; `--decision-endpoint`, `--embedding-endpoint`, `--decision-via-text` and
-`--embedding-dimensions` replace what they name. Real refusals:
+A section without `model` (and a `decision` without `via: text`) leaves that capability unconfigured. Every value is
+taken from an option given on the command line, else from the file, else from the environment's defaults
+(`SEED_LLM_BASE_URL`, `SEED_LLM_MODEL`): `--base-url` and `--model` set the text section (`--temperature` and
+`--extra-body` too, when given); `--<capability>-model` and `--<capability>-base-url` set those sections;
+`--decision-endpoint`, `--embedding-endpoint`, `--decision-via-text` and `--embedding-dimensions` replace what they
+name; another host than the file's needs its key named (see Keys). Real refusals:
 
 | Message | Fix |
 | :--- | :--- |
@@ -167,6 +178,8 @@ override the file: `--base-url` with `--model` set the text section; `--<capabil
 | `decision: a typed-questions endpoint needs a model` | add `--decision-model` (or `model`) |
 | `--decision-via-text and --decision-endpoint do not go together` | choose one |
 | `--embedding-endpoint and --embedding-base-url do not go together` | choose one |
+| `--base-url sends the text requests to another host than the models file gives them; name the variable that holds the key for that host with --api-key-env SEED_<NAME>, or give that host in the models file` | add `--api-key-env SEED_<NAME>`, or the host to the file |
+| `the models file names api_key_env for the text model but no base_url (or endpoint) for it: give one in the file or as an option (SEED_LLM_BASE_URL never decides where a key the file names is sent)` | add `base_url` to the file, or `--base-url` |
 
 (`seed play` prints them after `seed play: error: ` and exits 2.)
 

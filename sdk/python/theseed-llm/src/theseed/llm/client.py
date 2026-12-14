@@ -204,6 +204,18 @@ def _split_endpoint(url) -> tuple[urllib.parse.SplitResult, str | None, int | No
     return found
 
 
+def endpoint_origin(url) -> tuple | None:
+    """(scheme, host, port) of an endpoint URL, in lower case with the port spelled out: what decides whether two URLs
+    send requests (and a key) to the same place. None when the URL cannot be parsed (a configuration refuses such a URL
+    itself, without echoing it)."""
+    try:
+        parts, host, port = _split_endpoint(url)
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    return scheme, (host or "").lower(), port or {"http": 80, "https": 443}.get(scheme)
+
+
 def _shown_host(host: str) -> str | None:
     """The host as a report may show it, or None when what the URL calls its host is not one: a name or IPv4 address
     (letters, digits, `-`, `_`, `.` of any script) or an IPv6 literal (its address only, without a zone id). Whatever else
