@@ -65,8 +65,10 @@ jobs:
             echo "== $test"
             python "$test"
           done
-      - name: Server tests
-        run: python server/seed-server/tests/test_server.py
+      - name: Server tests and the run scripts (against a stand-in docker)
+        run: |
+          python server/seed-server/tests/test_server.py
+          python server/tests/test_run_scripts.py
       - name: Golden turns
         run: python tests/golden/run_golden.py
 
@@ -87,15 +89,29 @@ jobs:
             echo "run_linux.sh started without its packs"; exit 1
           fi
           test -z "$(docker ps -aq)"
-      - name: Start it and wait for the health check
-        run: server/run_linux.sh "$PWD/kernel/runtime/examples/mistweir" "$RUNNER_TEMP/seed/config" "$RUNNER_TEMP/seed/data"
+      - name: A data directory others can read starts nothing
+        run: |
+          chmod 755 "$RUNNER_TEMP/seed/data"
+          if server/run_linux.sh "$PWD/kernel/runtime/examples/mistweir" "$RUNNER_TEMP/seed/config" "$RUNNER_TEMP/seed/data"; then
+            echo "run_linux.sh started with a data directory others can read"; exit 1
+          fi
+          test -z "$(docker ps -aq)"
+      - name: Start it, the data directory made yours alone, and wait for the health check
+        run: |
+          server/run_linux.sh --protect-data "$PWD/kernel/runtime/examples/mistweir" "$RUNNER_TEMP/seed/config" "$RUNNER_TEMP/seed/data"
+          test "$(stat -c %a "$RUNNER_TEMP/seed/data")" = 700
       - name: Health and one MCP session over HTTP with the token
         run: python3 server/check_server.py --port "$SEED_PORT" --token-file "$RUNNER_TEMP/seed/data/secrets/token"
-      - name: Logs and stop
+      - name: Logs
         if: always()
         env:
           SEED_PACKS: ${{ github.workspace }}/kernel/runtime/examples/mistweir
         run: |
           export SEED_CONFIG="$RUNNER_TEMP/seed/config" SEED_DATA="$RUNNER_TEMP/seed/data"
           docker compose -f server/compose.yaml logs || true
-          docker compose -f server/compose.yaml down || true
+      - name: Stop, with the mount directories gone
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/seed"
+          server/run_linux.sh down
+          test -z "$(docker ps -aq --filter label=com.docker.compose.project=the-seed)"
