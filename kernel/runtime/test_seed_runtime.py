@@ -1512,5 +1512,322 @@ class FlagAnalysisOracleTests(unittest.TestCase):
         self.assertGreater(saw_clash, 100)
 
 
+# --------------------------------------------------------------------------- bounded diagnostics and shared work
+
+BAD_MANIFEST = WP + "".join(f"junk_{i}: 1\n" for i in range(1000))      # 1,000 unknown keys
+
+
+def zones_pack(count: int, manifest: str = WP, env: str = ENV, extra: dict | None = None) -> dict:
+    """Files of a pack with `count` zones that all look for the same world-pack.yaml at the root."""
+    files = {"world-pack.yaml": manifest}
+    for index in range(count):
+        files[f"zones/zone-{index:03d}/environment.yaml"] = env
+        for rel, text in (extra or {}).items():
+            files[f"zones/zone-{index:03d}/{rel}"] = text
+    return files
+
+
+class BoundedDiagnosticsTests(unittest.TestCase):
+    """B1: diagnostics are bounded where they are produced (unknown keys, one file, one zone)."""
+
+    LIMITS = S.ValidationLimits()
+
+    def test_the_defaults_are_the_documented_ones(self):
+        self.assertEqual((self.LIMITS.max_unknown_keys, self.LIMITS.max_file_errors, self.LIMITS.max_zone_errors),
+                         (10, 50, 500))
+        self.assertEqual((self.LIMITS.yaml_total_nodes, self.LIMITS.yaml_total_bytes, self.LIMITS.yaml_total_docs),
+                         (1_000_000, 33_554_432, 20_000))
+        self.assertEqual(self.LIMITS.max_report_bytes, 262_144)
+
+    def test_a_mapping_with_a_thousand_unknown_keys_lists_a_few_and_counts_the_rest(self):
+        env = ENV + "".join(f"junk_{i}: 1\n" for i in range(1000))
+        zone = zone_of({"z/environment.yaml": env}, self.LIMITS)
+        self.assertIsInstance(zone.errors, S.Diagnostics)
+        listed = [e for e in zone.errors if "unknown key 'junk" in e]
+        self.assertEqual(len(listed), self.LIMITS.max_unknown_keys)
+        self.assertTrue(any("990 more unknown keys are not listed" in e for e in zone.errors), zone.errors)
+        self.assertEqual(len(zone.errors), self.LIMITS.max_unknown_keys + 1)
+        self.assertEqual(zone.error_total, 1000)                  # the count is the real one
+
+    def test_the_command_line_keeps_a_plain_list_and_every_message(self):
+        env = ENV + "".join(f"junk_{i}: 1\n" for i in range(1000))
+        zone = zone_of({"z/environment.yaml": env}, None)
+        self.assertIs(type(zone.errors), list)
+        self.assertEqual(sum("unknown key" in e for e in zone.errors), 1000)
+        self.assertFalse(any("not listed" in e for e in zone.errors))
+        self.assertEqual(zone.error_total, 1000)
+
+    def test_one_file_keeps_its_first_errors_and_counts_the_rest(self):
+        rules = "".join(f"  r{i:03d}: {{trigger: 5}}\n" for i in range(200))        # one error per rule
+        zone = zone_of({"z/quests/q.md": quest("flag_rules:\n" + rules)}, self.LIMITS)
+        self.assertEqual(sum("must be text" in e for e in zone.errors), self.LIMITS.max_file_errors)
+        self.assertEqual(zone.error_total, 200)
+        self.assertTrue(any("quests/q.md: 150 more errors are not listed" in e for e in zone.errors), zone.errors[-2:])
+        self.assertEqual(zone.quests, [])
+
+    def test_one_zone_keeps_its_first_errors_and_counts_the_rest(self):
+        files = {f"z/npcs/n{i:03d}.md": "no yaml block here\n" for i in range(700)}
+        zone = zone_of(files, self.LIMITS)
+        self.assertEqual(len(zone.errors), self.LIMITS.max_zone_errors)
+        self.assertEqual(zone.error_total, 700)
+
+    def test_a_file_is_rejected_even_when_its_errors_are_no_longer_stored(self):
+        """Judging a file by len(errors) would accept it once the list is full; the count decides."""
+        files = {f"z/npcs/n{i:03d}.md": "no yaml block here\n" for i in range(520)}
+        files["z/quests/q.md"] = quest("flag_rules:\n  r: {trigger: 5}\n")
+        files["z/npcs/ok.md"] = npc()                        # a valid card is still accepted
+        zone = zone_of(files, self.LIMITS)
+        self.assertEqual(zone.quests, [])
+        self.assertEqual([n.id for n in zone.npcs], ["npc-a"])
+        self.assertEqual(zone.error_total, 521)
+        self.assertEqual(len(zone.errors), self.LIMITS.max_zone_errors)
+
+    def test_the_diagnostics_class_counts_everything_and_stores_a_prefix(self):
+        d = S.Diagnostics(S.ValidationLimits(max_zone_errors=3, max_file_errors=2))
+        for i in range(5):
+            d.append(f"a{i}")
+        self.assertEqual((list(d), d.total), (["a0", "a1", "a2"], 5))
+        d = S.Diagnostics(S.ValidationLimits(max_zone_errors=10, max_file_errors=2))
+        with d.file("f.md"):
+            for i in range(5):
+                d.append(f"e{i}")
+        d.append("outside")                                   # a file scope ends with its block
+        self.assertEqual(list(d)[:2], ["e0", "e1"])
+        self.assertIn("f.md: 3 more errors are not listed", list(d)[2])
+        self.assertEqual(list(d)[3:], ["outside"])
+        self.assertEqual(d.total, 6)                          # the note stands in for errors that are already counted
+        d.skip(4)
+        d.note("four more")
+        d.replay(["r1"], 9)
+        self.assertEqual((d.total, list(d)[-2:]), (19, ["four more", "r1"]))
+        self.assertEqual(S._nerr(d), 19)
+        self.assertEqual(S._nerr(["a", "b"]), 2)
+
+    def test_the_cross_file_analysis_still_has_its_own_budget_on_top(self):
+        zone = zone_of(FlagAnalysisBudgetTests().dense_conflicts(), self.LIMITS)
+        self.assertEqual(len(zone.errors), self.LIMITS.max_diagnostics + 1)
+        self.assertEqual(zone.error_total, self.LIMITS.max_diagnostics + 1)
+
+
+class SharedManifestTests(unittest.TestCase):
+    """B1: a world-pack.yaml that many zones share is parsed once, and the audit report is built under a cap."""
+
+    LIMITS = S.ValidationLimits()
+
+    def audit(self, files: dict, limits=LIMITS) -> S.AuditReport:
+        with TempPack(files, base=False) as root:
+            return S.run_audit_report(root, strict=True, limits=limits)
+
+    def test_a_manifest_shared_by_many_zones_is_parsed_once(self):
+        parsed = []
+        real = S.parse_manifest
+
+        def counting(*args, **kwargs):
+            parsed.append(args[0])
+            return real(*args, **kwargs)
+
+        with mock.patch.object(S, "parse_manifest", counting):
+            report = self.audit(zones_pack(60, BAD_MANIFEST))
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual((report.zones, report.failed, report.code), (60, 60, 1))
+        self.assertEqual(report.errors, 60 * 1000)           # every zone still reports the manifest's problems
+
+    def test_every_zone_block_lists_the_same_bounded_manifest_errors(self):
+        report = self.audit(zones_pack(3, BAD_MANIFEST))
+        self.assertEqual(report.text.count("## ✗ zones/zone-"), 3)
+        self.assertEqual(report.text.count("unknown key 'junk_0'"), 3)
+        self.assertEqual(report.text.count("990 more unknown keys are not listed"), 3)
+        self.assertEqual(report.text.count("（1000 errors）"), 3)
+        self.assertIn("- … 989 more errors are not listed", report.text)
+
+    def test_a_session_parses_each_manifest_once_and_hands_out_the_same_data(self):
+        with TempPack(zones_pack(2, BAD_MANIFEST), base=False) as root:
+            session = S.ValidationSession(self.LIMITS)
+            a = S.load_zone(root / "zones/zone-000", root, self.LIMITS, session)
+            b = S.load_zone(root / "zones/zone-001", root, self.LIMITS, session)
+            self.assertEqual(session.parsed_manifests, 1)
+            self.assertIs(a.world, b.world)
+            self.assertEqual((a.error_total, b.error_total), (1000, 1000))
+            self.assertEqual(session.meter.docs, 3)          # the manifest once, then each environment.yaml
+
+    def test_the_report_stays_under_its_byte_cap_and_the_counters_stay_exact(self):
+        limits = S.ValidationLimits(max_report_bytes=16_384)
+        report = self.audit(zones_pack(120, BAD_MANIFEST), limits)
+        self.assertTrue(report.truncated)
+        self.assertLessEqual(len(report.text.encode("utf-8")), limits.max_report_bytes)
+        self.assertEqual((report.zones, report.failed, report.errors, report.code), (120, 120, 120_000, 1))
+        self.assertIn("120 blocks with problems and 120000 errors were found in all", report.text.splitlines()[-1])
+        self.assertTrue(report.text.startswith("# World-pack validation"))
+
+    def test_an_invalid_shared_manifest_across_many_zones_stays_bounded(self):
+        """The review's reproduction: it used to cost memory and time proportional to zones x keys."""
+        with TempPack(zones_pack(300, BAD_MANIFEST), base=False) as root:
+            tracemalloc.start()
+            started = time.perf_counter()
+            try:
+                report = S.run_audit_report(root, strict=True, max_zones=500, limits=self.LIMITS)
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            took = time.perf_counter() - started
+        self.assertLess(peak, 16 * 1024 * 1024, f"peak {peak / 1e6:.1f} MB")
+        self.assertLess(took, 30.0, f"{took:.1f}s")
+        self.assertLessEqual(len(report.text.encode("utf-8")), self.LIMITS.max_report_bytes)
+        self.assertEqual((report.zones, report.failed, report.errors), (300, 300, 300_000))
+
+    def test_the_command_line_report_is_what_loading_zone_by_zone_would_print(self):
+        """Sharing the manifest must not change a byte of what the command line prints."""
+        files = zones_pack(4, WP + "junk: 1\nother: 2\n")
+        files["zones/zone-001/environment.yaml"] = "x: 1\n"
+        with TempPack(files, base=False) as root:
+            text, code = S.run_audit(root, strict=True)
+            lines = ["# World-pack validation", "",
+                     "Every zone must match the Seed formats exactly (kernel/runtime/README.md). "
+                     "Zones with errors refuse to run.", ""]
+            for d in S.find_zone_dirs(root):
+                errs = S.load_zone(d, boundary=root).errors             # no session: every zone parses on its own
+                label = d.relative_to(root).as_posix()
+                lines += ([f"## ✗ {label}（{len(errs)} errors）"] + [f"- {e}" for e in errs]) if errs else [f"## ✓ {label}"]
+                lines.append("")
+            self.assertEqual(text, "\n".join(lines).rstrip())
+        self.assertEqual(code, 1)
+        self.assertEqual(text.count("unknown key 'junk'"), 4)
+
+    def test_run_audit_is_still_a_text_and_a_status(self):
+        with TempPack(zones_pack(1), base=False) as root:
+            result = S.run_audit(root, strict=True, limits=self.LIMITS)
+        self.assertIsInstance(result, tuple)
+        self.assertEqual((len(result), result[1]), (2, 0))
+
+
+class AggregateYamlBudgetTests(unittest.TestCase):
+    """B1: all the YAML one validation (or one audit) parses draws on one budget."""
+
+    LIMITS = S.ValidationLimits()
+
+    @staticmethod
+    def nodes_of(text: str) -> int:
+        meter = S.YamlMeter(S.ValidationLimits())
+        S.load_yaml(text, S.ValidationLimits(), meter)
+        return meter.nodes
+
+    def test_the_budget_ends_the_validation_and_is_not_one_files_yaml_error(self):
+        self.assertFalse(issubclass(S.YamlBudgetSpent, (S.yaml.YAMLError, ValueError, LookupError)))
+        for field, text in (("yaml_total_docs", "a: 1"), ("yaml_total_bytes", "a: 12345"),
+                            ("yaml_total_nodes", "a: [1, 2, 3]")):
+            with self.subTest(field):
+                limits = S.ValidationLimits(**{field: 8 if field == "yaml_total_bytes" else 2})
+                meter = S.YamlMeter(limits)
+                with self.assertRaises(S.YamlBudgetSpent) as caught:
+                    for _ in range(3):
+                        S.load_yaml(text, S.ValidationLimits(), meter)
+                self.assertIn(field.replace("yaml_total_", ""), str(caught.exception).replace("documents", "docs"))
+
+    def test_an_audit_stops_when_the_shared_budget_is_spent(self):
+        env_nodes, wp_nodes = self.nodes_of(ENV), self.nodes_of(WP)
+        limits = S.ValidationLimits(yaml_total_nodes=wp_nodes + 5 * env_nodes)
+        loaded = []
+        real = S.load_zone
+
+        def counting(path, *args, **kwargs):
+            loaded.append(path.name)
+            return real(path, *args, **kwargs)
+
+        with TempPack(zones_pack(12), base=False) as root, mock.patch.object(S, "load_zone", counting):
+            report = S.run_audit_report(root, strict=True, limits=limits)
+        self.assertEqual(loaded, [f"zone-{i:03d}" for i in range(6)])         # the sixth is where it ran out
+        self.assertTrue(report.stopped)
+        self.assertEqual((report.zones, report.failed, report.code), (12, 2, 1))
+        self.assertIn("## ✓ zones/zone-004", report.text)
+        self.assertIn("## ✗ zones/zone-005（1 errors）", report.text)
+        self.assertIn("more than ", report.text)
+        self.assertIn("## ✗ audit stopped\n- the YAML work of this audit passed its budget; 6 more zones were not validated",
+                      report.text)
+
+    def test_one_zone_is_bounded_by_the_same_budget(self):
+        files = {f"z/quests/q{i}.md": quest(f"quest_id: q{i}\n") for i in range(8)}
+        zone = zone_of(files, S.ValidationLimits(yaml_total_docs=4))
+        self.assertTrue(zone.stopped)
+        self.assertEqual(len(zone.errors), 1, zone.errors)
+        self.assertIn("more than 4 documents", zone.errors[0])
+        self.assertFalse(zone_of(files, self.LIMITS).stopped)
+        self.assertFalse(zone_of(files, None).stopped)
+
+    def test_a_stopped_zone_skips_the_cross_file_analysis(self):
+        flags = quest("flag_rules:\n  a: {requires_flags: [missing]}\n")
+        zone = zone_of({"z/quests/q.md": flags}, S.ValidationLimits(yaml_total_docs=2))
+        self.assertTrue(zone.stopped)
+        self.assertFalse(any("not declared" in e for e in zone.errors), zone.errors)
+
+    def test_the_command_line_has_no_aggregate_budget(self):
+        files = {f"z/quests/q{i}.md": quest(f"quest_id: q{i}\n") for i in range(30)}
+        self.assertFalse(zone_of(files, None).stopped)
+
+
+class UnknownKeyRenderingTests(unittest.TestCase):
+    """M4: a YAML key is rendered with _short_repr and in bounded number, never with str()."""
+
+    LIMITS = S.ValidationLimits()
+    HUGE = "0x" + "f" * 5000          # an integer of 20,000 bits: hexadecimal has no digit limit, str() does
+
+    def test_the_premise_str_of_such_a_key_raises(self):
+        key = next(iter(S.load_yaml(f"? {self.HUGE}\n: 1\n", self.LIMITS)))
+        with self.assertRaises(ValueError):
+            str(key)
+        self.assertEqual(S._short_repr(key), "<int>")
+
+    def test_a_huge_integer_key_in_a_phase_mapping_is_a_file_error(self):
+        env = ENV + ("cycles:\n  - id: day\n    phases:\n      - id: dawn\n        duration_min: 10\n"
+                     f"        temp_c_range: [1, 2]\n        ? {self.HUGE}\n        : 1\n")
+        for limits in (None, self.LIMITS):
+            with self.subTest(limits=bool(limits)):
+                zone = zone_of({"z/environment.yaml": env}, limits)
+                self.assertEqual(zone.errors, ["environment.yaml: cycles[0].phases[0]: unknown keys [<int>]"])
+
+    def test_a_huge_integer_key_in_a_quest_rule_mapping_is_a_file_error(self):
+        front = f"quest_id: q\nflag_rules:\n  go:\n    ? {self.HUGE}\n    : 1\n"
+        for limits in (None, self.LIMITS):
+            with self.subTest(limits=bool(limits)):
+                zone = zone_of({"z/quests/q.md": quest(front)}, limits)
+                self.assertEqual(zone.errors, ["quests/q.md flag_rules.go: unknown keys [<int>]"])
+
+    def test_a_huge_key_in_a_flag_rule_name_and_in_a_manifest_is_a_file_error_too(self):
+        zone = zone_of({"z/quests/q.md": quest(f"quest_id: q\nflag_rules:\n  ? {self.HUGE}\n  : {{}}\n")}, self.LIMITS)
+        self.assertEqual(zone.errors, ["quests/q.md flag_rules: invalid flag name <int>"])
+        zone = zone_of({"world-pack.yaml": WP + f"? {self.HUGE}\n: 1\n"}, self.LIMITS)
+        self.assertEqual(zone.errors, ["world-pack.yaml: unknown key <int>"])
+
+    def test_an_audit_reports_it_instead_of_raising(self):
+        files = zones_pack(1, env=ENV + f"cycles:\n  - id: d\n    phases:\n      - id: a\n        duration_min: 1\n"
+                                        f"        temp_c_range: [1, 2]\n        ? {self.HUGE}\n        : 1\n")
+        with TempPack(files, base=False) as root:
+            report = S.run_audit_report(root, strict=True, limits=self.LIMITS)
+        self.assertEqual((report.failed, report.code), (1, 1))
+        self.assertIn("unknown keys [<int>]", report.text)
+
+    def test_only_a_few_keys_are_rendered_whatever_the_mapping_holds(self):
+        errors = []
+        S._unknown({f"k{i}": 1 for i in range(5000)}, set(), "x", errors)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("… and 4990 more", errors[0])
+        self.assertEqual(errors[0].count("'k"), S.MAX_LISTED_ITEMS)
+        self.assertLess(len(errors[0]), 400)
+        errors = []
+        S._unknown({"b": 1, "a": 2, "ok": 3}, {"ok"}, "x", errors)
+        self.assertEqual(errors, ["x: unknown keys ['a', 'b']"])       # the text the command line always printed
+
+    def test_every_collection_in_a_message_is_listed_in_bounded_number(self):
+        self.assertEqual(S._list_text(["a", "b"]), "['a', 'b']")
+        self.assertEqual(S._list_text(range(3), limit=2), "[0, 1, … and 1 more]")
+        self.assertLess(len(S._list_text(["w" * 5000] * 100)), 10 * 210)
+        routine = "".join(f"      k{i}: x\n" for i in range(300))
+        card = ("```yaml\nnpc_id: npc-a\nname: A\npersona:\n  speech_style: s\n  knowledge_scope:\n    knows: [x]\n"
+                "    does_not_know: [y]\n  daily_routine:\n" + routine + "```\n")
+        errs = errors({"z/npcs/a.md": card})
+        message = next(e for e in errs if "daily_routine keys" in e)
+        self.assertIn("… and 290 more", message)
+        self.assertLess(len(message), 400)
+
+
 if __name__ == "__main__":
     unittest.main()

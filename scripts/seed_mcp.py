@@ -123,6 +123,7 @@ MAX_TEMPLATE_ENTRIES = 1_024       # entries visited in templates/
 MAX_TITLES = 64                    # nexus_convert: keeps a packet bounded
 MAX_TITLE_CHARS = 200
 TRUNCATION_MARKER = "\n…（內容超過上限，已截斷）"
+OMISSION_PREFIX = "…另有 "           # starts the last errors[] entry when some errors are not listed
 RESULT_TOO_LARGE = ("the result would exceed the 256 KiB response budget; "
                     "narrow the request and call the tool again")
 
@@ -366,16 +367,18 @@ def clip_text(text: str, limit: int = MAX_RESULT_TEXT_BYTES) -> tuple[str, bool]
 
 
 def cap_errors(errors: list[str], limit: int = MAX_ERRORS,
-               max_bytes: int = MAX_DIAGNOSTIC_BYTES) -> list[str]:
+               max_bytes: int = MAX_DIAGNOSTIC_BYTES, total: int | None = None) -> list[str]:
     """Bound an unbounded error list: at most `limit` entries and `max_bytes` UTF-8 bytes in all.
 
-    When something is left out, the last entry (counted in both limits) says how much.
+    When something is left out, the last entry (counted in both limits) says how much. `total` is how
+    many errors there really are when the list given is only the part the runtime kept (see
+    Diagnostics): the marker then counts the ones the runtime never listed as well.
     """
-    total = len(errors)
+    total = max(len(errors), total or 0)
     clipped = [clip_bytes(clip_chars(sanitize_text(error), MAX_ERROR_ENTRY_CHARS), MAX_MESSAGE_BYTES)
                for error in errors[:limit]]
     sizes = [len(text.encode("utf-8")) for text in clipped]
-    if total <= limit and sum(sizes) <= max_bytes:
+    if total <= limit and len(errors) == total and sum(sizes) <= max_bytes:
         return clipped
     kept: list[str] = []
     used = 0
@@ -384,7 +387,7 @@ def cap_errors(errors: list[str], limit: int = MAX_ERRORS,
             break
         kept.append(text)
         used += size
-    kept.append(f"…另有 {total - len(kept)} 個錯誤未列出（共 {total} 個）")
+    kept.append(f"{OMISSION_PREFIX}{total - len(kept)} 個錯誤未列出（共 {total} 個）")
     return kept
 
 
@@ -505,8 +508,8 @@ def zone_summary(zone) -> dict:
         zone_id = clip_chars(zone_id, MAX_PATH_LENGTH)     # a text field has no length of its own
     flags = {flag for quest in zone.quests for flag in quest.flags}
     return {
-        "ok": not zone.errors,
-        "errors": cap_errors(list(zone.errors)),
+        "ok": zone.error_total == 0,
+        "errors": cap_errors(list(zone.errors), total=zone.error_total),
         "zone_id": zone_id if isinstance(zone_id, str) and zone_id.strip() else None,
         "npcs": sorted({npc.id for npc in zone.npcs}),
         "quests": sorted({clip_chars(str(q.meta.get("quest_id") or q.path.stem), MAX_PATH_LENGTH)
@@ -515,16 +518,20 @@ def zone_summary(zone) -> dict:
     }
 
 
-def zone_text(label: str, summary: dict) -> str:
+def zone_text(label: str, summary: dict, total: int | None = None) -> str:
+    """The human text of a zone summary. `total` is the real number of errors (see zone_summary)."""
     if summary["ok"]:
         lines = [f"✓ {label}：通過驗證（zone_id {summary['zone_id'] or '(未宣告)'}）"]
         for key, caption in (("npcs", "NPC"), ("quests", "任務"), ("flags", "旗標")):
             values = summary[key]
             lines.append(f"- {caption} {len(values)}" + (f"：{', '.join(values)}" if values else ""))
         return "\n".join(lines)
-    lines = [f"✗ {label}：{len(summary['errors'])} 個錯誤"]
-    lines += [f"- {error}" for error in summary["errors"]]
-    return "\n".join(lines)
+    errors = summary["errors"]
+    listed = len(errors) - (1 if errors and errors[-1].startswith(OMISSION_PREFIX) else 0)
+    count = max(total or 0, len(errors))
+    # the heading counts the errors there are, not the ones that fit: it says how many are shown when they differ
+    heading = f"✗ {label}：{count} 個錯誤" + (f"（僅列出前 {listed} 個）" if count > listed else "")
+    return "\n".join([heading] + [f"- {error}" for error in errors])
 
 
 def template_description(name: str, text: str) -> str:
@@ -1689,8 +1696,9 @@ class SeedServer:
                 zone_dir = self.zone_snapshot(root_fd, parts, rel, base)
             finally:
                 os.close(root_fd)
-            summary = zone_summary(self.load_zone(zone_dir, boundary=base))
-        return summary, zone_text(rel, summary)
+            zone = self.load_zone(zone_dir, boundary=base)
+            summary = zone_summary(zone)
+        return summary, zone_text(rel, summary, zone.error_total)
 
     def tool_validate_zone_files(self, args: dict) -> tuple[dict, str]:
         files = args.get("files")
@@ -1731,8 +1739,9 @@ class SeedServer:
                 target = zone_dir.joinpath(*rel.split("/"))
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(content, encoding="utf-8", newline="\n")
-            summary = zone_summary(self.load_zone(zone_dir, boundary=base))
-        return summary, zone_text("validate_zone_files", summary)
+            zone = self.load_zone(zone_dir, boundary=base)
+            summary = zone_summary(zone)
+        return summary, zone_text("validate_zone_files", summary, zone.error_total)
 
     def tool_audit_pack(self, args: dict) -> tuple[dict, str]:
         # A failure before the audit runs (bad path, unreadable tree, over budget) is a ToolError:
@@ -1747,14 +1756,13 @@ class SeedServer:
                 snapshot_tree(root_fd, parts, rel, base, skip=(identity.st_dev, identity.st_ino))
             finally:
                 os.close(root_fd)
-            report, code = runtime.run_audit(base, strict=True, max_zones=MAX_AUDIT_ZONES,
-                                             limits=LIMITS)
-        failed = sum(1 for line in report.splitlines() if line.startswith("## ✗"))
-        clipped, truncated = clip_text(report, MAX_RESULT_TEXT_BYTES)
-        if truncated:
+            audit = runtime.run_audit_report(base, strict=True, max_zones=MAX_AUDIT_ZONES, limits=LIMITS)
+        # The runtime builds the report under a byte cap and keeps the counters of the complete one.
+        clipped, truncated = clip_text(audit.text, MAX_RESULT_TEXT_BYTES)
+        if truncated or audit.truncated:
             # The count goes first: a later size pass may cut the tail, never the header.
-            clipped = f"（報告已截斷；完整報告共 {failed} 個失敗區塊）\n" + clipped
-        return {"ok": code == 0, "exit_status": code, "report": clipped}, clipped
+            clipped = f"（報告已截斷；完整報告共 {audit.failed} 個失敗區塊）\n" + clipped
+        return {"ok": audit.code == 0, "exit_status": audit.code, "report": clipped}, clipped
 
     def tool_nexus_convert(self, args: dict) -> tuple[dict, str]:
         avatar = check_avatar(args.get("avatar"))

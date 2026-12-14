@@ -1008,15 +1008,35 @@ class TestTools(ServerTestCase):
         zone = self.root / "zones" / "zone-wide"
         (zone / "npcs").mkdir(parents=True, exist_ok=True)
         (zone / "environment.yaml").write_text(MINIMAL_FILES["environment.yaml"], encoding="utf-8")
-        keys = "".join(f"k{i}: 1\n" for i in range(M.MAX_ERRORS * 20))
-        (zone / "README.md").write_text(
-            f'---\nzone_id: "zone-wide"\nname: "W"\n{keys}---\n\n# W\n', encoding="utf-8")
+        for index in range(600):                  # one error each: a file lists its first few, so it takes many files
+            (zone / "npcs" / f"n{index:03d}.md").write_text("no yaml block here\n", encoding="utf-8")
         result = self.server.call_tool("validate_zone", {"path": "zones/zone-wide"})
-        self.assert_is_error(result)
+        text = self.assert_is_error(result)
         errors = result["structuredContent"]["errors"]
         self.assertEqual(len(errors), M.MAX_ERRORS)                          # the marker included
         self.assertIn("未列出", errors[-1])
-        self.assertRegex(errors[-1], r"共 4\d{3} 個")
+        self.assertRegex(errors[-1], r"共 601 個")                               # 600 cards and the missing manifest
+        # the heading says how many errors there are, not how many fit (and says how many it shows)
+        self.assertTrue(text.startswith(f"✗ zones/zone-wide：601 個錯誤（僅列出前 {M.MAX_ERRORS - 1} 個）\n"), text[:80])
+
+    def test_the_heading_counts_the_errors_there_are_when_there_are_a_thousand(self):
+        """The heading used to announce the capped number (200) while the omission marker said 1,000."""
+        zone = self.root / "zones" / "zone-thousand"
+        (zone / "npcs").mkdir(parents=True, exist_ok=True)
+        (zone / "environment.yaml").write_text(MINIMAL_FILES["environment.yaml"], encoding="utf-8")
+        (self.root / "world-pack.yaml").write_text(MINIMAL_WORLD, encoding="utf-8")
+        for index in range(1000):
+            (zone / "npcs" / f"n{index:04d}.md").write_text("no yaml block here\n", encoding="utf-8")
+        result = self.server.call_tool("validate_zone", {"path": "zones/zone-thousand"})
+        text = self.assert_is_error(result)
+        self.assertTrue(text.startswith("✗ zones/zone-thousand：1000 個錯誤（僅列出前 199 個）\n"), text[:80])
+        self.assertIn("（共 1000 個）", result["structuredContent"]["errors"][-1])
+        self.assertEqual(text.count("\n- "), M.MAX_ERRORS)                  # 199 errors and the marker
+        small = zone / "npcs"
+        for index in range(3, 1000):
+            (small / f"n{index:04d}.md").unlink()
+        text = self.assert_is_error(self.server.call_tool("validate_zone", {"path": "zones/zone-thousand"}))
+        self.assertTrue(text.startswith("✗ zones/zone-thousand：3 個錯誤\n"), text[:60])      # nothing is hidden: no qualifier
 
     def test_zone_summary_dedupes_flags_across_quests(self):
         zone = self.root / "zones" / "zone-dupes"
@@ -1030,21 +1050,37 @@ class TestTools(ServerTestCase):
         structured, _ = M.SeedServer(self.root).tool_validate_zone({"path": "zones/zone-dupes"})
         self.assertEqual(structured["flags"], ["shared_done"])
 
-    def test_audit_report_is_truncated_with_a_marker_and_keeps_the_count(self):
-        zone = self.root / "zones" / "zone-huge"
-        (zone / "npcs").mkdir(parents=True, exist_ok=True)
+    def audit_with_report_cap(self, zones: int, cap: int) -> dict:
+        """audit_pack over `zones` failing zones while the runtime is only allowed `cap` bytes of report."""
         (self.root / "world-pack.yaml").write_text(MINIMAL_WORLD, encoding="utf-8")
-        (zone / "environment.yaml").write_text(MINIMAL_FILES["environment.yaml"], encoding="utf-8")
-        keys = "".join(f"key_number_{i}: 1\n" for i in range(6000))
-        (zone / "README.md").write_text(
-            f'---\nzone_id: "zone-huge"\nname: "H"\n{keys}---\n\n# H\n', encoding="utf-8")
-        result = self.server.call_tool("audit_pack", {"path": "."})
-        self.assert_is_error(result)
+        for index in range(zones):
+            zone = self.root / "zones" / f"zone-{index:03d}"
+            zone.mkdir(parents=True)
+            (zone / "environment.yaml").write_text(BROKEN_ENV, encoding="utf-8")
+        with mock.patch.object(M, "LIMITS", M.runtime.ValidationLimits(max_report_bytes=cap)):
+            server = local_server(self, self.root)
+            return call(server, "audit_pack", path=".")
+
+    def test_audit_report_is_truncated_with_a_marker_and_keeps_the_count(self):
+        """The runtime builds the report under a byte cap; the header carries the count of the *complete* one."""
+        result = self.audit_with_report_cap(zones=90, cap=8_192)
+        self.assertTrue(result["isError"])
         text = result["content"][0]["text"]
-        self.assertTrue(text.startswith("（報告已截斷；完整報告共 1 個失敗區塊）"), text[:80])
-        self.assertIn("✗ zones/zone-huge", text)
-        self.assertLessEqual(len(text.encode("utf-8")), M.MAX_RESULT_TEXT_BYTES + 128)
+        header = "（報告已截斷；完整報告共 90 個失敗區塊）\n"
+        self.assertTrue(text.startswith(header), text[:80])                  # 90 failed zones, not the few that fit
+        self.assertEqual(result["structuredContent"]["report"], text)       # both copies
+        self.assertIn("✗ zones/zone-000", text)
+        self.assertNotIn("✗ zones/zone-089", text)                            # the tail was cut, the head was not
+        self.assertIn("8192-byte limit", text)
+        self.assertIn("90 blocks with problems and 90 errors were found in all", text)
+        self.assertLessEqual(len(text.encode("utf-8")), 8_192 + 256)
         self.assertEqual(result["structuredContent"]["exit_status"], 1)
+
+    def test_a_report_that_fits_has_no_truncation_header(self):
+        result = self.audit_with_report_cap(zones=3, cap=M.runtime.ValidationLimits().max_report_bytes)
+        text = result["content"][0]["text"]
+        self.assertFalse(text.startswith("（報告已截斷"), text[:60])
+        self.assertEqual(text.count("## ✗"), 3)
 
     def test_audit_pack_zone_walk_is_capped(self):
         for index in range(3):
@@ -2965,19 +3001,40 @@ class TestDiagnosticBounds(ServerTestCase):
 
     def test_validate_zone_reports_exactly_the_limits_through_the_transport(self):
         zone = zone_on_disk(self.root)
-        keys = "".join(f"k{i}: 1\n" for i in range(M.MAX_ERRORS * 20))
-        (self.root / zone / "README.md").write_text(
-            f'---\nzone_id: "zone-x"\nname: "X"\n{keys}---\n\n# X\n', encoding="utf-8")
         self.start()
+        for index in range(M.MAX_ERRORS * 2):           # one error per file: a single file lists only its first few
+            (self.root / zone / "quests" / f"bad-{index:03d}.md").write_text(
+                f'---\nquest_id: "b{index}"\nx{index}: 1\n---\n\n# b\n', encoding="utf-8")
         errors = self.server.call_tool("validate_zone", {"path": zone})["structuredContent"]["errors"]
-        self.assertEqual(len(errors), M.MAX_ERRORS)
-        wide = "".join(f"{'漢' * 90}{i}: 1\n" for i in range(M.MAX_ERRORS))
-        (self.root / zone / "README.md").write_text(
-            f'---\nzone_id: "zone-x"\nname: "X"\n{wide}---\n\n# X\n', encoding="utf-8")
+        self.assertEqual(len(errors), M.MAX_ERRORS)                    # the marker is one of the 200
+        self.assertIn("未列出", errors[-1])
+        self.assertIn(f"共 {M.MAX_ERRORS * 2} 個", errors[-1])
+        for path in (self.root / zone / "quests").glob("bad-*.md"):
+            path.unlink()
+        for index in range(150):
+            (self.root / zone / "quests" / f"wide-{index:03d}.md").write_text(
+                f'---\nquest_id: "w{index}"\n{"漢" * 90}{index}: 1\n---\n\n# w\n', encoding="utf-8")
         errors = self.server.call_tool("validate_zone", {"path": zone})["structuredContent"]["errors"]
         self.assertLess(len(errors), M.MAX_ERRORS)                     # the byte budget bites first here
         self.assertLessEqual(sum(len(e.encode("utf-8")) for e in errors), M.MAX_DIAGNOSTIC_BYTES)
         self.assertIn("未列出", errors[-1])
+        self.assertIn("共 150 個", errors[-1])
+
+    def test_one_file_with_thousands_of_problems_is_a_bounded_handful_of_lines(self):
+        """B1: the unknown keys of one mapping are listed a few at a time and counted, not stored."""
+        zone = zone_on_disk(self.root)
+        keys = "".join(f"k{i}: 1\n" for i in range(5000))
+        (self.root / zone / "README.md").write_text(
+            f'---\nzone_id: "zone-x"\nname: "X"\n{keys}---\n\n# X\n', encoding="utf-8")
+        self.start()
+        result = self.server.call_tool("validate_zone", {"path": zone})
+        errors = result["structuredContent"]["errors"]
+        # the first few keys, the runtime's line about the rest, and the marker that says the list is partial
+        self.assertEqual(len(errors), M.LIMITS.max_unknown_keys + 2)
+        self.assertIn("4990 more unknown keys are not listed", errors[-2])
+        self.assertIn("共 5000 個", errors[-1])
+        text = result["content"][0]["text"]
+        self.assertIn(f"：5000 個錯誤（僅列出前 {M.LIMITS.max_unknown_keys + 1} 個）", text.splitlines()[0])
 
 
 # --------------------------------------------------------------------------- m2: cursors and task augmentation
