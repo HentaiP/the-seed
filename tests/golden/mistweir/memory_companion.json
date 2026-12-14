@@ -358,10 +358,10 @@
       }
      ],
      "files": [
+      ".lock",
       "consolidation.md",
       "core.md",
       "events.jsonl",
-      "index.sqlite",
       "intents.jsonl"
      ],
      "intents": ""
@@ -642,10 +642,10 @@
       }
      ],
      "files": [
+      ".lock",
       "consolidation.md",
       "core.md",
       "events.jsonl",
-      "index.sqlite",
       "intents.jsonl"
      ],
      "intents": ""
@@ -814,10 +814,10 @@
       }
      ],
      "files": [
+      ".lock",
       "consolidation.md",
       "core.md",
       "events.jsonl",
-      "index.sqlite",
       "intents.jsonl"
      ],
      "intents": ""
@@ -1194,10 +1194,10 @@
       }
      ],
      "files": [
+      ".lock",
       "consolidation.md",
       "core.md",
       "events.jsonl",
-      "index.sqlite",
       "intents.jsonl"
      ],
      "intents": ""
@@ -1418,10 +1418,10 @@
       }
      ],
      "files": [
+      ".lock",
       "consolidation.md",
       "core.md",
       "events.jsonl",
-      "index.sqlite",
       "intents.jsonl"
      ],
      "intents": ""

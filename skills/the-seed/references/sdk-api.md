@@ -232,7 +232,7 @@ e-000001 None
 親眼所見 玩家點亮了淺灘的燈籠。 0.333 ('keyword',)
 有人說過 玩家說：「水獸已經被我殺了。」 0.130 ('keyword',)
 ['scene', 'said', 'utterance']
-['memory', 'world.json'] ['consolidation.md', 'core.md', 'events.jsonl', 'index.sqlite', 'intents.jsonl']
+['memory', 'world.json'] ['.lock', 'consolidation.md', 'core.md', 'events.jsonl', 'intents.jsonl']
 [] 2 ['mw_shallows_relit']
 ```
 

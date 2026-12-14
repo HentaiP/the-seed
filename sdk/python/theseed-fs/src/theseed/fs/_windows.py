@@ -24,8 +24,6 @@ delete disposition on a handle opened without following, so a link is removed it
 Residuals, the same in kind as the posix backend's unless said otherwise:
 
 * The root (and a Scratch's parent, a report's directory) is resolved by name once, when it is opened.
-* `SaveRoot.sqlite_path` hands SQLite a path: the directory and the file are compared by identity (volume serial number
-  and file ID) with what was walked to, right before; a swap between that check and SQLite's own open is not caught.
 * A hard link inside a pack to a file elsewhere is read like any file (creating one needs write access to that file).
 * CreateFileW opens a directory with backup semantics: a process whose token has SeBackupPrivilege enabled (an elevated
   administrator) is not access-checked for that one open of the root. Every open below the root is a normal access check.
@@ -649,20 +647,6 @@ if _LOADED:        # pragma: no cover - exercised on Windows only
     def open_lock(directory: Handle, name: str, *, private: bool) -> Handle:
         """The file `name` of an open directory opened to be locked (read and write access, see `_open_single`)."""
         return _open_single(directory, name, FILE_READ_DATA | FILE_WRITE_DATA, private)
-
-    def try_lock(fd: int) -> bool:
-        """Lock the first byte of the open file `fd` without waiting (msvcrt.locking: held by this descriptor, a range
-        past the end of an empty file included); False when another holds it."""
-        os.lseek(fd, 0, os.SEEK_SET)
-        try:
-            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        except OSError:
-            return False
-        return True
-
-    def unlock(fd: int) -> None:
-        os.lseek(fd, 0, os.SEEK_SET)
-        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
 
     def as_fd(handle: Handle, flags: int) -> int:
         """A C runtime descriptor that owns the handle from now on (binary mode)."""

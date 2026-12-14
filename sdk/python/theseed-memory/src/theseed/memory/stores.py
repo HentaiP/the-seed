@@ -4,17 +4,30 @@
 save, `<save>/memory/<npc_id>/`:
 
     core.md            core impressions (consolidation writes it; a person may edit it)
-    events.jsonl       the ledger, one event per line: the source of truth
+    events.jsonl       the ledger, one event per line: the one source of truth
     intents.jsonl      what the NPC means to do (kept empty until intents get their triggers)
     consolidation.md   what every consolidation, forget and zone reset changed, with a backup of what it removed
-    index.sqlite       the search index, rebuilt from events.jsonl whenever the two disagree (`rebuild_index`)
+    .lock              what every change of this NPC's files is made under (never written)
 
-Every directory and file is made and written through `theseed.fs.SaveRoot`: links and special files are refused, core.md,
-events.jsonl and consolidation.md are replaced atomically, the ledger is appended to. The index is the one exception:
-SQLite opens its file by path. It gets that path only from `SaveRoot.sqlite_path`, after the NPC's directory was walked
-from the save's descriptor and its name checked to still be that directory; what is left is the window between that
-check and SQLite's open. SQLite keeps no journal file next to it (journal_mode=MEMORY), and since everything in the index
-can be rebuilt from events.jsonl, an index that cannot be read is rebuilt, never trusted.
+The ledger is the only truth. A save is often downloaded, so nothing else in it is believed: the search index is a cache
+private to the store, an SQLite database in memory (never a file, so there is no path for anyone to swap or link), built
+from the validated, bounded ledger the first time the NPC is asked about and again whenever the ledger's digest is not
+the one it was built from (a ledger that only grew is indexed from where it was; any other change, from nothing). Every
+result of a search is resolved against that NPC's own validated, recallable events of the ledger by its id, and what a
+search or the vector cache reads is bounded by them. An `index.sqlite` an earlier version left in a save is never opened.
+Vectors of the second lane are kept in the same cache, by event id and text, for the life of the store.
+
+Every change of one NPC's files (an id given and the event appended, a consolidation, a forget, a zone reset) is made
+under the NPC's lock (`theseed.fs.SaveRoot.lock` on `.lock`): two stores on one save, in one process or in two, never give
+the same id or replace the ledger over each other's events. Inside the lock the files are read afresh and hashed, and
+hashed again right before they are replaced: a change meanwhile by something that takes no lock (a person editing
+core.md) is a conflict, and nothing is written (`consolidate` reports it, `forget` and `reset_zone` raise MemoryConflict).
+An id is one past every id the NPC's ledger, core.md and consolidation.md mention, so one that was removed is not given
+again while its backup is kept.
+
+Every directory and file is made and written through `theseed.fs.SaveRoot`: links and special files are refused, a file
+with other names (hard links) is never appended to, core.md, events.jsonl and consolidation.md are replaced atomically,
+the ledger is appended to.
 
 The store API never takes a path from its caller: an NPC is named by its id, checked against the id rule of the Seed
 formats; two ids that differ only in case are refused (some file systems would give them one directory); one NPC's
@@ -22,35 +35,37 @@ directory is never read for another. Keyword search is FTS5 where SQLite has it,
 once); both rank by the same BM25 (`theseed.memory.ranking`).
 
 `SqliteStore(save_dir, read_only=True)` reads a save and writes nothing at all: the directory is never made, every write
-(record, consolidate, forget, a zone reset) is refused, and the index is built from events.jsonl in memory, so a recall
-ranks exactly as it does on the save's own index while index.sqlite is never opened. `seed preview --memory` uses it.
+(record, consolidate, forget, a zone reset) is refused, and no lock is taken. `seed preview --memory` uses it.
 """
 
 from __future__ import annotations
 
-import array
+import contextlib
 import hashlib
 import json
 import re
 import sqlite3
+import threading
 import warnings
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from typing import Protocol, runtime_checkable
 
 from theseed.core.ids import NAME_RE
 from theseed.fs.saves import SaveRoot
 
 from .consolidation import NOT_USED, log_entry, model_core, plan_consolidation, reset_entry
-from .events import (ConsolidationReport, MemoryEvent, MemoryRuleError, RecallQuery, Recalled, Recollection,
-                     event_id, event_number)
+from .events import (ConsolidationReport, MemoryConflict, MemoryEvent, MemoryRuleError, RecallQuery, Recalled,
+                     Recollection, event_id, event_number)
 from .policy import TierPolicy, rule_for
 from .ranking import bm25, combine, cosine, decay, keyword_scores, query_tokens, split_query, tokens, unigrams, weight
+
+CONFLICT = "a memory file changed while it was being changed here; nothing was written"
 
 LEDGER = "events.jsonl"
 CORE = "core.md"
 INTENTS = "intents.jsonl"
 LOG = "consolidation.md"
-INDEX = "index.sqlite"
+LOCK = ".lock"
 NPC_FILES = (CORE, LEDGER, INTENTS, LOG)
 MAX_LEDGER_BYTES = 16 * 1024 * 1024
 MAX_CORE_BYTES = 256 * 1024
@@ -58,7 +73,7 @@ MAX_LOG_BYTES = 1024 * 1024
 LOG_TRIMMED = "（更早的整理紀錄已截去）\n\n"
 EMBED_BATCH = 64
 MAX_QUERY_TOKENS = 200
-INDEX_SCHEMA = "2"          # 2: the characters of every memory beside its pairs (one-character query tokens)
+MENTIONED_RE = re.compile(r"\be-(\d{6,9})\b")     # an event id, wherever core.md or consolidation.md mentions one
 LOG_ENTRY_RE = re.compile(r"(?m)^(?=## (?:整理：|忘記|區域重置：))")
 WINDOWS_DEVICE_STEMS = frozenset({"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)}
                                  | {f"LPT{i}" for i in range(1, 10)})
@@ -149,6 +164,12 @@ class _StoreLogic:
 
     def _writable(self) -> None:
         """Raise MemoryRuleError when this store may not be written (a read-only SqliteStore)."""
+
+    @contextlib.contextmanager
+    def _changing(self, npc_id: str, *, create: bool = False):
+        """Hold what keeps other writers of this NPC's memory out while the block changes it (a store in one process
+        alone needs nothing); yields whether the NPC has memory to change."""
+        yield True
 
     # ------------------------------------------------------------------ recording
 
@@ -254,54 +275,59 @@ class _StoreLogic:
         rule = rule_for(self.policy, npc_id)
         if not rule.records:
             return ConsolidationReport(npc_id, "not_kept")
-        state = self._state(npc_id)
-        if state is None:
-            return ConsolidationReport(npc_id, "skipped")
-        events, bad, old_core, through, fingerprint = state
-        newest = max((event_number(e.id) for e in events), default=0)
-        if newest <= through and not bad:
-            return ConsolidationReport(npc_id, "skipped", before=len(events), kept=len(events))
-        method = "rules"
-        if model_core(models, old_core, events, rule) != NOT_USED:      # pragma: no cover - no model version yet
-            method = "model"
-        plan = plan_consolidation(npc_id, events, old_core, rule, now_minute=now_minute, half_life=half_life)
-        report = replace(plan.report, method=method)
-        if report.status == "unchanged" and not bad:
+        with self._changing(npc_id) as present:
+            state = self._state(npc_id) if present else None
+            if state is None:
+                return ConsolidationReport(npc_id, "skipped")
+            events, bad, old_core, through, fingerprint = state
+            newest = max((event_number(e.id) for e in events), default=0)
+            if newest <= through and not bad:
+                return ConsolidationReport(npc_id, "skipped", before=len(events), kept=len(events))
+            method = "rules"
+            if model_core(models, old_core, events, rule) != NOT_USED:      # pragma: no cover - no model version yet
+                method = "model"
+            plan = plan_consolidation(npc_id, events, old_core, rule, now_minute=now_minute, half_life=half_life)
+            report = replace(plan.report, method=method)
+            if report.status == "unchanged" and not bad:
+                self._mark_consolidated(npc_id, newest)
+                return report
+            entry = log_entry(plan, old_core, now_minute=now_minute)
+            if bad:
+                entry += _bad_lines_entry(bad)
+            if self._fingerprint(npc_id) != fingerprint:      # compared again, inside the lock, right before replacing
+                return replace(report, status="conflict", notes=(CONFLICT,))
+            self._replace(npc_id, plan.events, plan.core, entry)
             self._mark_consolidated(npc_id, newest)
-            return report
-        if self._fingerprint(npc_id) != fingerprint:
-            return replace(report, status="conflict", notes=("a memory file changed while it was consolidated; "
-                                                             "nothing was written",))
-        entry = log_entry(plan, old_core, now_minute=now_minute)
-        if bad:
-            entry += _bad_lines_entry(bad)
-        self._replace(npc_id, plan.events, plan.core, entry)
-        self._mark_consolidated(npc_id, newest)
-        return replace(report, status="consolidated")
+            return replace(report, status="consolidated")
 
     def forget(self, npc_id: str, *, event_ids: list[str] | None = None, all: bool = False) -> int:
         """Remove the events `event_ids` (or, with `all`, every event and the core impressions too); how many events went.
-        What is removed is backed up in consolidation.md first."""
+        What is removed is backed up in consolidation.md first. A file changed meanwhile by something that took no lock
+        raises MemoryConflict, and nothing is forgotten."""
         self._writable()
         check_npc_id(npc_id)
         return self._forget(npc_id, event_ids, all, "忘記")
 
     def _forget(self, npc_id: str, event_ids, everything: bool, title: str) -> int:
-        state = self._state(npc_id)
-        if state is None:
-            return 0
-        events, _bad, old_core, _through, _fingerprint = state
-        wanted = set(event_ids or [])
-        removed = list(events) if everything else [e for e in events if e.id in wanted]
-        if not removed and not (everything and old_core):
-            return 0
-        kept = [] if everything else [e for e in events if e.id not in wanted]
-        entry = reset_entry(title, removed=removed, old_core=old_core if everything else "")
-        self._replace(npc_id, kept, "" if everything else None, entry, intents="" if everything else None)
-        return len(removed)
+        with self._changing(npc_id) as present:
+            state = self._state(npc_id) if present else None
+            if state is None:
+                return 0
+            events, _bad, old_core, _through, fingerprint = state
+            wanted = set(event_ids or [])
+            removed = list(events) if everything else [e for e in events if e.id in wanted]
+            if not removed and not (everything and old_core):
+                return 0
+            kept = [] if everything else [e for e in events if e.id not in wanted]
+            entry = reset_entry(title, removed=removed, old_core=old_core if everything else "")
+            if self._fingerprint(npc_id) != fingerprint:      # compared again, inside the lock, right before replacing
+                raise MemoryConflict(CONFLICT)
+            self._replace(npc_id, kept, "" if everything else None, entry, intents="" if everything else None)
+            return len(removed)
 
     def reset_zone(self, zone_id: str) -> None:
-        """Clear the memories that live in `zone_id` (the VENDOR tier, from the policy); others are untouched."""
+        """Clear the memories that live in `zone_id` (the VENDOR tier, from the policy); others are untouched. A file
+        changed meanwhile raises MemoryConflict for that NPC (the NPCs before it are cleared)."""
         self._writable()
         if self.policy is None or not isinstance(zone_id, str):
             return
@@ -390,11 +416,29 @@ class InMemoryStore(_StoreLogic):
         self._vector_store.pop(npc_id, None)
 
 
+@dataclass
+class _Index:
+    """What a store knows of one NPC's ledger, built from it: the digest and size of the bytes it was built from, every
+    event id the ledger holds and the highest number among them, the recallable events by id (the ones a search may
+    return), the highest id core.md and consolidation.md mention, and the private SQLite database in memory that
+    searches them. `vectors` are the second lane's, by id (with the text they were made of), of the model `stamp`."""
+
+    digest: str
+    size: int
+    ids: set
+    top: int
+    events: dict
+    mentioned: int
+    connection: sqlite3.Connection
+    stamp: tuple | None = None
+    vectors: dict = field(default_factory=dict)
+
+
 class SqliteStore(_StoreLogic):
     """The memories of a save, one directory per NPC below `<save>/memory/` (see the module docstring). `save_dir` is a
     path (opened, and made when missing) or an open SaveRoot (shared, not closed here). With `read_only` nothing is
-    ever written: a path is opened, never made (OSError when it is not there), every write raises MemoryRuleError, and
-    each NPC's index is built in memory from its events.jsonl. Close the store when done."""
+    ever written: a path is opened, never made (OSError when it is not there) and every write raises MemoryRuleError.
+    Close the store when done."""
 
     _fts5: bool | None = None
     _warned = False
@@ -406,8 +450,10 @@ class SqliteStore(_StoreLogic):
         else:
             self.root, self._owned = SaveRoot.open(save_dir, create=not read_only), True
         self.policy = policy
-        self._connections: dict[str, sqlite3.Connection] = {}
+        self._indexes: dict[str, _Index] = {}
+        self._through: dict[str, int] = {}        # the newest event each consolidation of this store looked at
         self._dirs: dict[str, str] = {}
+        self._mutex = threading.RLock()           # one thread at a time uses the private indexes
 
     def _writable(self) -> None:
         if self.read_only:
@@ -438,6 +484,17 @@ class SqliteStore(_StoreLogic):
         self._dirs[npc_id] = rel
         return rel
 
+    @contextlib.contextmanager
+    def _changing(self, npc_id: str, *, create: bool = False):
+        """The NPC's lock held while the block changes its files; yields its directory (None when it has none and
+        `create` is not set: nothing is made, and nothing is locked)."""
+        rel = self._dir(npc_id, create=create)
+        if rel is None:
+            yield None
+            return
+        with self.root.lock(f"{rel}/{LOCK}"):
+            yield rel
+
     def _read(self, rel: str, name: str, limit: int) -> bytes:
         try:
             return self.root.read_bytes(f"{rel}/{name}", limit=limit)
@@ -447,7 +504,7 @@ class SqliteStore(_StoreLogic):
     def _ledger_bytes(self, rel: str) -> bytes:
         return self._read(rel, LEDGER, MAX_LEDGER_BYTES)
 
-    # ------------------------------------------------------------------ the index
+    # ------------------------------------------------------------------ the index: private, in memory, from the ledger
 
     @classmethod
     def fts5_available(cls) -> bool:
@@ -471,128 +528,106 @@ class SqliteStore(_StoreLogic):
                           RuntimeWarning, stacklevel=3)
         return "like"
 
-    def _connect(self, npc_id: str, rel: str) -> sqlite3.Connection:
-        connection = self._connections.get(npc_id)
-        if connection is None:
-            where = ":memory:" if self.read_only else self.root.sqlite_path(f"{rel}/{INDEX}")    # read only: a private index
-            connection = sqlite3.connect(where, timeout=2.0, isolation_level=None)
-            try:
-                connection.execute("PRAGMA journal_mode=MEMORY")       # no journal file next to the index
-                connection.execute("PRAGMA temp_store=MEMORY")
-                try:
-                    connection.execute("PRAGMA trusted_schema=OFF")
-                except sqlite3.DatabaseError:
-                    pass
-            except BaseException:
-                connection.close()
-                raise
-            self._connections[npc_id] = connection
-        return connection
+    def _index(self, npc_id: str, rel: str) -> _Index:
+        """The NPC's index, as of its ledger now: the one held when the ledger is what it was built from, that one with
+        the new lines added when the ledger only grew, else one built again from nothing."""
+        with self._mutex:
+            return self._current(npc_id, rel)
 
-    def _meta(self, connection: sqlite3.Connection) -> dict[str, str]:
-        try:
-            return dict(connection.execute("SELECT key, value FROM meta").fetchall())
-        except sqlite3.DatabaseError:
-            return {}
-
-    def _index(self, npc_id: str, rel: str) -> sqlite3.Connection:
-        """The NPC's index, rebuilt first when it does not match events.jsonl (or cannot be read at all)."""
+    def _current(self, npc_id: str, rel: str) -> _Index:
         data = self._ledger_bytes(rel)
         digest = hashlib.sha256(data).hexdigest()
+        held = self._indexes.get(npc_id)
+        if held is not None and held.digest == digest:
+            return held
+        if (held is not None and held.size < len(data) and (held.size == 0 or data[held.size - 1:held.size] == b"\n")
+                and hashlib.sha256(data[:held.size]).hexdigest() == held.digest):
+            self._grow(npc_id, held, data[held.size:])
+            held.digest, held.size = digest, len(data)
+            return held
+        if held is not None:
+            held.connection.close()
+        index = self._build(npc_id, rel, data, digest)
+        self._indexes[npc_id] = index
+        return index
+
+    def _build(self, npc_id: str, rel: str, data: bytes, digest: str) -> _Index:
+        connection = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
         try:
-            connection = self._connect(npc_id, rel)
-            meta = self._meta(connection)
-            current = (meta.get("schema") == INDEX_SCHEMA and meta.get("source") == digest
-                       and meta.get("backend") == self._backend())
-        except sqlite3.DatabaseError:
-            connection, current = None, False
-        if not current:
-            connection = self._rebuild(npc_id, rel, data, digest)
-        return connection
+            connection.execute("CREATE TABLE events (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, tokens TEXT NOT "
+                               "NULL, chars TEXT NOT NULL)")
+            if self._backend() == "fts5":
+                connection.execute("CREATE VIRTUAL TABLE events_fts USING fts5(tokens, tokenize = 'unicode61 "
+                                   "remove_diacritics 0')")
+                connection.execute("CREATE VIRTUAL TABLE events_chars USING fts5(chars, tokenize = 'unicode61 "
+                                   "remove_diacritics 0')")
+        except BaseException:
+            connection.close()
+            raise
+        index = _Index(digest, 0, set(), 0, {}, self._mentioned(rel), connection)
+        self._grow(npc_id, index, data)
+        index.size = len(data)
+        return index
+
+    def _grow(self, npc_id: str, index: _Index, data: bytes) -> None:
+        """Add the events of `data` (lines of the ledger) to `index`: those of this NPC, each id once (a line repeating an
+        id the ledger already holds is not an event of it); the recallable ones are searchable."""
+        events, _bad = parse_ledger(npc_id, data)
+        backend = self._backend()
+        index.connection.execute("BEGIN")
+        try:
+            for event in events:
+                if event.id in index.ids:
+                    continue
+                index.ids.add(event.id)
+                index.top = max(index.top, event_number(event.id))
+                if not event.recallable:
+                    continue
+                index.events[event.id] = event
+                seq, text, chars = event_number(event.id), " ".join(tokens(event.text)), " ".join(unigrams(event.text))
+                index.connection.execute("INSERT INTO events (seq, id, tokens, chars) VALUES (?, ?, ?, ?)",
+                                         (seq, event.id, text, chars))
+                if backend == "fts5":
+                    index.connection.execute("INSERT INTO events_fts (rowid, tokens) VALUES (?, ?)", (seq, text))
+                    index.connection.execute("INSERT INTO events_chars (rowid, chars) VALUES (?, ?)", (seq, chars))
+            index.connection.execute("COMMIT")
+        except BaseException:
+            index.connection.execute("ROLLBACK")
+            raise
+
+    def _mentioned(self, rel: str) -> int:
+        """The highest event number core.md or consolidation.md mentions (a backup of a removed event included)."""
+        text = (self._read(rel, CORE, MAX_CORE_BYTES) + b"\n" + self._read(rel, LOG, MAX_LOG_BYTES * 2)).decode(
+            "utf-8", "replace")
+        return max((int(number) for number in MENTIONED_RE.findall(text)), default=0)
+
+    def _held(self, npc_id: str, events: dict) -> _Index:
+        """The index whose events `events` are (what `_recallable` just handed out), or the NPC's index as of now."""
+        held = self._indexes.get(npc_id)
+        if held is not None and held.events is events:
+            return held
+        return self._index(npc_id, self._dir(npc_id, create=False))
 
     def rebuild_index(self, npc_id: str) -> int:
-        """Build the NPC's index again from events.jsonl; how many events it holds."""
+        """Build the NPC's index again from events.jsonl; how many recallable events it holds."""
         rel = self._dir(npc_id, create=False)
         if rel is None:
             return 0
-        data = self._ledger_bytes(rel)
-        connection = self._rebuild(npc_id, rel, data, hashlib.sha256(data).hexdigest())
-        return connection.execute("SELECT count(*) FROM events").fetchone()[0]
-
-    def _rebuild(self, npc_id: str, rel: str, data: bytes, digest: str) -> sqlite3.Connection:
-        previous: dict[str, str] = {}
-        try:
-            connection = self._connect(npc_id, rel)
-            previous = self._meta(connection)
-            self._create(connection, drop=True)
-        except sqlite3.DatabaseError:                 # not a database we can use: made again from nothing
-            stale = self._connections.pop(npc_id, None)
-            if stale is not None:
-                stale.close()
-            self._writable()                          # an index in memory is never unusable
-            self.root.remove(f"{rel}/{INDEX}")
-            connection = self._connect(npc_id, rel)
-            self._create(connection, drop=True)
-        events, _bad = parse_ledger(npc_id, data)
-        backend = self._backend()
-        connection.execute("BEGIN")
-        try:
-            for event in events:
-                self._insert(connection, event, backend)
-            numbers = [event_number(e.id) for e in events]
-            following = max([int(previous.get("next", "1") or 1)] + [n + 1 for n in numbers])
-            through = int(previous.get("consolidated", "0") or 0)
-            connection.executemany("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
-                                   [("schema", INDEX_SCHEMA), ("source", digest), ("backend", backend),
-                                    ("next", str(following)), ("consolidated", str(through)), ("vectors", "")])
-            connection.execute("COMMIT")
-        except BaseException:
-            connection.execute("ROLLBACK")
-            raise
-        return connection
-
-    def _create(self, connection: sqlite3.Connection, drop: bool) -> None:
-        if drop:
-            for table in ("meta", "events", "events_fts", "events_chars", "vectors"):
-                connection.execute(f"DROP TABLE IF EXISTS {table}")
-        connection.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        connection.execute("CREATE TABLE events (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, world_minute INTEGER "
-                           "NOT NULL, tokens TEXT NOT NULL, chars TEXT NOT NULL, line TEXT NOT NULL)")
-        connection.execute("CREATE TABLE vectors (seq INTEGER PRIMARY KEY, vector BLOB NOT NULL)")
-        if self.fts5_available():
-            connection.execute("CREATE VIRTUAL TABLE events_fts USING fts5(tokens, tokenize = 'unicode61 remove_diacritics 0')")
-            connection.execute("CREATE VIRTUAL TABLE events_chars USING fts5(chars, tokenize = 'unicode61 remove_diacritics 0')")
-
-    @staticmethod
-    def _insert(connection: sqlite3.Connection, event: MemoryEvent, backend: str) -> None:
-        if not event.recallable:
-            return
-        seq, text, chars = event_number(event.id), " ".join(tokens(event.text)), " ".join(unigrams(event.text))
-        connection.execute("INSERT INTO events (seq, id, world_minute, tokens, chars, line) VALUES (?, ?, ?, ?, ?, ?)",
-                           (seq, event.id, event.world_minute, text, chars, event.line()))
-        if backend == "fts5":
-            connection.execute("INSERT INTO events_fts (rowid, tokens) VALUES (?, ?)", (seq, text))
-            connection.execute("INSERT INTO events_chars (rowid, chars) VALUES (?, ?)", (seq, chars))
+        with self._mutex:
+            held = self._indexes.pop(npc_id, None)
+            if held is not None:
+                held.connection.close()
+            return len(self._index(npc_id, rel).events)
 
     # ------------------------------------------------------------------ what _StoreLogic asks for
 
     def _append_event(self, event: MemoryEvent) -> MemoryEvent:
         self._writable()
-        rel = self._dir(event.npc_id, create=True)
-        connection = self._index(event.npc_id, rel)
-        number = int(self._meta(connection).get("next", "1"))
-        stored = replace(event, id=event_id(number))
-        self.root.append(f"{rel}/{LEDGER}", stored.line().encode("utf-8"))
-        digest = hashlib.sha256(self._ledger_bytes(rel)).hexdigest()
-        connection.execute("BEGIN")
-        try:
-            self._insert(connection, stored, self._backend())
-            connection.executemany("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
-                                   [("next", str(number + 1)), ("source", digest)])
-            connection.execute("COMMIT")
-        except BaseException:
-            connection.execute("ROLLBACK")
-            raise
+        with self._changing(event.npc_id, create=True) as rel:
+            index = self._index(event.npc_id, rel)           # the ledger as it is now, read under the lock
+            number = max(index.top, index.mentioned) + 1
+            stored = replace(event, id=event_id(number))
+            self.root.append(f"{rel}/{LEDGER}", stored.line().encode("utf-8"))
         return stored
 
     def _ledger(self, npc_id: str) -> list[MemoryEvent]:
@@ -604,12 +639,11 @@ class SqliteStore(_StoreLogic):
         return self._ledger(npc_id)
 
     def _recallable(self, npc_id: str) -> dict[str, MemoryEvent]:
+        """The NPC's recallable events of the ledger, by id (the index's own: not to be changed)."""
         rel = self._dir(npc_id, create=False)
         if rel is None:
             return {}
-        connection = self._index(npc_id, rel)
-        rows = connection.execute("SELECT line FROM events ORDER BY seq").fetchall()
-        return {e.id: e for e in (MemoryEvent.from_json(json.loads(line)) for (line,) in rows)}
+        return self._index(npc_id, rel).events
 
     def core(self, npc_id: str) -> str:
         rel = self._dir(npc_id, create=False)
@@ -621,57 +655,55 @@ class SqliteStore(_StoreLogic):
 
     def _keyword(self, npc_id: str, wanted: list[str], events: dict[str, MemoryEvent]) -> dict[str, float]:
         """The keyword scores of `wanted`: the pairs table for most tokens, the characters table for the tokens that are
-        one CJK character (`theseed.memory.ranking.keyword_scores`), summed."""
-        rel = self._dir(npc_id, create=False)
-        connection = self._index(npc_id, rel)
-        words, singles = split_query(wanted)
-        fts5 = self._backend() == "fts5"
-        parts = [self._fts5_scores(connection, table, column, part) if fts5
-                 else self._like_scores(connection, column, part)
-                 for table, column, part in (("events_fts", "tokens", words), ("events_chars", "chars", singles)) if part]
-        return combine(*parts)
+        one CJK character (`theseed.memory.ranking.keyword_scores`), summed; only for ids of `events`, and at most as
+        many rows read as they are."""
+        with self._mutex:
+            index = self._held(npc_id, events)
+            words, singles = split_query(wanted)
+            fts5 = self._backend() == "fts5"
+            bound = len(index.events) + 1
+            parts = [self._fts5_scores(index.connection, table, part, bound) if fts5
+                     else self._like_scores(index.connection, column, part, bound)
+                     for table, column, part in (("events_fts", "tokens", words), ("events_chars", "chars", singles))
+                     if part]
+        return {key: score for key, score in combine(*parts).items() if key in events}
 
     @staticmethod
-    def _fts5_scores(connection: sqlite3.Connection, table: str, column: str, wanted: list[str]) -> dict[str, float]:
+    def _fts5_scores(connection: sqlite3.Connection, table: str, wanted: list[str], bound: int) -> dict[str, float]:
         match = " OR ".join(f'"{t}"' for t in wanted)
         rows = connection.execute(f"SELECT e.id, -bm25({table}) FROM {table} JOIN events e ON e.seq = {table}.rowid "
-                                  f"WHERE {table} MATCH ?", (match,)).fetchall()
+                                  f"WHERE {table} MATCH ? LIMIT ?", (match, bound)).fetchall()
         return {key: score for key, score in rows if score > 0}
 
     @staticmethod
-    def _like_scores(connection: sqlite3.Connection, column: str, wanted: list[str]) -> dict[str, float]:
+    def _like_scores(connection: sqlite3.Connection, column: str, wanted: list[str], bound: int) -> dict[str, float]:
         clauses = " OR ".join(f"(' ' || {column} || ' ') LIKE ?" for _ in wanted)
-        hits = {key for (key,) in connection.execute(f"SELECT id FROM events WHERE {clauses}",
-                                                     [f"% {t} %" for t in wanted]).fetchall()}
-        rows = connection.execute(f"SELECT id, {column} FROM events").fetchall()
+        hits = {key for (key,) in connection.execute(f"SELECT id FROM events WHERE {clauses} LIMIT ?",
+                                                     [f"% {t} %" for t in wanted] + [bound]).fetchall()}
+        rows = connection.execute(f"SELECT id, {column} FROM events LIMIT ?", (bound,)).fetchall()
         scores = bm25(wanted, {key: text.split() for key, text in rows})
         return {key: score for key, score in scores.items() if key in hits}
 
     def _vectors(self, npc_id: str, version: tuple, events: dict[str, MemoryEvent], model) -> dict[str, list[float]]:
-        rel = self._dir(npc_id, create=False)
-        connection = self._index(npc_id, rel)
-        stamp = f"{version[0]}\n{version[1]}"
-        if self._meta(connection).get("vectors") != stamp:             # another model or size: rebuilt, never mixed
-            connection.execute("BEGIN")
-            connection.execute("DELETE FROM vectors")
-            connection.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('vectors', ?)", (stamp,))
-            connection.execute("COMMIT")
-        held = {}
-        for seq, blob in connection.execute("SELECT seq, vector FROM vectors").fetchall():
-            held[event_id(seq)] = array.array("d", blob).tolist()
+        """The vectors of `events` (ids of the ledger only): the ones held for the same text and model, the others made
+        now, in batches. Another model or size starts the cache afresh, never mixed."""
+        with self._mutex:
+            index = self._held(npc_id, events)
+        if index.stamp != version:
+            index.stamp, index.vectors = version, {}
+        held = {key: vector for key, (text, vector) in index.vectors.items()
+                if key in events and events[key].text == text}
         missing = [key for key in events if key not in held]
         for start in range(0, len(missing), EMBED_BATCH):
             batch = missing[start:start + EMBED_BATCH]
             made = model.embed([events[k].text for k in batch])
-            connection.execute("BEGIN")
+            if len(made) != len(batch):
+                raise ValueError("the embedding returned another number of vectors than texts")
             for key, vector in zip(batch, made):
                 if len(vector) != version[1]:
-                    connection.execute("ROLLBACK")
                     raise ValueError("the embedding changed size between calls")
                 held[key] = list(vector)
-                connection.execute("INSERT OR REPLACE INTO vectors (seq, vector) VALUES (?, ?)",
-                                   (event_number(key), array.array("d", vector).tobytes()))
-            connection.execute("COMMIT")
+                index.vectors[key] = (events[key].text, held[key])
         return held
 
     def _files(self, rel: str) -> tuple[bytes, bytes, bytes]:
@@ -683,24 +715,20 @@ class SqliteStore(_StoreLogic):
             return None
         ledger, core, log = self._files(rel)
         events, bad = parse_ledger(npc_id, ledger)
-        connection = self._index(npc_id, rel)
-        through = int(self._meta(connection).get("consolidated", "0") or 0)
         fingerprint = tuple(hashlib.sha256(part).hexdigest() for part in (ledger, core, log))
-        return events, bad, core.decode("utf-8", "replace"), through, fingerprint
+        return events, bad, core.decode("utf-8", "replace"), self._through.get(npc_id, 0), fingerprint
 
     def _fingerprint(self, npc_id: str):
         rel = self._dir(npc_id, create=False)
         return tuple(hashlib.sha256(part).hexdigest() for part in self._files(rel)) if rel is not None else None
 
     def _mark_consolidated(self, npc_id: str, newest: int) -> None:
-        rel = self._dir(npc_id, create=False)
-        connection = self._index(npc_id, rel)
-        through = max(int(self._meta(connection).get("consolidated", "0") or 0), newest)
-        connection.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('consolidated', ?)", (str(through),))
+        self._through[npc_id] = max(self._through.get(npc_id, 0), newest)
 
     def _replace(self, npc_id: str, events: list[MemoryEvent], core: str | None, entry: str, intents=None) -> None:
-        """The pre-change backup goes to consolidation.md first, then the ledger and the core are replaced atomically and
-        the index is rebuilt from the new ledger."""
+        """The pre-change backup goes to consolidation.md first, then the ledger and the core are replaced atomically
+        (under the NPC's lock: the caller holds it). The index follows the ledger the next time it is asked, by its digest:
+        a ledger that came out the same keeps its index (and the vectors held for it)."""
         rel = self._dir(npc_id, create=False)
         log = self._read(rel, LOG, MAX_LOG_BYTES * 2).decode("utf-8", "replace") + entry
         if len(log.encode("utf-8")) > MAX_LOG_BYTES:            # the oldest entries go first, whole
@@ -714,12 +742,12 @@ class SqliteStore(_StoreLogic):
             self.root.write_atomic(f"{rel}/{CORE}", core.encode("utf-8"))
         if intents is not None:
             self.root.write_atomic(f"{rel}/{INTENTS}", intents.encode("utf-8"))
-        self._index(npc_id, rel)
 
     def close(self) -> None:
-        for connection in self._connections.values():
-            connection.close()
-        self._connections.clear()
+        with self._mutex:
+            for index in self._indexes.values():
+                index.connection.close()
+            self._indexes.clear()
         if self._owned:
             self.root.close()
 

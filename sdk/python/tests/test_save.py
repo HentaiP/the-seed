@@ -329,7 +329,6 @@ class PreviewCommandTests(CommandHarness):
     def test_the_memory_blocks_are_shown_and_nothing_is_written(self):
         save = self.base / "save"
         self.assertEqual(self.play(StubChat(self, SCRIPT[:4]), ["小芮你好。"], "--memory", str(save))[0], 0)
-        (save / "memory" / "npc-mw-ferry-girl" / "index.sqlite").unlink()      # a preview must not make it again
         before = self.snapshot(save)
         code, out, err = self.preview("--memory", str(save))
         self.assertEqual((code, err), (0, ""))

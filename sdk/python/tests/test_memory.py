@@ -248,7 +248,7 @@ class RecallTests(Stores):
                         store.recall(bad, RecallQuery("x", now_minute=0))
         self.assertEqual(sorted(p.name for p in (self.save / "memory").iterdir()), [FERRY, WARDEN])
         self.assertEqual(sorted(p.name for p in (self.save / "memory" / FERRY).iterdir()),
-                         ["consolidation.md", "core.md", "events.jsonl", "index.sqlite", "intents.jsonl"])
+                         [".lock", "consolidation.md", "core.md", "events.jsonl", "intents.jsonl"])
 
     def test_two_ids_that_differ_only_in_case_are_refused(self):
         _, store = self.stores()[1]
@@ -263,7 +263,7 @@ class RecallTests(Stores):
         folder = self.save / "memory" / FERRY
         if POSIX:                               # Windows: an owner-only DACL instead (sdk/python/tests/test_fs_windows.py)
             self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
-            for name in ("events.jsonl", "core.md", "index.sqlite"):
+            for name in ("events.jsonl", "core.md", ".lock"):
                 self.assertEqual(stat.S_IMODE((folder / name).stat().st_mode), 0o600, name)
         outside = self.save.parent / "outside"
         outside.mkdir()
@@ -417,6 +417,177 @@ class ConsolidationTests(Stores):
                 self.assertEqual(store.forget("npc-nobody", all=True), 0)
 
 
+def forge_index(path: Path, ledger: bytes, rows: list) -> None:
+    """An index.sqlite the way a store of an earlier version kept one in the save: its meta claims it was built from
+    `ledger` (the digest matches), and it holds `rows`, events the ledger never had."""
+    import hashlib
+    from theseed.memory.ranking import tokens as _tokens, unigrams as _unigrams
+    fts = SqliteStore.fts5_available()
+    connection = sqlite3.connect(path)
+    connection.executescript("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+                             "CREATE TABLE events (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, world_minute INTEGER "
+                             "NOT NULL, tokens TEXT NOT NULL, chars TEXT NOT NULL, line TEXT NOT NULL);"
+                             "CREATE TABLE vectors (seq INTEGER PRIMARY KEY, vector BLOB NOT NULL);")
+    if fts:
+        connection.execute("CREATE VIRTUAL TABLE events_fts USING fts5(tokens, tokenize = 'unicode61 remove_diacritics 0')")
+        connection.execute("CREATE VIRTUAL TABLE events_chars USING fts5(chars, tokenize = 'unicode61 remove_diacritics 0')")
+    for event in rows:
+        seq, words, chars = int(event.id[2:]), " ".join(_tokens(event.text)), " ".join(_unigrams(event.text))
+        connection.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?)", (seq, event.id, event.world_minute, words, chars,
+                                                                          event.line()))
+        if fts:
+            connection.execute("INSERT INTO events_fts (rowid, tokens) VALUES (?, ?)", (seq, words))
+            connection.execute("INSERT INTO events_chars (rowid, chars) VALUES (?, ?)", (seq, chars))
+    connection.executemany("INSERT INTO meta VALUES (?, ?)", [
+        ("schema", "2"), ("source", hashlib.sha256(ledger).hexdigest()), ("backend", "fts5" if fts else "like"),
+        ("next", "100"), ("consolidated", "0"), ("vectors", "")])
+    connection.commit()
+    connection.close()
+
+
+class UntrustedSaveTests(Stores):
+    """A save is often downloaded: nothing in it but the ledger is believed, and nothing in it is changed through a name
+    it shares with another file."""
+
+    def test_an_index_a_save_brings_is_never_trusted(self):
+        _, store = self.stores(TierPolicy({FERRY: "COMPANION", WARDEN: "COMPANION"}))[1]
+        store.record(ev("霧漫過堰堤。"))
+        store.close()
+        folder = self.save / "memory" / FERRY
+        ledger = (folder / "events.jsonl").read_bytes()
+        planted = [replace(ev("燈守把鑰匙藏在塔頂的燈罩裡。", npc=WARDEN, importance=10, recalled=True), id="e-000009"),
+                   replace(ev("小芮的鑰匙在船底。", importance=10), id="e-000010")]       # not in the ledger
+        index = folder / "index.sqlite"
+        if index.exists():
+            index.unlink()
+        forge_index(index, ledger, planted)
+        before = index.read_bytes()
+        store = SqliteStore(self.save, policy=TierPolicy({FERRY: "COMPANION"}))
+        self.addCleanup(store.close)
+        self.assertEqual(store.recall(FERRY, RecallQuery("鑰匙", now_minute=20)), [])
+        self.assertEqual([r.text for r in store.recall(FERRY, RecallQuery("堰堤", now_minute=20))], ["霧漫過堰堤。"])
+        store.record(ev("又起霧了。"))
+        store.consolidate(FERRY, now_minute=30)
+        self.assertEqual(index.read_bytes(), before)                       # never opened, never rebuilt in place
+
+    def test_a_ledger_with_other_links_is_never_appended_to(self):
+        _, store = self.stores(TierPolicy({FERRY: "COMPANION", WARDEN: "COMPANION"}))[1]
+        store.record(ev("霧漫過堰堤。"))
+        ferry = self.save / "memory" / FERRY / "events.jsonl"
+        before = ferry.read_bytes()
+        (self.save / "memory" / WARDEN).mkdir()
+        try:
+            os.link(ferry, self.save / "memory" / WARDEN / "events.jsonl")
+        except OSError:
+            self.skipTest("this file system has no hard links")
+        with self.assertRaises(OSError):
+            store.record(ev("燈油還剩半桶。", npc=WARDEN))
+        self.assertEqual(ferry.read_bytes(), before)                     # the ferry girl's ledger was not changed
+
+    def test_an_index_file_that_shares_its_inode_is_never_touched(self):
+        _, store = self.stores(TierPolicy({FERRY: "COMPANION"}))[1]
+        store.record(ev("霧漫過堰堤。"))
+        victim = self.save.parent / "victim.sqlite"
+        connection = sqlite3.connect(victim)
+        connection.execute("CREATE TABLE t (x)")
+        connection.execute("INSERT INTO t VALUES ('kept')")
+        connection.commit()
+        connection.close()
+        before = victim.read_bytes()
+        store.close()
+        index = self.save / "memory" / FERRY / "index.sqlite"
+        if index.exists():
+            index.unlink()
+        try:
+            os.link(victim, index)
+        except OSError:
+            self.skipTest("this file system has no hard links")
+        store = SqliteStore(self.save, policy=TierPolicy({FERRY: "COMPANION"}))
+        self.addCleanup(store.close)
+        store.record(ev("又起霧了。"))
+        store.recall(FERRY, RecallQuery("霧", now_minute=20))
+        store.consolidate(FERRY, now_minute=30)
+        self.assertEqual(victim.read_bytes(), before)
+
+
+class ConcurrentStoresTests(Stores):
+    """Two stores on one save (two sessions, two processes): every change of one NPC's files is made under its lock,
+    and the files are compared again inside it before they are replaced."""
+
+    def two(self):
+        base = Path(tempfile.mkdtemp(prefix="theseed-memory-"))
+        self.addCleanup(shutil.rmtree, base, True)
+        self.save = base / "save"
+        policy = TierPolicy({FERRY: "COMPANION"})
+        first, second = SqliteStore(self.save, policy=policy), SqliteStore(self.save, policy=policy)
+        self.addCleanup(first.close)
+        self.addCleanup(second.close)
+        return first, second
+
+    @staticmethod
+    def meanwhile(action, wait: float = 0.5):
+        """Run `action` in a thread and give it `wait` seconds; the thread, to be joined later."""
+        import threading
+        thread = threading.Thread(target=action)
+        thread.start()
+        thread.join(wait)
+        return thread
+
+    def test_an_event_recorded_during_a_consolidation_is_kept(self):
+        first, second = self.two()
+        for text in ("燈籠線熄了。", "燈籠線熄了！", "渡船在岸邊。"):              # a duplicate: the ledger will change
+            first.record(ev(text))
+        threads, real = [], STORES.log_entry
+
+        def after_the_check(*args, **kwargs):          # the files were compared; the ledger is about to be replaced
+            threads.append(self.meanwhile(lambda: second.record(ev("霧起了，船靠岸。", minute=60))))
+            return real(*args, **kwargs)
+        with mock.patch.object(STORES, "log_entry", side_effect=after_the_check):
+            report = first.consolidate(FERRY, now_minute=90)
+        for thread in threads:
+            thread.join(30)
+        self.assertEqual(report.status, "consolidated")
+        self.assertIn("霧起了，船靠岸。", [e.text for e in first.events(FERRY)])
+
+    def test_two_stores_never_give_the_same_id(self):
+        first, second = self.two()
+        first.record(ev("燈籠線熄了。"))
+        threads, real = [], first.root.append
+
+        def between_the_id_and_the_line(rel, data):
+            if rel.endswith("events.jsonl") and not threads:
+                threads.append(self.meanwhile(lambda: second.record(ev("霧起了。", minute=20)), 0.3))
+            return real(rel, data)
+        with mock.patch.object(first.root, "append", side_effect=between_the_id_and_the_line):
+            first.record(ev("渡船在岸邊。", minute=30))
+        for thread in threads:
+            thread.join(30)
+        ids = [json.loads(line)["id"] for line in (self.save / "memory" / FERRY / "events.jsonl").read_text(
+            encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(ids), 3)
+        self.assertEqual(len(set(ids)), 3, ids)
+        self.assertEqual(len(first.events(FERRY)), 3)
+
+    def test_a_change_meanwhile_makes_a_forget_a_conflict(self):
+        first, _ = self.two()
+        kept = first.record(ev("燈籠線熄了。"))
+        first.record(ev("渡船在岸邊。"))
+        ledger = self.save / "memory" / FERRY / "events.jsonl"
+        added = replace(ev("有人手動加的一行。", minute=40), id="e-000099").line()
+        real = STORES.reset_entry
+
+        def an_editor_meanwhile(*args, **kwargs):        # something that takes no lock appends a line by hand
+            with open(ledger, "a", encoding="utf-8") as f:
+                f.write(added)
+            return real(*args, **kwargs)
+        with mock.patch.object(STORES, "reset_entry", side_effect=an_editor_meanwhile):
+            with self.assertRaises(Exception) as caught:
+                first.forget(FERRY, event_ids=[kept.id])
+        self.assertEqual(type(caught.exception).__name__, "MemoryConflict")
+        self.assertIn("有人手動加的一行。", ledger.read_text(encoding="utf-8"))
+        self.assertIn(kept.id, [e.id for e in first.events(FERRY)])          # nothing was forgotten
+
+
 class SqliteIndexTests(Stores):
     def filled(self):
         _, store = self.stores()[1]
@@ -427,21 +598,19 @@ class SqliteIndexTests(Stores):
     def ids(self, store, text="燈籠 霧 小芮"):
         return [r.event.id for r in store.recall(FERRY, RecallQuery(text, now_minute=30))]
 
-    def test_the_index_is_rebuilt_from_the_ledger(self):
+    def test_the_index_is_built_from_the_ledger_and_kept_in_memory(self):
         store = self.filled()
         before = self.ids(store)
-        index = self.save / "memory" / FERRY / "index.sqlite"
         store.close()
-        index.unlink()
+        folder = self.save / "memory" / FERRY
+        self.assertNotIn("index.sqlite", [p.name for p in folder.iterdir()])  # nothing of it is a file of the save
+        (folder / "index.sqlite").write_bytes(b"this is not a database" * 100)  # one an earlier version left there
         store = SqliteStore(self.save)
         self.addCleanup(store.close)
-        self.assertEqual(self.ids(store), before)                              # gone: rebuilt
-        store.close()
-        index.write_bytes(b"this is not a database" * 100)
-        store = SqliteStore(self.save)
-        self.addCleanup(store.close)
-        self.assertEqual(self.ids(store), before)                              # unreadable: rebuilt
+        self.assertEqual(self.ids(store), before)                              # the same ranking, from the ledger alone
         self.assertEqual(store.rebuild_index(FERRY), 3)
+        store.record(ev("燈守塔的鐘響了。"))                                     # the ledger grew: the new line is found
+        self.assertIn("e-000004", self.ids(store, "鐘響"))
 
     def test_a_ledger_edited_by_hand_is_what_the_index_follows(self):
         store = self.filled()
@@ -460,7 +629,6 @@ class SqliteIndexTests(Stores):
         store = self.filled()
         found = store.recall(FERRY, RecallQuery("燈籠 霧 小芮", now_minute=30))
         store.close()
-        (self.save / "memory" / FERRY / "index.sqlite").unlink()             # read only: it is never made again
         before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in sorted(self.save.rglob("*")) if p.is_file()}
         reader = SqliteStore(self.save, read_only=True, policy=TierPolicy({FERRY: "COMPANION"}))
         self.addCleanup(reader.close)
@@ -478,20 +646,6 @@ class SqliteIndexTests(Stores):
             SqliteStore(self.save.parent / "missing", read_only=True)
         self.assertFalse((self.save.parent / "missing").exists())
 
-    def test_an_index_of_an_older_schema_is_rebuilt(self):
-        store = self.filled()
-        before = self.ids(store, "霧 船")
-        store.close()
-        index = self.save / "memory" / FERRY / "index.sqlite"
-        connection = sqlite3.connect(index)
-        connection.execute("UPDATE meta SET value = '1' WHERE key = 'schema'")
-        connection.commit()
-        connection.close()
-        store = SqliteStore(self.save)
-        self.addCleanup(store.close)
-        self.assertEqual(self.ids(store, "霧 船"), before)
-        self.assertEqual(store._meta(store._connections[FERRY])["schema"], STORES.INDEX_SCHEMA)
-
     def test_without_fts5_the_like_search_ranks_the_same_and_warns_once(self):
         expected = self.ids(self.filled())
         with mock.patch.object(SqliteStore, "_fts5", False), mock.patch.object(SqliteStore, "_warned", False):
@@ -503,9 +657,8 @@ class SqliteIndexTests(Stores):
                 self.assertEqual(self.ids(store), expected)
                 self.assertEqual(self.ids(store), expected)
             self.assertEqual(len([w for w in caught if "FTS5" in str(w.message)]), 1)
-            connection = sqlite3.connect(self.save / "memory" / FERRY / "index.sqlite")
+            connection = store._indexes[FERRY].connection               # the private index, in memory
             tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            connection.close()
             self.assertNotIn("events_fts", tables)
 
     def test_the_store_meets_the_protocol(self):

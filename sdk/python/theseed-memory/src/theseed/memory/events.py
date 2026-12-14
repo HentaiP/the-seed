@@ -39,6 +39,11 @@ class MemoryRuleError(ValueError):
     """An event, a query or a stored line that breaks a rule of the memory format; the message names the rule."""
 
 
+class MemoryConflict(RuntimeError):
+    """A memory file changed while a store was changing it (something that takes no lock, such as a person editing
+    core.md): nothing was written; the change can be made again."""
+
+
 def _int(value, label: str, low: int, high: int | None = None) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < low or (high is not None and value > high):
         raise MemoryRuleError(f"{label} must be an integer from {low}" + (f" to {high}" if high is not None else ""))

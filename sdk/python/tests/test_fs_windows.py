@@ -229,9 +229,10 @@ class SaveRootTests(WindowsTree):
         save = self.opened(self.base / "made" / "save", SaveRoot, create=True)
         save.write_atomic("memory/npc/core.md", b"core")
         save.append("memory/npc/events.jsonl", b"{}\n")
-        save.sqlite_path("memory/npc/index.sqlite")
+        with save.lock("memory/npc/.lock"):
+            pass
         for rel, directory in ((".", True), ("memory", True), ("memory/npc", True), ("memory/npc/core.md", False),
-                               ("memory/npc/events.jsonl", False), ("memory/npc/index.sqlite", False)):
+                               ("memory/npc/events.jsonl", False), ("memory/npc/.lock", False)):
             with self.subTest(rel):
                 parts = [] if rel == "." else rel.split("/")
                 with (_windows.walk(save.handle, parts) if directory else _windows.open_file(save.handle, parts)) as h:
@@ -263,7 +264,7 @@ class SaveRootTests(WindowsTree):
         junction(self.outside, self.base / "save" / "memory")
         for act in (lambda: save.append("memory/victim", b"evil"), lambda: save.write_atomic("memory/victim", b"evil"),
                     lambda: save.makedirs("memory/npc"), lambda: save.sub("memory", create=True),
-                    lambda: save.sqlite_path("memory/index.sqlite"), lambda: save.append("memory", b"evil")):
+                    lambda: save.lock("memory/.lock").__enter__(), lambda: save.append("memory", b"evil")):
             with self.assertRaises(OSError):
                 act()
         self.assertTrue(save.remove("memory"))                 # the junction itself goes, never what it points to
@@ -279,18 +280,6 @@ class SaveRootTests(WindowsTree):
         self.assertEqual(caught.exception.errno, errno.ELOOP)
         self.assertTrue(save.remove("events.jsonl"))
         self.assert_outside_untouched()
-
-    def test_the_sqlite_path_is_handed_out_only_while_the_name_leads_to_the_directory_walked_to(self):
-        save = self.opened(self.base / "outer" / "save", SaveRoot, create=True)
-        path = save.sqlite_path("memory/npc/index.sqlite")
-        self.assertEqual(path, str(self.base / "outer" / "save" / "memory" / "npc" / "index.sqlite"))
-        (self.base / "decoy" / "save" / "memory" / "npc").mkdir(parents=True)
-        (self.base / "outer" / "save").rename(self.base / "outer" / "save.moved")
-        junction(self.base / "decoy" / "save", self.base / "outer" / "save")
-        with self.assertRaises(OSError) as caught:
-            save.sqlite_path("memory/npc/index.sqlite")
-        self.assertEqual(caught.exception.errno, errno.ESTALE)
-        self.assertEqual(list((self.base / "decoy" / "save" / "memory" / "npc").iterdir()), [])
 
     def test_names_windows_reserves_are_never_made(self):
         save = self.opened(self.base / "save", SaveRoot, create=True)

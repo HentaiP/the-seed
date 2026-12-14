@@ -105,7 +105,8 @@ one, is the line `{"核心印象": ...}` (up to 1,200 characters of `core.md`).
 ## Consolidation: the end of an NPC's day
 
 When the world's main cycle completes a loop (at a turn, or after `/wait`), every NPC that keeps memory and has new
-events is consolidated by the rules version:
+events (new since the store's last consolidation of it: a new process looks once more, and finds nothing to change) is
+consolidated by the rules version:
 
 1. echoes (`recalled: true`) go;
 2. an event that a later one `supersedes` goes;
@@ -140,8 +141,8 @@ its day ended: the player's claim that he killed the beast stays something he sa
 ```
 
 A consolidation with nothing to change writes nothing (my own session's `/wait 60` crossed a day boundary and left
-`consolidation.md` empty). Files are hashed when read and compared before writing: if one changed meanwhile, nothing is
-written and the note reads `（記憶：<name>的記憶檔在整理時被改動，留待下一次整理）`. A model version of consolidation
+`consolidation.md` empty). It runs under the NPC's lock; files are hashed when read and compared again right before
+writing: if one changed meanwhile, nothing is written and the note reads `（記憶：<name>的記憶檔在整理時被改動，留待下一次整理）`. A model version of consolidation
 exists as an interface only: it answers `not used`, and a model's core would have to pass the same structure, cap and
 evidence checks.
 
@@ -159,10 +160,10 @@ After the session above, `saves/one` held (modes as listed by the file system):
 drwx------ saves/one
 drwx------ saves/one/memory
 drwx------ saves/one/memory/npc-mw-ferry-girl
+-rw------- saves/one/memory/npc-mw-ferry-girl/.lock
 -rw------- saves/one/memory/npc-mw-ferry-girl/consolidation.md
 -rw------- saves/one/memory/npc-mw-ferry-girl/core.md
 -rw------- saves/one/memory/npc-mw-ferry-girl/events.jsonl
--rw------- saves/one/memory/npc-mw-ferry-girl/index.sqlite
 -rw------- saves/one/memory/npc-mw-ferry-girl/intents.jsonl
 -rw------- saves/one/world.json
 ```
@@ -174,11 +175,18 @@ drwx------ saves/one/memory/npc-mw-ferry-girl
 | `memory/<npc_id>/core.md` | core impressions (consolidation writes it; a person may edit it) |
 | `memory/<npc_id>/consolidation.md` | what every consolidation, forget and reset changed, with a backup of what it removed |
 | `memory/<npc_id>/intents.jsonl` | empty until intents get their triggers |
-| `memory/<npc_id>/index.sqlite` | the search index; rebuilt from `events.jsonl` whenever they disagree, never trusted |
+| `memory/<npc_id>/.lock` | what every change of this NPC's files is made under (never written) |
 
-Every file except the index is written through `SaveRoot`: links and special files are refused, writes go relative to
-a held directory descriptor. A ledger line that cannot be read is moved out (into `consolidation.md`) at the next
-consolidation. NPC ids that differ only in case cannot keep separate directories and are refused.
+The ledger is the only truth. The search index is not a file of the save: each store builds it in memory from the
+validated ledger (again whenever the ledger changed), and every search result is that NPC's own recallable event of the
+ledger; an `index.sqlite` left in a save by an earlier version is never opened. Every file is written through
+`SaveRoot`: links and special files are refused, writes go relative to a held directory descriptor, and a file with
+other names (hard links) is never appended to. Every change of one NPC's files is made under its lock, so two
+sessions on one save never give the same event id or replace the ledger over each other's events; a file changed
+meanwhile by something that takes no lock (a person editing `core.md`) makes the change a conflict (`consolidate`
+reports `conflict`, `forget` and `reset_zone` raise `MemoryConflict`) and nothing is written. A ledger line that cannot
+be read is moved out (into `consolidation.md`) at the next consolidation. NPC ids that differ only in case cannot keep
+separate directories and are refused.
 
 `world.json` from the session above:
 

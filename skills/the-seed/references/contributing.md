@@ -135,8 +135,8 @@ start without `--checkout`. It ends with `install check passed`. `SEED_WHEELHOUS
 | anything else | `fallback`: every component looked at with lstat (a link on the way refused), then opened by name (a race no path-based reader can close) | the MCP server refuses to start there |
 
 The Windows backend's documented residuals (`sdk/python/theseed-fs/src/theseed/fs/_windows.py`): the root is resolved
-by name once; `SaveRoot.sqlite_path` hands SQLite a path after an identity check, so a swap in between is not caught; a
-hard link to a file elsewhere reads like any file; an elevated process opening the root with backup semantics skips
-one access check; every reparse point is refused, so OneDrive placeholders and deduplicated files cannot be read (copy
-the pack to a plain directory); names match case-insensitively and short 8.3 names reach the same entry. The POSIX
-residuals are of the same kind: the root resolved once, the SQLite path window, hard links.
+by name once; a hard link to a file elsewhere reads like any file (a file with other links is never appended to or
+locked); an elevated process opening the root with backup semantics skips one access check; every reparse point is
+refused, so OneDrive placeholders and deduplicated files cannot be read (copy the pack to a plain directory); names
+match case-insensitively and short 8.3 names reach the same entry. The POSIX residuals are of the same kind: the root
+resolved once, hard links read like any file.

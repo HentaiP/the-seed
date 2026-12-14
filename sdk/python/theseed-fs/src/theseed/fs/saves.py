@@ -15,17 +15,12 @@ exclusive lock on a lock file while a block runs, across processes (flock on POS
 `theseed.memory` takes around every change of one NPC's files.
 
 Everything a save holds is written through this class: `world.json` (`theseed.session`) and the NPC memory directories
-(`theseed.memory`). One thing is not: SQLite opens its database by path. `sqlite_path(rel)` hands such a path out only
-after the directories on the way have been walked from the descriptor (made when missing), the entry has been checked to
-be a regular file (created 0600 when missing) and the path's directory has been compared, by device and inode, with the
-descriptor that was walked to. What remains is the window between that check and SQLite's own open: a swap there is not
-caught. Callers keep SQLite to that one file (no journal file next to it) and treat what it holds as rebuildable.
+(`theseed.memory`). Nothing in a save is opened by a path handed out (`theseed.memory` keeps its search index in memory).
 
 On Windows (the `windows` backend, `theseed.fs._windows`) the save directory is held as a handle and every directory and
 file below it is opened or created relative to the handle of the directory before, reparse points refused; what is made
-gets a protected DACL that grants the current user alone full access (the form 0700 and 0600 take there), a file is
-replaced by a temporary one renamed over it through its own handle, and `sqlite_path` compares identities (volume serial
-number and file ID) where the posix backend compares device and inode.
+gets a protected DACL that grants the current user alone full access (the form 0700 and 0600 take there), and a file is
+replaced by a temporary one renamed over it through its own handle.
 
 Where the platform has neither (the `fallback` backend) the same operations are made by path after an lstat of every
 component, with the race between the look and the act that no path-based writer can close. A closed SaveRoot refuses
@@ -89,11 +84,41 @@ def _single(fd: int, name: str) -> None:
         raise OSError(errno.EMLINK, "a file with other links (hard links) is refused in a save directory", name)
 
 
-def _lock_calls():
-    """(try_lock, unlock) of this platform's file locks."""
-    if _windows.available():
-        return _windows.try_lock, _windows.unlock
-    return _posix.try_lock, _posix.unlock
+def _try_lock(fd: int) -> bool:
+    """Take an exclusive lock on the open file `fd` without waiting; False when another holds it. flock where the platform
+    has it (held by this open file), else msvcrt's lock of the first byte (held by this descriptor; a byte past the end
+    of an empty file can be locked). OSError ENOTSUP where there is neither."""
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None
+    if fcntl is not None:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+    try:
+        import msvcrt
+    except ImportError:
+        raise OSError(errno.ENOTSUP, "this platform has no file locks") from None
+    os.lseek(fd, 0, os.SEEK_SET)
+    try:
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    except OSError:
+        return False
+    return True
+
+
+def _unlock(fd: int) -> None:
+    try:
+        import fcntl
+    except ImportError:
+        import msvcrt
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        return
+    fcntl.flock(fd, fcntl.LOCK_UN)
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -107,7 +132,7 @@ class SaveRoot(PackRoot):
     """A writable directory, opened once; everything below it is reached from it (see the module docstring).
 
     It reads like a PackRoot (`read_bytes`, `listdir`, `exists`, `kind`, `is_dir`) and adds the writes: `makedirs`,
-    `write_atomic`, `append`, `remove`, and `sqlite_path` for the one file SQLite opens by path. Paths are `/`-separated
+    `write_atomic`, `append`, `remove`, and `lock`. Paths are `/`-separated
     and relative to the root; `..`, `.`, empty components and separators are refused (OSError EINVAL). Close it when done
     (it is a context manager)."""
 
@@ -386,16 +411,15 @@ class SaveRoot(PackRoot):
                 os.close(dfd)
         try:
             _single(fd, name)
-            try_lock, unlock = _lock_calls()
             deadline = time.monotonic() + timeout
-            while not try_lock(fd):
+            while not _try_lock(fd):
                 if time.monotonic() >= deadline:
                     raise TimeoutError(errno.ETIMEDOUT, f"the lock was not given within {timeout:g} seconds", name)
                 time.sleep(_LOCK_POLL)
             try:
                 yield
             finally:
-                unlock(fd)
+                _unlock(fd)
         finally:
             os.close(fd)
 
@@ -451,81 +475,6 @@ class SaveRoot(PackRoot):
         if not self.exists(rel) and parts:
             return []
         return super().listdir(rel, limit=limit, meter=meter)
-
-    # ------------------------------------------------------------------ the one path handed out
-
-    def sqlite_path(self, rel) -> str:
-        """The path of the database file `rel` for SQLite, which opens by path (see the module docstring): its
-        directories are walked from the descriptor (made when missing), the file is checked to be a regular file (made,
-        empty and 0600, when missing) and the path's directory must still be the one walked to. Raises OSError."""
-        self._live()
-        parts = _plain_parts(rel)
-        if not parts:
-            raise OSError(errno.EINVAL, "a file name is needed")
-        name = parts[-1]
-        directory = self.path.joinpath(*parts[:-1])
-        if self.handle is not None:
-            return self._windows_sqlite_path(parts, directory)
-        if self.fd is None:
-            target = self._fallback_dirs(parts[:-1], True) / name
-            self._make_regular_fallback(target, name)
-            return str(target)
-        dfd = self._dir(parts[:-1], True)
-        try:
-            kind = self._entry(dfd, name)
-            if kind is None:
-                try:
-                    os.close(os.open(name, _CREATE, FILE_MODE, dir_fd=dfd))
-                except FileExistsError:
-                    pass
-                kind = self._entry(dfd, name)
-            if kind != "file":
-                raise _refused(kind, name)
-            pinned = os.fstat(dfd)
-            entry = os.stat(name, dir_fd=dfd, follow_symlinks=False)
-            try:
-                named = os.stat(directory)
-                at_path = os.lstat(directory / name)
-            except OSError:
-                named = at_path = None
-            if (named is None or (named.st_dev, named.st_ino) != (pinned.st_dev, pinned.st_ino)
-                    or (at_path.st_dev, at_path.st_ino) != (entry.st_dev, entry.st_ino)):
-                raise OSError(errno.ESTALE, "the save directory was moved or replaced while it was in use", name)
-            return str(directory / name)
-        finally:
-            os.close(dfd)
-
-    def _windows_sqlite_path(self, parts: tuple[str, ...], directory: Path) -> str:
-        """`sqlite_path` on the windows backend: the same checks, by identity (volume serial number and file ID)."""
-        name = parts[-1]
-        with self._handle(parts[:-1], True) as walked:
-            kind = _windows.entry_kind(walked, name)
-            if kind is None:
-                try:
-                    _windows.create_file(walked, name, private=True).close()
-                except FileExistsError:
-                    pass
-                kind = _windows.entry_kind(walked, name)
-            if kind != "file":
-                raise _refused(kind, name)
-            pinned, file = _windows.identity(walked), _windows.entry_identity(walked, name)
-            if (_windows.path_identity(directory, follow=True) != pinned
-                    or _windows.path_identity(directory / name) != file):
-                raise OSError(errno.ESTALE, "the save directory was moved or replaced while it was in use", name)
-            return str(directory / name)
-
-    @staticmethod
-    def _make_regular_fallback(target: Path, name: str) -> None:
-        try:
-            kind = _kind_of(os.lstat(target))
-        except FileNotFoundError:
-            try:
-                os.close(os.open(target, _CREATE, FILE_MODE))
-            except FileExistsError:
-                pass
-            kind = _kind_of(os.lstat(target))
-        if kind != "file":
-            raise _refused(kind, name)
 
     def __repr__(self) -> str:
         state = "closed" if self.closed else "open" if self.fd is not None or self.handle is not None else "no descriptor"

@@ -53,6 +53,12 @@ def mode(path: Path) -> int:
     return stat.S_IMODE(os.lstat(path).st_mode)
 
 
+def locked(save: SaveRoot, rel: str) -> None:
+    """Take the lock `rel` of `save` and give it back."""
+    with save.lock(rel, timeout=5):
+        pass
+
+
 class TempSave(unittest.TestCase):
     def setUp(self):
         self.base = Path(os.path.realpath(tempfile.mkdtemp(prefix="theseed-save-")))
@@ -272,7 +278,7 @@ class LinksAndSpecialFilesTests(TempSave):
     def test_a_link_where_a_file_goes_is_refused_and_what_it_points_to_is_untouched(self):
         os.symlink(self.outside / "victim", self.base / "save" / "core.md")
         for write in (lambda: self.save.write_atomic("core.md", b"evil"), lambda: self.save.append("core.md", b"evil"),
-                      lambda: self.save.read_bytes("core.md", limit=100), lambda: self.save.sqlite_path("core.md")):
+                      lambda: self.save.read_bytes("core.md", limit=100), lambda: locked(self.save, "core.md")):
             with self.assertRaises(OSError):
                 write()
         self.assert_outside_untouched()
@@ -282,7 +288,7 @@ class LinksAndSpecialFilesTests(TempSave):
         os.symlink(self.outside, self.base / "save" / "memory")
         for write in (lambda: self.save.write_atomic("memory/npc/core.md", b"evil"),
                       lambda: self.save.append("memory/npc/events.jsonl", b"evil"),
-                      lambda: self.save.makedirs("memory/npc"), lambda: self.save.sqlite_path("memory/index.sqlite"),
+                      lambda: self.save.makedirs("memory/npc"), lambda: locked(self.save, "memory/.lock"),
                       lambda: self.save.sub("memory", create=True)):
             with self.assertRaises(OSError):
                 write()
@@ -323,7 +329,7 @@ class LinksAndSpecialFilesTests(TempSave):
     def test_a_fifo_is_refused_without_waiting(self):
         os.mkfifo(self.base / "save" / "events.jsonl")
         for act in (lambda: self.save.append("events.jsonl", b"x"), lambda: self.save.write_atomic("events.jsonl", b"x"),
-                    lambda: self.save.read_bytes("events.jsonl", limit=10), lambda: self.save.sqlite_path("events.jsonl")):
+                    lambda: self.save.read_bytes("events.jsonl", limit=10), lambda: locked(self.save, "events.jsonl")):
             with self.assertRaises(OSError):
                 act()
 
@@ -357,28 +363,6 @@ class PinnedSaveTests(TempSave):
         decoy = self.base / "decoy" / ("" if os.name == "nt" else "save")
         self.assertEqual(list(decoy.iterdir()), [])
 
-    def test_the_sqlite_path_is_handed_out_only_while_the_name_is_the_directory_walked_to(self):
-        save = self.opened(self.base / "outer" / "save", create=True)
-        path = save.sqlite_path("memory/npc/index.sqlite")
-        self.assertEqual(path, str(self.base / "outer" / "save" / "memory" / "npc" / "index.sqlite"))
-        if POSIX:
-            self.assertEqual(mode(Path(path)), 0o600)
-        connection = sqlite3.connect(path)
-        connection.execute("create table t (x)")
-        connection.close()
-        self.assertEqual(save.sqlite_path("memory/npc/index.sqlite"), path)     # an existing database is handed out again
-        (self.base / "decoy" / "save" / "memory" / "npc").mkdir(parents=True)
-        if os.name == "nt":             # an ancestor cannot be renamed there while the save is open: the save itself is
-            (self.base / "outer" / "save").rename(self.base / "outer" / "save.moved")
-            os.symlink(self.base / "decoy" / "save", self.base / "outer" / "save")
-        else:
-            (self.base / "outer").rename(self.base / "outer.moved")
-            os.symlink(self.base / "decoy", self.base / "outer")
-        with self.assertRaises(OSError) as caught:
-            save.sqlite_path("memory/npc/index.sqlite")
-        self.assertEqual(caught.exception.errno, errno.ESTALE)
-        self.assertEqual(list((self.base / "decoy" / "save" / "memory" / "npc").iterdir()), [])
-
 
 class FallbackSaveTests(TempSave):
     """Without descriptor-relative calls the same operations are made by path, every component looked at first."""
@@ -392,7 +376,7 @@ class FallbackSaveTests(TempSave):
             save.append("memory/npc/events.jsonl", b"b\n")
             self.assertEqual(save.read_bytes("memory/npc/core.md", limit=10), b"one")
             self.assertEqual((self.base / "save/memory/npc/events.jsonl").read_bytes(), b"a\nb\n")
-            self.assertTrue(save.sqlite_path("memory/npc/index.sqlite").endswith("index.sqlite"))
+            locked(save, "memory/npc/.lock")
             self.assertTrue(save.remove("memory/npc/core.md"))
             if SYMLINKS:
                 outside = self.base / "outside"
