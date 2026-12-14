@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "theseed-pack"
+version = "0.1.0"
+description = "The Seed SDK: world-pack parsing, validation and audit"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = [
+    "theseed-core==0.1.0",
+    "theseed-fs==0.1.0",
+    "PyYAML>=6.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["theseed.pack", "theseed.pack.*"]

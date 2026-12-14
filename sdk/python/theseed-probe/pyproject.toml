@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "theseed-probe"
+version = "0.1.0"
+description = "The Seed SDK: NPC knowledge-boundary probe"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = [
+    "theseed-core==0.1.0",
+    "theseed-fs==0.1.0",
+    "theseed-pack==0.1.0",
+    "theseed-world==0.1.0",
+    "theseed-llm==0.1.0",
+    "theseed-session==0.1.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["theseed.probe", "theseed.probe.*"]

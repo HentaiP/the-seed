@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "theseed-world"
+version = "0.1.0"
+description = "The Seed SDK: world state (clock, cycles, weather, flags, presence)"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = [
+    "theseed-core==0.1.0",
+    "theseed-pack==0.1.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["theseed.world", "theseed.world.*"]

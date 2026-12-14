@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "theseed-core"
+version = "0.1.0"
+description = "The Seed SDK: shared types, errors, validation budgets and text safety (no IO)"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["theseed.core", "theseed.core.*"]

@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "theseed-nexus"
+version = "0.1.0"
+description = "The Seed SDK: Seed Nexus cross-world avatar conversion"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = [
+    "theseed-core==0.1.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["theseed.nexus", "theseed.nexus.*"]
