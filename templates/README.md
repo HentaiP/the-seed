@@ -15,7 +15,7 @@
 
 `persona.md` 不算在上面的 10 個核心範本裡，但它是 `npc-persona.md` 的**敘事層搭檔**：
 
-- `npc-persona.md` 產出 **NPC 卡**（`<zone>/npcs/*.md`）：引擎讀的檔案，決定誰能登場、知道什麼、不能越過哪條線，具有最終效力。
+- `npc-persona.md` 產出 **NPC 卡**（`<zone>/npcs/*.md`）：引擎讀的檔案，決定誰能登場；知道什麼、不能越過哪條線，則是敘事者照提示詞遵守的邊界（模型執行，由 `boundary_probe` 抽樣檢查，引擎不讀台詞）。衝突時具有最終效力。
 - `persona.md` 產出 **人格檔案**（`<zone>/personas/*.md`，選填）：敘事者讀的檔案，寫這個人怎麼想、怎麼說話、什麼會讓他動搖，外加一張給驗收用的「測試錨點」表。
 
 兩者以 `npc_id` 對應（一個 NPC 最多一份人格檔案）。衝突時一律以 NPC 卡為準：人格檔案不能讓角色知道 `does_not_know` 的事、不能讓他在 `appears_when` 成立前登場、也不能讓任何旗標成立。格式、驗證規則與知識邊界試探（`kernel/runtime/boundary_probe.py`）見 [`kernel/runtime/README.md`](../kernel/runtime/README.md)。

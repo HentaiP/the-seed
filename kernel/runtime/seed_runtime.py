@@ -443,15 +443,22 @@ def replace_surrogates(text: str) -> str:
     return text if text.isascii() else _SURROGATE_RE.sub(chr(0xFFFD), text)
 
 
+# The two joiners (ZWNJ, ZWJ) are format characters a pack may use: emoji sequences and the spelling of several scripts
+# (Persian, Indic) need them. They hide nothing: `visible_form` removes them with every other Cf character, so a marker,
+# a heading or an emptiness check is decided on the text without them.
+ALLOWED_FORMAT = frozenset((chr(0x200C), chr(0x200D)))
+
+
 def format_characters(text: str) -> list[str]:
-    """The distinct format characters (Unicode category Cf) in `text`, as sorted `U+XXXX` strings."""
+    """The distinct format characters (Unicode category Cf) in `text` that a pack's files may not hold, as sorted
+    `U+XXXX` strings: every one but the joiners (`ALLOWED_FORMAT`)."""
     if text.isascii():
         return []
-    return sorted(f"U+{ord(c):04X}" for c in set(text) if unicodedata.category(c) == "Cf")
+    return sorted(f"U+{ord(c):04X}" for c in set(text) if unicodedata.category(c) == "Cf" and c not in ALLOWED_FORMAT)
 
 
 def strip_format_characters(text: str) -> str:
-    """`text` without its format characters (category Cf)."""
+    """`text` without any of its format characters (category Cf), the joiners included."""
     return text if text.isascii() else "".join(c for c in text if unicodedata.category(c) != "Cf")
 
 
@@ -471,9 +478,10 @@ def has_visible_text(text: str) -> bool:
 
 
 def reject_format_characters(text: str, where: str, errors: list[str]) -> None:
-    """Format characters (category Cf) are an error anywhere in a file that can reach a prompt or name an identity: they
-    are invisible, they hide a reserved marker or heading from the checks while a reader still sees it, and they
-    make two names that look the same differ. A single leading BOM never gets here: `read_text` consumed it."""
+    """Format characters (category Cf, the joiners excepted) are an error anywhere in a file that can reach a prompt or
+    name an identity: they are invisible and make two names that look the same differ. A single leading BOM never gets
+    here: `read_text` consumed it. A reserved marker or heading cannot hide behind one that is allowed: those checks read
+    `visible_form`."""
     found = format_characters(text)
     if found:
         errors.append(f"{where}: contains invisible format characters ({', '.join(found[:6])}{', ...' if len(found) > 6 else ''}); "
@@ -1674,24 +1682,6 @@ def persona_prompt_block(world: World, names: list[str]) -> str:
     return "\n\n".join(blocks)
 
 
-ECHO_CHARS = 8      # a run of this many letters or ideographs shared with a persona body counts as an echo of it
-
-
-def persona_gist(text: str) -> str:
-    """The letters, digits and ideographs of `text`, width- and case-folded: what two texts share when they use the same
-    words however those are spaced, punctuated or styled."""
-    return "".join(c for c in unicodedata.normalize("NFKC", visible_form(text)) if c.isalnum()).casefold()
-
-
-def echoes_persona(text: str, gists) -> bool:
-    """Whether `text` repeats a run of ECHO_CHARS or more of one of the persona `gists` (a gist shorter than that: all of
-    it). This follows the words, wherever they turn up: an echo is found in a turn that carried no persona block of its
-    own, because the writer repeated what an earlier turn had echoed. A paraphrase shares no such run and is not found."""
-    mine = persona_gist(text)
-    runs = {mine[i:i + ECHO_CHARS] for i in range(len(mine) - ECHO_CHARS + 1)}
-    return any(g in mine if len(g) < ECHO_CHARS else any(r in g for r in runs) for g in gists if g)
-
-
 # --------------------------------------------------------------------------- schemas & output checks
 
 def _names_array(names: list[str], cap: int) -> dict:
@@ -2100,17 +2090,11 @@ class Session:
         self.world, self.llm, self.plan = world, llm, plan
         self.minutes_per_turn, self.history_turns = minutes_per_turn, max(0, history_turns)
         self.attempts = max(1, attempts)
-        # Two histories that never mix. The writer's holds the player's actions and the prose it wrote (which can
-        # echo persona text). The planner's holds the player's actions and the plans the engine validated and
-        # committed: nothing the writer produced is ever copied into it.
+        # The writer's history holds the player's actions and the prose it wrote. In a zone that has personas that prose
+        # can echo persona text, so the planner keeps a history of its own (see `planner_messages`): the player's actions and
+        # the plans the engine validated and committed, nothing the writer produced. A zone without personas has no such
+        # text to echo: its planner reads the writer's history, as it always did, and these three stay empty.
         self.history: list[dict] = []
-        # One flag per committed turn, in step with `history`: does the turn hold persona text? It does when its writer
-        # request carried a persona block (its prose can echo the text), or when what it wrote or was asked repeats a
-        # persona body, by content (`echoes_persona`): the writer can repeat an echo in a turn that carries no block of its
-        # own. The rule that keeps persona text a piece of data travels with every writer request whose history window
-        # still holds such a turn (see `_writer_request`).
-        self.history_persona: list[bool] = []
-        self._sent: dict[str, str] = {}           # npc id -> gist of the persona body some committed request carried
         self.planner_history: list[dict] = []
         self.planner_recent = ""                  # the planner's own last plan text: what its place lookup matches
         self.last_outcome: dict | None = None     # what the engine confirmed for the last committed turn
@@ -2134,37 +2118,31 @@ class Session:
     def writer_messages(self, player_input: str, cast_names: list[str]) -> list[dict]:
         """The plan-mode writer's messages. Persona bodies are characterization data for the cast members
         that have one; the block sits before 【玩家行動】 (the player's line and the validated plan stay
-        last), the rule that keeps the NPC card on top travels with it, and no guard reads this text.
-        With --no-plan the writer also proposes flags, so `act` calls `messages_for` instead."""
-        return self._writer_request(player_input, cast_names)[0]
-
-    def _persona_in_history(self) -> bool:
-        """Whether the history window the writer is sent holds a turn with persona text (see `history_persona`)."""
-        return bool(self.history_turns) and any(self.history_persona[-self.history_turns:])
-
-    def _writer_request(self, player_input: str, cast_names: list[str]) -> tuple[list[dict], list[tuple[Npc, Persona]]]:
-        """(messages, the (NPC, persona) pairs whose block they carry). The rule that keeps persona text characterization
-        data rides with the block, and also with every request whose history still holds persona text: the writer's own
-        prose from such a turn is part of its context and can echo persona text after the persona has left the cast."""
-        carried = cast_personas(self.world, cast_names)
+        last), and no guard reads this text. In a zone that has personas every such request carries the rule that keeps
+        the NPC card on top, block or not: the writer's earlier prose is in its history and can echo persona text
+        after the persona has left the cast. With --no-plan the writer also proposes flags, so `act` calls
+        `messages_for` instead."""
         msgs = self.messages_for(player_input, persona_block=persona_prompt_block(self.world, cast_names))
-        if carried or self._persona_in_history():
+        if self.world.personas:
             msgs[0] = {"role": "system", "content": msgs[0]["content"] + "\n" + PERSONA_RULE}
-        return msgs, carried
+        return msgs
 
     def planner_messages(self, player_input: str) -> list[dict]:
-        """The planner's whole request. It is built from the engine state, the author's data, the player's actions,
+        """The planner's whole request. Without personas it is what it always was: the engine state, the writer's history
+        and the player's line. With personas it is built from the engine state, the author's data, the player's actions,
         the plans the engine validated and what the engine confirmed: never from the writer's history or reply (the
         writer may echo persona text, and persona text is for the writer only), and never with a persona block."""
+        head = [{"role": "system", "content": PLANNER_PROMPT + "\n世界規則：" + self.magic_rule()}]
+        if not self.world.personas:
+            return head + self.messages_for(player_input)[1:]
         hist = self.planner_history[-2 * self.history_turns:] if self.history_turns else []
         outcome = dump_json(self.last_outcome) if self.last_outcome and self.history_turns else ""
         user = build_turn_message(self.world, player_input, self.turn == 0, recent=self.planner_recent, outcome=outcome)
-        return ([{"role": "system", "content": PLANNER_PROMPT + "\n世界規則：" + self.magic_rule()}] + hist
-                + [{"role": "user", "content": user}])
+        return head + hist + [{"role": "user", "content": user}]
 
     def _record_planner(self, player_input: str, plan: dict, accepted: list[str], cast: set[str]) -> None:
-        """Planner-side record of a committed turn: the player's action, the plan the engine validated, and the
-        outcome it confirmed (flags it established, NPCs that were actually on stage)."""
+        """Planner-side record of a committed turn (a zone with personas only): the player's action, the plan the engine
+        validated, and the outcome it confirmed (flags it established, NPCs that were actually on stage)."""
         names = {n.id: n.name for n in self.world.npcs}
         self.planner_history += [{"role": "user", "content": player_input},
                                  {"role": "assistant", "content": dump_json(plan)}]
@@ -2257,19 +2235,30 @@ class Session:
             return "這段和上一回合幾乎相同。請根據玩家這次的行動寫出新的進展。"
         return None
 
+    def _left_out(self, flags: list[str], shown: set[str]) -> str | None:
+        """Plan mode: the validated stage decides whether a flag holds, but the scene the writer wrote must still show the
+        NPCs that flag needs (`npc_present`), as it must on a run without a plan. A `present` that leaves one out
+        contradicts the plan: it is prose, rewritten like the magic check's, and the turn is discarded when the attempts
+        run out. The writer can already void a turn that way, so persona text gains no say over which flag holds."""
+        names = {n.id: n.name for n in self.world.npcs}
+        needed = sorted({i for f in flags for i in self.world.rules.get(f, {}).get("npc_present", [])} - shown)
+        if not needed:
+            return None
+        return ("上一段沒有把本回合旗標需要在場的人物寫進場景。請讓他們出現在場景中，並列入 present："
+                + dump_json([names.get(i, i) for i in needed]) + "。")
+
     def act(self, player_input: str, advance: bool = True) -> str:
         if self.llm is None:
             raise RuntimeError("--base-url and --model are required to play; use --dry-run to inspect prompts")
         notes: list[str] = []
         plan, stage = None, None    # stage: the cast the planner was validated for; with a plan it alone decides who is present
-        carried: list[tuple[Npc, Persona]] = []     # the persona blocks this turn's writer request carries
         if self.plan:
             planned = self._plan(self.planner_messages(player_input), notes)
             if planned is None:
                 return self._discard(notes)
             plan, stage = planned
             cast_names = list(plan.get("on_stage") or [])
-            msgs, carried = self._writer_request(player_input, cast_names)
+            msgs = self.writer_messages(player_input, cast_names)
             msgs[-1] = {"role": "user", "content": msgs[-1]["content"] + "\n" + SEC_PLAN + "\n" + dump_json(plan)}
         else:
             cast_names = [n.name for n in speakable(self.world)]
@@ -2298,8 +2287,9 @@ class Session:
                 continue
             problem = "上一段輸出格式不正確，請照 schema 重新輸出。"
             if isinstance(raw, dict):
-                # With a plan the validated stage is the cast; the writer's `present` can only narrow who speaks. Without
-                # one the writer's `present` is the only cast there is.
+                # With a plan the validated stage is the cast; the writer's `present` can only narrow who speaks (a flag
+                # that needs someone on stage still needs him in it: `_left_out`). Without a plan the writer's `present`
+                # is the only cast there is.
                 flag_problems = self._flag_problem(raw, stage if stage is not None else self._ids(raw.get("present", []))[0],
                                                    plan_flags)
                 if flag_problems:  # never retried: the rejected outcome gets no second attempt this turn
@@ -2313,6 +2303,8 @@ class Session:
                     if problem is None:
                         proposals = plan_flags if plan_flags is not None else list(cand.get("set_flags") or [])
                         accepted_preview, _ = self.world.check_flags(proposals, cast=cast)
+                        problem = self._left_out(accepted_preview, shown) if stage is not None else None
+                    if problem is None:
                         obj = cand
                         break
                 else:
@@ -2336,9 +2328,7 @@ class Session:
         self.last_plan = plan
         self.world.last_reply = text[-600:]
         self.history += [{"role": "user", "content": player_input}, {"role": "assistant", "content": text}]
-        self._sent.update({npc.id: persona_gist(persona.body) for npc, persona in carried})
-        self.history_persona.append(bool(carried) or echoes_persona(player_input + "\n" + text, self._sent.values()))
-        if plan is not None:
+        if plan is not None and self.world.personas:
             self._record_planner(player_input, plan, accepted, cast)
         self.turn += 1
         if advance:

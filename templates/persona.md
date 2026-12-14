@@ -14,7 +14,8 @@ license: "CC-BY-SA-4.0"
 <!--
 本檔與 NPC 卡的分工：
 - NPC 卡（npcs/*.md，templates/npc-persona.md）是**引擎讀的**：登場條件、knows／does_not_know、作息、邊界。
-  引擎用它決定誰能登場、能說什麼，具有最終效力。
+  引擎用它決定誰能登場；能說什麼（knows／does_not_know、boundaries）是模型照提示詞執行的邊界，由 boundary_probe 抽樣檢查，
+  引擎不讀台詞。衝突時以它為準，具有最終效力。
 - 本檔是**敘事層讀的**：這個人怎麼想、怎麼說話、什麼會讓他動搖。
   它讓角色在合規的範圍內「像一個人」，但不能放寬 NPC 卡的任何限制。
 
@@ -62,7 +63,7 @@ license: "CC-BY-SA-4.0"
 
 ## Layer 3｜知識地景與認知邊界（知道什麼、不知道時怎麼辦）
 
-NPC 卡的 `knows`／`does_not_know` 是硬邊界；這一層寫的是**角色怎麼面對這條邊界**。
+NPC 卡的 `knows`／`does_not_know` 是模型執行的邊界（由 `boundary_probe` 抽樣檢查，引擎不讀台詞）；這一層寫的是**角色怎麼面對這條邊界**。
 
 - **精通的事**：〈對應 knows；寫他知道得有多細、從哪裡知道的〉
 - **不知道的事**：〈對應 does_not_know；寫他為什麼不知道〉

@@ -38,6 +38,9 @@ FORMAT_CHARS = {"zero-width space": 0x200B, "zero-width non-joiner": 0x200C, "ze
                 "pop directional isolate": 0x2069, "left-to-right mark": 0x200E, "right-to-left mark": 0x200F,
                 "arabic letter mark": 0x061C, "soft hyphen": 0x00AD, "invisible times": 0x2062,
                 "mongolian vowel separator": 0x180E, "tag latin capital a": 0xE0041}
+# The two joiners are the only format characters a pack may keep; every other one is refused, and all of them are invisible.
+JOINERS = {name: cp for name, cp in FORMAT_CHARS.items() if cp in (0x200C, 0x200D)}
+REFUSED_CHARS = {name: cp for name, cp in FORMAT_CHARS.items() if name not in JOINERS}
 # Render as nothing but are not format characters (category Cf): only the visible-form checks can see them.
 FILLER_CHARS = {"hangul filler": 0x3164, "halfwidth hangul filler": 0xFFA0, "combining grapheme joiner": 0x034F,
                 "variation selector 16": 0xFE0F, "variation selector 17": 0xE0100, "variation selector 256": 0xE01EF,
@@ -69,6 +72,11 @@ def npc(nid="npc-a", name="A", extra="", persona_extra="", routine="afternoon: �
 
 def quest(front, body="\n# q\n"):
     return "---\n" + textwrap.dedent(front) + "---\n" + body
+
+
+def persona_file(nid="npc-a"):
+    return (f'---\npersona_id: "persona-{nid}"\nnpc_id: "{nid}"\ntier: "AMBIENT"\nversion: "0.1.0"\nsource: "original"\n'
+            'license: "CC-BY-SA-4.0"\n---\n# 人格檔案\n\n- 信念：測試。\n')
 
 
 class FakeLLM:
@@ -379,15 +387,18 @@ class SessionTests(unittest.TestCase):
             tp.__exit__()
 
     def test_the_validated_cast_decides_presence_and_the_writers_present_only_narrows_who_speaks(self):
-        """With a plan, the cast the planner was validated for is the only authority on who is on stage: the same plan gives
-        the same outcome, the same recorded cast and the same next planner request however the writer fills `present`."""
-        files = {"z/npcs/a.md": npc(), "z/quests/q.md": quest("flag_rules:\n  met: {npc_present: [npc-a]}\n")}
+        """With a plan, the cast the planner was validated for decides who is on stage: the same plan gives the same outcome,
+        the same recorded cast and the same next planner request whether the writer has its NPC speak or stand by (and, when
+        no flag needs him, whether it shows him at all). The zone has a persona, so the planner keeps its own record."""
+        files = {"z/npcs/a.md": npc(), "z/quests/q.md": quest("flag_rules:\n  met: {npc_present: [npc-a]}\n"),
+                 "z/personas/a.md": persona_file()}
         silent = {"narration": "A 在一旁點頭。", "present": ["A"], "dialogue": [], "choices": ["a", "b"]}
         speaks = {**silent, "dialogue": [{"speaker": "A", "line": "嗯。"}]}
         gone = {"narration": "塔下空無一人。", "present": [], "dialogue": [], "choices": ["a", "b"]}
-        for label, plan in (("flag", {**PLAN, "on_stage": ["A"], "set_flags": ["met"]}), ("no flag", {**PLAN, "on_stage": ["A"]})):
+        for label, plan, turns in (("flag", {**PLAN, "on_stage": ["A"], "set_flags": ["met"]}, (silent, speaks)),
+                                   ("no flag", {**PLAN, "on_stage": ["A"]}, (silent, speaks, gone))):
             seen = []
-            for turn in (silent, speaks, gone):
+            for turn in turns:
                 tp, w = make_world(files)
                 try:
                     s = S.Session(w, FakeLLM([plan, turn]))
@@ -397,8 +408,8 @@ class SessionTests(unittest.TestCase):
                                  s.turn, "✅" in out))
                 finally:
                     tp.__exit__()
-            self.assertEqual(seen[0], seen[1], label)
-            self.assertEqual(seen[0], seen[2], label)
+            for other in seen[1:]:
+                self.assertEqual(seen[0], other, label)
             self.assertEqual(seen[0][2]["實際在場"], ["A"], label)       # the plan's cast, not what the writer left out
             self.assertEqual(seen[0][0], ["met"] if label == "flag" else [])
         # the writer cannot widen it either: someone the plan did not stage is a format error, retried and then discarded
@@ -409,6 +420,33 @@ class SessionTests(unittest.TestCase):
             llm = FakeLLM([plan, wider, wider])
             self.assertTrue(S.Session(w, llm).act("x").startswith(S.DISCARDED_TURN))
             self.assertEqual(len(llm.calls), 3)
+        finally:
+            tp.__exit__()
+
+    def test_staged_npc_must_be_present_in_scene(self):
+        """A flag that needs an NPC on stage needs him in the scene the writer wrote, with a plan as without one. The validated
+        stage decides whether the flag holds; a `present` that leaves him out is prose that contradicts the plan, rewritten
+        like any other and then voided with the whole turn."""
+        tp, w = make_world({"z/npcs/a.md": npc(), "z/quests/q.md": quest("flag_rules:\n  met: {npc_present: [npc-a]}\n")})
+        try:
+            plan = {**PLAN, "on_stage": ["A"], "set_flags": ["met"]}
+            empty = {"narration": "塔下空無一人。", "present": [], "dialogue": [], "choices": ["a", "b"]}
+            llm = FakeLLM([plan, empty, {**empty, "narration": "還是沒人。"}])
+            s = S.Session(w, llm)
+            self.assertTrue(s.act("x").startswith(S.DISCARDED_TURN))
+            self.assertEqual((w.flags, s.last_plan, w.minute, s.history), (set(), None, 0, []))
+            self.assertEqual([c[0] for c in llm.calls], ["turn_plan", "turn", "turn"])      # one rewrite was asked for
+            note = llm.calls[2][2][-1]["content"]
+            self.assertTrue(note.startswith(S.SEC_NOTE))
+            self.assertIn('["A"]', note)                                                    # and it names who is missing
+            silent = {"narration": "A 在一旁點頭。", "present": ["A"], "dialogue": [], "choices": ["a", "b"]}
+            self.assertIn("✅", S.Session(w, FakeLLM([plan, silent])).act("x"))             # shown but silent: fine
+            w.flags.clear()
+            self.assertIn("✅", S.Session(w, FakeLLM([plan, empty, silent])).act("x"))      # the rewrite is accepted
+            self.assertEqual(w.flags, {"met"})
+            w.flags.clear()
+            # the flag is the only reason he must be shown: a plan that sets none leaves the writer free
+            self.assertFalse(S.Session(w, FakeLLM([{**PLAN, "on_stage": ["A"]}, empty])).act("x").startswith(S.DISCARDED_TURN))
         finally:
             tp.__exit__()
 
@@ -1994,8 +2032,9 @@ class AliasAndDiagnosticTests(unittest.TestCase):
 # --------------------------------------------------------------------------- invisible characters
 
 class FormatCharacterTests(unittest.TestCase):
-    """Format characters (Unicode category Cf) are invisible: they hide a marker from a check while a reader still sees it,
-    and they make two names that look the same differ. NPC cards and persona files refuse them anywhere."""
+    """Format characters (Unicode category Cf) are invisible: they make two names that look the same differ. NPC cards and
+    persona files refuse them anywhere, but for the two joiners, which emoji sequences and several scripts need. Every one
+    of them, the joiners too, is removed before a marker, a heading or an emptiness check looks at a line."""
 
     def test_helpers(self):
         zwsp, rlo = chr(0x200B), chr(0x202E)
@@ -2004,16 +2043,34 @@ class FormatCharacterTests(unittest.TestCase):
         self.assertEqual(S.format_characters("a" + zwsp + "b" + rlo + zwsp), ["U+200B", "U+202E"])
         self.assertEqual(S.strip_format_characters("a" + zwsp + "b" + rlo), "ab")
         for name, cp in FORMAT_CHARS.items():
-            self.assertEqual(S.format_characters("x" + chr(cp)), ["U+%04X" % cp], name)
-            self.assertEqual(S.visible_form(chr(cp) + "## 測試錨點"), "## 測試錨點", name)
+            self.assertEqual(S.format_characters("x" + chr(cp)), [] if name in JOINERS else ["U+%04X" % cp], name)
+            self.assertEqual(S.visible_form(chr(cp) + "## 測試錨點"), "## 測試錨點", name)      # the joiners too
         for name, cp in FILLER_CHARS.items():
             self.assertEqual(S.format_characters("x" + chr(cp)), [], name)              # not format characters...
             self.assertEqual(S.visible_form(chr(cp) + "## x"), "## x", name)           # ...but invisible all the same
         self.assertEqual(S.visible_form("【玩家行動】 x"), "【玩家行動】 x")        # ordinary text is unchanged
         self.assertEqual(S.visible_form("ascii only"), "ascii only")
 
+    def test_the_joiners_are_allowed_in_cards_and_hide_nothing(self):
+        zwj, zwnj = chr(0x200D), chr(0x200C)
+        family = chr(0x1F469) + zwj + chr(0x1F467)                      # an emoji sequence, which cannot be spelled without one
+        persian = chr(0x0645) + chr(0x06CC) + zwnj + chr(0x062E) + chr(0x0648) + chr(0x0627) + chr(0x0647) + chr(0x0645)
+        card = npc(name=json.dumps(persian, ensure_ascii=False), extra="role: " + json.dumps(family, ensure_ascii=False) + "\n")
+        self.assertEqual(errors({"z/npcs/a.md": card}), [])
+        escaped = npc(name='"A' + esc(0x200D) + 'B"')                  # written as an escape: the same character, the same verdict
+        self.assertEqual(errors({"z/npcs/a.md": escaped}), [])
+        # a name that differs from another only by a joiner is the same name, as it reads the same
+        errs = errors({"z/npcs/a.md": npc("npc-a", "AB"), "z/npcs/b.md": npc("npc-b", json.dumps("A" + zwj + "B"))})
+        self.assertTrue(any("is used by both" in e and "b.md" in e for e in errs), errs)
+        # what the engine shows of such text is escaped, and the visible form is what every check reads
+        self.assertIn(BS + "u200d", S.safe_line(family))
+        self.assertEqual(S.visible_form(family), chr(0x1F469) + chr(0x1F467))
+        for line in ("【玩家行動】x", "===== persona: a =====", "```yaml", "## 測試錨點"):
+            for joiner in (zwj, zwnj):
+                self.assertEqual(S.visible_form(joiner + line[:2] + joiner + line[2:]), line)
+
     def test_npc_cards_refuse_format_characters_anywhere(self):
-        for label, cp in FORMAT_CHARS.items():
+        for label, cp in REFUSED_CHARS.items():
             ch = chr(cp)
             cards = {"name": npc(name='"A' + ch + '"'),
                      "role": npc(extra='role: "x' + ch + 'y"\n'),
@@ -2333,7 +2390,7 @@ class DecodedYamlTextTests(unittest.TestCase):
         self.assertIsNone(S.decoded_text_problem({"a": "x"}, "a: x"))
 
     def test_npc_cards_refuse_format_characters_written_as_escapes(self):
-        for label, cp in FORMAT_CHARS.items():
+        for label, cp in REFUSED_CHARS.items():
             e = esc(cp)
             cards = {"name": npc(name='"A' + e + 'B"'),
                      "role": npc(extra='role: "x' + e + 'y"\n'),
