@@ -29,6 +29,7 @@ import tempfile
 import textwrap
 import threading
 import time
+import traceback
 import types
 import unittest
 from pathlib import Path
@@ -47,6 +48,13 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 import seed_mcp as M  # noqa: E402  (unit tests for the pure helpers)
 from theseed.fs import _posix as FS_POSIX, scratch as SCRATCH  # noqa: E402  (patch targets: where that code lives)
+from theseed.mcp import stdio as STDIO, termination as TERM, tools as TOOLS  # noqa: E402,F401
+from theseed.core.ids import FLAG_SET_RE  # noqa: E402
+from theseed.core.limits import ValidationLimits  # noqa: E402
+from theseed.core.types import Quest, Zone  # noqa: E402
+from theseed.pack import AuditReport, load_yaml, run_audit  # noqa: E402
+from theseed.pack.loader import MAX_FILE_BYTES as PACK_MAX_FILE_BYTES, load_zone_at  # noqa: E402
+import yaml  # noqa: E402
 
 TOOL_NAMES = ["audit_pack", "get_spec", "get_template", "list_templates",
               "nexus_convert", "scaffold_zone", "validate_zone", "validate_zone_files"]
@@ -1033,7 +1041,7 @@ class TestTools(ServerTestCase):
             scaffold = self.assert_ok(self.server.call_tool(
                 "scaffold_zone", {"zone_id": zone_id, "name": "旗標谷地"}))
             quest = scaffold["files"][f"quests/q-{zone_id}-intro.md"]
-            self.assertEqual(M.runtime.FLAG_SET_RE.findall(quest), [expected], zone_id)
+            self.assertEqual(FLAG_SET_RE.findall(quest), [expected], zone_id)
             summary = self.assert_ok(self.server.call_tool(
                 "validate_zone_files", {"files": scaffold["files"],
                                          "world_pack": scaffold["world_pack"]}))
@@ -1166,7 +1174,7 @@ class TestTools(ServerTestCase):
             zone = self.root / "zones" / f"zone-{index:03d}"
             zone.mkdir(parents=True)
             (zone / "environment.yaml").write_text(BROKEN_ENV, encoding="utf-8")
-        with mock.patch.object(M, "LIMITS", M.runtime.ValidationLimits(max_report_bytes=cap)):
+        with mock.patch.object(TOOLS, "LIMITS", ValidationLimits(max_report_bytes=cap)):
             server = local_server(self, self.root)
             return call(server, "audit_pack", path=".")
 
@@ -1186,15 +1194,15 @@ class TestTools(ServerTestCase):
         self.assertEqual(result["structuredContent"]["exit_status"], 1)
 
     def test_a_report_that_fits_has_no_truncation_header(self):
-        result = self.audit_with_report_cap(zones=3, cap=M.runtime.ValidationLimits().max_report_bytes)
+        result = self.audit_with_report_cap(zones=3, cap=ValidationLimits().max_report_bytes)
         text = result["content"][0]["text"]
         self.assertFalse(text.startswith("（報告已截斷"), text[:60])
         self.assertEqual(text.count("## ✗"), 3)
 
     def fake_report(self, text: str, failed: int):
         server = local_server(self, self.root)
-        report = M.runtime.AuditReport(text, 1, zones=failed, failed=failed, errors=failed)
-        with mock.patch.object(M.runtime, "run_audit_report", return_value=report):
+        report = AuditReport(text, 1, zones=failed, failed=failed, errors=failed)
+        with mock.patch.object(TOOLS, "run_audit_report", return_value=report):
             return call(server, "audit_pack", path=".")
 
     def test_an_escape_heavy_report_below_the_text_limit_still_carries_the_count(self):
@@ -1225,8 +1233,8 @@ class TestTools(ServerTestCase):
 
     def test_a_report_the_runtime_already_cut_always_carries_the_count(self):
         server = local_server(self, self.root)
-        report = M.runtime.AuditReport("## ✗ zones/a（1 errors）\n- x", 1, zones=40, failed=40, errors=40, truncated=True)
-        with mock.patch.object(M.runtime, "run_audit_report", return_value=report):
+        report = AuditReport("## ✗ zones/a（1 errors）\n- x", 1, zones=40, failed=40, errors=40, truncated=True)
+        with mock.patch.object(TOOLS, "run_audit_report", return_value=report):
             result = call(server, "audit_pack", path=".")
         self.assertTrue(result["content"][0]["text"].startswith("（報告已截斷；完整報告共 40 個失敗區塊）\n"))
 
@@ -1237,7 +1245,7 @@ class TestTools(ServerTestCase):
             (self.root / "world-pack.yaml").write_text(MINIMAL_WORLD, encoding="utf-8")
             (zone / "environment.yaml").write_text(MINIMAL_FILES["environment.yaml"], encoding="utf-8")
         server = M.SeedServer(self.root)
-        with mock.patch.object(M, "MAX_AUDIT_ZONES", 2):
+        with mock.patch.object(TOOLS, "MAX_AUDIT_ZONES", 2):
             structured, text = server.tool_audit_pack({"path": "."})
         self.assertFalse(structured["ok"])
         self.assertEqual(structured["exit_status"], 1)
@@ -1280,7 +1288,7 @@ class TestTools(ServerTestCase):
     def test_duplicated_text_is_clipped_once_per_copy(self):
         repo = fake_checkout(Path(self.tmp) / "bigrepo")
         (repo / "big-spec.md").write_text("x" * (M.MAX_RESULT_BYTES * 2), encoding="utf-8")
-        with mock.patch.object(M, "REPO_DIR", repo), \
+        with mock.patch.object(TOOLS, "REPO_DIR", repo), \
                 mock.patch.dict(M.SPECS, {"BIG_SPEC": "big-spec.md"}):
             server = M.SeedServer(self.root)            # the checkout is opened once, here
             structured, text = server.tool_get_spec({"name": "BIG_SPEC"})
@@ -1298,7 +1306,7 @@ class TestTools(ServerTestCase):
         server.tools["explode"] = M.Tool(
             name="explode", description="test only", input_schema=M.input_schema({}),
             output_schema=M.output_schema({}), empty={"ok": False}, handler=explode)
-        with mock.patch.object(M.traceback, "print_exc"):
+        with mock.patch.object(traceback, "print_exc"):
             response = server.process(
                 b'{"jsonrpc":"2.0","id":7,"method":"tools/call",'
                 b'"params":{"name":"explode","arguments":{}}}')
@@ -1311,7 +1319,7 @@ class TestTools(ServerTestCase):
         server = M.SeedServer(self.root)
         out = io.BytesIO()
         with mock.patch.object(M.SeedServer, "process", side_effect=RuntimeError("boom")), \
-                mock.patch.object(M.traceback, "print_exc"):
+                mock.patch.object(traceback, "print_exc"):
             code = server.serve(io.BytesIO(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n'), out)
         self.assertEqual(code, 0)
         lines = out.getvalue().splitlines()
@@ -1409,7 +1417,7 @@ class TestTemplateListing(unittest.TestCase):
         (templates / ".gitkeep").write_text("", encoding="utf-8")
         (templates / "broken.bin").write_bytes(b"\xff\xfe\x00")
         (templates / "empty.md").write_text("", encoding="utf-8")
-        patcher = mock.patch.object(M, "REPO_DIR", Path(self.tmp) / "repo")
+        patcher = mock.patch.object(TOOLS, "REPO_DIR", Path(self.tmp) / "repo")
         patcher.start()
         self.addCleanup(patcher.stop)
         self.server = M.SeedServer(self.tmp)
@@ -1559,7 +1567,7 @@ class TestContainment(ServerTestCase):
         (repo / "specs").mkdir()
         (self.base / "secret.md").write_text("secret", encoding="utf-8")
         os.symlink(self.base / "secret.md", repo / "specs" / "linked.md")
-        with mock.patch.object(M, "REPO_DIR", repo), mock.patch.dict(M.SPECS, {"LINKED": "specs/linked.md"}):
+        with mock.patch.object(TOOLS, "REPO_DIR", repo), mock.patch.dict(M.SPECS, {"LINKED": "specs/linked.md"}):
             server = M.SeedServer(self.root)
             with self.assertRaises(M.ToolError) as caught:
                 server.tool_get_spec({"name": "LINKED"})
@@ -1569,7 +1577,7 @@ class TestContainment(ServerTestCase):
         repo = fake_checkout(self.base / "repo2")
         (repo / "templates").rmdir()
         os.symlink(REPO / "templates", repo / "templates")
-        with mock.patch.object(M, "REPO_DIR", repo):
+        with mock.patch.object(TOOLS, "REPO_DIR", repo):
             with self.assertRaises(M.StartupError) as caught:
                 M.SeedServer(self.root)
         self.assertIn("symlink", str(caught.exception))
@@ -1667,7 +1675,7 @@ class TestYamlLimits(ServerTestCase):
         self.assertEqual(self.server.request("ping")["result"], {})
 
     def test_the_node_budget_is_a_file_error(self):
-        items = ", ".join(["x"] * (M.LIMITS.yaml_nodes + 100))
+        items = ", ".join(["x"] * (TOOLS.LIMITS.yaml_nodes + 100))
         env = ("atmosphere:\n  temperature_c: 17\n  weather_cycle: [" + items + "]\n"
                "hearing:\n  layers: [a]\ntouch:\n  ground_materials: [b]\nsmell:\n  primary_notes: [c]\n")
         started = time.monotonic()
@@ -1683,7 +1691,7 @@ class TestYamlLimits(ServerTestCase):
         for index in range(3):
             body = "".join(f"world_flag.flag_{index}_{n} = true\n" for n in range(1200))
             quests[f"quests/q-{index}.md"] = ("---\nquest_id: q\n---\n\n# q\n" + body)
-        with mock.patch.object(M, "LIMITS", M.runtime.ValidationLimits(max_flags=100)):
+        with mock.patch.object(TOOLS, "LIMITS", ValidationLimits(max_flags=100)):
             structured, _ = server.tool_validate_zone_files({"files": quests, "world_pack": MINIMAL_WORLD})
         self.assertFalse(structured["ok"])
         self.assertTrue(any("world flags" in e for e in structured["errors"]), structured["errors"])
@@ -1762,13 +1770,13 @@ class TestYamlLimits(ServerTestCase):
     def test_the_budgets_are_only_there_when_asked_for(self):
         """A library caller that passes no ValidationLimits gets no depth, node or number cap (the command line and this
         server always pass them). Anchors and aliases are refused either way."""
-        deep = "[" * (M.LIMITS.yaml_depth * 2) + "]" * (M.LIMITS.yaml_depth * 2)
-        self.assertEqual(len(M.runtime.load_yaml(deep)), 1)
-        with self.assertRaises(M.runtime.yaml.YAMLError):
-            M.runtime.load_yaml(deep, M.LIMITS)
-        for limits in (None, M.LIMITS):
-            with self.assertRaises(M.runtime.yaml.YAMLError, msg=limits):
-                M.runtime.load_yaml("a: &x 1\nb: *x\n", limits)
+        deep = "[" * (TOOLS.LIMITS.yaml_depth * 2) + "]" * (TOOLS.LIMITS.yaml_depth * 2)
+        self.assertEqual(len(load_yaml(deep)), 1)
+        with self.assertRaises(yaml.YAMLError):
+            load_yaml(deep, TOOLS.LIMITS)
+        for limits in (None, TOOLS.LIMITS):
+            with self.assertRaises(yaml.YAMLError, msg=limits):
+                load_yaml("a: &x 1\nb: *x\n", limits)
 
 
 # --------------------------------------------------------------------------- response size
@@ -1933,7 +1941,7 @@ class TestTermination(unittest.TestCase):
     """SIGTERM is a BaseException: nothing in the server or the runtime may swallow it."""
 
     def setUp(self):
-        self.addCleanup(setattr, M, "_terminating", None)          # the handler remembers the signal process-wide
+        self.addCleanup(setattr, TERM, "_terminating", None)          # the handler remembers the signal process-wide
         self.tmp = tempfile.mkdtemp(prefix="seed-mcp-term-")
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.tmpdir = Path(self.tmp) / "spool"
@@ -1970,12 +1978,12 @@ class TestTermination(unittest.TestCase):
 
     def test_the_loader_wrapper_does_not_swallow_it(self):
         server = M.SeedServer(self.root)
-        with mock.patch.object(M.runtime, "load_zone",
+        with mock.patch.object(TOOLS, "load_zone_at",
                                side_effect=M.TerminationSignal(signal.SIGTERM)):
             with self.assertRaises(M.TerminationSignal):
                 server.load_zone(self.root, self.root)
         # a SystemExit from the runtime is still an ordinary tool error
-        with mock.patch.object(M.runtime, "load_zone", side_effect=SystemExit("outside the root")):
+        with mock.patch.object(TOOLS, "load_zone_at", side_effect=SystemExit("outside the root")):
             with self.assertRaises(M.ToolError):
                 server.load_zone(self.root, self.root)
 
@@ -2159,7 +2167,7 @@ class TestCheckoutLifetime(unittest.TestCase):
         (decoy / "templates" / "quest.md").write_text("DECOY TEMPLATE\n", encoding="utf-8")
         (decoy / "specs").mkdir()
         (decoy / "specs" / "s.md").write_text("DECOY SPEC\n", encoding="utf-8")
-        with mock.patch.object(M, "REPO_DIR", trusted), mock.patch.dict(M.SPECS, {"PINNED": "specs/s.md"}):
+        with mock.patch.object(TOOLS, "REPO_DIR", trusted), mock.patch.dict(M.SPECS, {"PINNED": "specs/s.md"}):
             server = local_server(self, self.root)
             self.assertEqual(call(server, "get_spec", name="PINNED")["structuredContent"]["text"], "ORIGINAL SPEC\n")
             (Path(self.tmp) / "trusted").rename(Path(self.tmp) / "trusted.orig")        # an ancestor is swapped
@@ -2201,7 +2209,8 @@ class TestNonBlockingOpens(ServerTestCase):
         os.mkfifo(repo / "templates" / "weird.md")
         completed = run_snippet('''
             from pathlib import Path
-            M.REPO_DIR = Path(sys.argv[1])
+            from theseed.mcp import tools as T
+            T.REPO_DIR = Path(sys.argv[1])
             try:
                 M.read_template("weird.md")
             except M.ToolError as exc:
@@ -2247,7 +2256,7 @@ class TestWrongTypes(unittest.TestCase):
 
     def direct(self) -> list[str]:
         try:
-            return list(M.runtime.load_zone(self.zone_dir, boundary=self.root, limits=M.LIMITS).errors)
+            return list(load_zone_at(self.zone_dir, boundary=self.root, limits=TOOLS.LIMITS).errors)
         except SystemExit as exc:
             return [str(exc)]
 
@@ -2267,7 +2276,7 @@ class TestWrongTypes(unittest.TestCase):
     def assert_audit_agrees(self, root: Path | None = None) -> tuple[int, str]:
         """audit_pack says what the runtime says when it audits the original tree itself; (status, report)."""
         root = root or self.root
-        direct, code = M.runtime.run_audit(root, strict=True, max_zones=M.MAX_AUDIT_ZONES, limits=M.LIMITS)
+        direct, code = run_audit(root, strict=True, max_zones=M.MAX_AUDIT_ZONES, limits=TOOLS.LIMITS)
         result = call(M.SeedServer(root), "audit_pack", path=".")["structuredContent"]
         self.assertEqual((result["exit_status"], result["report"]), (code, direct))
         return code, direct
@@ -2392,26 +2401,26 @@ class TestWrongTypes(unittest.TestCase):
 
     def test_a_file_over_the_size_limit_is_that_files_error_and_a_file_where_a_folder_belongs_still_counts(self):
         (self.zone_dir / "npcs").mkdir()
-        (self.zone_dir / "npcs" / "huge.md").write_bytes(b"x" * (M.runtime.MAX_FILE_BYTES + 1))
+        (self.zone_dir / "npcs" / "huge.md").write_bytes(b"x" * (PACK_MAX_FILE_BYTES + 1))
         result = call(local_server(self, self.root), "audit_pack", path=".")
         self.assertTrue(result["isError"], result)
         self.assertIn("npcs/huge.md: is larger than", result["content"][0]["text"])
         (self.zone_dir / "npcs" / "huge.md").unlink()
         (self.zone_dir / "npcs").rmdir()
-        (self.zone_dir / "npcs").write_bytes(b"x" * (M.runtime.MAX_FILE_BYTES + 1))   # a file where a folder belongs
+        (self.zone_dir / "npcs").write_bytes(b"x" * (PACK_MAX_FILE_BYTES + 1))   # a file where a folder belongs
         self.assertIn("npcs/: must be a real directory inside the pack root", self.assert_audit_agrees()[1])
 
     def test_files_the_runtime_never_opens_are_never_read_and_cost_no_bytes(self):
         """Models, audio and textures are listed and then ignored, as the runtime ignores them: they neither hit
         the per-file limit nor spend the byte budget, and the report is the runtime's own."""
-        big = 2 * M.runtime.MAX_FILE_BYTES
+        big = 2 * PACK_MAX_FILE_BYTES
         for rel, size in (("assets/model.glb", big), ("zones/zone-a/portrait.png", big), ("zones/zone-a/npcs/face.png", big),
                           ("zones/zone-a/quests/map.json", 2), ("docs/notes.md", big), ("docs/README.txt", 3)):
             target = self.root / rel
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(b"x" * size)
-        small = M.runtime.ValidationLimits(max_read_bytes=4096)                  # a few small files, 8 MiB of assets
-        with mock.patch.object(M, "LIMITS", small):
+        small = ValidationLimits(max_read_bytes=4096)                  # a few small files, 8 MiB of assets
+        with mock.patch.object(TOOLS, "LIMITS", small):
             self.assertEqual(self.assert_audit_agrees()[0], 0)
 
     def test_a_link_to_a_directory_is_reported_and_never_followed_and_other_links_and_pipes_are_ignored(self):
@@ -2567,8 +2576,8 @@ class TestRootAndDescriptors(unittest.TestCase):
         repo = fake_checkout(Path(self.tmp) / "repo")
         for index in range(30):
             (repo / "templates" / f"t{index}.md").write_text("x", encoding="utf-8")
-        with mock.patch.object(M, "REPO_DIR", repo):
-            with mock.patch.object(M, "MAX_TEMPLATE_ENTRIES", 10):
+        with mock.patch.object(TOOLS, "REPO_DIR", repo):
+            with mock.patch.object(TOOLS, "MAX_TEMPLATE_ENTRIES", 10):
                 with self.assertRaises(M.ToolError) as caught:
                     M.template_names()
             self.assertIn("more than 10 entries", str(caught.exception))
@@ -2576,7 +2585,7 @@ class TestRootAndDescriptors(unittest.TestCase):
 
 
 class TestBudgetsThroughTheTools(unittest.TestCase):
-    """The budgets live in the runtime; the tools pass M.LIMITS and report what comes back, as a bounded result."""
+    """The budgets live in the runtime; the tools pass TOOLS.LIMITS and report what comes back, as a bounded result."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="seed-mcp-budget-")
@@ -2589,7 +2598,7 @@ class TestBudgetsThroughTheTools(unittest.TestCase):
             (self.root / self.zone / "npcs" / f"junk-{index}.txt").write_text("x", encoding="utf-8")
 
     def limited(self, **fields):
-        return mock.patch.object(M, "LIMITS", M.runtime.ValidationLimits(**fields))
+        return mock.patch.object(TOOLS, "LIMITS", ValidationLimits(**fields))
 
     def test_the_search_for_zones_that_spends_its_budget_is_an_audit_that_could_not_run(self):
         with self.limited(max_entries=3):
@@ -2616,7 +2625,7 @@ class TestBudgetsThroughTheTools(unittest.TestCase):
         self.assertEqual(result["structuredContent"]["exit_status"], 1)
 
     def test_an_oversized_file_is_refused_in_the_runtimes_words(self):
-        (self.root / self.zone / "environment.yaml").write_text("x" * (M.runtime.MAX_FILE_BYTES + 1), encoding="utf-8")
+        (self.root / self.zone / "environment.yaml").write_text("x" * (PACK_MAX_FILE_BYTES + 1), encoding="utf-8")
         result = call(local_server(self, self.root), "validate_zone", path=self.zone)
         self.assertTrue(any("environment.yaml: is larger than" in e for e in result["structuredContent"]["errors"]))
 
@@ -3129,11 +3138,11 @@ class TestDiagnosticBounds(ServerTestCase):
         result = self.server.call_tool("validate_zone", {"path": zone})
         errors = result["structuredContent"]["errors"]
         # the first few keys, the runtime's line about the rest, and the marker that says the list is partial
-        self.assertEqual(len(errors), M.LIMITS.max_unknown_keys + 2)
+        self.assertEqual(len(errors), TOOLS.LIMITS.max_unknown_keys + 2)
         self.assertIn("4990 more unknown keys are not listed", errors[-2])
         self.assertIn("共 5000 個", errors[-1])
         text = result["content"][0]["text"]
-        self.assertIn(f"：5000 個錯誤（僅列出前 {M.LIMITS.max_unknown_keys + 1} 個）", text.splitlines()[0])
+        self.assertIn(f"：5000 個錯誤（僅列出前 {TOOLS.LIMITS.max_unknown_keys + 1} 個）", text.splitlines()[0])
 
 
 # --------------------------------------------------------------------------- cursors and task augmentation
@@ -3241,8 +3250,7 @@ class TestPlatformSupport(unittest.TestCase):
 
     def test_the_server_refuses_to_start_before_it_touches_the_filesystem(self):
         with mock.patch.object(os, "supports_dir_fd", set()), \
-                mock.patch.object(M, "template_names", side_effect=AssertionError("the filesystem was touched")), \
-                mock.patch.object(M, "load_repo_module", side_effect=AssertionError("the filesystem was touched")):
+                mock.patch.object(TOOLS, "template_names", side_effect=AssertionError("the filesystem was touched")):
             with self.assertRaises(M.StartupError) as caught:
                 M.SeedServer(self.root)
         self.assertIn("unsupported platform", str(caught.exception))
@@ -3290,10 +3298,10 @@ class TestSigtermDeferral(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.addCleanup(self.assert_quiescent)
-        self.addCleanup(setattr, M, "_terminating", None)
+        self.addCleanup(setattr, TERM, "_terminating", None)
 
     def assert_quiescent(self):
-        self.assertEqual((M._critical, M._pending), (0, None), "the deferral state leaked")
+        self.assertEqual((TERM._critical, TERM._pending), (0, None), "the deferral state leaked")
 
     def assert_spool_empty(self):
         self.assertEqual(sorted(p.name for p in self.spool.iterdir()), [], "the scratch directory leaked")
@@ -3343,7 +3351,7 @@ class TestSigtermDeferral(unittest.TestCase):
             signal.raise_signal(signal.SIGTERM)          # ...and the signal's exception surfaces right here
             return handle
 
-        with mock.patch.object(M.os, "fdopen", fdopen_then_signal):
+        with mock.patch.object(os, "fdopen", fdopen_then_signal):
             with self.assertRaises(M.TerminationSignal):        # not OSError: Bad file descriptor
                 M.write_file_at(directory, "half-written", b"data")
         self.assertEqual(len(seen), 1)
@@ -3373,7 +3381,7 @@ class TestSigtermDeferral(unittest.TestCase):
                         signal.raise_signal(signal.SIGTERM)
                     real(received)
 
-                with mock.patch.object(M, "_hold", late_hold):
+                with mock.patch.object(TERM, "_hold", late_hold):
                     with self.assertRaises(M.TerminationSignal) as caught:       # delivered once the removal is done
                         with M.private_scratch() as scratch:
                             scratch.write(["file"], b"x")
@@ -3402,7 +3410,7 @@ class TestSigtermDeferral(unittest.TestCase):
         M._release()                                    # the inner section ends: still protected
         with self.assertRaises(M.TerminationSignal):
             M._release()                                # the outer one ends: delivered
-        self.assertEqual((M._critical, M._pending), (0, None))
+        self.assertEqual((TERM._critical, TERM._pending), (0, None))
         with self.assertRaises(M.TerminationSignal):
             M._exit_on_signal(signal.SIGTERM, None)     # outside any section it raises at once
 
@@ -3437,14 +3445,16 @@ class TestSigtermDeferral(unittest.TestCase):
 
 #: Starts the real server with one function wrapped so that a call stops there for good: the wrapper
 #: announces itself by creating a file and then waits until a signal ends the process. argv: the scripts
-#: directory, --root, the marker file, "module.function" (seed_mcp or runtime) and how many calls pass first.
+#: directory, --root, the marker file, "module.function" (seed_mcp, or tools for theseed.mcp.tools) and how many calls
+#: pass first.
 HOLD_AT = """
 import pathlib, sys, time
 sys.dont_write_bytecode = True
 sys.path.insert(0, sys.argv[1])
 import seed_mcp as M
+from theseed.mcp import tools as T
 scope, name = sys.argv[4].split(".")
-owner = M if scope == "seed_mcp" else M.runtime
+owner = M if scope == "seed_mcp" else T
 real, passed = getattr(owner, name), [int(sys.argv[5])]
 def hold(*args, **kwargs):
     if passed[0] > 0:
@@ -3493,7 +3503,7 @@ class TestSignalsMidCall(unittest.TestCase):
                 self.assertEqual(sorted(p.name for p in self.spool.iterdir()), [], "the scratch directory was left behind")
 
     def test_a_signal_during_validation_exits_with_nothing_left_behind(self):
-        self.interrupt("runtime.load_zone", 0,
+        self.interrupt("tools.load_zone_at", 0,
                        {"name": "validate_zone_files", "arguments": {"files": MINIMAL_FILES, "world_pack": MINIMAL_WORLD}},
                        "seed-mcp-*/zones/zone/README.md")
 
@@ -3536,7 +3546,7 @@ class TestFlagAnalysisOverTheTransport(ServerTestCase):
         self.assert_ok(result)
 
     def test_the_largest_chain_the_flag_budget_allows_validates(self):
-        result = self.validate(self.quests(self.chain(M.LIMITS.max_flags).splitlines(keepends=True), per_file=800))
+        result = self.validate(self.quests(self.chain(TOOLS.LIMITS.max_flags).splitlines(keepends=True), per_file=800))
         self.assert_ok(result)
 
     def test_a_loop_at_the_end_of_a_chain_is_reported_once_and_briefly(self):
@@ -3759,7 +3769,7 @@ class TestScratchWritesAreAnchored(unittest.TestCase):
             opened.append((descriptor, args))
             return real(descriptor, *args, **kwargs)
 
-        with mock.patch.object(M.os, "fdopen", spying):
+        with mock.patch.object(os, "fdopen", spying):
             M.write_file_at(fd, "via-fdopen", "bytes".encode())
         self.assertEqual(len(opened), 1)
         self.assertEqual(opened[0][1], ("wb",))
@@ -3993,8 +4003,8 @@ class TestUndecodableNames(ServerTestCase):
     def test_an_in_memory_quest_with_an_undecodable_stem_is_a_result_and_the_server_keeps_serving(self):
         server = local_server(self, self.root)
         server.initialized = True
-        quest = M.runtime.Quest(Path(self.BAD_NAME), {}, "", ["some_flag"], {})
-        zone = M.runtime.Zone(Path("z"), Path("."), {}, {"zone_id": "zone-x"}, "", {}, [], [quest], [])
+        quest = Quest(Path(self.BAD_NAME), {}, "", ["some_flag"], {})
+        zone = Zone(Path("z"), Path("."), {}, {"zone_id": "zone-x"}, "", {}, [], [quest], [])
         with mock.patch.object(server, "load_zone", return_value=zone):
             response = server.process(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
                 "name": "validate_zone_files", "arguments": {"files": MINIMAL_FILES, "world_pack": MINIMAL_WORLD}}}).encode())
@@ -4088,7 +4098,7 @@ class TestWorldPackPresence(unittest.TestCase):
             entered.append(True)
             raise AssertionError("a temporary directory was created for a request that is invalid")
 
-        with mock.patch.object(M, "private_scratch", scratch_must_not_be_made):
+        with mock.patch.object(TOOLS, "private_scratch", scratch_must_not_be_made):
             for bad in (None, 5, 1.5, True, [], {}, [MINIMAL_WORLD]):
                 with self.subTest(world_pack=bad):
                     result = call(self.server, "validate_zone_files", files=MINIMAL_FILES, world_pack=bad)
@@ -4143,7 +4153,7 @@ class TestSharedManifestOverTheTransport(ServerTestCase):
     def test_validating_one_zone_lists_a_few_keys_and_says_how_many_there_are(self):
         result = self.server.call_tool("validate_zone", {"path": "zones/zone-007"})
         errors = result["structuredContent"]["errors"]
-        self.assertEqual(len(errors), M.LIMITS.max_unknown_keys + 2)
+        self.assertEqual(len(errors), TOOLS.LIMITS.max_unknown_keys + 2)
         self.assertIn("990 more unknown keys are not listed", errors[-2])
         self.assertIn("共 1000 個", errors[-1])
         self.assertIn("1000 個錯誤", result["content"][0]["text"].splitlines()[0])
@@ -4296,12 +4306,12 @@ class TestDocumentation(unittest.TestCase):
     def test_reading_the_live_tree_and_what_that_allows_is_documented(self):
         """No private copy is made: edits made during one call can show as a mix of two states, but no read leaves the
         root and the per-call caps still hold."""
-        limits = M.LIMITS
+        limits = TOOLS.LIMITS
         self.assert_mentions("沒有私有複本", "兩個狀態", "不可能跑到 `--root` 之外",
                              f"目錄項目 {limits.max_entries:,}、讀取 {limits.max_read_bytes // (1024 * 1024)} MiB")
 
     def test_bounded_diagnostics_and_the_aggregate_budget_are_documented(self):
-        limits = M.LIMITS
+        limits = TOOLS.LIMITS
         self.assert_mentions("診斷在產生的當下就有界，不是事後才截", "照實計數", "只描述前 10 個", "從不對全部的鍵呼叫 `str()`",
                              "不是留下來的條數", "只解析一次", "整個驗證共用一份 YAML 工作預算",
                              "audit stopped", "真正的總數")
@@ -4329,7 +4339,7 @@ class TestDocumentation(unittest.TestCase):
         self.assertIn("每次執行只開啟這個根目錄一次", self.runtime_text)
 
     def test_enumeration_policies_are_documented(self):
-        limits = M.LIMITS
+        limits = TOOLS.LIMITS
         self.assert_mentions("os.scandir()", "計入預算", f"最多 {limits.max_depth} 層", "a symlinked directory is not followed",
                              f"項目預算 {limits.max_entries:,}")
         self.assertEqual((limits.max_entries, limits.max_read_bytes, limits.max_depth), (20_000, 64 * 1024 * 1024, 32))
@@ -4353,7 +4363,7 @@ class TestDocumentation(unittest.TestCase):
         self.assert_mentions("最多 200 條，最後那條", "32 KiB", "4 KiB", "UTF-8 位元組計",
                              f"最多 {M.MAX_LISTED_NAMES} 個", f"每個最多 {M.MAX_NAME_ECHO_CHARS} 字元")
         self.assert_mentions("20,000", "64 MiB")
-        limits = M.LIMITS
+        limits = TOOLS.LIMITS
         self.assert_mentions(f"{limits.max_flags:,}", f"{limits.max_dependency_edges:,}", f"{limits.max_graph_steps:,}",
                              f"{limits.max_diagnostics}", f"{limits.yaml_nodes:,}")
 
@@ -4362,7 +4372,7 @@ class TestDocumentation(unittest.TestCase):
         self.assertNotIn("整棵樹照列舉複製", self.text)
 
     def test_the_number_cap_and_the_signals_are_documented(self):
-        cap = M.LIMITS.yaml_number_chars
+        cap = TOOLS.LIMITS.yaml_number_chars
         self.assert_mentions(f"每個數字（整數或浮點數）最多 {cap} 個字元", "`SIGHUP`", "結束碼 143（`SIGHUP` 是 129）")
         self.assertIn(f"每個數字最多 {cap} 個字元", self.runtime_text)
         self.assertIn("invalid value (a list)", self.runtime_text)
