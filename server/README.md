@@ -7,6 +7,8 @@ server/
 ├── seed-server/          套件 theseed_server（指令 seed-server，或 python -m theseed_server）
 │   ├── src/theseed_server/   app.py（路由、認證、限制）、settings.py、token.py
 │   └── tests/test_server.py
+├── Dockerfile  Dockerfile.dockerignore  compose.yaml
+├── run_linux.sh  run_mac.sh  run_windows.ps1
 └── README.md
 ```
 
@@ -55,6 +57,33 @@ seed-server --root kernel/runtime/examples/mistweir --data ./seed-data
 - **並行**：同時處理的請求最多 `max_concurrency`（預設 4），再多就 `503` 加 `Retry-After`。同一個 session 的請求一次只處理一個。
 - **逾時**：處理超過 `request_timeout_seconds`（預設 30 秒）的請求回 `504` 加一則帶原 `id` 的 JSON-RPC 錯誤；那份工作會跑到結束（Python 的執行緒停不下來，工具本身各有預算），在那之前一直佔著它的並行名額。用戶端送完請求的時間上限是 `read_timeout_seconds`（預設 15 秒）。
 - **連線與 session**：同時最多 `max_connections` 條連線（多的直接關閉）與 `max_sessions` 個 session（閒置超過 `session_idle_seconds` 的會被結束）。
+
+## Docker
+
+映像只包伺服器與它用到的 SDK 套件（`theseed-core`、`-fs`、`-pack`、`-nexus`、`-mcp`），外加 MCP 工具要提供的範本與規格檔（放在映像裡的 `/opt/the-seed/checkout`）。自己的程式碼只從建置環境（這個倉庫）來，`server/Dockerfile.dockerignore` 只放行這些檔案；PyYAML 與建置工具從 PyPI 取得。
+
+- **基底**：`python:3.11-slim`，以多平台索引的 digest 釘住（amd64 與 arm64 同一個 digest）。
+- **多階段**：第一階段把套件建成 wheel，第二階段只裝 wheel（`--no-index`），不留建置工具與原始碼。
+- **非 root**：映像裡的使用者是 `10001:10001`；啟動腳本在 Linux 與 macOS 改用你自己的 uid／gid（`SEED_UID`、`SEED_GID`），所以 `/data` 裡的檔案（包括 token）是你的。
+- **健康檢查**：`HEALTHCHECK` 每 30 秒問一次 `/health`，只有世界包稽核通過才算健康。
+
+掛載照 Kars 的規矩，寫在 `compose.yaml`：
+
+| 容器內 | 來源（變數） | 模式 |
+| :--- | :--- | :--- |
+| `/packs` | `SEED_PACKS`：世界包根目錄 | 唯讀 |
+| `/config` | `SEED_CONFIG`：可以放 `server.json`（鍵見上） | 唯讀 |
+| `/data` | `SEED_DATA`：token（`secrets/token`），之後的存檔 | **唯一可寫** |
+
+全部是長格式 bind、來源必須是已存在的絕對路徑（`bind.create_host_path: false`：Docker 不會替你建目錄），沒有任何 `../`。容器本身的檔案系統唯讀、`/tmp` 是 tmpfs、capability 全部拿掉、`no-new-privileges`，埠只發佈在主機的 `127.0.0.1`。
+
+```bash
+server/run_linux.sh  /path/to/packs /path/to/config /path/to/data      # 或設 SEED_PACKS、SEED_CONFIG、SEED_DATA
+server/run_mac.sh    /path/to/packs /path/to/config /path/to/data
+powershell -ExecutionPolicy Bypass -File server\run_windows.ps1 -Packs C:\packs -Config C:\seed\config -Data C:\seed\data
+```
+
+三支腳本做同樣的事：**先檢查三個掛載來源，缺的全部列出來後停下**（結束碼 2，什麼都不啟動）；映像不存在就從這個 checkout 建（`SEED_IMAGE` 可以改名字）；`docker compose up -d`；等健康檢查有結果；最後印出 token 的指紋與 token 檔的位置（`<data>/secrets/token`，自己去讀，當成 `Authorization: Bearer <token>` 送出）。Windows 版把 `C:\…` 轉成 Docker Desktop 用的 `/c/…`。埠預設 8765，用 `SEED_PORT` 改。想先試試看：把 `kernel/runtime/examples/mistweir` 當成 packs 掛進去，`/health` 就會是 `ok`。
 
 ## 測試
 

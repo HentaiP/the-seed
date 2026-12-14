@@ -1,0 +1,25 @@
+# What the builder of server/Dockerfile may see (BuildKit reads <Dockerfile>.dockerignore next to the Dockerfile):
+# the packages the image installs and the files the MCP tools serve, nothing else of the repository.
+*
+!sdk/python/theseed-core
+!sdk/python/theseed-fs
+!sdk/python/theseed-pack
+!sdk/python/theseed-nexus
+!sdk/python/theseed-mcp
+!server/seed-server
+!templates
+!kernel/KERNEL_SPEC.md
+!kernel/world-pack.schema.yaml
+!kernel/sensory-bus.schema.yaml
+!kernel/combat-physics.schema.yaml
+!kernel/runtime/README.md
+!systems/CORE_MECHANICS_SPEC.md
+!nexus/NEXUS_PROTOCOL.md
+!AI_COLLABORATION.md
+!LICENSE
+**/__pycache__
+**/*.py[cod]
+**/*.egg-info
+**/build
+**/dist
+server/seed-server/tests

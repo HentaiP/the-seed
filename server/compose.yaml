@@ -1,0 +1,42 @@
+# The Seed server in Docker. Start it with run_linux.sh, run_mac.sh or run_windows.ps1: they build the image when it is
+# missing, check that all three mount sources exist (listing every missing one and starting nothing otherwise), and set
+# the variables below to absolute paths.
+#
+#   SEED_PACKS   the world-pack root        -> /packs   (read only)
+#   SEED_CONFIG  may hold server.json       -> /config  (read only)
+#   SEED_DATA    the token, later the saves -> /data    (the one writable mount)
+#
+# Every mount is a long-form bind of an existing absolute path (create_host_path: false). The container's own file
+# system is read only, /tmp is a tmpfs, every capability is dropped, and the port is published on the host's loopback.
+name: the-seed
+services:
+  seed-server:
+    image: ${SEED_IMAGE:-the-seed/seed-server:0.1.0}
+    user: "${SEED_UID:-10001}:${SEED_GID:-10001}"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "127.0.0.1:${SEED_PORT:-8765}:8765"
+    volumes:
+      - type: bind
+        source: ${SEED_PACKS:?set SEED_PACKS to the absolute path of the world-pack root}
+        target: /packs
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SEED_CONFIG:?set SEED_CONFIG to the absolute path of the configuration directory}
+        target: /config
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SEED_DATA:?set SEED_DATA to the absolute path of the data directory}
+        target: /data
+        bind:
+          create_host_path: false

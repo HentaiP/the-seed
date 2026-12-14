@@ -423,6 +423,18 @@ class SettingsTests(unittest.TestCase):
                     read_config(config)
                 self.assertIn(why, str(caught.exception))
 
+    def test_a_configuration_directory_is_read_when_it_holds_server_json(self):
+        from theseed_server.settings import build_parser, from_args
+        argv = ["--root", str(EXAMPLE), "--data", str(self.base / "d"), "--config-dir", str(self.base)]
+        self.assertEqual(from_args(build_parser().parse_args(argv)).port, 8765)          # none there: the defaults
+        (self.base / "server.json").write_text('{"port": 9100, "max_sessions": 3}', encoding="utf-8")
+        got = from_args(build_parser().parse_args(argv))
+        self.assertEqual((got.port, got.max_sessions), (9100, 3))
+        self.assertEqual(from_args(build_parser().parse_args(argv + ["--port", "9200"])).port, 9200)   # options win
+        (self.base / "server.json").write_text('{"secret": 1}', encoding="utf-8")
+        with self.assertRaises(ValueError):
+            from_args(build_parser().parse_args(argv))
+
     def test_settings_are_checked(self):
         base = Settings(root=EXAMPLE, data=self.base)
         for change, why in (({"host": "localhost"}, "IP address"), ({"port": 70000}, "port"),
