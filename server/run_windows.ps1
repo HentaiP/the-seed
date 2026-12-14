@@ -19,7 +19,9 @@
 # Windows PowerShell 5.1 turns what a native command writes to stderr into error records once its output is redirected,
 # and under $ErrorActionPreference = "Stop" the first of them ends the script: docker writes its progress there, and "No
 # such image". So every native command runs through Invoke-Native or Get-NativeOutput, with "Continue" for that call
-# alone, and only its exit code says whether it worked; "Stop" stays for the cmdlets.
+# alone, and only its exit code says whether it worked; "Stop" stays for the cmdlets. What they pass on is text: an
+# error record's line is its exception's message (the record's own ToString() of an empty line is the type name,
+# System.Management.Automation.RemoteException), and blank lines are dropped.
 param(
     [string]$Packs = $env:SEED_PACKS,
     [string]$Config = $env:SEED_CONFIG,
@@ -34,19 +36,31 @@ $Repo = Split-Path -Parent $Here
 $Image = if ($env:SEED_IMAGE) { $env:SEED_IMAGE } else { "the-seed/seed-server:0.1.0" }
 $Compose = Join-Path $Here "compose.yaml"
 
+function ConvertTo-NativeText($Item) {
+    # One line a native command printed, as text. Windows PowerShell 5.1 hands each stderr line back as an error record
+    # whose exception's message is the line; the record's ToString() of an empty line would be the exception's type name.
+    if ($Item -is [System.Management.Automation.ErrorRecord]) {
+        if ($null -ne $Item.Exception) { return [string]$Item.Exception.Message }
+        return [string]$Item.TargetObject
+    }
+    return [string]$Item
+}
+
 function Invoke-Native {
     # Run a native command and return its exit code. What it prints is passed on as plain text (its stderr to stderr),
-    # never as an error record; -Quiet drops it.
+    # never as an error record, blank lines left out; -Quiet drops it.
     param([Parameter(Mandatory = $true)][string]$FilePath, [string[]]$ArgumentList = @(), [switch]$Quiet)
     $ErrorActionPreference = "Continue"
     if ($Quiet) {
         & $FilePath @ArgumentList *> $null
     } else {
         & $FilePath @ArgumentList 2>&1 | ForEach-Object {
+            $text = ConvertTo-NativeText $_
+            if ([string]::IsNullOrWhiteSpace($text)) { return }
             if ($_ -is [System.Management.Automation.ErrorRecord]) {
-                [Console]::Error.WriteLine($_.ToString())
+                [Console]::Error.WriteLine($text)
             } else {
-                [Console]::Out.WriteLine([string]$_)
+                [Console]::Out.WriteLine($text)
             }
         }
     }
@@ -54,10 +68,12 @@ function Invoke-Native {
 }
 
 function Get-NativeOutput {
-    # Run a native command: its exit code (Code) and the lines it printed on stdout (Lines); its stderr is dropped.
+    # Run a native command: its exit code (Code) and the lines it printed on stdout as text, blank ones left out (Lines);
+    # its stderr is dropped.
     param([Parameter(Mandatory = $true)][string]$FilePath, [string[]]$ArgumentList = @())
     $ErrorActionPreference = "Continue"
-    $lines = @(& $FilePath @ArgumentList 2> $null)
+    $lines = @(& $FilePath @ArgumentList 2> $null | ForEach-Object { ConvertTo-NativeText $_ } |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     return [pscustomobject]@{ Code = [int]$LASTEXITCODE; Lines = $lines }
 }
 

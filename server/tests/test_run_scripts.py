@@ -5,10 +5,12 @@ which docker calls they make and with what, their exit codes and what they print
     python server/tests/test_run_scripts.py
 
 The stand-in answers the way docker does, stderr included: a missing image is an error message and exit code 1, and
-`docker build` and `docker compose` write their progress to stderr and exit 0. A script that takes stderr for failure is
-caught that way, as Windows PowerShell 5.1 does under $ErrorActionPreference = "Stop" once its output is redirected (as
-here). On Windows run_windows.ps1 runs under powershell.exe (Windows PowerShell 5.1) and under pwsh when it is installed;
-on Linux and macOS run_linux.sh and run_mac.sh run under sh, each where its hash tool is found.
+`docker build` and `docker compose` write their progress to stderr, blank lines among it, and exit 0. A script that
+takes stderr for failure is caught that way, as Windows PowerShell 5.1 does under $ErrorActionPreference = "Stop" once
+its output is redirected (as here), and so is one that prints an error record by its type name (what 5.1 gives for a
+blank stderr line: System.Management.Automation.RemoteException), which no script's output may ever contain. On
+Windows run_windows.ps1 runs under powershell.exe (Windows PowerShell 5.1) and under pwsh when it is installed; on Linux
+and macOS run_linux.sh and run_mac.sh run under sh, each where its hash tool is found.
 """
 
 from __future__ import annotations
@@ -58,8 +60,8 @@ if argv[:2] == ["image", "inspect"]:
         answer(0, out=["[{}]"])
     answer(1, out=["[]"], err=["Error response from daemon: No such image: " + argv[-1]])
 if argv[:1] == ["build"]:
-    answer(plan.get("build", 0), err=['#0 building with "default" instance using docker driver',
-                                      "#1 [internal] load build definition from Dockerfile", "#1 DONE 0.0s"])
+    answer(plan.get("build", 0), err=['#0 building with "default" instance using docker driver', "",
+                                      "#1 [internal] load build definition from Dockerfile", "#1 DONE 0.0s", ""])
 if argv[:2] == ["compose", "-f"] and len(argv) > 3:
     unset = [k for k in ("SEED_PACKS", "SEED_CONFIG", "SEED_DATA") if not os.environ.get(k)]
     if unset:
@@ -69,11 +71,13 @@ if argv[:2] == ["compose", "-f"] and len(argv) > 3:
         if plan.get("up", 0) == 0 and plan.get("token"):
             Path(plan["token"]).parent.mkdir(parents=True, exist_ok=True)
             Path(plan["token"]).write_bytes(TOKEN)
-        answer(plan.get("up", 0), err=[" Network the-seed_default  Created", " Container the-seed-seed-server-1  Started"])
+        answer(plan.get("up", 0), err=["", " Network the-seed_default  Created", "",
+                                       " Container the-seed-seed-server-1  Started"])
     if argv[3] == "ps":
         answer(0, out=["0123456789ab"])
     if argv[3] == "down":
-        answer(plan.get("down", 0), err=[" Container the-seed-seed-server-1  Removed", " Network the-seed_default  Removed"])
+        answer(plan.get("down", 0), err=[" Container the-seed-seed-server-1  Removed", "",
+                                         " Network the-seed_default  Removed"])
 if argv[:2] == ["inspect", "--format"]:
     answer(0, out=[plan.get("health", "healthy")])
 answer(99, err=["stand-in docker: unexpected call " + " ".join(argv)])
@@ -133,7 +137,9 @@ class ScriptCase(unittest.TestCase):
         done = subprocess.run(self.command(args), capture_output=True, timeout=300, env=self.environment(extra),
                               cwd=str(self.root))
         decode = (lambda b: b.decode("utf-8", "replace")) if not WINDOWS else (lambda b: b.decode("mbcs", "replace"))
-        return done.returncode, decode(done.stdout), decode(done.stderr), calls_of(self.state)
+        out, err = decode(done.stdout), decode(done.stderr)
+        self.assertNotIn("RemoteException", out + err)              # never an error record shown by its type name
+        return done.returncode, out, err, calls_of(self.state)
 
     def start_args(self) -> list[str]:
         raise NotImplementedError
@@ -393,6 +399,20 @@ class PowerShellScript(ScriptCase):
         self.assertEqual(code, 2)
         self.assertIn("-ProtectData is for starting", err)
         self.assertEqual(calls, [])
+
+    def test_what_docker_writes_to_stderr_comes_through_as_its_lines_without_blank_ones(self):
+        expected = {"start": ["#1 [internal] load build definition from Dockerfile",
+                              " Container the-seed-seed-server-1  Started"],
+                    "down": [" Container the-seed-seed-server-1  Removed", " Network the-seed_default  Removed"]}
+        for mode, args in (("start", self.start_args()), ("down", self.down_args())):
+            with self.subTest(mode=mode):
+                code, out, err, _ = self.run_script(args)
+                self.assertEqual(code, 0, out + err)
+                lines = err.replace("\r\n", "\n").split("\n")
+                self.assertEqual(lines[-1], "")                        # what follows the last newline
+                self.assertNotIn("", [line.strip() for line in lines[:-1]])
+                for line in expected[mode]:
+                    self.assertIn(line, lines)
 
 
 def powershell_case(shell: str):
