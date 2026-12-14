@@ -4007,7 +4007,7 @@ class TestTempParentTrust(unittest.TestCase):
     @unittest.skipIf(WINDOWS, POSIX_TRUST)
     def test_trusted_parents(self):
         for mode in (stat.S_IFDIR | 0o700, stat.S_IFDIR | 0o755, stat.S_IFDIR | 0o1777,
-                     stat.S_IFDIR | 0o775):                              # group-writable, but the server's own group
+                     stat.S_IFDIR | 0o1775):                             # group-writable, but sticky
             with self.subTest(oct(mode)):
                 self.assertIsNone(M.trust_problem(self.info(mode)))
         self.assertIsNone(M.trust_problem(self.info(stat.S_IFDIR | 0o1777, uid=0, gid=0)))      # /tmp
@@ -4018,6 +4018,9 @@ class TestTempParentTrust(unittest.TestCase):
         for label, info, needle in (
                 ("world-writable, not sticky", self.info(stat.S_IFDIR | 0o777), "not sticky"),
                 ("group-writable by another group", self.info(stat.S_IFDIR | 0o775, gid=other), "not sticky"),
+                # the server's own group is no private group of its own: another member could swap a new entry
+                ("group-writable by the server's own group", self.info(stat.S_IFDIR | 0o775), "not sticky"),
+                ("group-writable only, own group", self.info(stat.S_IFDIR | 0o770), "not sticky"),
                 ("owned by someone else", self.info(stat.S_IFDIR | 0o755, uid=os.geteuid() + 1), "owned by another user"),
                 ("not a directory", self.info(stat.S_IFREG | 0o644), "not a directory")):
             with self.subTest(label):

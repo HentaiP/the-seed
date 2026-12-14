@@ -395,9 +395,18 @@ class ScratchRootTests(TempTree):
         try:
             scratch.write("zone/card.md", b"WRITTEN")                       # a slash path, or its parts
             scratch.write(["zone", "other.md"], b"OTHER")
-            for bad in ("zone/../escape.md", "./x.md", "zone//y.md", "zone/card.md"):
+            for bad in ("zone/../escape.md", "./x.md", "zone//y.md", "zone/card.md", ""):
                 with self.subTest(bad), self.assertRaises(fs.ScratchError):
                     scratch.write(bad, b"x")
+            escape = self.base / "escaped.md"                               # a component that is a whole path
+            for bad in ([str(escape)], ["zone", str(escape)], ["zone/sub", "x.md"], ["zone", ".."], ["zone", ""],
+                        ("zone", "a" + os.sep + "b.md"), []):
+                with self.subTest(bad), self.assertRaises(fs.ScratchError):
+                    scratch.write(bad, b"x")
+            for bad in ([str(self.base / "made-outside")], ["zone", "a/b"], [".."]):
+                with self.subTest(bad), self.assertRaises(fs.ScratchError):
+                    scratch.dir(bad)
+            self.assertFalse(escape.exists() or (self.base / "made-outside").exists())
             with scratch.root() as written:
                 self.assertEqual(written.path, scratch.path)
                 if os.name == "nt":             # Windows keeps a directory in place while a handle below it is open

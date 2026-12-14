@@ -26,6 +26,17 @@ from theseed.core.text import bounded_repr
 from . import _posix, _windows
 
 
+def _names(rel) -> list[str]:
+    """The components of `rel` (a `/`-separated path or a sequence of names) as plain names below the scratch
+    directory: `..`, `.`, an empty name, one holding a separator (an absolute path given as one component included) is
+    refused (ScratchError), before anything is made."""
+    from .access import _plain_parts
+    try:
+        return list(_plain_parts(rel))
+    except OSError:
+        raise ScratchError("not a plain path below the private scratch directory") from None
+
+
 class ScratchError(Exception):
     """The scratch directory cannot be made, written, checked or opened; the message says why and quotes no content."""
 
@@ -197,14 +208,15 @@ def trust_problem(info: os.stat_result) -> str | None:
     """Why a directory cannot be the parent of a private directory (None when it can).
 
     Trusted means that nobody else can rename or replace the entries in it: owned by this server's user
-    or root, and not writable by group or others unless it is sticky (as /tmp is). A group-writable
-    directory of the server's own group is accepted: that is how a user's private group works.
+    or root, and writable by neither its group nor others unless it is sticky (as /tmp is). That holds for the
+    server's own group too: nothing here can tell a private group from one shared with other users, and a member of a
+    shared one could swap a new entry between its creation and its opening.
     """
     if not stat.S_ISDIR(info.st_mode):
         return "is not a directory"
     if info.st_uid not in (0, os.geteuid()):
         return f"is owned by another user (uid {info.st_uid})"
-    others = stat.S_IWOTH | (stat.S_IWGRP if info.st_gid != os.getegid() else 0)
+    others = stat.S_IWOTH | stat.S_IWGRP
     if info.st_mode & others and not info.st_mode & stat.S_ISVTX:
         return (f"is writable by other users (mode {stat.S_IMODE(info.st_mode):04o}) and is not sticky, "
                 "so they could rename what is inside it")
@@ -323,8 +335,9 @@ class Scratch:
         raise ScratchError("cannot find an unused name for the directory")
 
     def dir(self, parts: list[str] | tuple[str, ...]) -> int:
-        """The descriptor of a directory below the scratch directory, creating it (and its parents) once."""
-        key = tuple(parts)
+        """The descriptor of a directory below the scratch directory, creating it (and its parents) once. Every
+        component is a plain name (`_names`)."""
+        key = tuple(_names(list(parts)))
         if not key:
             return self.fd
         fd = self._dirs.get(key)
@@ -334,9 +347,12 @@ class Scratch:
 
     def write(self, rel, data: bytes) -> None:
         """Create the file `<scratch>/rel` (a `/`-separated path, or its parts; its directories as needed) and write
-        `data` to it. Every name is created exclusively below its parent's descriptor: `..`, `.`, an empty name or one
-        that exists already is refused (ScratchError)."""
-        parts = rel.split("/") if isinstance(rel, str) else list(rel)
+        `data` to it. Every component, of a string or of a sequence, is a plain name (`_names`: no separator, no
+        absolute path), and every name is created exclusively below its parent's descriptor: one that exists already is
+        refused too (ScratchError)."""
+        parts = _names(rel)
+        if not parts:
+            raise ScratchError("a file name is needed")
         write_file_at(self.dir(parts[:-1]), parts[-1], data)
 
     def root(self) -> "PackRoot":
@@ -466,8 +482,9 @@ class WindowsScratch:
         raise ScratchError("cannot find an unused name for the directory")
 
     def dir(self, parts) -> object:
-        """The handle of a directory below the scratch directory, made (exclusively, private) the first time."""
-        key = tuple(parts)
+        """The handle of a directory below the scratch directory, made (exclusively, private) the first time; every
+        component a plain name (`_names`, then the Windows name rules)."""
+        key = tuple(_names(list(parts)))
         if not key:
             return self.handle
         held = self._dirs.get(key)
@@ -482,7 +499,9 @@ class WindowsScratch:
     def write(self, rel, data: bytes) -> None:
         """Create the file `<scratch>/rel` exclusively (its directories as needed) and write `data` to it; a name that is
         not plain, or one that exists already, is refused (ScratchError)."""
-        parts = rel.split("/") if isinstance(rel, str) else list(rel)
+        parts = _names(rel)
+        if not parts:
+            raise ScratchError("a file name is needed")
         try:
             created = _windows.create_file(self.dir(parts[:-1]), parts[-1], private=True)
         except OSError as exc:
