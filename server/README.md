@@ -54,6 +54,7 @@ seed-server --root kernel/runtime/examples/mistweir --data ./seed-data
 
 - **token**：第一次啟動時產生（`secrets.token_urlsafe(32)`），寫進 `<data>/secrets/token`，之後每次啟動沿用。檔案裡只有 token 本身（沒有換行），所以檔案的 SHA-256 就是它的指紋；日誌與啟動腳本只顯示指紋的前 8 個十六進位字，從不顯示 token。請求以 `Authorization: Bearer <token>` 帶上，比對用固定時間的 `hmac.compare_digest`。換 token：刪掉檔案再重啟。
 - **Origin**：帶 `Origin` 標頭的請求（瀏覽器發出的）除非該來源在 `allowed_origins` 裡，一律 `403`，防 DNS rebinding。
+- **請求的邊界**：一個請求到哪裡結束，從不含糊：帶任何 `Transfer-Encoding` 的一律 `411`；`Content-Length` 不只一個、或不是純 ASCII 數字（`+2`、`2_0`、全形或其他文字的數字都算）的一律 `400`；會直接回答的無本文路由（`GET`／`HEAD /health`、`DELETE /mcp`）帶了本文就 `400`；任何錯誤回答都關閉連線，所以沒讀的位元組不會被當成下一個請求。
 - **大小**：先看 `Content-Length`：沒有就 `411`，超過 `max_body_bytes`（預設 1 MiB，與 stdio 一行的上限相同）就 `413`，本文一個位元組都不讀。`Content-Type` 必須是 `application/json`（否則 `415`），`Accept` 必須允許 `application/json`（否則 `406`）。
 - **並行**：同時處理的請求最多 `max_concurrency`（預設 4），再多就 `503` 加 `Retry-After`。同一個 session 的請求一次只處理一個。
 - **逾時**：處理超過 `request_timeout_seconds`（預設 30 秒）的請求回 `504` 加一則帶原 `id` 的 JSON-RPC 錯誤；那份工作會跑到結束（Python 的執行緒停不下來，工具本身各有預算），在那之前一直佔著它的並行名額。用戶端送完請求的時間上限是 `read_timeout_seconds`（預設 15 秒）。

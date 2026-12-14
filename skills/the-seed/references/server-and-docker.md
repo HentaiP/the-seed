@@ -64,6 +64,11 @@ max_sessions, port, read_timeout_seconds, request_timeout_seconds, session_idle_
 Other refusals of `POST /mcp`: no `Content-Length` 411, over `max_body_bytes` 413 (the body is never read), not
 `application/json` 415, an `Accept` that excludes JSON 406, too many requests at once 503 with `Retry-After`.
 
+Framing, on every route: any `Transfer-Encoding` is `411 a Content-Length is required: transfer codings are not
+accepted`; more than one `Content-Length`, or one that is not ASCII digits, is `400 a request has at most one
+Content-Length, of ASCII digits`; a body sent to `GET`/`HEAD /health` or `DELETE /mcp` is `400 this route takes no
+request body`. Every error answer closes the connection, so bytes left unread are never taken for another request.
+
 ## The token
 
 - Made on the first start (`secrets.token_urlsafe(32)`, 43 characters), written to `DATA/secrets/token` through

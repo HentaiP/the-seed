@@ -17,6 +17,11 @@ answers are byte for byte what `seed-mcp` writes on stdout. A request that is no
 (400 without it, 404 for one that is unknown or ended) and, when it sends MCP-Protocol-Version, the version the session
 negotiated (400 otherwise).
 
+Framing: a request's end is never in doubt. A Transfer-Encoding of any kind is refused (411), and so is more than one
+Content-Length or one that is not ASCII digits (400); a body is refused where a route that takes none would answer
+(GET or HEAD /health, DELETE /mcp: 400); and every answer that may leave bytes of the request unread (any error)
+closes the connection, so they are never read as another request.
+
 Limits: the body is read only when its Content-Length is within `max_body_bytes` (411 without one, 413 above it); at most
 `max_concurrency` requests are worked on at once (503 with Retry-After beyond that); a request that runs longer than
 `request_timeout_seconds` is answered with a JSON-RPC error and 504 (its work goes on to its end, still holding its slot,
@@ -31,6 +36,7 @@ from __future__ import annotations
 import concurrent.futures
 import http.server
 import json
+import re
 import secrets
 import signal
 import socket
@@ -53,6 +59,8 @@ HEALTH_PATH = "/health"
 RESERVED = {"/play": "the play API (sessions, turns, cancelling) is an open RFC; see rfcs/",
             "/assets": "the asset catalogue and its sources are an open RFC; see rfcs/"}
 STOP_SIGNALS = ("SIGTERM", "SIGINT", "SIGHUP", "SIGBREAK")
+LENGTH_RE = re.compile(r"\A[0-9]{1,15}\Z")         # a Content-Length: ASCII digits, nothing else (int() takes more)
+BODYLESS = {(HEALTH_PATH, "GET"), (HEALTH_PATH, "HEAD"), (MCP_PATH, "DELETE")}     # served without reading a body
 TEXT = "text/plain; charset=utf-8"
 JSON = "application/json"
 
@@ -210,8 +218,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_OPTIONS(self) -> None:
         self.route("OPTIONS")
 
+    def framing(self, method: str, path: str) -> int | None:
+        """The length of this request's body (0 for none), or None when an answer has been sent instead (and the
+        connection is closed by it): a transfer coding of any kind, more than one Content-Length or one that is not
+        ASCII digits, or a body on a route that would answer it without reading it (an error closes the connection
+        anyway)."""
+        if self.headers.get_all("Transfer-Encoding"):
+            self.reply(411, b"411 a Content-Length is required: transfer codings are not accepted\n")
+            return None
+        lengths = [value.strip(" \t") for value in self.headers.get_all("Content-Length") or []]
+        if len(lengths) > 1 or (lengths and not LENGTH_RE.match(lengths[0])):
+            self.reply(400, b"400 a request has at most one Content-Length, of ASCII digits\n")
+            return None
+        size = int(lengths[0]) if lengths else 0
+        if size and (path, method) in BODYLESS:
+            self.reply(400, b"400 this route takes no request body\n")
+            return None
+        return size
+
     def route(self, method: str) -> None:
         path = self.path.split("?", 1)[0]
+        size = self.framing(method, path)
+        if size is None:
+            return
         if path == HEALTH_PATH:
             if method not in ("GET", "HEAD"):
                 return self.reply(405, b"405 method not allowed\n", headers={"Allow": "GET, HEAD"})
@@ -224,7 +253,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.reply(403, b"403 requests from this origin are not allowed\n")
         if path == MCP_PATH:
             if method == "POST":
-                return self.post_mcp()
+                return self.post_mcp(size)
             if method == "DELETE":
                 return self.delete_session()
             return self.reply(405, b"405 method not allowed: POST JSON-RPC here (this server opens no event stream)\n",
@@ -243,23 +272,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------------ the MCP endpoint
 
-    def read_body(self) -> bytes | None:
-        """The request body within the limit; None when an answer has already been sent instead."""
+    def read_body(self, size: int) -> bytes | None:
+        """The request body (`size` bytes, as `framing` read its length) within the limit; None when an answer has
+        already been sent instead."""
         if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != JSON:
             self.reply(415, b"415 the body must be application/json\n")
             return None
         if not accepts_json(self.headers.get("Accept")):
             self.reply(406, b"406 the answer is application/json, which the Accept header does not allow\n")
             return None
-        if "chunked" in self.headers.get("Transfer-Encoding", "").lower() or self.headers.get("Content-Length") is None:
+        if self.headers.get("Content-Length") is None:
             self.reply(411, b"411 a Content-Length is required\n")
-            return None
-        try:
-            size = int(self.headers["Content-Length"])
-            if size < 0:
-                raise ValueError
-        except ValueError:
-            self.reply(400, b"400 the Content-Length is not a number of bytes\n")
             return None
         if size > self.app.settings.max_body_bytes:
             self.reply(413, f"413 a request may be at most {self.app.settings.max_body_bytes} bytes\n".encode())
@@ -270,8 +293,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return None
         return body
 
-    def post_mcp(self) -> None:
-        body = self.read_body()
+    def post_mcp(self, size: int) -> None:
+        body = self.read_body(size)
         if body is None:
             return
         try:

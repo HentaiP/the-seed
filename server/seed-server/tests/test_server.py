@@ -227,6 +227,62 @@ class BodyTests(Running):
         self.assertEqual((status, json.loads(body)["error"]["code"]), (400, -32700))
 
 
+class FramingTests(Running):
+    """Where a request ends is never in doubt: one Content-Length, ASCII digits only, no transfer coding, no body on a
+    route that takes none; and a connection whose next bytes cannot be trusted is closed after the answer."""
+
+    def setUp(self):
+        super().setUp()
+        self.start(max_body_bytes=4096)
+
+    def exchange(self, data: bytes) -> bytes:
+        with socket.create_connection(("127.0.0.1", self.port), timeout=30) as s:
+            s.sendall(data)
+            chunks = []
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            return b"".join(chunks)
+
+    def post(self, headers: bytes, body: bytes = b"{}") -> bytes:
+        return self.exchange(b"POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + self.app.token.encode()
+                             + b"\r\nContent-Type: application/json\r\n" + headers + b"\r\n" + body)
+
+    def test_a_length_that_is_not_one_ascii_decimal_number_is_refused(self):
+        for lengths in ([b"2", b"2"], [b"2", b"3"], [b"+2"], [b" 2x"], [b"2_0"], [b"\xd9\xa2"], [b"0x2"], [b"-0"],
+                        [b"9" * 30]):
+            with self.subTest(lengths=lengths):
+                answer = self.post(b"".join(b"Content-Length: " + n + b"\r\n" for n in lengths))
+                self.assertTrue(answer.startswith(b"HTTP/1.1 400 ") or answer.startswith(b"HTTP/1.1 413 "), answer[:60])
+                self.assertEqual(answer.count(b"HTTP/1.1 "), 1)                   # one answer, then the end
+
+    def test_a_transfer_coding_is_refused_whatever_it_is(self):
+        for coding in (b"chunked", b"gzip", b"identity", b"gzip, chunked"):
+            with self.subTest(coding=coding):
+                answer = self.post(b"Transfer-Encoding: " + coding + b"\r\nContent-Length: 2\r\n")
+                self.assertTrue(answer.startswith(b"HTTP/1.1 411 "), answer[:60])
+                self.assertEqual(answer.count(b"HTTP/1.1 "), 1)
+
+    def test_a_body_on_a_route_that_takes_none_is_refused_and_never_read_as_a_request(self):
+        smuggled = b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n"
+        for method, path, status in ((b"GET", b"/health", b"400"), (b"HEAD", b"/health", b"400"),
+                                     (b"DELETE", b"/mcp", b"400"), (b"GET", b"/mcp", b"405"), (b"GET", b"/play/x", b"501"),
+                                     (b"GET", b"/nope", b"404"), (b"POST", b"/health", b"405")):
+            with self.subTest(method=method, path=path):
+                answer = self.exchange(method + b" " + path + b" HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer "
+                                       + self.app.token.encode() + b"\r\nMcp-Session-Id: s\r\nContent-Length: "
+                                       + str(len(smuggled)).encode() + b"\r\n\r\n" + smuggled)
+                self.assertTrue(answer.startswith(b"HTTP/1.1 " + status + b" "), answer[:60])
+                self.assertEqual(answer.count(b"HTTP/1.1 "), 1)                   # the body was not a second request
+
+    def test_a_bodyless_request_on_a_kept_connection_is_still_served(self):
+        two = b"GET /health HTTP/1.1\r\nHost: x\r\n\r\nGET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        answer = self.exchange(two)
+        self.assertEqual(answer.count(b"HTTP/1.1 200 "), 2)
+
+
 class SessionTests(Running):
     def setUp(self):
         super().setUp()
