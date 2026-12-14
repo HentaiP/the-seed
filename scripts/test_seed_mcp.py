@@ -4316,8 +4316,10 @@ class TestDocumentation(unittest.TestCase):
         self.assertNotIn("會碰到檔案系統的工具會回報不支援", self.text)
 
     def test_the_root_lifetime_policy_is_documented(self):
-        self.assert_mentions("這一層不保證的事", "啟動時解析成一個真實路徑", "不再握著 `--root` 的描述符")
-        self.assertNotIn("沒有任何要求會再用路徑名稱重開它們", self.text)
+        self.assert_mentions("只在啟動時開啟一次", "描述符一直握著", "不再用名字找", "theseed.fs.PackRoot",
+                             "`--root` 整個被刪除時")
+        self.assertNotIn("不再握著 `--root` 的描述符", self.text)            # the policy before the root was pinned
+        self.assertIn("每次執行只開啟這個根目錄一次", self.runtime_text)
 
     def test_enumeration_policies_are_documented(self):
         limits = M.LIMITS
