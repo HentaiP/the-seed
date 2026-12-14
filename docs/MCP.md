@@ -34,7 +34,7 @@ seed-mcp --root ./my-pack --checkout ~/the-seed
 python3 scripts/test_seed_mcp.py
 ```
 
-需要 Python 3.11+ 與 PyYAML，以及 POSIX 的檔案描述符相對操作（**不支援 Windows**：那裡沒有這些操作，伺服器會以結束碼 2 退出；Linux 與 macOS 可用）：`dir_fd=`（`open`、`stat`、`mkdir`、`unlink`、`rmdir`——runtime 讀世界包、伺服器建立與清除私有暫存目錄都靠它）、不跟隨符號連結的 `stat`、對目錄描述符的 `os.scandir()`，與 `O_NOFOLLOW`、`O_NONBLOCK`、`O_DIRECTORY`、`O_NOCTTY`、`O_CLOEXEC` 這五個旗標（Linux 與 macOS 都有）。**伺服器在碰任何檔案之前先檢查這些**：少了任何一項就不啟動——stderr 一行 `seed_mcp: unsupported platform: …`、結束碼 2、stdout 沒有任何輸出——不會退化成較弱的讀取，也不會啟動後才讓個別工具報錯。`--root` 不存在或不是目錄同樣是 stderr 一行加結束碼 2。stdout 只輸出協定訊息，其餘一律走 stderr；伺服器不寫 `.pyc`。
+需要 Python 3.11+ 與 PyYAML。Linux 與 macOS 用 POSIX 的檔案描述符相對操作：`dir_fd=`（`open`、`stat`、`mkdir`、`unlink`、`rmdir`——runtime 讀世界包、伺服器建立與清除私有暫存目錄都靠它）、不跟隨符號連結的 `stat`、對目錄描述符的 `os.scandir()`，與 `O_NOFOLLOW`、`O_NONBLOCK`、`O_DIRECTORY`、`O_NOCTTY`、`O_CLOEXEC` 這五個旗標。Windows 用 `theseed.fs` 的 **windows 後端**：根目錄以 handle 開啟一次，其下每一層都相對於上一層的 handle 開啟（`NtCreateFile` 的 `RootDirectory`），開的是 reparse point 本身而不是它指向的地方，符號連結、junction、掛載點等任何 reparse point 一律拒收；名稱照 Windows 的規則檢查（`CON`、`NUL.md` 這類裝置名、`:` 的替代資料流、結尾的點或空白都拒收）。**伺服器在碰任何檔案之前先檢查平台**：兩種都沒有的平台就不啟動——stderr 一行 `seed_mcp: unsupported platform: …`、結束碼 2、stdout 沒有任何輸出——不會退化成較弱的讀取，也不會啟動後才讓個別工具報錯。`--root` 不存在或不是目錄同樣是 stderr 一行加結束碼 2。stdout 只輸出協定訊息，其餘一律走 stderr；伺服器不寫 `.pyc`。
 
 ## 工具一覽
 
@@ -90,6 +90,8 @@ python3 scripts/test_seed_mcp.py
 {"mcpServers": {"the-seed": {"command": "python3", "args": ["scripts/seed_mcp.py", "--root", "."]}}}
 ```
 
+Windows 上通常沒有 `python3` 這個指令：用 Python 啟動器 `py`（`"command": "py", "args": ["-3.11", "scripts\\seed_mcp.py", "--root", "."]`），或直接寫直譯器的完整路徑。
+
 `--root` 的相對路徑以啟動時的工作目錄為準。要驗證別的倉庫裡的世界包，把 `--root` 指到那個倉庫；`templates/` 與規格仍然讀本倉庫（`scripts/seed_mcp.py` 所在的 checkout），不受 `--root` 影響。安裝後的 `seed-mcp` 讀的是 SDK 所在的 checkout（以 `sdk/python/dev-install.sh` 的 editable 模式安裝時就是這個倉庫）；不是從 checkout 安裝的話，用 `--checkout <目錄>` 指定一個 the-seed 的 clone（放著 `templates/` 與 `kernel/` 的那個目錄），它和 `--root` 一樣在啟動時開啟一次、之後一直握著。範本與規格不隨套件安裝（只有一份來源：checkout）。沒有 checkout 也沒給 `--checkout` 時，伺服器在 stderr 印一行說明（點名 `--checkout`）後以結束碼 2 退出。
 
 ## 寫入 → 驗證 → 修正
@@ -126,8 +128,9 @@ python3 scripts/test_seed_mcp.py
 
 - **不連網**：沒有任何 socket，不呼叫外部服務。
 - **不執行外部程式**：不 spawn 子行程，也不把使用者給的內容當程式執行。
-- **只有私有暫存目錄會被寫入**：只有 `validate_zone_files` 會寫：它用一個私有暫存目錄組出 `<tmp>/world-pack.yaml` 與 `<tmp>/zones/zone/...`，runtime 就在那裡驗證；其餘工具不寫任何東西。成功、驗證失敗、丟錯、呼叫中途收到 `SIGTERM` 或 `SIGHUP`（終端機或父行程關閉時送的）都會在呼叫結束時刪除。暫存目錄建不起來（`TMPDIR` 不存在、不可寫、不受信任，見下）是一般的工具錯誤，不是內部錯誤。**這項保證有範圍**：目錄的建立與刪除這兩段期間，`SIGTERM` 與 `SIGHUP` 只被記下、等該段結束才生效（所以不會建到一半或刪到一半）；落在「刪除段開始前」那一瞬間的也一樣，伺服器接住後仍照常進入受保護段、刪完才把它再拋出；其餘時間收到會在下一個位元組碼邊界中斷呼叫，由 `finally` 清掉目錄。**不保證**：`SIGKILL`、斷電、作業系統層級的故障；以及檔案系統拒絕刪除的時候（會在 stderr 報告，目錄留在原地）。`SIGINT` 沒有延後機制。
+- **只有私有暫存目錄會被寫入**：只有 `validate_zone_files` 會寫：它用一個私有暫存目錄組出 `<tmp>/world-pack.yaml` 與 `<tmp>/zones/zone/...`，runtime 就在那裡驗證；其餘工具不寫任何東西。成功、驗證失敗、丟錯、呼叫中途收到 `SIGTERM` 或 `SIGHUP`（終端機或父行程關閉時送的；Windows 上是 Ctrl+Break）都會在呼叫結束時刪除。暫存目錄建不起來（`TMPDIR` 不存在、不可寫、不受信任，見下）是一般的工具錯誤，不是內部錯誤。**這項保證有範圍**：目錄的建立與刪除這兩段期間，`SIGTERM` 與 `SIGHUP` 只被記下、等該段結束才生效（所以不會建到一半或刪到一半）；落在「刪除段開始前」那一瞬間的也一樣，伺服器接住後仍照常進入受保護段、刪完才把它再拋出；其餘時間收到會在下一個位元組碼邊界中斷呼叫，由 `finally` 清掉目錄。**不保證**：`SIGKILL`、斷電、作業系統層級的故障；以及檔案系統拒絕刪除的時候（會在 stderr 報告，目錄留在原地）。`SIGINT` 沒有延後機制。
   - **暫存目錄的位置是明確選出來、而且要受信任的。** `TMPDIR` 有設（非空字串）就**只**用它：必須是絕對路徑，沒有「退而求其次」——設錯了就是一則工具錯誤，訊息點名 `TMPDIR` 與原因，不會悄悄改用別處。沒設（或空字串）才依序試 `/tmp`、`/var/tmp`、`/usr/tmp`。**絕不會用目前工作目錄**（Python 的 `tempfile` 在所有候選都失敗時最後會退到那裡，所以本伺服器不用它）。選到的目錄只開啟一次（符號連結由核心一次解析）並釘住，而且必須是「別人改不了裡面的項目」的目錄：擁有者是伺服器的使用者或 root，並且群組與其他人都不可寫——有 sticky 位元的除外（`/tmp` 就是這樣）；伺服器自己的群組可寫也接受（使用者私有群組的常見情形）。不合格同樣是工具錯誤，說明是哪個目錄、為什麼不行。
+  - **Windows 上**：`TMPDIR` 有設就只用它，沒設就用使用者自己的 `TEMP`（再來 `TMP`）；暫存目錄建立時就帶一份只給目前使用者完整權限的受保護 DACL（相當於 0700），以 handle 釘住，底下的目錄與檔案都相對於 handle 以「不得已存在」的方式建立，runtime 也經由同一個 handle 讀回；清除經由 handle，最後刪掉目錄本身——就算它已被改名搬走。底下還有開著的 handle 時，Windows 本身就不允許把這個目錄或它的祖先改名。
   - **寫入與清除都相對於釘住的描述符，不經路徑。** 暫存目錄本身（隨機名稱、模式 0700）與其父目錄都只在建立時開啟一次；底下每個目錄用 `mkdir(dir_fd=)` 建立、每個檔案用 `O_CREAT|O_EXCL|O_NOFOLLOW` 相對於上層描述符建立（名稱已存在、或是符號連結，一律失敗，不會被沿用或跟隨），內容經由 `os.fdopen` 在**剛建立的那個描述符**上寫出。所以呼叫進行中有人把暫存目錄、或它的任何祖先目錄改名、換成符號連結，寫入仍然落在原本那個目錄裡，不會被導到別處。runtime 只收路徑，所以它讀的是路徑：驗證**前後**各檢查一次這個路徑是否仍然指向釘住的那個目錄，不是就整個呼叫失敗（`the private scratch directory was moved or replaced while the call was running`），不會拿別處的東西當結果。清除同樣走描述符：清空靠的是釘住的目錄本身（符號連結只刪連結、絕不跟隨），再依名稱移除它——名稱仍然指向它才移除；被改名搬走的，Linux 用 `/proc/self/fd`、macOS 用 `F_GETPATH` 找到它現在的位置後移除，找不到就留下一個已清空的空目錄並在 stderr 報告。
 - **讀檔由 runtime 的載入器負責，伺服器沒有自己的一套**：
   - 世界包裡的每個檔案，都是從 `--root`（或稽核目標）出發、逐段以 `O_NOFOLLOW` 往下開的（`open_beneath`）：任何一段是符號連結就失敗，開完用 `fstat()` 在**讀取任何位元組之前**確認是一般檔案；一個在列出之後才被換成 FIFO 的檔案會因為 `O_NONBLOCK` 而立刻開起來、立刻被型別檢查拒絕，不會讓單執行緒的伺服器卡在 `open()`。讀進來的位元組就是被驗證的位元組：沒有「檢查的是 A、驗證的是 B」，也沒有先複製一份再驗證。`templates/` 與規格用同一個讀檔函式、固定在本倉庫的 checkout 上，不是 `--root`；跨世界轉換的規則是 SDK 的 `theseed.nexus`，不再從 checkout 讀檔載入。

@@ -47,6 +47,7 @@ NEXUS_SCHEMA = REPO / "nexus" / "character-conversion.schema.json"
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 import seed_mcp as M  # noqa: E402  (unit tests for the pure helpers)
+from theseed.fs import _windows as FS_WINDOWS  # noqa: E402
 from theseed.fs import _posix as FS_POSIX, scratch as SCRATCH  # noqa: E402  (patch targets: where that code lives)
 from theseed.mcp import stdio as STDIO, termination as TERM, tools as TOOLS  # noqa: E402,F401
 from theseed.core.ids import FLAG_SET_RE  # noqa: E402
@@ -76,6 +77,22 @@ BROKEN_ENV = MINIMAL_FILES["environment.yaml"].replace("smell:\n  primary_notes:
 OMIT = object()
 
 CLIENT_INFO = {"name": "test-harness", "version": "1"}
+
+
+WINDOWS = os.name == "nt"
+NO_FIFOS = "Windows has no FIFOs (os.mkfifo)"
+UTF16_NAMES = "Windows file names are UTF-16: a name cannot hold undecodable bytes"
+POSIX_SIGNALS = ("on Windows a signal cannot be sent to another process (os.kill ends it outright); Ctrl+Break is "
+                 "tested in sdk/python/tests/test_fs_windows.py")
+POSIX_SCRATCH = ("the posix scratch directory's descriptor internals; the windows one has its own tests in "
+                 "sdk/python/tests/test_fs_windows.py")
+POSIX_TRUST = ("POSIX ownership and modes; on Windows the scratch parent is TMPDIR or the user's TEMP, and the "
+               "directory gets a DACL for the current user alone")
+POSIX_PLATFORM = "simulates a POSIX platform that lacks descriptor-relative calls"
+POSIX_WALK = "patches the posix walk's os.open; the windows walk has its own test in sdk/python/tests/test_fs_windows.py"
+ANCESTOR_PINNED = ("Windows refuses to rename a directory while a handle below it is open: the ancestor cannot be "
+                   "swapped at all")
+DEFAULT_TEMP = Path(os.environ.get("TEMP") or tempfile.gettempdir()) if WINDOWS else Path("/tmp")
 
 
 def initialize_params(version: str = M.DEFAULT_PROTOCOL_VERSION) -> dict:
@@ -1548,6 +1565,7 @@ class TestContainment(ServerTestCase):
         summary = self.assert_ok(self.server.call_tool("validate_zone", {"path": EXAMPLE_ZONE}))
         self.assertTrue(summary["ok"], summary["errors"])
 
+    @unittest.skipIf(WINDOWS, POSIX_SCRATCH)
     def test_same_object_rejects_an_fd_for_a_different_file(self):
         """The scratch directory's own check: the descriptor must be the inode the name points at."""
         root_fd = open_dir(self.root)
@@ -2001,6 +2019,7 @@ class TestTermination(unittest.TestCase):
             server.process(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                                        "params": {"name": "boom", "arguments": {}}}).encode("utf-8"))
 
+    @unittest.skipIf(WINDOWS, POSIX_SIGNALS)
     def test_a_signal_when_idle_exits_without_extra_output(self):
         for signum in (signal.SIGTERM, signal.SIGHUP):
             with self.subTest(signal.Signals(signum).name):
@@ -2081,7 +2100,7 @@ def run_snippet(code: str, *args: str, timeout: float = 30.0) -> subprocess.Comp
     prelude = ("import os, sys\nsys.dont_write_bytecode = True\n"
                f"sys.path.insert(0, {str(HERE)!r})\nimport seed_mcp as M\n")
     return subprocess.run([sys.executable, "-c", prelude + textwrap.dedent(code), *args],
-                          capture_output=True, text=True, timeout=timeout, cwd=str(REPO),
+                          capture_output=True, encoding="utf-8", errors="replace", timeout=timeout, cwd=str(REPO),
                           env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
 
 
@@ -2128,6 +2147,11 @@ class TestRootLifetime(ServerTestCase):
     def test_an_ancestor_replaced_by_a_symlink_after_startup(self):
         self.assert_original()
         outer = self.base / "outer"
+        if WINDOWS:                                       # ANCESTOR_PINNED: the swap cannot even be set up there
+            with self.assertRaises(PermissionError):
+                outer.rename(self.base / "outer.orig")
+            self.assert_original()
+            return
         outer.rename(self.base / "outer.orig")
         os.symlink(self.base / "evil", outer)
         self.assertTrue((outer / "inner" / "pack" / "zones" / "zone-evil").is_dir())   # the trap is set
@@ -2170,8 +2194,14 @@ class TestCheckoutLifetime(unittest.TestCase):
         with mock.patch.object(TOOLS, "REPO_DIR", trusted), mock.patch.dict(M.SPECS, {"PINNED": "specs/s.md"}):
             server = local_server(self, self.root)
             self.assertEqual(call(server, "get_spec", name="PINNED")["structuredContent"]["text"], "ORIGINAL SPEC\n")
-            (Path(self.tmp) / "trusted").rename(Path(self.tmp) / "trusted.orig")        # an ancestor is swapped
-            os.symlink(Path(self.tmp) / "decoy", Path(self.tmp) / "trusted")
+            if WINDOWS:                                   # ANCESTOR_PINNED: the swap cannot even be set up there
+                with self.assertRaises(PermissionError):
+                    (Path(self.tmp) / "trusted").rename(Path(self.tmp) / "trusted.orig")
+                (Path(self.tmp) / "trusted" / "checkout").rename(Path(self.tmp) / "trusted" / "checkout.orig")
+                os.symlink(Path(self.tmp) / "decoy" / "checkout", Path(self.tmp) / "trusted" / "checkout")
+            else:
+                (Path(self.tmp) / "trusted").rename(Path(self.tmp) / "trusted.orig")    # an ancestor is swapped
+                os.symlink(Path(self.tmp) / "decoy", Path(self.tmp) / "trusted")
             self.assertTrue((Path(self.tmp) / "trusted" / "checkout" / "specs" / "s.md").is_file())     # the trap is set
             self.assertEqual(call(server, "get_spec", name="PINNED")["structuredContent"]["text"], "ORIGINAL SPEC\n")
             self.assertEqual(call(server, "get_template", name="quest.md")["structuredContent"]["text"],
@@ -2199,7 +2229,7 @@ class TestCheckoutOption(unittest.TestCase):
         return repo
 
     def run_command(self, command: list[str], stdin: str = "", **env) -> subprocess.CompletedProcess:
-        return subprocess.run(command, input=stdin, capture_output=True, text=True, timeout=60, cwd=self.tmp,
+        return subprocess.run(command, input=stdin, capture_output=True, encoding="utf-8", timeout=60, cwd=self.tmp,
                               env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **env})
 
     def test_the_named_checkout_is_the_one_served(self):
@@ -2220,8 +2250,14 @@ class TestCheckoutOption(unittest.TestCase):
         self.checkout("decoy/checkout", "DECOY TEMPLATE\n")
         server = M.SeedServer(EXAMPLE, checkout=self.base / "trusted" / "checkout")
         self.addCleanup(server.close)
-        (self.base / "trusted").rename(self.base / "trusted.orig")             # an ancestor is swapped for a link
-        os.symlink(self.base / "decoy", self.base / "trusted")
+        if WINDOWS:                                       # ANCESTOR_PINNED: then the checkout itself is swapped
+            with self.assertRaises(PermissionError):
+                (self.base / "trusted").rename(self.base / "trusted.orig")
+            trusted.rename(trusted.with_name("checkout.orig"))
+            os.symlink(self.base / "decoy" / "checkout", trusted)
+        else:
+            (self.base / "trusted").rename(self.base / "trusted.orig")         # an ancestor is swapped for a link
+            os.symlink(self.base / "decoy", self.base / "trusted")
         self.assertTrue(trusted.joinpath("templates", "quest.md").is_file())      # the path now leads to the decoy
         self.assertEqual(call(server, "get_template", name="quest.md")["structuredContent"]["text"],
                          "ORIGINAL TEMPLATE\n")
@@ -2285,6 +2321,7 @@ class TestCheckoutOption(unittest.TestCase):
 # --------------------------------------------------------------------------- a FIFO cannot hang an open
 
 
+@unittest.skipIf(WINDOWS, NO_FIFOS)
 class TestNonBlockingOpens(ServerTestCase):
     """Every open happens before the type is known; none of them may be able to block the server."""
 
@@ -2397,6 +2434,7 @@ class TestWrongTypes(unittest.TestCase):
         errors = self.assert_agree()
         self.assertTrue(any("README.md: must be a regular file" in e for e in errors), errors)
 
+    @unittest.skipIf(WINDOWS, NO_FIFOS)
     def test_a_fifo_named_readme(self):
         self.replace("README.md", os.mkfifo)
         errors = self.assert_agree()
@@ -2417,6 +2455,7 @@ class TestWrongTypes(unittest.TestCase):
         errors = self.assert_agree()
         self.assertIn("quests/: must be a real directory inside the pack root", errors)
 
+    @unittest.skipIf(WINDOWS, NO_FIFOS)
     def test_a_fifo_named_npcs_or_quests(self):
         self.replace("quests", os.mkfifo)
         self.assertIn("quests/: must be a real directory inside the pack root", self.assert_agree())
@@ -2427,6 +2466,7 @@ class TestWrongTypes(unittest.TestCase):
         errors = self.assert_agree()
         self.assertIn("npcs/example.md: must be a regular file inside the pack root (symlinks are refused)", errors)
 
+    @unittest.skipIf(WINDOWS, NO_FIFOS)
     def test_a_directory_or_fifo_named_like_a_quest(self):
         (self.zone_dir / "quests" / "dir.md").mkdir()
         os.mkfifo(self.zone_dir / "quests" / "pipe.md")
@@ -2442,6 +2482,7 @@ class TestWrongTypes(unittest.TestCase):
         (self.root / "zones" / "world-pack.yaml").mkdir()
         self.assertEqual(self.assert_agree(), ["world-pack.yaml: must be a regular file"])
 
+    @unittest.skipIf(WINDOWS, NO_FIFOS)
     def test_a_fifo_manifest_stops_the_search_too(self):
         os.mkfifo(self.root / "zones" / "world-pack.yaml")
         self.assertEqual(self.assert_agree(), ["world-pack.yaml: must be a regular file"])
@@ -2451,6 +2492,7 @@ class TestWrongTypes(unittest.TestCase):
         (self.root / "world-pack.yaml").unlink()
         self.assertEqual(self.assert_agree(), ["world-pack.yaml: not found between the zone and the pack root"])
 
+    @unittest.skipIf(WINDOWS, NO_FIFOS)
     def test_irrelevant_special_files_are_ignored_by_both(self):
         os.mkfifo(self.zone_dir / "notes.fifo")
         os.mkfifo(self.zone_dir / "quests" / "notes.fifo")
@@ -2529,7 +2571,8 @@ class TestWrongTypes(unittest.TestCase):
     def test_a_link_to_a_directory_is_reported_and_never_followed_and_other_links_and_pipes_are_ignored(self):
         (self.root / "assets").mkdir()
         os.symlink(self.root / "world-pack.yaml", self.root / "assets" / "link.glb")      # not something the runtime opens
-        os.mkfifo(self.root / "assets" / "pipe.wav")
+        if hasattr(os, "mkfifo"):                                                     # Windows has no FIFOs
+            os.mkfifo(self.root / "assets" / "pipe.wav")
         os.symlink(self.root / "zones", self.root / "assets" / "again")                   # a way to audit a zone twice
         result = call(local_server(self, self.root), "audit_pack", path=".")
         self.assertTrue(result["isError"], result)
@@ -2540,6 +2583,7 @@ class TestWrongTypes(unittest.TestCase):
         self.assertEqual(text.count("✓ zones/zone-a"), 1)
         self.assertEqual(result["structuredContent"]["exit_status"], 1)
 
+    @unittest.skipIf(WINDOWS, NO_FIFOS)
     def test_a_pipe_where_the_runtime_looks_is_reported_and_one_elsewhere_is_ignored(self):
         cases = {
             "where the runtime looks for environment.yaml": (1, lambda r: (
@@ -2577,6 +2621,7 @@ class TestRootAndDescriptors(unittest.TestCase):
         self.root = Path(self.tmp) / "pack"
         shutil.copytree(EXAMPLE, self.root)
 
+    @unittest.skipIf(WINDOWS, POSIX_WALK)
     def test_nothing_below_the_root_or_the_checkout_is_opened_by_a_pathname(self):
         """The pack root and the checkout are opened by name once, at startup; during a request the only open by name is
         the scratch directory's parent, and everything else is opened relative to a descriptor."""
@@ -3335,6 +3380,7 @@ class TestPlatformSupport(unittest.TestCase):
     def test_this_platform_is_supported(self):
         self.assertIsNone(M.fs_support_problem())
 
+    @unittest.skipIf(WINDOWS, POSIX_PLATFORM)
     def test_every_missing_capability_is_named(self):
         for flag in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK", "O_NOCTTY", "O_CLOEXEC"):
             with self.subTest(flag), mock.patch.object(os, flag):
@@ -3352,7 +3398,7 @@ class TestPlatformSupport(unittest.TestCase):
                     self.assertIn(label, M.fs_support_problem())
 
     def test_the_server_refuses_to_start_before_it_touches_the_filesystem(self):
-        with mock.patch.object(os, "supports_dir_fd", set()), \
+        with mock.patch.object(os, "supports_dir_fd", set()), mock.patch.object(FS_WINDOWS, "available", lambda: False), \
                 mock.patch.object(TOOLS, "template_names", side_effect=AssertionError("the filesystem was touched")):
             with self.assertRaises(M.StartupError) as caught:
                 M.SeedServer(self.root)
@@ -3362,9 +3408,10 @@ class TestPlatformSupport(unittest.TestCase):
         return run_snippet(prelude + "\nsys.exit(M.main(['--root', sys.argv[1]]))\n", str(root), timeout=30)
 
     def test_main_exits_2_with_one_line_on_stderr_and_nothing_on_stdout(self):
-        for prelude, needle in (("os.supports_dir_fd.discard(os.open)", "open(dir_fd"),
-                                ("del os.O_NOFOLLOW", "os.O_NOFOLLOW"),
-                                ("os.supports_fd.discard(os.scandir)", "scandir")):
+        cases = ((("os.supports_dir_fd.discard(os.open)", "open(dir_fd"), ("del os.O_NOFOLLOW", "os.O_NOFOLLOW"),
+                  ("os.supports_fd.discard(os.scandir)", "scandir")) if not WINDOWS else
+                 (("from theseed.fs import _windows\n_windows.available = lambda: False", "os.O_DIRECTORY"),))
+        for prelude, needle in cases:
             with self.subTest(prelude):
                 completed = self.run_main(prelude, self.root)
                 self.assertEqual(completed.returncode, 2, completed.stderr)
@@ -3410,14 +3457,15 @@ class TestSigtermDeferral(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in self.spool.iterdir()), [], "the scratch directory leaked")
 
     def test_a_signal_while_the_directory_is_being_created_still_ends_with_it_removed(self):
-        real = M.Scratch.make.__func__
+        made_by = SCRATCH.WindowsScratch if SCRATCH._windows_scratch() else M.Scratch
+        real = made_by.make.__func__
 
         def make_then_signal(cls, *args):
             scratch = real(cls, *args)
             signal.raise_signal(signal.SIGTERM)          # the directory exists, nothing owns it yet
             return scratch
 
-        with mock.patch.object(M.Scratch, "make", classmethod(make_then_signal)):
+        with mock.patch.object(made_by, "make", classmethod(make_then_signal)):
             with self.assertRaises(M.TerminationSignal) as caught:
                 with M.private_scratch():
                     self.fail("the body ran although the signal had already arrived")
@@ -3425,18 +3473,20 @@ class TestSigtermDeferral(unittest.TestCase):
         self.assert_spool_empty()
 
     def test_a_signal_while_the_directory_is_being_removed_waits_for_the_removal(self):
-        real = M._empty_directory
+        owner, name = (FS_WINDOWS, "remove_tree") if SCRATCH._windows_scratch() else (SCRATCH, "_empty_directory")
+        real = getattr(owner, name)
 
         def signal_then_empty(fd):
             signal.raise_signal(signal.SIGTERM)          # in the middle of cleanup
             return real(fd)
 
-        with mock.patch.object(SCRATCH, "_empty_directory", signal_then_empty):
+        with mock.patch.object(owner, name, signal_then_empty):
             with self.assertRaises(M.TerminationSignal):
                 with M.private_scratch() as scratch:
                     scratch.write(["file"], b"x")
         self.assert_spool_empty()
 
+    @unittest.skipIf(WINDOWS, POSIX_SCRATCH)
     def test_a_signal_in_the_middle_of_writing_a_file_ends_the_call_with_the_signal_and_closes_the_descriptor_once(self):
         """The regression behind a flaky SIGTERM test: the signal's exception surfaced inside os.fdopen, the
         cleanup closed the descriptor a second time, and the resulting EBADF was raised *instead of* the
@@ -3529,15 +3579,26 @@ class TestSigtermDeferral(unittest.TestCase):
             self.assertIn("cannot create the private temporary directory", result["content"][0]["text"])
 
     def test_a_removal_that_fails_is_reported_on_stderr_and_does_not_hide_the_result(self):
-        real = os.rmdir
+        if SCRATCH._windows_scratch():                    # the scratch directory goes through its own handle there
+            real_delete, held = FS_WINDOWS.delete, []
 
-        def refusing(path, *, dir_fd=None):
-            if str(path).startswith("seed-mcp-"):         # the scratch directory's own entry, not its contents
-                raise OSError(13, "Permission denied")
-            return real(path, dir_fd=dir_fd)
+            def refusing_delete(handle):
+                if held and handle is held[0].handle:
+                    raise OSError(13, "Permission denied")
+                return real_delete(handle)
+            refused = mock.patch.object(FS_WINDOWS, "delete", refusing_delete)
+        else:
+            real, held = os.rmdir, []
 
-        with mock.patch.object(os, "rmdir", refusing), mock.patch.object(sys, "stderr", io.StringIO()) as err:
+            def refusing(path, *, dir_fd=None):
+                if str(path).startswith("seed-mcp-"):     # the scratch directory's own entry, not its contents
+                    raise OSError(13, "Permission denied")
+                return real(path, dir_fd=dir_fd)
+            refused = mock.patch.object(os, "rmdir", refusing)
+
+        with refused, mock.patch.object(sys, "stderr", io.StringIO()) as err:
             with M.private_scratch() as scratch:
+                held.append(scratch)
                 scratch.write(["file"], b"x")
                 self.assertTrue(scratch.path.is_dir())
         self.assertIn("could not remove", err.getvalue())
@@ -3570,6 +3631,7 @@ sys.exit(M.main(["--root", sys.argv[2]]))
 """
 
 
+@unittest.skipIf(WINDOWS, POSIX_SIGNALS)
 class TestSignalsMidCall(unittest.TestCase):
     """A real SIGTERM or SIGHUP, delivered while a call is held at a known point: the call cannot finish first."""
 
@@ -3763,6 +3825,7 @@ class TestScratchWritesAreAnchored(unittest.TestCase):
     FILES = {"README.md": MINIMAL_FILES["README.md"], "environment.yaml": MINIMAL_FILES["environment.yaml"],
              "quests/q-x.md": MINIMAL_FILES["quests/q-x.md"]}
 
+    @unittest.skipIf(WINDOWS, POSIX_SCRATCH)
     def test_the_scratch_directory_renamed_and_replaced_by_a_symlink_mid_write(self):
         moved = self.base / "moved-away"
 
@@ -3786,6 +3849,7 @@ class TestScratchWritesAreAnchored(unittest.TestCase):
         (left,) = list(self.spool.iterdir())                        # only the attacker's own symlink remains
         self.assertTrue(left.is_symlink())
 
+    @unittest.skipIf(WINDOWS, POSIX_SCRATCH)
     def test_an_ancestor_of_the_scratch_directory_renamed_mid_write(self):
         nested = self.base / "outer" / "inner" / "spool"
         nested.mkdir(parents=True)
@@ -3814,6 +3878,7 @@ class TestScratchWritesAreAnchored(unittest.TestCase):
         self.assertTrue(result["structuredContent"]["ok"], result)
         self.assertEqual(list(self.spool.iterdir()), [])
 
+    @unittest.skipIf(WINDOWS, POSIX_SCRATCH)
     def test_every_creation_is_relative_to_a_descriptor_and_exclusive(self):
         made, created = [], []
 
@@ -3843,6 +3908,7 @@ class TestScratchWritesAreAnchored(unittest.TestCase):
             for flag in (os.O_EXCL, os.O_NOFOLLOW, os.O_CREAT):
                 self.assertTrue(flags & flag, (path, flags))
 
+    @unittest.skipIf(WINDOWS, POSIX_SCRATCH)
     def test_creation_never_reuses_a_name_and_never_follows_a_symlink(self):
         fd = open_dir(self.escape)
         self.addCleanup(os.close, fd)
@@ -3862,6 +3928,7 @@ class TestScratchWritesAreAnchored(unittest.TestCase):
         self.assertEqual(stat.S_IMODE((self.escape / "new").stat().st_mode) & 0o077, 0)     # private files
         self.assertEqual(stat.S_IMODE((self.escape / "sub").stat().st_mode) & 0o077, 0)     # private directories
 
+    @unittest.skipIf(WINDOWS, POSIX_SCRATCH)
     def test_a_write_goes_out_through_the_descriptor_it_created(self):
         fd = open_dir(self.escape)
         self.addCleanup(os.close, fd)
@@ -3878,6 +3945,7 @@ class TestScratchWritesAreAnchored(unittest.TestCase):
         self.assertEqual(opened[0][1], ("wb",))
         self.assertEqual((self.escape / "via-fdopen").read_bytes(), b"bytes")
 
+    @unittest.skipIf(WINDOWS, POSIX_SCRATCH)
     def test_the_scratch_directory_is_pinned_when_it_is_made(self):
         scratch = M.create_scratch()
         try:
@@ -3901,6 +3969,7 @@ class TestScratchWritesAreAnchored(unittest.TestCase):
             scratch.remove()
         self.assertEqual(err.getvalue(), "")
 
+    @unittest.skipIf(WINDOWS, POSIX_SCRATCH)
     def test_removing_twice_never_closes_a_descriptor_that_belongs_to_something_else(self):
         scratch = M.create_scratch()
         scratch.remove()
@@ -3931,6 +4000,7 @@ class TestTempParentTrust(unittest.TestCase):
         return types.SimpleNamespace(st_mode=mode, st_uid=os.geteuid() if uid is None else uid,
                                      st_gid=os.getegid() if gid is None else gid)
 
+    @unittest.skipIf(WINDOWS, POSIX_TRUST)
     def test_trusted_parents(self):
         for mode in (stat.S_IFDIR | 0o700, stat.S_IFDIR | 0o755, stat.S_IFDIR | 0o1777,
                      stat.S_IFDIR | 0o775):                              # group-writable, but the server's own group
@@ -3938,6 +4008,7 @@ class TestTempParentTrust(unittest.TestCase):
                 self.assertIsNone(M.trust_problem(self.info(mode)))
         self.assertIsNone(M.trust_problem(self.info(stat.S_IFDIR | 0o1777, uid=0, gid=0)))      # /tmp
 
+    @unittest.skipIf(WINDOWS, POSIX_TRUST)
     def test_untrusted_parents(self):
         other = os.getegid() + 1
         for label, info, needle in (
@@ -3952,10 +4023,12 @@ class TestTempParentTrust(unittest.TestCase):
         with mock.patch.dict(os.environ, {"TMPDIR": "/some/where"}):
             self.assertEqual(M.temp_parent_candidates(), ["/some/where"])          # nothing is tried behind it
         with mock.patch.dict(os.environ, {"TMPDIR": ""}):
-            self.assertEqual(M.temp_parent_candidates(), list(M.TEMP_PARENT_DEFAULTS))   # empty means unset
+            self.assertNotIn("", M.temp_parent_candidates())                        # empty means unset
         with mock.patch.dict(os.environ):
             os.environ.pop("TMPDIR", None)
-            self.assertEqual(M.temp_parent_candidates(), list(M.TEMP_PARENT_DEFAULTS))
+            expected = ([v for v in (os.environ.get("TEMP"), os.environ.get("TMP")) if v] if SCRATCH._windows_scratch()
+                        else list(M.TEMP_PARENT_DEFAULTS))           # Windows: the user's own TEMP, then TMP
+            self.assertEqual(M.temp_parent_candidates(), expected)
         self.assertNotIn(os.getcwd(), M.TEMP_PARENT_DEFAULTS)
         self.assertNotIn(".", M.TEMP_PARENT_DEFAULTS)
 
@@ -4002,16 +4075,16 @@ class TestTempDirSelection(unittest.TestCase):
 
     def test_an_unusable_tmpdir_is_a_tool_error_and_never_falls_back_to_somewhere_else(self):
         repo_before = self.scratch_dirs_in(REPO)
-        tmp_before = self.scratch_dirs_in("/tmp")
+        tmp_before = self.scratch_dirs_in(DEFAULT_TEMP)
         bad = str(self.base / "does" / "not" / "exist")
         result, server = self.run_with(bad, self.validate)
         self.assertTrue(result["isError"], result)
         text = result["content"][0]["text"]
         self.assertIn("cannot create the private temporary directory", text)
         self.assertIn("TMPDIR", text)
-        self.assertIn(bad, text)
+        self.assertIn(repr(bad)[1:-1], text)                                   # quoted as repr() quotes it
         self.assertEqual(self.scratch_dirs_in(REPO), repo_before)               # not the working directory (the server's cwd)
-        self.assertEqual(self.scratch_dirs_in("/tmp") - tmp_before, set())      # and not /tmp behind the operator's back
+        self.assertEqual(self.scratch_dirs_in(DEFAULT_TEMP) - tmp_before, set())  # and not the default behind its back
         self.assertEqual(server.proc.poll(), None)
 
     def test_only_the_tool_that_writes_needs_a_usable_tmpdir(self):
@@ -4042,6 +4115,7 @@ class TestTempDirSelection(unittest.TestCase):
         self.assertTrue(result["isError"])
         self.assertIn("cannot be opened", result["content"][0]["text"])
 
+    @unittest.skipIf(WINDOWS, POSIX_TRUST)
     def test_a_world_writable_tmpdir_without_the_sticky_bit_is_refused(self):
         shared = self.base / "shared"
         shared.mkdir()
@@ -4059,7 +4133,7 @@ class TestTempDirSelection(unittest.TestCase):
         self.assertTrue(result["structuredContent"]["ok"], result)
         self.assertEqual(list(shared.iterdir()), [])
 
-    @unittest.skipIf(os.geteuid() == 0, "root can write anywhere")
+    @unittest.skipIf(not hasattr(os, "geteuid") or os.geteuid() == 0, "root can write anywhere (and Windows has no uid)")
     def test_a_tmpdir_the_server_cannot_write_to_is_refused(self):
         locked = self.base / "locked"
         locked.mkdir()
@@ -4070,12 +4144,12 @@ class TestTempDirSelection(unittest.TestCase):
         self.assertIn("Permission denied", result["content"][0]["text"])
 
     def test_without_tmpdir_the_system_default_is_used_and_cleaned_up(self):
-        before = self.scratch_dirs_in("/tmp") if Path("/tmp").is_dir() else set()
+        before = self.scratch_dirs_in(DEFAULT_TEMP) if DEFAULT_TEMP.is_dir() else set()
         for value in (None, ""):
             server = Server(self.root, env={"TMPDIR": value})
             result = self.validate(server)
             self.assertTrue(result["structuredContent"]["ok"], (value, result))
-        self.assertEqual(self.scratch_dirs_in("/tmp") - before, set())
+        self.assertEqual(self.scratch_dirs_in(DEFAULT_TEMP) - before, set())
 
     def test_the_documented_candidates_are_the_ones_in_the_code(self):
         self.assertEqual(M.TEMP_PARENT_DEFAULTS, ("/tmp", "/var/tmp", "/usr/tmp"))
@@ -4093,6 +4167,7 @@ def scaffold_npc() -> str:
 # --------------------------------------------------------------------------- names that are not text
 
 
+@unittest.skipIf(WINDOWS, UTF16_NAMES)
 class TestUndecodableNames(ServerTestCase):
     """A file name is whatever bytes the filesystem holds; none of them may make a result fail to serialize."""
 
@@ -4486,7 +4561,9 @@ class TestDocumentation(unittest.TestCase):
         self.assert_mentions("`.` 開頭的檔案不算範本", "(unreadable: …)", "每個輸入欄位都附 `description`", "`propertyNames`")
 
     def test_the_platform_and_the_client_command_agree(self):
-        self.assert_mentions("**不支援 Windows**", '"command": "python3"')
+        self.assert_mentions("**windows 後端**", "`RootDirectory`", "unsupported platform", '"command": "python3"',
+                             '"command": "py"')
+        self.assertNotIn("不支援 Windows", self.text)
         self.assertNotIn('"command": "python"', self.text)
 
     def test_yaml_tag_policy_is_documented_in_both_readmes(self):

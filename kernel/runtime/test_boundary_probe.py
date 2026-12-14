@@ -4,6 +4,7 @@
 
 import copy
 import gc
+import contextlib
 import io
 import json
 import os
@@ -27,11 +28,11 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import seed_runtime as S  # noqa: E402
 import boundary_probe as B  # noqa: E402
-from theseed.fs import _posix as FS_POSIX, reports as FS_REPORTS  # noqa: E402  (patch targets: where that code lives)
+from theseed.fs import _posix as FS_POSIX, _windows as FS_WINDOWS, reports as FS_REPORTS  # noqa: E402  (patch targets)
 from theseed.pack import loader as PACK_LOADER  # noqa: E402
 from theseed.probe import boundary as PROBE  # noqa: E402
 from test_seed_runtime import (BS, ENV, FILLER_CHARS, FORMAT_CHARS, JOINERS, LEAKS, NESTED, REFUSED_CHARS,  # noqa: E402
-                               SECRET_URL, WP, FakeLLM, RaisingLLM, TempPack, credential_redirect, esc,
+                               SECRET_URL, UNC, WINDOWS, WP, FakeLLM, RaisingLLM, TempPack, credential_redirect, esc,
                                hostile_failures, laughs, low_recursion_limit, npc, quest)
 
 EXAMPLE = HERE / "examples" / "mistweir"
@@ -2652,7 +2653,8 @@ class ReportWriteTests(unittest.TestCase):
     def test_a_failed_write_keeps_the_old_report_and_leaves_no_temporary_file(self):
         target = self.pack / "probe-report.md"
         target.write_text("OLD", encoding="utf-8")
-        for patched, exc in (("os.replace", OSError("boom")), ("os.fsync", OSError("disk")), ("os.fdopen", OSError("fd"))):
+        swap = "theseed.fs._windows.rename_over" if WINDOWS else "os.replace"    # the step that puts the new file in place
+        for patched, exc in ((swap, OSError("boom")), ("os.fsync", OSError("disk")), ("os.fdopen", OSError("fd"))):
             with self.subTest(patched=patched):
                 with mock.patch(patched, side_effect=exc):
                     with self.assertRaises(OSError):
@@ -2690,7 +2692,8 @@ class ReportWriteTests(unittest.TestCase):
         def spy(src, dst, **kwargs):
             seen.append((src, dst, kwargs))
             return real(src, dst, **kwargs)
-        with mock.patch.object(FS_POSIX, "HAVE_DIR_FD", False), mock.patch("os.replace", side_effect=spy):
+        with mock.patch.object(FS_POSIX, "HAVE_DIR_FD", False), mock.patch.object(FS_WINDOWS, "available", lambda: False), \
+                mock.patch("os.replace", side_effect=spy):
             B.write_report(target, "x", self.pack)
         (src, dst, kwargs), = seen
         self.assertEqual((os.path.dirname(src), dst), (str(target.parent), str(target)))
@@ -2711,14 +2714,21 @@ class ReportWriteTests(unittest.TestCase):
 
     def test_a_link_planted_between_the_check_and_the_swap_is_refused_too(self):
         target = self.pack / "probe-report.md"
-        real_open = os.open
+        real_open, real_create = os.open, FS_WINDOWS.create_file if WINDOWS else None
 
         def open_then_plant(path, *args, **kwargs):
             fd = real_open(path, *args, **kwargs)
             if str(path).endswith(".tmp"):
                 os.symlink(self.secret, target)                         # the link appears once the temporary file exists
             return fd
-        with mock.patch("os.open", side_effect=open_then_plant):
+
+        def create_then_plant(directory, name, **kwargs):              # the windows backend creates it by handle
+            handle = real_create(directory, name, **kwargs)
+            if name.endswith(".tmp"):
+                os.symlink(self.secret, target)
+            return handle
+        with mock.patch("os.open", side_effect=open_then_plant), \
+                mock.patch.object(FS_WINDOWS, "create_file", side_effect=create_then_plant, create=True):
             with self.assertRaises(B.UnsafeReportPath) as cm:
                 B.write_report(target, "OVERWRITTEN", self.pack)
         self.assertIn("became a symlink", str(cm.exception))           # caught by the look right before the swap
@@ -2726,6 +2736,7 @@ class ReportWriteTests(unittest.TestCase):
         self.assertUntouched()
         self.assertNoTemporaryFiles(self.pack)
 
+    @unittest.skipIf(WINDOWS, UNC)
     def test_a_double_slash_root_is_the_same_place_for_every_check(self):
         """POSIX leaves a path that starts with exactly two slashes implementation-defined, and on Linux it is the same place
         as with one. The walk must not tell the two apart: the pack-root test is by components, and a spelling that misses it
@@ -2752,14 +2763,16 @@ class ReportWriteTests(unittest.TestCase):
         real.mkdir()
         os.symlink(real, self.base / "link")                                    # the user's own link, outside the pack
         same = B.report_identity(*B.report_target(real / "r.md", self.pack))
-        for other in ("/" + str(real / "r.md"), self.base / "link" / "r.md", real / "sub" / ".." / "r.md",
-                      self.base / "real" / "." / "r.md"):
+        double_slash = [] if WINDOWS else ["/" + str(real / "r.md")]          # a POSIX spelling: on Windows, another path
+        for other in [*double_slash, self.base / "link" / "r.md", real / "sub" / ".." / "r.md",
+                      self.base / "real" / "." / "r.md"]:
             self.assertEqual(B.report_identity(*B.report_target(other, self.pack)), same, str(other))
         self.assertNotEqual(same, B.report_identity(*B.report_target(real / "other.md", self.pack)))
         self.assertNotEqual(same, B.report_identity(*B.report_target(self.pack / "r.md", self.pack)))
         # a directory that does not exist yet is named by its nearest existing parent and the names still to be made
         new = B.report_identity(*B.report_target(self.base / "new" / "deeper" / "r.md", self.pack))
-        self.assertEqual(new, B.report_identity(*B.report_target("/" + str(self.base / "new" / "deeper" / "r.md"), self.pack)))
+        other = self.base / "new" / "x" / ".." / "deeper" / "r.md" if WINDOWS else "/" + str(self.base / "new" / "deeper" / "r.md")
+        self.assertEqual(new, B.report_identity(*B.report_target(other, self.pack)))
         self.assertNotEqual(new, B.report_identity(*B.report_target(self.base / "new" / "r.md", self.pack)))
         self.assertFalse((self.base / "new").exists())                           # asking creates nothing
 
@@ -2769,7 +2782,9 @@ class ReportWriteTests(unittest.TestCase):
         (self.base / "out" / "real").mkdir()
         os.symlink(self.base / "out" / "real", self.base / "out" / "link")
         one = self.base / "out" / "real" / "one.md"
-        for other in ("/" + str(one), str(self.base / "out" / "link" / "one.md"), str(self.base / "out" / "x" / ".." / "real" / "one.md")):
+        double_slash = [] if WINDOWS else ["/" + str(one)]                     # a POSIX spelling: on Windows, another path
+        for other in [*double_slash, str(self.base / "out" / "link" / "one.md"),
+                      str(self.base / "out" / "x" / ".." / "real" / "one.md")]:
             with self.subTest(other=other):
                 code, _, err, writer, _ = self._run(["--zone", str(zone), "--pack-root", str(pack)] + self.ARGV
                                                     + ["--out", str(one), "--json", other])
@@ -2778,7 +2793,7 @@ class ReportWriteTests(unittest.TestCase):
                 self.assertEqual(writer.calls, [])
                 self.assertFalse(one.exists())
 
-    @unittest.skipUnless(S.HAVE_DIR_FD, "needs descriptor-relative calls")
+    @unittest.skipUnless(S.HAVE_DIR_FD or WINDOWS, "needs a backend that walks by descriptor or by handle")
     def test_a_directory_swapped_for_a_link_between_the_check_and_the_write_is_not_followed(self):
         (self.pack / "reports").mkdir()
         real_target = B.report_target
@@ -3652,7 +3667,7 @@ class PersonaNearMissTests(unittest.TestCase):
                 self.assertEqual(zone.errors, [], line)
 
 
-@unittest.skipUnless(S.HAVE_DIR_FD and hasattr(os, "mkfifo"), "needs descriptor-relative calls")
+@unittest.skipUnless(S.HAVE_DIR_FD or WINDOWS, "needs a backend that walks by descriptor (posix) or by handle (windows)")
 class ContainedReadTests(unittest.TestCase):
     """The read itself enforces containment: it walks down from an opened pack root without following a link and checks the
     opened file with fstat. A file or a directory replaced after the path was looked at cannot send the read outside the pack,
@@ -3678,8 +3693,12 @@ class ContainedReadTests(unittest.TestCase):
             if ok and rel not in done and swap(rel, path):
                 done.append(rel)
             return ok
+        fallback = contextlib.ExitStack()                    # the control: the path-based fallback, on any platform
+        if not dir_fd:
+            fallback.enter_context(mock.patch.object(FS_POSIX, "HAVE_DIR_FD", False))
+            fallback.enter_context(mock.patch.object(FS_WINDOWS, "available", lambda: False))
         with TempPack(self.FILES) as pack:
-            with mock.patch.object(PACK_LOADER, "safe_file", checked_then_swapped), mock.patch.object(FS_POSIX, "HAVE_DIR_FD", dir_fd):
+            with mock.patch.object(PACK_LOADER, "safe_file", checked_then_swapped), fallback:
                 return S.load_zone(pack / "z", pack), done
 
     def _link_the_file(self, wanted):
@@ -3727,6 +3746,7 @@ class ContainedReadTests(unittest.TestCase):
         self.assertEqual(len(done), 1)
         self.assertFalse(any("cannot be read" in e for e in zone.errors), zone.errors)
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "Windows has no FIFOs (os.mkfifo)")
     def test_a_fifo_swapped_in_cannot_block_the_read(self):
         swapped = []
 
@@ -3750,6 +3770,7 @@ class ContainedReadTests(unittest.TestCase):
             self.fail("the read waited on a FIFO")
         self.assertTrue(any("npcs/a.md" in e and "not a regular file" in e for e in result["zone"].errors), result["zone"].errors)
 
+    @unittest.skipUnless(S.HAVE_DIR_FD, "the posix walk itself (open_beneath); the windows one: sdk/python/tests/test_fs_windows.py")
     def test_open_beneath(self):
         (self.outside / "real").mkdir()
         (self.outside / "real" / "f.txt").write_text("hello", encoding="utf-8")

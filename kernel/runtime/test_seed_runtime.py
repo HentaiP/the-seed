@@ -30,10 +30,18 @@ import yaml
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import seed_runtime as S  # noqa: E402
-from theseed.fs import _posix as FS_POSIX, access as FS_ACCESS  # noqa: E402  (patch targets: where that code lives)
+from theseed.fs import _posix as FS_POSIX, _windows as FS_WINDOWS, access as FS_ACCESS  # noqa: E402  (patch targets)
 from theseed.pack import auditing as PACK_AUDIT, loader as PACK_LOADER  # noqa: E402
 from theseed.cli import runtime as CLI_RUNTIME  # noqa: E402
 
+WINDOWS = os.name == "nt"
+NO_FIFOS = "Windows has no FIFOs (os.mkfifo)"
+UNC = "on Windows two leading slashes start a UNC path: another place, not the same one"
+POSIX_WALK = "patches the posix walk; the windows walk has its own test in sdk/python/tests/test_fs_windows.py"
+POSIX_LISTING = ("patches os.scandir, through which only the posix and fallback backends list; the windows "
+                 "listing is bounded the same way (sdk/python/tests/test_fs_windows.py)")
+DOTDOT_BY_NAME = "Windows removes `..` by name before a path is opened, so a link before it is never resolved"
+NO_CONTROL_NAMES = "Windows file names cannot hold control characters"
 EXAMPLE = HERE / "examples" / "mistweir"
 ZONE = EXAMPLE / "zones" / "zone-001"
 
@@ -107,7 +115,7 @@ class TempPack:
                 continue
             p = root / rel
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(text, encoding="utf-8")
+            p.write_bytes(text.encode("utf-8"))           # the bytes as given: no newline translation on any platform
         return root
 
     def __exit__(self, *exc):
@@ -245,6 +253,7 @@ class BoundaryTests(unittest.TestCase):
             os.symlink(root / "secret.md", root / "z/npcs/leak.md")
             self.assertTrue(any("symlinks are refused" in e for e in S.load_zone(root / "z", root).errors))
 
+    @unittest.skipIf(WINDOWS, UNC)
     def test_two_leading_slashes_name_the_same_place_as_one(self):
         """POSIX leaves `//x` implementation-defined and pathlib keeps the spelling, but on Linux it is `/x`: the zone and the pack
         root are compared by components, so either may be spelled either way."""
@@ -741,7 +750,13 @@ class RetryAndAuditEdgeCasesTests(unittest.TestCase):
                 if str(path).endswith("other"):
                     raise PermissionError(13, "Permission denied", str(path))
                 return real(path)
-            with mock.patch("os.scandir", guarded):
+            real_scan = FS_WINDOWS.scan if WINDOWS else None
+
+            def guarded_scan(start, parts, meter=None):         # the windows backend lists through handles
+                if tuple(parts)[-1:] == ("other",):
+                    raise PermissionError(13, "Permission denied", "other")
+                return real_scan(start, parts, meter)
+            with mock.patch("os.scandir", guarded), mock.patch.object(FS_WINDOWS, "scan", guarded_scan, create=True):
                 report, code = S.run_audit(root, strict=True)
             self.assertEqual(code, 1)
             self.assertIn("discovery", report)
@@ -890,6 +905,7 @@ class MixedProposalEdgeCasesTests(unittest.TestCase):
         finally:
             tp.__exit__()
 
+    @unittest.skipIf(WINDOWS, DOTDOT_BY_NAME)
     def test_root_with_symlink_and_dotdot(self):
         files = {"base/work/x.txt": "x", "base/upstream/world-pack.yaml": WP, "base/upstream/z/environment.yaml": ENV}
         with TempPack(files, base=False) as root:
@@ -1470,7 +1486,8 @@ class PathEscapeTests(unittest.TestCase):
     def test_early_zone_path_errors_cannot_carry_a_terminal_escape(self):
         with TempPack({}) as root:
             (root / "real").mkdir()
-            os.symlink(root / "real", root / ("link" + self.ESC))
+            if not WINDOWS:                                      # NO_CONTROL_NAMES: the two link cases are skipped there
+                os.symlink(root / "real", root / ("link" + self.ESC))
             cases = {"outside the pack root": lambda: S.load_zone(Path(tempfile.gettempdir()) / ("x" + self.ESC), root),
                      "dot-dot below the root": lambda: S.load_zone(root / ("a" + self.ESC) / ".." / "z", root),
                      "not found": lambda: S.load_zone(root / ("missing" + self.ESC), root),
@@ -1479,6 +1496,8 @@ class PathEscapeTests(unittest.TestCase):
                      "check_chain link": lambda: S.check_chain(root / ("link" + self.ESC), root)}
             for label, call in cases.items():
                 with self.subTest(label):
+                    if WINDOWS and label.endswith("link") or WINDOWS and label == "a symlinked directory":
+                        self.skipTest(NO_CONTROL_NAMES)
                     self.assertEscaped(self._message(call), label)
             # and the CLI that calls them, with the same escape in its --zone and --pack-root
             for argv in (["--zone", str(root / ("missing" + self.ESC)), "--pack-root", str(root)],
@@ -4148,6 +4167,7 @@ class EntryBudgetTests(unittest.TestCase):
     """Directory entries are charged to the run's meter as they are listed, so a hostile directory costs what the
     budget allows and not what it holds. The same listing serves a zone's folders and the search for zones."""
 
+    @unittest.skipIf(WINDOWS, POSIX_LISTING)
     def test_a_huge_directory_stops_at_the_budget_without_being_materialised(self):
         fake = FakeScandir(10_000_000)
         meter = S.Meter(S.ValidationLimits(max_entries=50))
@@ -4158,6 +4178,7 @@ class EntryBudgetTests(unittest.TestCase):
         self.assertEqual(fake.pulled, 51)                    # never the other 9,999,949
         self.assertTrue(fake.closed)
 
+    @unittest.skipIf(WINDOWS, POSIX_LISTING)
     def test_only_the_bounded_collection_is_sorted(self):
         fake = FakeScandir(200, reverse=True)
         with mock.patch.object(os, "scandir", fake):
@@ -4168,9 +4189,10 @@ class EntryBudgetTests(unittest.TestCase):
     def test_kinds_are_what_lstat_says_and_a_link_is_a_link(self):
         with TempPack({"d/file.txt": "x", "d/sub/inner.txt": "x"}, base=False) as root:
             os.symlink(root / "d" / "sub", root / "d" / "linked")
-            os.mkfifo(root / "d" / "pipe")
-            self.assertEqual(S.scan_beneath(root, ["d"]), [("file.txt", "file"), ("linked", "link"),
-                                                           ("pipe", "other"), ("sub", "dir")])
+            pipe = [("pipe", "other")] if hasattr(os, "mkfifo") else []          # Windows has no FIFOs
+            if pipe:
+                os.mkfifo(root / "d" / "pipe")
+            self.assertEqual(S.scan_beneath(root, ["d"]), [("file.txt", "file"), ("linked", "link"), *pipe, ("sub", "dir")])
             with self.assertRaises(OSError):                 # no link on the way is followed
                 S.scan_beneath(root, ["d", "linked"])
             with self.assertRaises(OSError):
@@ -4244,14 +4266,16 @@ class EntryBudgetTests(unittest.TestCase):
             started = time.monotonic()
             self.assertEqual(S.run_audit_report(root, strict=True, limits=S.ValidationLimits()).code, 2)
             self.assertEqual(S.find_zone_dirs(root), [])                          # no budget: the whole tree, no error
-            self.assertLess(time.monotonic() - started, 5.0)
+            # The walk is the same on every backend; an open costs tens of microseconds on Windows (NtCreateFile through
+            # the file-system filters) against one or two on Linux, so the bound there is wider.
+            self.assertLess(time.monotonic() - started, 20.0 if WINDOWS else 5.0)
 
     def test_a_linked_directory_is_named_and_never_followed(self):
         with TempPack(zones_pack(1), base=False) as root:
             os.symlink(root / "zones", root / "again")
             errors_found: list[str] = []
             self.assertEqual([p.name for p in S.find_zone_dirs(root, errors_found)], ["zone-000"])
-            self.assertEqual(errors_found, [f"{root / 'again'}: a symlinked directory is not followed "
+            self.assertEqual(errors_found, [f"{root}/again: a symlinked directory is not followed "
                                             "(a zone behind it would not be audited)"])
             report, code = S.run_audit(root, strict=True)
             self.assertEqual(code, 1)
@@ -4306,6 +4330,7 @@ class DescriptorReadTests(unittest.TestCase):
     """Every file and directory is reached by descending from the trusted root, one `O_NOFOLLOW` open per
     component: nothing below the root is opened by its name, a swap cannot redirect a read, and a FIFO cannot hang one."""
 
+    @unittest.skipIf(WINDOWS, POSIX_WALK)
     def test_nothing_below_the_pack_root_is_ever_opened_by_name(self):
         files = zones_pack(2, extra={"README.md": "---\nzone_id: z\n---\n\n# z\n", "npcs/a.md": npc(),
                                       "quests/q.md": quest("flag_rules:\n  p: {}\n")})
@@ -4383,6 +4408,7 @@ class DescriptorReadTests(unittest.TestCase):
         return subprocess.run([sys.executable, "-c", prelude + textwrap.dedent(code), *args], capture_output=True,
                               text=True, timeout=30, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
 
+    @unittest.skipIf(WINDOWS, NO_FIFOS)
     def test_a_fifo_where_a_file_is_expected_is_reported_and_never_waited_for(self):
         with TempPack({"z/npcs/a.md": npc()}) as root:
             os.mkfifo(root / "z" / "npcs" / "pipe.md")
@@ -4403,6 +4429,7 @@ class DescriptorReadTests(unittest.TestCase):
         self.assertIn("npcs/pipe.md: must be a regular file inside the pack root", completed.stdout)
         self.assertIn("refused:", completed.stdout)
 
+    @unittest.skipIf(WINDOWS, NO_FIFOS)
     def test_a_pipe_nobody_looks_at_is_ignored(self):
         with TempPack(zones_pack(1), base=False) as root:
             os.mkfifo(root / "zones" / "zone-000" / "pipe")
