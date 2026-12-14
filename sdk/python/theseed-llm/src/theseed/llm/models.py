@@ -1,0 +1,196 @@
+"""ModelSet: every capability the engine may use, in one object; whatever is not given is the Unconfigured stand-in.
+
+    models = ModelSet(text=OpenAICompatible(url, "m"), decision=TextBackedDecision(...))
+    models = ModelSet.from_config(json.loads(text))          # a configuration object (`seed play --models FILE`)
+
+A configuration object (strict: unknown keys are refused, numbers are finite):
+
+    {"base_url": "http://127.0.0.1:8080/v1",          default endpoint of every capability
+     "api_key_env": "SEED_LLM_API_KEY",               default key variable (SEED_<NAME>)
+     "text":          {"model": "...", "temperature": 0.8, "max_tokens": 1200, "extra_body": {...}},
+     "decision":      {"via": "text"}  or  {"model": "..."}           (a dedicated service: POST <base>/decide)
+     "embedding":     {"model": "...", "dimensions": 256},
+     "speech":        {"model": "...", "voice": "..."},
+     "transcription": {"model": "..."}}
+
+Every capability section may also set its own `base_url`, `api_key_env` and `timeout`. A section without a `model` (and
+a decision without `via: text`) leaves that capability unconfigured. Keys are never written in a configuration: it names
+the environment variable that holds one, and only a SEED_<NAME> variable may be named. Model names are opaque strings:
+nothing here, or anywhere in the engine, branches on one.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+from theseed.core.text import decoded_nodes
+
+from .adapters import OpenAIEmbedding, OpenAISpeech, OpenAITranscription
+from .client import BAD_KEY_VARIABLE, DEFAULT_MAX_TOKENS, KEY_VARIABLE, KEY_VARIABLE_RE, OpenAICompatible, check_extra_body
+from .contracts import (UnconfiguredDecision, UnconfiguredEmbedding, UnconfiguredSpeech, UnconfiguredText,
+                        UnconfiguredTranscription, is_configured)
+from .decision import DecisionHTTP, TextBackedDecision
+from .replies import _pairs_hook, check_decoded_json
+
+CAPABILITIES = ("text", "decision", "embedding", "speech", "transcription")
+_STAND_INS = {"text": UnconfiguredText, "decision": UnconfiguredDecision, "embedding": UnconfiguredEmbedding,
+              "speech": UnconfiguredSpeech, "transcription": UnconfiguredTranscription}
+_COMMON = {"model", "base_url", "api_key_env", "timeout"}
+_SECTION_KEYS = {"text": _COMMON | {"temperature", "max_tokens", "extra_body"},
+                 "decision": _COMMON | {"via", "temperature"},
+                 "embedding": _COMMON | {"dimensions"},
+                 "speech": _COMMON | {"voice"},
+                 "transcription": set(_COMMON)}
+_TOP_KEYS = {"base_url", "api_key_env", "timeout", *CAPABILITIES}
+MAX_CONFIG_BYTES = 65_536
+
+
+@dataclass(frozen=True)
+class ModelSet:
+    """The five capabilities (`text`, `decision`, `embedding`, `speech`, `transcription`); None becomes the Unconfigured
+    stand-in, so every one of them can always be asked what it can do."""
+
+    text: object = None
+    decision: object = None
+    embedding: object = None
+    speech: object = None
+    transcription: object = None
+
+    def __post_init__(self):
+        for name, stand_in in _STAND_INS.items():
+            if getattr(self, name) is None:
+                object.__setattr__(self, name, stand_in())
+
+    def configured(self) -> dict[str, bool]:
+        """Which capabilities a model serves."""
+        return {name: is_configured(getattr(self, name)) for name in CAPABILITIES}
+
+    @classmethod
+    def from_config(cls, config: Mapping | None, *, environ: Mapping | None = None) -> "ModelSet":
+        """The ModelSet a configuration object describes (see the module docstring); ValueError names the section and
+        the rule, never a value (a URL can carry a credential)."""
+        return _build(config or {}, os.environ if environ is None else environ)
+
+
+def parse_config(text: str) -> dict:
+    """A configuration file's text as an object: JSON, at most MAX_CONFIG_BYTES, no repeated keys, no NaN or Infinity,
+    nested at most as deep as a model response may be. ValueError otherwise."""
+    if len(text.encode("utf-8", "replace")) > MAX_CONFIG_BYTES:
+        raise ValueError(f"the models file is larger than {MAX_CONFIG_BYTES // 1024} KiB")
+    try:
+        config = json.loads(text, object_pairs_hook=_pairs_hook, parse_constant=_no_constant)
+        check_decoded_json(config)
+    except (ValueError, RecursionError):
+        config = None
+    if not isinstance(config, dict):
+        raise ValueError("the models file must be one JSON object (no repeated keys, no NaN)")
+    return config
+
+
+def _no_constant(name: str):
+    raise ValueError(f"{name} is not JSON")
+
+
+def _text(value, label: str) -> str:
+    if not isinstance(value, str) or not value.strip() or not value.isprintable():
+        raise ValueError(f"{label} must be one line of printable text")
+    return value
+
+
+def _number(value, label: str, low: float, high: float, integer: bool = False):
+    if (isinstance(value, bool) or not isinstance(value, (int, float)) or (integer and not isinstance(value, int))
+            or not math.isfinite(value) or not low <= value <= high):
+        kind = "an integer" if integer else "a number"
+        raise ValueError(f"{label} must be {kind} from {low:g} to {high:g}")
+    return value
+
+
+def _build(config: Mapping, environ: Mapping) -> ModelSet:
+    if not isinstance(config, Mapping):
+        raise ValueError("the configuration must be an object")
+    if "api_key" in config:
+        raise ValueError("keys are never written in a configuration: name the variable that holds one in api_key_env")
+    unknown = sorted(str(k) for k in set(config) - _TOP_KEYS)
+    if unknown:
+        raise ValueError(f"unknown keys {unknown}; the configuration takes {sorted(_TOP_KEYS)}")
+    defaults = {k: config[k] for k in ("base_url", "api_key_env", "timeout") if k in config}
+    sections = {}
+    for name in CAPABILITIES:
+        section = config.get(name)
+        if section is None:
+            continue
+        if not isinstance(section, Mapping):
+            raise ValueError(f"{name}: the section must be an object")
+        if "api_key" in section:
+            raise ValueError(f"{name}: keys are never written in a configuration: name the variable in api_key_env")
+        unknown = sorted(str(k) for k in set(section) - _SECTION_KEYS[name])
+        if unknown:
+            raise ValueError(f"{name}: unknown keys {unknown}; the section takes {sorted(_SECTION_KEYS[name])}")
+        sections[name] = {**defaults, **section}
+    built = {}
+    for name in ("text", "embedding", "speech", "transcription"):
+        section = sections.get(name)
+        if section is not None and "model" in section:
+            try:
+                built[name] = _make(name, section, environ)
+            except ValueError as problem:
+                raise ValueError(f"{name}: {problem}") from None
+    decision = sections.get("decision")
+    if decision is not None:
+        via = decision.get("via", "http")
+        if via == "text":
+            if "text" not in built:
+                raise ValueError("decision: via text needs a configured text model")
+            temperature = _number(decision.get("temperature", 0.0), "decision: temperature", 0, 2)
+            built["decision"] = TextBackedDecision(built["text"], temperature)
+        elif via != "http":
+            raise ValueError("decision: via is text or http")
+        elif "model" in decision:
+            try:
+                built["decision"] = _make("decision", decision, environ)
+            except ValueError as problem:
+                raise ValueError(f"decision: {problem}") from None
+    return ModelSet(**built)
+
+
+def _key(section: Mapping, environ: Mapping) -> str | None:
+    variable = section.get("api_key_env", KEY_VARIABLE)
+    if not isinstance(variable, str) or not KEY_VARIABLE_RE.match(variable):
+        raise ValueError(BAD_KEY_VARIABLE)
+    return environ.get(variable) or None
+
+
+def _make(name: str, section: Mapping, environ: Mapping):
+    model = _text(section["model"], "model")
+    if "base_url" not in section:
+        raise ValueError("base_url is needed (in the section or at the top of the configuration)")
+    base_url = section["base_url"]
+    if not isinstance(base_url, str):
+        raise ValueError("base_url must be text")
+    key = _key(section, environ)
+    timeout = _number(section.get("timeout", 600 if name == "text" else 120), "timeout", 1, 3600)
+    if name == "text":
+        extra = section.get("extra_body", {})
+        if not isinstance(extra, dict):
+            raise ValueError("extra_body must be an object")
+        check_extra_body(extra)
+        if any(isinstance(n, float) and not math.isfinite(n) for n in decoded_nodes(extra)):
+            raise ValueError("extra_body may not hold NaN or Infinity")
+        return OpenAICompatible(base_url, model, key, _number(section.get("temperature", 0.8), "temperature", 0, 2),
+                                _number(section.get("max_tokens", DEFAULT_MAX_TOKENS), "max_tokens", 1, 1_000_000, True),
+                                extra=extra, timeout=timeout)
+    if name == "decision":
+        return DecisionHTTP(base_url, model, api_key=key, timeout=timeout)
+    if name == "embedding":
+        dimensions = section.get("dimensions")
+        if dimensions is not None:
+            _number(dimensions, "dimensions", 1, 16_384, True)
+        return OpenAIEmbedding(base_url, model, api_key=key, dimensions=dimensions, timeout=timeout)
+    if name == "speech":
+        voice = section.get("voice")
+        return OpenAISpeech(base_url, model, voice=voice, api_key=key, timeout=timeout)
+    return OpenAITranscription(base_url, model, api_key=key, timeout=timeout)

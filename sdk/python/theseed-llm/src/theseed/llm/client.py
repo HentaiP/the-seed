@@ -1,13 +1,25 @@
-"""The one HTTP client of the SDK, and what a report may say about an endpoint, a request or a failure."""
+"""The one HTTP client of the SDK, and what a report may say about an endpoint, a request or a failure.
+
+Every adapter that talks to a model service (`OpenAICompatible` here, the embedding, speech, transcription and decision
+adapters elsewhere in this package) sends its requests through an `Endpoint`, and these are its rules: requests go to the
+configured endpoint only, built from its parsed parts (scheme, authority, path and query; userinfo and a fragment are
+refused when the endpoint is configured); redirects are refused; proxies from the environment are ignored; the key comes
+from SEED_LLM_API_KEY or another variable named SEED_<NAME> (`resolve_api_key`), and is sent as a bearer token and never
+shown; a response is read up to a byte limit and no further; JSON is checked for nesting depth and Unicode before anyone
+walks it; and a failure says its category and HTTP status, never its message, its URL or its body.
+"""
 
 from __future__ import annotations
 
+import email.message
 import http.client
+import io
 import ipaddress
 import json
 import math
 import os
 import re
+import secrets
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -120,43 +132,188 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         # Neither the destination nor the full request URL goes into the exception: both can carry credentials or
         # tokens (userinfo, query), and an exception message travels into logs, tracebacks and reports. The status
-        # code is the whole story.
-        raise urllib.error.HTTPError(sanitize_endpoint(req.full_url), code, "redirect refused", headers, fp)
+        # code is the whole story: the response is closed here, and neither its body nor its headers (Location names
+        # the destination) are kept, so a handler that only reports the category leaves nothing open.
+        if fp is not None:
+            fp.close()
+        raise urllib.error.HTTPError(sanitize_endpoint(req.full_url), code, "redirect refused", email.message.Message(),
+                                     io.BytesIO(b""))
 
 
-def resolve_api_key() -> str | None:
-    """Only SEED_LLM_API_KEY. Other services' variables are never picked up implicitly."""
-    return os.environ.get("SEED_LLM_API_KEY") or None
+class _QuietErrors(urllib.request.HTTPDefaultErrorHandler):
+    """An error status becomes an HTTPError that holds the status code and nothing the server sent: its reason phrase,
+    headers and body are dropped (a server may echo the request, the key included, in any of them) and its URL is the
+    sanitised endpoint."""
+
+    def http_error_default(self, req, fp, code, msg, hdrs):
+        if fp is not None:
+            fp.close()
+        raise urllib.error.HTTPError(sanitize_endpoint(req.full_url), code, "HTTP error", email.message.Message(),
+                                     io.BytesIO(b""))
 
 
-class OpenAICompatible:
-    """Any endpoint that serves an OpenAI-compatible `/chat/completions` API with `response_format: json_schema`: the
-    `TextGeneration` the engine uses over the network. There is one HTTP client and these are its rules: requests go to
-    the configured endpoint only, redirects are refused, proxies from the environment are ignored, the key comes from
-    SEED_LLM_API_KEY only, the URL is built from its parsed parts, userinfo and fragments are refused, and an error says
-    its category and HTTP status, never its message."""
+#: The variable the key is read from unless another is named; a named one must be SEED_<NAME> too.
+KEY_VARIABLE = "SEED_LLM_API_KEY"
+KEY_VARIABLE_RE = re.compile(r"\ASEED_[A-Z0-9_]{1,64}\Z")
+BAD_KEY_VARIABLE = "a key variable must be named SEED_<NAME> (capital letters, digits and _)"
 
-    def __init__(self, base_url: str, model: str, api_key: str | None = None, temperature: float = 0.8,
-                 max_tokens: int = DEFAULT_MAX_TOKENS, extra: dict | None = None, timeout: int = 600):
+
+def resolve_api_key(variable: str = KEY_VARIABLE) -> str | None:
+    """The key in the environment variable `variable`: SEED_LLM_API_KEY unless a capability names another, which must be
+    a SEED_<NAME> variable too (ValueError). Other services' variables are never picked up, implicitly or by a name in a
+    configuration file: a file naming one could otherwise send that secret to the endpoint it configures."""
+    if not isinstance(variable, str) or not KEY_VARIABLE_RE.match(variable):
+        raise ValueError(BAD_KEY_VARIABLE)
+    return os.environ.get(variable) or None
+
+
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024        # one JSON response: a completion envelope, embeddings, an answer
+MAX_AUDIO_BYTES = 32 * 1024 * 1024          # one synthesised clip
+_NOT_JSON = object()
+
+
+def decode_json_response(data: bytes, *, check: bool = True):
+    """The JSON value of a response body. Not JSON (or not UTF-8) is a ValueError that quotes nothing; nesting past the
+    parser's limit is an UnusableResponse, never a RecursionError; with `check`, nesting past MAX_RESPONSE_DEPTH and text
+    that is not valid Unicode are UnusableResponse too (`check_decoded_json`)."""
+    try:
+        value = json.loads(data)
+    except RecursionError:
+        raise UnusableResponse("nesting is too deep") from None
+    except ValueError:          # the decoder's message is not carried on: the error is raised after the block
+        value = _NOT_JSON
+    if value is _NOT_JSON:
+        raise ValueError("the response is not JSON")
+    if check:
+        check_decoded_json(value)
+    return value
+
+
+def encode_multipart(fields: dict[str, str], files: dict[str, tuple[str, str, bytes]]) -> tuple[bytes, str]:
+    """A multipart/form-data body and its content type, with the standard library only. `fields` maps a name to a text
+    value, `files` a name to (file name, content type, bytes). Names, file names and content types are the caller's own
+    constants; a text value may not hold a line break. The boundary is random and absent from every part."""
+    for name, value in fields.items():
+        if not isinstance(value, str) or "\r" in value or "\n" in value:
+            raise ValueError(f"multipart field {name} must be one line of text")
+    while True:
+        boundary = "seed-" + secrets.token_hex(16)
+        marker = boundary.encode("ascii")
+        if not any(marker in value.encode("utf-8") for value in fields.values()) and \
+                not any(marker in data for _, _, data in files.values()):
+            break
+    out = bytearray()
+    for name, value in fields.items():
+        out += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n").encode("ascii")
+        out += value.encode("utf-8") + b"\r\n"
+    for name, (filename, content_type, data) in files.items():
+        out += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\n"
+                f"Content-Type: {content_type}\r\n\r\n").encode("ascii")
+        out += data + b"\r\n"
+    out += f"--{boundary}--\r\n".encode("ascii")
+    return bytes(out), f"multipart/form-data; boundary={boundary}"
+
+
+class Endpoint:
+    """One configured service endpoint, and the one HTTP client every model adapter of the SDK talks through.
+
+    `Endpoint(base_url, api_key=None, timeout=600)` checks the URL once (http or https, a host, no userinfo, no fragment:
+    ValueError otherwise, whose message never quotes the value) and keeps its parsed parts; `url(route)` is the URL of
+    one route below it, built from those parts (`/v1?api-version=1` and `chat/completions` give
+    `/v1/chat/completions?api-version=1`). `post` sends one request there and reads at most `limit` bytes of the answer
+    (UnusableResponse when there are more); `post_json`, `post_multipart` and `post_for_bytes` build on it. Redirects are
+    refused, environment proxies ignored, and an error status is an HTTPError holding the status alone (`error_category`
+    is what a report may say about any failure). `repr()` shows the sanitised endpoint, never the key."""
+
+    def __init__(self, base_url: str, *, api_key: str | None = None, timeout: float = 600):
         parsed, host, _ = _split_endpoint(base_url)     # the port is checked here too, not at the first request
         if parsed.scheme not in ("http", "https") or not host:
             raise ValueError(BAD_BASE_URL) from None
         if "@" in parsed.netloc or "#" in base_url:      # userinfo never reaches a request, and a fragment would swallow the path
             raise ValueError(BAD_BASE_PARTS) from None
-        # The endpoint is appended to the path of the parsed URL; a query stays a query (`/v1?api-version=1`).
-        self.url = (f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}/chat/completions"
-                    + ("?" + parsed.query if parsed.query else ""))
-        self.model, self.api_key, self.temperature = model, api_key, temperature
+        self._base = f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}"
+        self._query = parsed.query
+        self.api_key, self.timeout = api_key, timeout
+        # credentials never follow a redirect, ambient proxy variables are ignored, and an error keeps its status only
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, _QuietErrors)
+
+    def url(self, route: str) -> str:
+        """The URL of `route` (a fixed path such as `embeddings`) below the endpoint; a query stays a query."""
+        return f"{self._base}/{route}" + ("?" + self._query if self._query else "")
+
+    def post(self, route: str, body: bytes, content_type: str, *, limit: int = MAX_RESPONSE_BYTES) -> tuple[bytes, str]:
+        """POST `body` to `route`: (the response bytes, at most `limit` of them, and the response's content type)."""
+        headers = {"Content-Type": content_type}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        req = urllib.request.Request(self.url(route), data=body, headers=headers, method="POST")
+        with self.opener.open(req, timeout=self.timeout) as resp:
+            data = resp.read(limit + 1)
+            info = getattr(resp, "headers", None)
+            kind = info.get_content_type() if isinstance(info, email.message.Message) else ""
+        if len(data) > limit:
+            raise UnusableResponse(f"the response is larger than {limit} bytes")
+        return data, kind
+
+    def post_json(self, route: str, payload: dict, *, limit: int = MAX_RESPONSE_BYTES, check: bool = True):
+        """POST `payload` as JSON (NaN and Infinity refused before anything is sent) and decode the JSON answer
+        (`decode_json_response`)."""
+        body = json.dumps(payload, allow_nan=False).encode("utf-8")
+        data, _ = self.post(route, body, "application/json", limit=limit)
+        return decode_json_response(data, check=check)
+
+    def post_multipart(self, route: str, fields: dict[str, str], files: dict[str, tuple[str, str, bytes]], *,
+                       limit: int = MAX_RESPONSE_BYTES):
+        """POST a multipart/form-data body (`encode_multipart`) and decode the JSON answer."""
+        body, content_type = encode_multipart(fields, files)
+        data, _ = self.post(route, body, content_type, limit=limit)
+        return decode_json_response(data)
+
+    def post_for_bytes(self, route: str, payload: dict, *, limit: int = MAX_AUDIO_BYTES) -> tuple[bytes, str]:
+        """POST `payload` as JSON and return the raw answer (at most `limit` bytes) and its content type."""
+        body = json.dumps(payload, allow_nan=False).encode("utf-8")
+        return self.post(route, body, "application/json", limit=limit)
+
+    def shown(self) -> str:
+        """The endpoint as a report may show it (`sanitize_endpoint`)."""
+        return sanitize_endpoint(self._base + ("?" + self._query if self._query else ""))
+
+    def __repr__(self) -> str:
+        return f"Endpoint({self.shown()!r})"
+
+
+class OpenAICompatible:
+    """Any endpoint that serves an OpenAI-compatible `/chat/completions` API with `response_format: json_schema`: the
+    `TextGeneration` the engine uses over the network. It talks through the one `Endpoint` client, whose rules hold: the
+    configured endpoint only, no redirects, no environment proxies, the key from SEED_LLM_API_KEY (or the variable a
+    capability names), the URL built from its parsed parts, userinfo and fragments refused, the response read up to a
+    limit, and an error saying its category and HTTP status, never its message."""
+
+    def __init__(self, base_url: str, model: str, api_key: str | None = None, temperature: float = 0.8,
+                 max_tokens: int = DEFAULT_MAX_TOKENS, extra: dict | None = None, timeout: int = 600):
+        self.endpoint = Endpoint(base_url, api_key=api_key, timeout=timeout)
+        self.url = self.endpoint.url("chat/completions")
+        self.model, self.temperature = model, temperature
         try:
             check_extra_body(extra or {})
         except ValueError as e:
             raise ValueError(f"extra request body {e}") from None
-        self.max_tokens, self.extra, self.timeout = max_tokens, extra or {}, timeout
-        # credentials never follow a redirect, and ambient proxy variables are ignored
-        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+        self.max_tokens, self.extra = max_tokens, extra or {}
+        self.opener = self.endpoint.opener
+
+    @property
+    def api_key(self) -> str | None:
+        return self.endpoint.api_key
+
+    @property
+    def timeout(self):
+        return self.endpoint.timeout
 
     def capabilities(self) -> Capability:
         return Capability(configured=True)
+
+    def __repr__(self) -> str:
+        return f"OpenAICompatible({self.endpoint.shown()!r}, model={self.model!r})"
 
     def chat_json(self, messages: list[dict], schema: dict, name: str, temperature: float | None = None) -> dict:
         # The fields this client controls come last, so nothing in `extra` can replace them
@@ -166,16 +323,9 @@ class OpenAICompatible:
                 "temperature": self.temperature if temperature is None else temperature,
                 "response_format": {"type": "json_schema",
                                     "json_schema": {"name": name, "strict": True, "schema": schema}}}
-        headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-        req = urllib.request.Request(self.url, data=json.dumps(body, allow_nan=False).encode(), headers=headers,
-                                     method="POST")
-        with self.opener.open(req, timeout=self.timeout) as resp:
-            try:
-                data = json.load(resp)
-            except RecursionError:      # an envelope nested past the parser's limit is an unusable response, not a crash
-                raise UnusableResponse("nesting is too deep") from None
+        # The envelope is not checked as a whole: only the content is used, and `parse_model_json` checks it while
+        # keeping the object it could decode, so that an unusable reply is still judged.
+        data = self.endpoint.post_json("chat/completions", body, check=False)
         choices = data.get("choices") if isinstance(data, dict) else None
         message = choices[0].get("message") if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
         content = message.get("content") if isinstance(message, dict) else None
