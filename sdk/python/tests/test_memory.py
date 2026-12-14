@@ -256,17 +256,21 @@ class RecallTests(Stores):
         with self.assertRaises(MemoryRuleError):
             store.record(ev("燈亮了。", npc="npc-a"))
 
-    @unittest.skipUnless(POSIX and hasattr(os, "symlink"), "POSIX links")
+    @unittest.skipUnless(hasattr(os, "symlink"), "needs symbolic links")
     def test_the_files_are_private_and_links_are_refused(self):
         _, store = self.stores()[1]
         store.record(ev("燈亮了。"))
         folder = self.save / "memory" / FERRY
-        self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
-        for name in ("events.jsonl", "core.md", "index.sqlite"):
-            self.assertEqual(stat.S_IMODE((folder / name).stat().st_mode), 0o600, name)
+        if POSIX:                               # Windows: an owner-only DACL instead (sdk/python/tests/test_fs_windows.py)
+            self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
+            for name in ("events.jsonl", "core.md", "index.sqlite"):
+                self.assertEqual(stat.S_IMODE((folder / name).stat().st_mode), 0o600, name)
         outside = self.save.parent / "outside"
         outside.mkdir()
-        os.symlink(outside, self.save / "memory" / WARDEN)
+        try:
+            os.symlink(outside, self.save / "memory" / WARDEN, target_is_directory=True)
+        except OSError:
+            self.skipTest("this process may not make symbolic links (Windows: Developer Mode or an elevated session)")
         with self.assertRaises((MemoryRuleError, OSError)):
             store.record(ev("燈油還剩半桶。", npc=WARDEN))
         self.assertEqual(list(outside.iterdir()), [])

@@ -6,7 +6,9 @@ with fstat before a byte of it is read. `Scratch` is a private temporary directo
 descriptors (`Scratch.root()` reads it back the same way); reports are written by an atomic replace (`write_report`).
 `SaveRoot.open(path, create=True)` is the one writable root, a save directory pinned the same way: directories 0700,
 files 0600, atomic replace and append relative to its descriptor, links and special files refused. `backend_name()` says
-which backend serves this platform: "posix", or "fallback" where there are no descriptor-relative calls (paths are then
+which backend serves this platform: "posix"; "windows", where the root is a handle and everything below it is opened
+relative to the handle of the directory before, reparse points refused and what is made given an owner-only DACL
+(`theseed.fs._windows`, which also lists what it leaves open); or "fallback" where there is neither (paths are then
 checked and opened by name).
 """
 

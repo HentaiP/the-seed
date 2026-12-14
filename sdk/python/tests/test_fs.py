@@ -25,6 +25,25 @@ from theseed.fs import _posix, _windows  # noqa: E402
 from theseed.fs.access import PackRoot, backend_name  # noqa: E402
 
 POSIX = _posix.HAVE_DIR_FD
+PINNED = backend_name() in ("posix", "windows")          # the backends that hold the root open
+
+
+def _symlinks_work() -> bool:
+    """Whether this process may make a symbolic link (Windows needs Developer Mode or an elevated session)."""
+    if not hasattr(os, "symlink"):
+        return False
+    base = tempfile.mkdtemp(prefix="theseed-fs-probe-")
+    try:
+        os.symlink(base, os.path.join(base, "link"), target_is_directory=True)
+        return True
+    except OSError:
+        return False
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+SYMLINKS = _symlinks_work()
+NO_SYMLINKS = "symbolic links cannot be made here (on Windows that needs Developer Mode or an elevated session)"
 
 
 class OsWithOpen:
@@ -70,10 +89,11 @@ class BackendTests(TempTree):
         self.assertIsInstance(pack.fd, int)
         self.assertEqual(pack.path, self.base)
 
+    @unittest.skipUnless(SYMLINKS, NO_SYMLINKS)
     def test_without_descriptor_calls_the_fallback_backend_is_selected_and_says_so(self):
         self.tree(self.base, {"a.txt": "A"})
         os.symlink(self.base / "a.txt", self.base / "link.txt")
-        with mock.patch.object(_posix, "HAVE_DIR_FD", False):
+        with mock.patch.object(_posix, "HAVE_DIR_FD", False), mock.patch.object(_windows, "available", lambda: False):
             self.assertEqual(backend_name(), "fallback")
             pack = self.opened(self.base)
             self.assertEqual((pack.backend, pack.fd), ("fallback", None))
@@ -82,11 +102,29 @@ class BackendTests(TempTree):
                 pack.read_bytes("link.txt", limit=10)
             self.assertEqual(pack.listdir(), [("a.txt", "file"), ("link.txt", "link")])
 
-    def test_the_windows_backend_is_an_interface_that_is_never_selected(self):
-        self.assertFalse(_windows.available())
-        self.assertNotEqual(backend_name(), _windows.NAME)
-        with self.assertRaises(NotImplementedError):
-            _windows.WindowsRoot.open(self.base)
+    def test_the_windows_backend_serves_windows_and_nothing_else(self):
+        self.assertEqual(_windows.available(), os.name == "nt")
+        if os.name == "nt":
+            self.assertEqual(backend_name(), "windows")
+            pack = self.opened(self.base)
+            self.assertEqual((pack.backend, pack.fd), ("windows", None))
+            self.assertIsNotNone(pack.handle)
+        else:
+            self.assertNotEqual(backend_name(), _windows.NAME)
+
+    def test_the_windows_name_rules(self):
+        """What a component may be on Windows: a pure function, checked on every platform."""
+        for good in ("a.txt", "npcs", "小芮.md", "con-artist.md", "COM10", "x.y.z", "lpt", ".hidden"):
+            with self.subTest(good):
+                self.assertIsNone(_windows.name_problem(good))
+        for bad in ("", ".", "..", "a/b", "a\\b", "a:b", "note.md:secret", "x.", "x ", "what?", "a*b", 'a"b', "a<b",
+                    "a|b", "tab\there", "CON", "con.md", "Nul.txt", "AUX", "prn.yaml", "COM1", "com9.log", "LPT3.md",
+                    "COM¹", "lpt².txt", "CONIN$", "conout$.x", "CON .md"):
+            with self.subTest(bad):
+                self.assertIsNotNone(_windows.name_problem(bad))
+                with self.assertRaises(OSError) as caught:
+                    _windows.check_name(bad)
+                self.assertEqual(caught.exception.errno, errno.EINVAL)
 
 
 class PackRootTests(TempTree):
@@ -102,7 +140,8 @@ class PackRootTests(TempTree):
         self.assertEqual(caught.exception.errno, errno.EFBIG)
         self.assertEqual(pack.read_bytes("d/e/c.txt", limit=10), b"C")
         self.assertEqual(pack.read_bytes(["d", "b.txt"], limit=10), b"B")
-        os.symlink(self.root / "a.txt", self.root / "link.txt")
+        if SYMLINKS:
+            os.symlink(self.root / "a.txt", self.root / "link.txt")
         for bad in ("link.txt", "d", "missing.txt"):
             with self.subTest(bad), self.assertRaises(OSError):
                 pack.read_bytes(bad, limit=10)
@@ -122,6 +161,7 @@ class PackRootTests(TempTree):
             pack.read_bytes("pipe", limit=10)
         self.assertEqual(pack.kind("pipe"), "other")
 
+    @unittest.skipUnless(SYMLINKS, NO_SYMLINKS)
     def test_listing_exists_and_kinds(self):
         os.symlink(self.root / "d", self.root / "dirlink")
         pack = self.opened(self.root)
@@ -147,7 +187,7 @@ class PackRootTests(TempTree):
         self.assertIn(("later.txt", "file"), pack.listdir())
         self.assertEqual(pack.read_bytes("later.txt", limit=10), b"L")
 
-    @unittest.skipUnless(POSIX, "needs descriptor-relative calls")
+    @unittest.skipUnless(PINNED and SYMLINKS, "needs a backend that pins the root, and symbolic links")
     def test_a_sub_root_is_reached_without_following_a_link(self):
         os.symlink(self.root / "d", self.root / "dirlink")
         pack = self.opened(self.root)
@@ -174,7 +214,7 @@ class PackRootTests(TempTree):
                 PackRoot.open(bad)
 
 
-@unittest.skipUnless(POSIX, "needs descriptor-relative calls")
+@unittest.skipUnless(PINNED and SYMLINKS, "needs a backend that pins the root (posix or windows), and symbolic links")
 class PinnedRootTests(TempTree):
     """The root is opened once: swapping it, or an ancestor of it, afterwards does not redirect a single read."""
 
@@ -208,6 +248,11 @@ class PinnedRootTests(TempTree):
     def test_an_ancestor_replaced_by_a_symlink_after_the_root_was_opened(self):
         pack = self.opened(self.root)
         outer = self.base / "outer"
+        if os.name == "nt":                     # Windows refuses to rename a directory while a handle below it is open
+            with self.assertRaises(PermissionError):
+                outer.rename(self.base / "outer.orig")
+            self.assert_original(pack)
+            return
         outer.rename(self.base / "outer.orig")
         os.symlink(self.base / "evil", outer)
         self.assertTrue((outer / "inner" / "pack" / "zone" / "planted.md").is_file())             # the trap is set
@@ -224,6 +269,7 @@ class PinnedRootTests(TempTree):
             pack.read_bytes("zone/card.md", limit=100)
         self.assertEqual(pack.listdir(), [])
 
+    @unittest.skipUnless(POSIX, "patches the posix walk (tests/test_fs_windows.py has the windows one)")
     def test_renaming_a_directory_mid_descent_cannot_escape_the_root(self):
         """The walk holds each directory it opened: a directory renamed away while the walk is in it is still the one
         walked (its content was inside the root), and one swapped for a link before the walk reaches it is refused."""
@@ -259,6 +305,7 @@ class PinnedRootTests(TempTree):
                 else:
                     self.assertIsNone(data)
 
+    @unittest.skipUnless(POSIX, "patches the posix walk (tests/test_fs_windows.py has the windows one)")
     def test_every_open_below_the_root_is_one_component_relative_to_a_descriptor(self):
         pack = self.opened(self.root)
         opened = []
@@ -270,7 +317,8 @@ class PinnedRootTests(TempTree):
             self.assertNotIn("/", path)
 
 
-@unittest.skipUnless(POSIX and fs.fs_support_problem() is None, "needs descriptor-relative calls")
+@unittest.skipUnless(fs.fs_support_problem() is None and SYMLINKS,
+                     "needs descriptor-relative calls or the windows backend, and symbolic links")
 class ScratchRootTests(TempTree):
     def test_what_a_scratch_directory_holds_is_read_back_through_its_descriptor(self):
         with mock.patch.dict(os.environ, {"TMPDIR": str(self.base)}):
@@ -283,6 +331,12 @@ class ScratchRootTests(TempTree):
                     scratch.write(bad, b"x")
             with scratch.root() as written:
                 self.assertEqual(written.path, scratch.path)
+                if os.name == "nt":             # Windows keeps a directory in place while a handle below it is open
+                    with self.assertRaises(PermissionError):
+                        os.rename(scratch.path, self.base / "moved")
+                    self.assertEqual(written.read_bytes("zone/card.md", limit=100), b"WRITTEN")
+                    scratch.verify()
+                    return
                 os.rename(scratch.path, self.base / "moved")                # wherever its name points by then
                 os.symlink(self.tree(self.base / "elsewhere", {"zone/card.md": "ELSEWHERE"}), scratch.path)
                 self.assertEqual(written.read_bytes("zone/card.md", limit=100), b"WRITTEN")

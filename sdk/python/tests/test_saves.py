@@ -22,10 +22,30 @@ for _src in sorted(HERE.parent.glob("*/src"), reverse=True):      # run from a c
     if str(_src) not in sys.path:
         sys.path.insert(0, str(_src))
 
-from theseed.fs import SaveRoot, _posix  # noqa: E402
+from theseed.fs import SaveRoot, _posix, _windows  # noqa: E402
 from theseed.fs import saves as SAVES  # noqa: E402
+from theseed.fs.access import backend_name  # noqa: E402
 
 POSIX = _posix.HAVE_DIR_FD and os.name == "posix"
+PINNED = backend_name() in ("posix", "windows")
+
+
+def _symlinks_work() -> bool:
+    """Whether this process may make a symbolic link (Windows needs Developer Mode or an elevated session)."""
+    if not hasattr(os, "symlink"):
+        return False
+    base = tempfile.mkdtemp(prefix="theseed-save-probe-")
+    try:
+        os.symlink(base, os.path.join(base, "link"), target_is_directory=True)
+        return True
+    except OSError:
+        return False
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+SYMLINKS = _symlinks_work()
+NO_SYMLINKS = "symbolic links cannot be made here (on Windows that needs Developer Mode or an elevated session)"
 
 
 def mode(path: Path) -> int:
@@ -123,7 +143,7 @@ class SaveRootTests(TempSave):
         self.assertIsInstance(sub, SaveRoot)
 
 
-@unittest.skipUnless(hasattr(os, "symlink"), "needs symbolic links")
+@unittest.skipUnless(SYMLINKS, NO_SYMLINKS)
 class LinksAndSpecialFilesTests(TempSave):
     def setUp(self):
         super().setUp()
@@ -201,32 +221,46 @@ class LinksAndSpecialFilesTests(TempSave):
                 act()
 
 
-@unittest.skipUnless(POSIX and hasattr(os, "symlink"), "the descriptor walk")
+@unittest.skipUnless(PINNED and SYMLINKS, "needs a backend that pins the save (posix or windows), and symbolic links")
 class PinnedSaveTests(TempSave):
     def test_writes_follow_the_directory_opened_not_its_name(self):
         save = self.opened(self.base / "outer" / "save", create=True)
         (self.base / "decoy").mkdir()
-        (self.base / "outer").rename(self.base / "outer.moved")                 # an ancestor is swapped for a link
-        os.symlink(self.base / "decoy", self.base / "outer")
-        (self.base / "decoy" / "save").mkdir()
+        if os.name == "nt":             # an ancestor cannot be renamed there while the save is open: the save itself is
+            with self.assertRaises(PermissionError):
+                (self.base / "outer").rename(self.base / "outer.moved")
+            (self.base / "outer" / "save").rename(self.base / "outer" / "save.moved")
+            os.symlink(self.base / "decoy", self.base / "outer" / "save")
+            moved = self.base / "outer" / "save.moved"
+        else:
+            (self.base / "outer").rename(self.base / "outer.moved")             # an ancestor is swapped for a link
+            os.symlink(self.base / "decoy", self.base / "outer")
+            (self.base / "decoy" / "save").mkdir()
+            moved = self.base / "outer.moved" / "save"
         save.write_atomic("world.json", b"kept")
         save.append("memory/npc/events.jsonl", b"kept\n")
-        self.assertEqual((self.base / "outer.moved" / "save" / "world.json").read_bytes(), b"kept")
-        self.assertEqual((self.base / "outer.moved" / "save" / "memory/npc/events.jsonl").read_bytes(), b"kept\n")
-        self.assertEqual(list((self.base / "decoy" / "save").iterdir()), [])
+        self.assertEqual((moved / "world.json").read_bytes(), b"kept")
+        self.assertEqual((moved / "memory/npc/events.jsonl").read_bytes(), b"kept\n")
+        decoy = self.base / "decoy" / ("" if os.name == "nt" else "save")
+        self.assertEqual(list(decoy.iterdir()), [])
 
     def test_the_sqlite_path_is_handed_out_only_while_the_name_is_the_directory_walked_to(self):
         save = self.opened(self.base / "outer" / "save", create=True)
         path = save.sqlite_path("memory/npc/index.sqlite")
         self.assertEqual(path, str(self.base / "outer" / "save" / "memory" / "npc" / "index.sqlite"))
-        self.assertEqual(mode(Path(path)), 0o600)
+        if POSIX:
+            self.assertEqual(mode(Path(path)), 0o600)
         connection = sqlite3.connect(path)
         connection.execute("create table t (x)")
         connection.close()
         self.assertEqual(save.sqlite_path("memory/npc/index.sqlite"), path)     # an existing database is handed out again
-        (self.base / "outer").rename(self.base / "outer.moved")
         (self.base / "decoy" / "save" / "memory" / "npc").mkdir(parents=True)
-        os.symlink(self.base / "decoy", self.base / "outer")
+        if os.name == "nt":             # an ancestor cannot be renamed there while the save is open: the save itself is
+            (self.base / "outer" / "save").rename(self.base / "outer" / "save.moved")
+            os.symlink(self.base / "decoy" / "save", self.base / "outer" / "save")
+        else:
+            (self.base / "outer").rename(self.base / "outer.moved")
+            os.symlink(self.base / "decoy", self.base / "outer")
         with self.assertRaises(OSError) as caught:
             save.sqlite_path("memory/npc/index.sqlite")
         self.assertEqual(caught.exception.errno, errno.ESTALE)
@@ -237,7 +271,7 @@ class FallbackSaveTests(TempSave):
     """Without descriptor-relative calls the same operations are made by path, every component looked at first."""
 
     def test_the_fallback_backend_writes_and_still_refuses_links(self):
-        with mock.patch.object(_posix, "HAVE_DIR_FD", False):
+        with mock.patch.object(_posix, "HAVE_DIR_FD", False), mock.patch.object(_windows, "available", lambda: False):
             save = self.opened(self.base / "save", create=True)
             self.assertEqual((save.backend, save.fd), ("fallback", None))
             save.write_atomic("memory/npc/core.md", b"one")
@@ -247,7 +281,7 @@ class FallbackSaveTests(TempSave):
             self.assertEqual((self.base / "save/memory/npc/events.jsonl").read_bytes(), b"a\nb\n")
             self.assertTrue(save.sqlite_path("memory/npc/index.sqlite").endswith("index.sqlite"))
             self.assertTrue(save.remove("memory/npc/core.md"))
-            if hasattr(os, "symlink"):
+            if SYMLINKS:
                 outside = self.base / "outside"
                 outside.mkdir()
                 os.symlink(outside, self.base / "save" / "linked")

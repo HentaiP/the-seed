@@ -4,7 +4,12 @@ Its parent is chosen explicitly (`TMPDIR` when set, else the system defaults, ne
 one nobody else can rename entries in. The parent and the directory are opened once; every directory and file below is
 created relative to a descriptor (`mkdir(dir_fd=)`, `O_CREAT|O_EXCL|O_NOFOLLOW`), so renaming the directory or an
 ancestor while it is in use cannot redirect a write, and removal goes through the descriptors too. Needs the POSIX
-descriptor-relative calls (`fs_support_problem()` says what is missing).
+descriptor-relative calls (`fs_support_problem()` says what is missing), or the windows backend.
+
+On Windows (`WindowsScratch`) the parent is `TMPDIR` when set, else the user's own temporary directory (`TEMP`, then
+`TMP`); the directory is made there with a protected DACL that grants the current user alone full access, and is held as
+a handle: every directory and file below it is created exclusively relative to a handle, read back through a PackRoot
+pinned to that handle, and removed through handles, the directory itself last, wherever it has been moved by then.
 """
 
 from __future__ import annotations
@@ -18,7 +23,7 @@ from pathlib import Path
 
 from theseed.core.text import bounded_repr
 
-from . import _posix
+from . import _posix, _windows
 
 
 class ScratchError(Exception):
@@ -48,9 +53,11 @@ def fs_support_problem() -> str | None:
 
     The scratch directory needs `dir_fd=` operations (creating and removing what is in it), `scandir` on a
     descriptor and the no-follow / no-block / directory-only open flags, and the runtime's reads need its own
-    descriptor-relative opens (`HAVE_DIR_FD`). Nothing falls back to a weaker mode: a platform that
-    lacks any of them is refused before the first filesystem access.
+    descriptor-relative opens (`HAVE_DIR_FD`). The windows backend provides the same through handles. Nothing falls
+    back to a weaker mode: a platform that has neither is refused before the first filesystem access.
     """
+    if not _posix.HAVE_DIR_FD and _windows.available():
+        return None
     missing = [name for name in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK", "O_NOCTTY", "O_CLOEXEC")
                if not hasattr(os, name)]
     if missing:
@@ -174,7 +181,16 @@ def temp_parent_candidates() -> list[str]:
     never a candidate, which Python's own tempfile module would fall back to at the very end.
     """
     configured = os.environ.get("TMPDIR")
-    return [configured] if configured else list(TEMP_PARENT_DEFAULTS)
+    if configured:
+        return [configured]
+    if _windows_scratch():
+        return [value for value in (os.environ.get("TEMP"), os.environ.get("TMP")) if value]
+    return list(TEMP_PARENT_DEFAULTS)
+
+
+def _windows_scratch() -> bool:
+    """Whether scratch directories are made by the windows backend here."""
+    return not _posix.HAVE_DIR_FD and _windows.available()
 
 
 def trust_problem(info: os.stat_result) -> str | None:
@@ -415,10 +431,111 @@ class Scratch:
         return [f"could not remove {self.path}: {message}" for message in problems]
 
 
+class WindowsScratch:
+    """The private directory one call works in, on the windows backend: made with the private DACL, held as a handle,
+    written, read back and removed through handles only (see the module docstring). The same interface as `Scratch`:
+    `path`, `write()`, `verify()`, `root()`, `remove()`."""
+
+    def __init__(self, parent_path: str, name: str, handle):
+        self.name, self.handle = name, handle
+        self.path = Path(parent_path) / name
+        self.identity = _windows.identity(handle)
+        self._dirs: dict[tuple[str, ...], object] = {}
+        self._removed = False
+
+    @classmethod
+    def make(cls, parent_path: str) -> "WindowsScratch":
+        """A new `seed-mcp-<random>` directory in `parent_path` (an absolute path to a directory)."""
+        if not os.path.isabs(parent_path):
+            raise ScratchError("is not an absolute path")
+        try:
+            parent = _windows.open_root(parent_path)
+        except OSError as exc:
+            raise ScratchError(f"cannot be opened ({exc.strerror or exc})") from None
+        with parent:
+            for _ in range(32):
+                name = "seed-mcp-" + secrets.token_hex(8)
+                try:
+                    handle = _windows.make_directory(parent, name, private=True,
+                                                     access=_windows.DIRECTORY_ACCESS | _windows.DELETE)
+                except FileExistsError:
+                    continue
+                except OSError as exc:
+                    raise ScratchError(f"cannot create a directory there ({exc.strerror or exc})") from None
+                return cls(parent_path, name, handle)
+        raise ScratchError("cannot find an unused name for the directory")
+
+    def dir(self, parts) -> object:
+        """The handle of a directory below the scratch directory, made (exclusively, private) the first time."""
+        key = tuple(parts)
+        if not key:
+            return self.handle
+        held = self._dirs.get(key)
+        if held is None:
+            parent = self.dir(key[:-1])
+            try:
+                held = self._dirs[key] = _windows.make_directory(parent, key[-1], private=True)
+            except OSError as exc:
+                raise ScratchError(f"cannot write the private scratch directory: {exc.strerror or exc}") from None
+        return held
+
+    def write(self, rel, data: bytes) -> None:
+        """Create the file `<scratch>/rel` exclusively (its directories as needed) and write `data` to it; a name that is
+        not plain, or one that exists already, is refused (ScratchError)."""
+        parts = rel.split("/") if isinstance(rel, str) else list(rel)
+        try:
+            created = _windows.create_file(self.dir(parts[:-1]), parts[-1], private=True)
+        except OSError as exc:
+            raise ScratchError(f"cannot write the private scratch directory: {exc.strerror or exc}") from None
+        with created:
+            try:
+                _windows.write_all(created, data)
+            except OSError as exc:
+                raise ScratchError(f"cannot write the private scratch directory: {exc.strerror or exc}") from None
+
+    def root(self):
+        """The scratch directory as a PackRoot pinned to the handle this WindowsScratch made."""
+        from .access import PackRoot
+        return PackRoot(self.path, self.path, None, _windows.NAME, _windows.reopen(self.handle))
+
+    def verify(self) -> None:
+        """The path the runtime names still leads to the pinned directory itself (not to a link, not elsewhere)."""
+        if _windows.path_identity(self.path) != self.identity:
+            raise ScratchError(MOVED_SCRATCH)
+
+    def remove(self) -> list[str]:
+        """Remove everything through the handles, then the directory itself through its own handle (wherever it is
+        now); what cannot be removed, one line each. Once only."""
+        if self._removed:
+            return []
+        self._removed = True
+        problems: list[str] = []
+        try:
+            for held in self._dirs.values():
+                held.close()
+            self._dirs.clear()
+            problems += _windows.remove_tree(self.handle)
+            try:
+                _windows.delete(self.handle)
+            except OSError as exc:
+                problems.append(exc.strerror or str(exc))
+        finally:
+            self.handle.close()
+        return [f"could not remove {self.path}: {message}" for message in problems]
+
+
 def create_scratch() -> Scratch:
     """Make the private scratch directory in a trusted parent (see temp_parent_candidates, trust_problem)."""
     explicit = bool(os.environ.get("TMPDIR"))
     problems: list[str] = []
+    if _windows_scratch():
+        for path in temp_parent_candidates():
+            try:
+                return WindowsScratch.make(path)
+            except ScratchError as exc:
+                problems.append(f"{'TMPDIR ' if explicit else ''}{bounded_repr(path, SHOWN_PATH_CHARS)} {exc}")
+        raise ScratchError("cannot create the private temporary directory (" + "; ".join(problems or ["TEMP is not set"])
+                           + "); TMPDIR, or else TEMP, must name an absolute path of a directory you can write")
     for path in temp_parent_candidates():
         where = f"{'TMPDIR ' if explicit else ''}{bounded_repr(path, SHOWN_PATH_CHARS)}"
         try:

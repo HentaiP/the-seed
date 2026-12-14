@@ -8,9 +8,20 @@ from pathlib import Path
 
 from theseed.core.text import safe_line
 
-from . import _posix
+from . import _posix, _windows
 from ._posix import open_beneath
-from .access import single_root
+from .access import backend_name, single_root
+
+_REPARSE_POINT = 0x400          # FILE_ATTRIBUTE_REPARSE_POINT: a junction is no symlink to os.path.islink, but a link here
+
+
+def _is_link(path) -> bool:
+    """Whether `path` is a symbolic link, or on Windows any reparse point (a junction included)."""
+    try:
+        info = os.lstat(path)
+    except (OSError, ValueError):
+        return False
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & _REPARSE_POINT)
 
 
 class UnsafeReportPath(ValueError):
@@ -44,7 +55,7 @@ def report_target(path, boundary: Path | None = None) -> tuple[str, str]:
             current = current.parent               # `current` is never a link, so this is the physical parent
             continue
         step = current / part
-        if os.path.islink(step):
+        if _is_link(step):
             if _within(str(current), real_boundary):
                 raise UnsafeReportPath(f"{safe_line(part)!r} is a symlink inside the pack root; "
                                        "a report is never written through a link in the pack")
@@ -54,7 +65,7 @@ def report_target(path, boundary: Path | None = None) -> tuple[str, str]:
             raise UnsafeReportPath(f"{safe_line(part)!r} is not a directory")
         current = step
     destination = os.path.join(str(current), name)
-    if os.path.islink(destination):
+    if _is_link(destination):
         raise UnsafeReportPath(f"{safe_line(name)!r} is a symlink; a report replaces a file, it does not follow a link")
     if os.path.lexists(destination) and not stat.S_ISREG(os.lstat(destination).st_mode):
         raise UnsafeReportPath(f"{safe_line(name)!r} exists and is not a regular file")
@@ -84,6 +95,9 @@ def write_report(path, text: str, boundary: Path | None = None, *, temp_prefix: 
     `<temp_prefix><random>.tmp`."""
     directory, name = report_target(path, boundary)
     data = text.encode("utf-8")
+    if backend_name() == _windows.NAME:
+        _write_report_windows(Path(directory), name, data, temp_prefix)
+        return
     pinned = _posix.HAVE_DIR_FD
     if pinned:
         parts = Path(directory).parts
@@ -132,3 +146,36 @@ def write_report(path, text: str, boundary: Path | None = None, *, temp_prefix: 
                 pass
         if dfd is not None:
             os.close(dfd)
+
+
+def _write_report_windows(directory: Path, name: str, data: bytes, temp_prefix: str) -> None:
+    """`write_report` on the windows backend: the directory is walked from its drive's root through handles (no reparse
+    point followed, missing directories made), the new file is created exclusively relative to the directory's handle,
+    written and flushed, and renamed over the destination through its own handle; a failure removes it."""
+    with _windows.open_root(directory.anchor) as top, _windows.walk(top, directory.parts[1:], create=True) as folder:
+        for _ in range(16):
+            try:
+                created = _windows.create_file(folder, temp_prefix + os.urandom(6).hex() + ".tmp", private=False)
+            except FileExistsError:
+                continue
+            break
+        else:
+            raise OSError("cannot create a temporary file next to the report")
+        fd = _windows.as_fd(created, os.O_WRONLY)
+        renamed = False
+        try:
+            with os.fdopen(fd, "wb", closefd=False) as f:
+                f.write(data)
+                f.flush()
+                os.fsync(fd)
+            if _windows.entry_kind(folder, name) == "link":          # looked at again at the last moment
+                raise UnsafeReportPath(f"{safe_line(name)!r} became a symlink")
+            _windows.rename_over(_windows.fd_handle(fd), name)
+            renamed = True
+        finally:
+            if not renamed:
+                try:
+                    _windows.delete(_windows.fd_handle(fd))
+                except OSError:
+                    pass
+            os.close(fd)

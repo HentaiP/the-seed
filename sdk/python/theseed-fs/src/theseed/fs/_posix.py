@@ -3,7 +3,7 @@
 The one module of the SDK that walks a directory tree by descriptor: every component is opened relative to the
 descriptor of the one before it with O_NOFOLLOW, so no link is ever followed and a path swapped for a link after it was
 looked at cannot redirect an open. Where the platform lacks these calls (`HAVE_DIR_FD` is false) the callers in
-`theseed.fs` fall back to path-based access and say so.
+`theseed.fs` use the windows backend on Windows (`theseed.fs._windows`), and path-based access elsewhere, and say so.
 """
 
 from __future__ import annotations

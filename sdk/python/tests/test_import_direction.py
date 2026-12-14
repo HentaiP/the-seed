@@ -13,7 +13,8 @@ graph:
     cli (the-seed) → every package
 
 A package may import what it depends on, directly or through the packages it depends on, and nothing else. `core` does
-no IO at all. Descriptor-relative file access (`dir_fd`, `O_NOFOLLOW`, `O_DIRECTORY`, `os.open`, `fstat`) is
+no IO at all. Descriptor-relative file access (`dir_fd`, `O_NOFOLLOW`, `O_DIRECTORY`, `os.open`, `fstat`) and the
+operating system's own interfaces (`ctypes`, `msvcrt`, `_winapi`, `winreg`, `fcntl`: the windows backend's handles) are
 `theseed.fs`'s alone, and process signals are named only by the command line's helper and the MCP stdio transport.
 Each distribution's pyproject.toml declares the siblings it imports, and none outside the graph.
 
@@ -49,6 +50,8 @@ DISTRIBUTIONS = {name: f"theseed-{name}" for name in GRAPH if name != "cli"} | {
 IO_MODULES = {"os", "pathlib", "io", "yaml", "socket", "urllib", "http", "shutil", "tempfile", "subprocess", "sqlite3",
               "ssl", "select", "signal", "fcntl", "mmap", "glob", "fileinput"}
 DESCRIPTOR_NAMES = {"O_NOFOLLOW", "O_DIRECTORY"}
+#: The operating system's own interfaces: the windows backend reaches the file system through them.
+SYSTEM_MODULES = {"ctypes", "msvcrt", "_winapi", "winreg", "fcntl"}
 SIGNAL_MODULES = {"theseed.cli.signals", "theseed.mcp.stdio"}
 
 
@@ -200,6 +203,11 @@ class ImportDirectionTests(unittest.TestCase):
         self.assertEqual(problems, [])
         self.assertGreater(inside, 20)                     # the check really sees them where they are
 
+    def test_the_operating_systems_own_interfaces_are_theseed_fs_alone(self):
+        users = {package for package, _, path in self.modules
+                 if top_level_imports(ast.parse(path.read_text(encoding="utf-8"))) & SYSTEM_MODULES}
+        self.assertEqual(users, {"fs"})
+
     def test_signals_are_named_by_the_command_line_helper_and_the_mcp_transport_only(self):
         users = sorted(module for _, module, path in self.modules
                        if "signal" in top_level_imports(ast.parse(path.read_text(encoding="utf-8"))))
@@ -246,6 +254,11 @@ class TheChecksCatchWhatTheyAreForTests(unittest.TestCase):
             with self.subTest(source):
                 self.assertTrue(io_uses(ast.parse(source)), source)
         self.assertEqual(io_uses(ast.parse("import json\nimport re\nx = 'open'\n")), [])
+
+    def test_a_system_interface_is_seen(self):
+        for source in ("import ctypes\n", "from ctypes import wintypes\n", "import msvcrt\n", "import _winapi\n"):
+            with self.subTest(source):
+                self.assertTrue(top_level_imports(ast.parse(source)) & SYSTEM_MODULES, source)
 
     def test_descriptor_access_is_seen(self):
         for source in ("os.open('x', 0)\n", "os.stat('x', dir_fd=3)\n", "f = os.O_NOFOLLOW\n", "f = O_DIRECTORY\n",

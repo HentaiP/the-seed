@@ -15,8 +15,14 @@ be a regular file (created 0600 when missing) and the path's directory has been 
 descriptor that was walked to. What remains is the window between that check and SQLite's own open: a swap there is not
 caught. Callers keep SQLite to that one file (no journal file next to it) and treat what it holds as rebuildable.
 
-Where the platform has no descriptor-relative calls (the `fallback` backend) the same operations are made by path after
-an lstat of every component, with the race between the look and the act that no path-based writer can close.
+On Windows (the `windows` backend, `theseed.fs._windows`) the save directory is held as a handle and every directory and
+file below it is opened or created relative to the handle of the directory before, reparse points refused; what is made
+gets a protected DACL that grants the current user alone full access (the form 0700 and 0600 take there), a file is
+replaced by a temporary one renamed over it through its own handle, and `sqlite_path` compares identities (volume serial
+number and file ID) where the posix backend compares device and inode.
+
+Where the platform has neither (the `fallback` backend) the same operations are made by path after an lstat of every
+component, with the race between the look and the act that no path-based writer can close.
 """
 
 from __future__ import annotations
@@ -26,7 +32,7 @@ import os
 import stat
 from pathlib import Path
 
-from . import _posix
+from . import _posix, _windows
 from ._posix import open_beneath
 from .access import Entry, PackRoot, _plain_parts, backend_name, single_root
 
@@ -82,12 +88,21 @@ class SaveRoot(PackRoot):
         included) when `create` is set. Raises OSError when it is not a directory that can be opened."""
         raw = Path(os.fspath(path))
         given = single_root(raw if raw.is_absolute() else Path(os.getcwd()) / raw)
-        if create and not os.path.lexists(given):
-            os.makedirs(given, mode=DIR_MODE, exist_ok=True)
-        real = Path(os.path.realpath(given))
         backend = backend_name()
+        if create and not os.path.lexists(given):
+            if backend == _windows.NAME:             # the parents as os.makedirs makes them, the save itself private
+                os.makedirs(given.parent, exist_ok=True)
+                try:
+                    _windows.make_private_directory(given)
+                except FileExistsError:
+                    pass
+            else:
+                os.makedirs(given, mode=DIR_MODE, exist_ok=True)
+        real = Path(os.path.realpath(given))
         if backend == "posix":
             return cls(real, given, _posix.open_root(real), backend)
+        if backend == _windows.NAME:
+            return cls(real, given, None, backend, _windows.open_root(real))
         if not os.path.isdir(real):
             raise NotADirectoryError(errno.ENOTDIR, "not a directory", str(real))
         return cls(real, given, None, backend)
@@ -99,6 +114,9 @@ class SaveRoot(PackRoot):
         if self.fd is not None:
             fd = open_beneath(self, parts, directory=True, create=create, dir_mode=DIR_MODE)
             return SaveRoot(self.path.joinpath(*parts), self.given.joinpath(*parts), fd, self.backend)
+        if self.handle is not None:
+            handle = _windows.walk(self.handle, parts, create=create, private=True)
+            return SaveRoot(self.path.joinpath(*parts), self.given.joinpath(*parts), None, self.backend, handle)
         self._fallback_dirs(parts, create)
         return SaveRoot(self.path.joinpath(*parts), self.given.joinpath(*parts), None, self.backend)
 
@@ -107,6 +125,10 @@ class SaveRoot(PackRoot):
     def _dir(self, parts: tuple[str, ...], create: bool) -> int:
         """A descriptor of the directory `parts` below the root (made when `create`); the caller closes it."""
         return open_beneath(self, parts, directory=True, create=create, dir_mode=DIR_MODE)
+
+    def _handle(self, parts: tuple[str, ...], create: bool):
+        """The windows backend's `_dir`: a handle of the directory `parts` (made, private, when `create`)."""
+        return _windows.walk(self.handle, parts, create=create, private=True)
 
     def _fallback_dirs(self, parts: tuple[str, ...], create: bool) -> Path:
         """The path of the directory `parts` below the root, every component looked at with lstat (made when `create`)."""
@@ -137,6 +159,9 @@ class SaveRoot(PackRoot):
     def makedirs(self, rel) -> None:
         """Make the directory `rel` and every missing one on the way (0700); a link or a file on the way is refused."""
         parts = _plain_parts(rel)
+        if self.handle is not None:
+            self._handle(parts, True).close()
+            return
         if self.fd is None:
             self._fallback_dirs(parts, True)
             return
@@ -150,6 +175,9 @@ class SaveRoot(PackRoot):
         if not parts:
             raise OSError(errno.EINVAL, "a file name is needed")
         name = parts[-1]
+        if self.handle is not None:
+            self._windows_write(parts, data)
+            return
         if self.fd is None:
             self._fallback_write(self._fallback_dirs(parts[:-1], True), name, data)
             return
@@ -191,6 +219,41 @@ class SaveRoot(PackRoot):
                     pass
             os.close(dfd)
 
+    def _windows_write(self, parts: tuple[str, ...], data: bytes) -> None:
+        """`write_atomic` on the windows backend: a temporary file created exclusively (private) in the directory's
+        handle, written, flushed and renamed over the target through its own handle; removed again on any failure."""
+        name = parts[-1]
+        with self._handle(parts[:-1], True) as directory:
+            kind = _windows.entry_kind(directory, name)
+            if kind not in (None, "file"):
+                raise _refused(kind, name)
+            for _ in range(16):
+                temporary = TEMP_PREFIX + os.urandom(6).hex() + ".tmp"
+                try:
+                    created = _windows.create_file(directory, temporary, private=True)
+                except FileExistsError:
+                    continue
+                break
+            else:
+                raise OSError(errno.EEXIST, "cannot create a temporary file in the save directory")
+            fd = _windows.as_fd(created, os.O_WRONLY)
+            renamed = False
+            try:
+                _write_all(fd, data)
+                os.fsync(fd)
+                kind = _windows.entry_kind(directory, name)          # looked at again right before the swap
+                if kind not in (None, "file"):
+                    raise _refused(kind, name)
+                _windows.rename_over(_windows.fd_handle(fd), name)
+                renamed = True
+            finally:
+                if not renamed:
+                    try:
+                        _windows.delete(_windows.fd_handle(fd))
+                    except OSError:
+                        pass
+                os.close(fd)
+
     def _fallback_write(self, directory: Path, name: str, data: bytes) -> None:
         target = directory / name
         try:
@@ -222,7 +285,10 @@ class SaveRoot(PackRoot):
         if not parts:
             raise OSError(errno.EINVAL, "a file name is needed")
         name = parts[-1]
-        if self.fd is None:
+        if self.handle is not None:
+            with self._handle(parts[:-1], True) as directory:
+                fd = _windows.as_fd(_windows.open_append(directory, name, private=True), os.O_WRONLY | os.O_APPEND)
+        elif self.fd is None:
             directory = self._fallback_dirs(parts[:-1], True)
             try:
                 kind = _kind_of(os.lstat(directory / name))
@@ -262,6 +328,13 @@ class SaveRoot(PackRoot):
         if not parts:
             raise OSError(errno.EINVAL, "a file name is needed")
         name = parts[-1]
+        if self.handle is not None:
+            try:
+                directory = self._handle(parts[:-1], False)
+            except FileNotFoundError:
+                return False
+            with directory:
+                return _windows.remove_entry(directory, name)
         if self.fd is None:
             try:
                 directory = self._fallback_dirs(parts[:-1], False)
@@ -305,6 +378,8 @@ class SaveRoot(PackRoot):
             raise OSError(errno.EINVAL, "a file name is needed")
         name = parts[-1]
         directory = self.path.joinpath(*parts[:-1])
+        if self.handle is not None:
+            return self._windows_sqlite_path(parts, directory)
         if self.fd is None:
             target = self._fallback_dirs(parts[:-1], True) / name
             self._make_regular_fallback(target, name)
@@ -334,6 +409,25 @@ class SaveRoot(PackRoot):
         finally:
             os.close(dfd)
 
+    def _windows_sqlite_path(self, parts: tuple[str, ...], directory: Path) -> str:
+        """`sqlite_path` on the windows backend: the same checks, by identity (volume serial number and file ID)."""
+        name = parts[-1]
+        with self._handle(parts[:-1], True) as walked:
+            kind = _windows.entry_kind(walked, name)
+            if kind is None:
+                try:
+                    _windows.create_file(walked, name, private=True).close()
+                except FileExistsError:
+                    pass
+                kind = _windows.entry_kind(walked, name)
+            if kind != "file":
+                raise _refused(kind, name)
+            pinned, file = _windows.identity(walked), _windows.entry_identity(walked, name)
+            if (_windows.path_identity(directory, follow=True) != pinned
+                    or _windows.path_identity(directory / name) != file):
+                raise OSError(errno.ESTALE, "the save directory was moved or replaced while it was in use", name)
+            return str(directory / name)
+
     @staticmethod
     def _make_regular_fallback(target: Path, name: str) -> None:
         try:
@@ -348,4 +442,5 @@ class SaveRoot(PackRoot):
             raise _refused(kind, name)
 
     def __repr__(self) -> str:
-        return f"SaveRoot({str(self.path)!r}, backend={self.backend!r}, {'open' if self.fd is not None else 'no descriptor'})"
+        pinned = self.fd is not None or self.handle is not None
+        return f"SaveRoot({str(self.path)!r}, backend={self.backend!r}, {'open' if pinned else 'no descriptor'})"
