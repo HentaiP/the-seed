@@ -31,6 +31,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import seed_runtime as S  # noqa: E402
 from theseed.fs import _posix as FS_POSIX, access as FS_ACCESS  # noqa: E402  (patch targets: where that code lives)
+from theseed.pack import auditing as PACK_AUDIT, loader as PACK_LOADER  # noqa: E402
 
 EXAMPLE = HERE / "examples" / "mistweir"
 ZONE = EXAMPLE / "zones" / "zone-001"
@@ -679,7 +680,7 @@ class ParsingEdgeCasesTests(unittest.TestCase):
                 if parts and parts[-1] == "npcs":
                     raise PermissionError(13, "Permission denied")
                 return real(base, parts, meter)
-            with mock.patch.object(S, "scan_beneath", boom):
+            with mock.patch.object(PACK_LOADER, "scan_beneath", boom), mock.patch.object(PACK_AUDIT, "scan_beneath", boom):
                 report, code = S.run_audit(root, strict=True)
             self.assertEqual(code, 1)
             self.assertIn("cannot be listed", report)
@@ -752,7 +753,7 @@ class RetryAndAuditEdgeCasesTests(unittest.TestCase):
                 if path.name == "a.md":
                     raise PermissionError(13, "Permission denied")
                 return real(path, r)
-            with mock.patch.object(S, "safe_file", boom):
+            with mock.patch.object(PACK_LOADER, "safe_file", boom):
                 report, code = S.run_audit(root, strict=True)
             self.assertEqual(code, 1)
             self.assertIn("cannot be inspected", report)
@@ -1110,7 +1111,7 @@ class BoundedIngestionTests(unittest.TestCase):
 
     def test_every_file_the_loader_reads_has_a_byte_cap(self):
         pad = "x" * 3000
-        with mock.patch.object(S, "MAX_FILE_BYTES", 2048):
+        with mock.patch.object(PACK_LOADER, "MAX_FILE_BYTES", 2048):
             cases = [({"world-pack.yaml": WP + "# " + pad + "\n"}, "world-pack.yaml: is larger than 2 KiB"),
                      ({"z/environment.yaml": ENV + "# " + pad + "\n"}, "environment.yaml: is larger than 2 KiB"),
                      ({"z/README.md": "# z\n\n" + pad + "\n"}, "README.md: is larger than 2 KiB"),
@@ -1181,7 +1182,7 @@ class BoundedIngestionTests(unittest.TestCase):
         self.assertNotIn("internal error", report)                       # an ordinary validation error, not the safety net
 
     def test_frontmatter_has_a_size_cap(self):
-        with mock.patch.object(S, "FRONTMATTER_MAX_BYTES", 1024):
+        with mock.patch.object(PACK_LOADER, "FRONTMATTER_MAX_BYTES", 1024):
             self.assertRejected({"z/README.md": "---\nname: " + "x" * 2000 + "\n---\n# z\n"},
                                 "README.md: frontmatter is larger than 1 KiB")
             self.assertRejected({"z/quests/q.md": quest("title: " + "x" * 2000 + "\nflag_rules:\n  p: {}\n")},
@@ -1842,7 +1843,7 @@ class ExplicitTagTests(unittest.TestCase):
         files = {"world-pack.yaml": WP, "a-bad/environment.yaml": ENV, "a-bad/npcs/a.md": npc(),
                  "b-good/environment.yaml": ENV, "b-good/npcs/a.md": npc()}
         with TempPack(files, base=False) as root:
-            with mock.patch.object(S, "load_zone", flaky):
+            with mock.patch.object(PACK_AUDIT, "load_zone_at", flaky):
                 report, code = S.run_audit(root, strict=True)
         self.assertEqual(code, 1)
         self.assertIn("## ✗ a-bad", report)
@@ -3843,7 +3844,7 @@ class SharedManifestTests(unittest.TestCase):
             parsed.append(args[0])
             return real(*args, **kwargs)
 
-        with mock.patch.object(S, "parse_manifest", counting):
+        with mock.patch.object(PACK_LOADER, "parse_manifest", counting):
             report = self.audit(zones_pack(60, BAD_MANIFEST))
         self.assertEqual(len(parsed), 1)
         self.assertEqual((report.zones, report.failed, report.code), (60, 60, 1))
@@ -3950,7 +3951,7 @@ class AggregateYamlBudgetTests(unittest.TestCase):
             loaded.append(path.name)
             return real(path, *args, **kwargs)
 
-        with TempPack(zones_pack(12), base=False) as root, mock.patch.object(S, "load_zone", counting):
+        with TempPack(zones_pack(12), base=False) as root, mock.patch.object(PACK_AUDIT, "load_zone_at", counting):
             report = S.run_audit_report(root, strict=True, limits=limits)
         self.assertEqual(loaded, [f"zone-{i:03d}" for i in range(6)])         # the sixth is where it ran out
         self.assertTrue(report.stopped)
@@ -4344,7 +4345,7 @@ class DescriptorReadTests(unittest.TestCase):
                     os.symlink(secret, path)                      # regular when listed, a link when opened
                 return real(path, where, errors, limit, root, meter)
 
-            with mock.patch.object(S, "read_text", swapping):
+            with mock.patch.object(PACK_LOADER, "read_text", swapping):
                 zone = S.load_zone(root / "z", root)
         self.assertTrue(any("npcs/a.md: cannot be read (symlinks are refused)" in e for e in zone.errors), zone.errors)
         self.assertEqual(zone.npcs, [])
@@ -4364,7 +4365,7 @@ class DescriptorReadTests(unittest.TestCase):
                         npc("npc-planted", "Planted"), encoding="utf-8")
                 return found
 
-            with mock.patch.object(S, "scan_beneath", moving):
+            with mock.patch.object(PACK_LOADER, "scan_beneath", moving):
                 zone = S.load_zone(root / "z", root)
             self.assertTrue((away / "z" / "npcs" / "planted.md").is_file())
         self.assertTrue(any(e.startswith("npcs/a.md: ") for e in zone.errors), zone.errors)      # gone, said either way
