@@ -5,7 +5,9 @@ A zone is validated before anything runs (under the default budgets, `Validation
 listed and nothing runs. Play reads actions from the terminal or a script; the dry run prints the requests a first turn
 would send and calls no model. `seed play` alone also saves and remembers: `--save DIR` keeps `world.json` there (a new
 save, or the one it resumes), `--memory DIR` keeps NPC memory there as well (and saves there too), and the models beyond
-the text model come from `--models FILE` and the per-capability options.
+the text model come from `--models FILE` and the per-capability options. `seed preview` takes the same `--save` and
+`--memory` and only reads them: it shows the request the next turn of that save would send, memory blocks included, and
+writes, records and consolidates nothing.
 """
 
 from __future__ import annotations
@@ -23,7 +25,7 @@ from theseed.fs.access import PackRoot
 from theseed.fs.saves import SaveRoot
 from theseed.llm.client import RESERVED_BODY_KEYS, OpenAICompatible, error_category, parse_extra_body, resolve_api_key
 from theseed.llm.models import MAX_CONFIG_BYTES, ModelSet, parse_config
-from theseed.memory import SqliteStore
+from theseed.memory import InMemoryStore, SqliteStore
 from theseed.pack.auditing import run_audit
 from theseed.pack.loader import load_zone_at
 from theseed.session.engine import Session
@@ -117,6 +119,16 @@ def add_save_options(ap: argparse.ArgumentParser) -> None:
                     help="keep NPC memory in DIR/memory/ (and save there too: --memory implies --save DIR)")
     ap.add_argument("--accept-pack-change", action="store_true",
                     help="resume a save although the world pack changed since it was written")
+
+
+def add_preview_save_options(ap: argparse.ArgumentParser) -> None:
+    """What `seed preview` reads (and never writes): the save it would resume and the memory it would recall from."""
+    ap.add_argument("--save", type=Path, metavar="DIR",
+                    help="preview the next turn of the save in DIR (its world.json is resumed; nothing is written)")
+    ap.add_argument("--memory", type=Path, metavar="DIR",
+                    help="show what the NPCs would recall from DIR/memory/ (and resume DIR's save); read only")
+    ap.add_argument("--accept-pack-change", action="store_true",
+                    help="preview a save although the world pack changed since it was written")
 
 
 def add_world_options(ap: argparse.ArgumentParser) -> None:
@@ -254,6 +266,8 @@ def run(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
     if save_dir is None:
         session = Session(world, models, plan=not args.no_plan, minutes_per_turn=args.minutes_per_turn)
         return play(args, session, zone)
+    if args.dry_run:
+        return preview_save(args, world, models, save_dir, lock, memory=memory_dir is not None)
     try:
         root = SaveRoot.open(save_dir, create=True)
     except OSError as e:
@@ -266,24 +280,62 @@ def run(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
             game = SaveGame(root)
             resumed = False
             if game.exists():
-                try:
-                    warnings = game.resume(session, lock, accept_pack_change=args.accept_pack_change)
-                except PackChanged as changed:
-                    print("the world pack changed since this save was written:", file=sys.stderr)
-                    for change in changed.changes:
-                        print(f"  - {safe_line(change)}", file=sys.stderr)
-                    print("resume it anyway with --accept-pack-change, or start a new save elsewhere", file=sys.stderr)
+                if not resume_or_report(game, session, lock, args.accept_pack_change):
                     return 2
-                except SaveError as e:
-                    print(f"the save cannot be resumed: {safe_line(e)}", file=sys.stderr)
-                    return 2
-                for warning in warnings:
-                    print(f"warning: {safe_line(warning)}", file=sys.stderr)
                 resumed = True
             return play(args, session, zone, game=game, lock=lock, resumed=resumed)
         finally:
             if store is not None:
                 store.close()
+
+
+def resume_or_report(game: SaveGame, session: Session, lock: dict | None, accept: bool) -> bool:
+    """Resume `session` from `game` as `seed play` does; False (the reason printed) when it cannot be resumed."""
+    try:
+        warnings = game.resume(session, lock, accept_pack_change=accept)
+    except PackChanged as changed:
+        print("the world pack changed since this save was written:", file=sys.stderr)
+        for change in changed.changes:
+            print(f"  - {safe_line(change)}", file=sys.stderr)
+        print("resume it anyway with --accept-pack-change, or start a new save elsewhere", file=sys.stderr)
+        return False
+    except SaveError as e:
+        print(f"the save cannot be resumed: {safe_line(e)}", file=sys.stderr)
+        return False
+    for warning in warnings:
+        print(f"warning: {safe_line(warning)}", file=sys.stderr)
+    return True
+
+
+def preview_save(args: argparse.Namespace, world: World, models, save_dir: Path, lock: dict | None, *,
+                 memory: bool) -> int:
+    """`seed preview --save DIR | --memory DIR`: the requests the next turn of that save would send, read only. The save
+    is resumed as `seed play` resumes it (a changed pack stops it the same way), the memory is recalled through a
+    read-only store (its index built in memory), and nothing in DIR is made, written, recorded or consolidated; a DIR
+    that is not there is a new save, with nothing to resume and nothing remembered yet."""
+    try:
+        root = SaveRoot.open(save_dir)
+    except FileNotFoundError:
+        root = None
+    except OSError as e:
+        print(f"the save directory cannot be used ({e.strerror or type(e).__name__})", file=sys.stderr)
+        return 2
+    store = None
+    try:
+        if memory:
+            store = SqliteStore(root, read_only=True) if root is not None else InMemoryStore()
+        session = Session(world, models, memory=store, plan=not args.no_plan, minutes_per_turn=args.minutes_per_turn)
+        if root is not None:
+            game = SaveGame(root)
+            if game.exists() and not resume_or_report(game, session, lock, args.accept_pack_change):
+                return 2
+        print_preview(session.preview(FIRST_ACTION))
+        return 0
+    finally:
+        if store is not None and root is not None:
+            store.close()
+        if root is not None:
+            root.close()
 
 
 def save_now(game: SaveGame | None, session: Session, lock: dict | None) -> None:

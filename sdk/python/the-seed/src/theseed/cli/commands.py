@@ -3,7 +3,7 @@
     seed validate <zone> [--pack-root DIR]
     seed audit <root> [--strict]
     seed play <zone> [--pack-root DIR] [--script FILE] [--base-url URL --model NAME] [--save DIR | --memory DIR] [...]
-    seed preview <zone> [--pack-root DIR] [--no-plan] [...]
+    seed preview <zone> [--pack-root DIR] [--no-plan] [--save DIR | --memory DIR] [...]
     seed probe <zone> [--pack-root DIR] [--npc ID] [--base-url URL --model NAME] [--dry-run] [...]
     seed nexus [--test | --demo | --convert AVATAR.json --target PROFILE]
     seed-mcp [--root DIR] [--checkout DIR]
@@ -130,11 +130,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(handler=_runtime, parser=p, audit=None, strict=False, dry_run=False)
 
     p = commands.add_parser("preview", help="print the requests a first turn would send (no model)",
-                            description="Print the planner and writer requests of a first turn, without calling a model.")
+                            description="Print the planner and writer requests of a first turn, without calling a model. "
+                                        "With --save or --memory: the next turn of that save, with the memory blocks "
+                                        "its NPCs would recall; the save is only read, never written.")
     p.add_argument("zone", type=Path, help="zone directory")
     runtime.add_pack_root(p)
     runtime.add_model_options(p)
     runtime.add_world_options(p)
+    runtime.add_preview_save_options(p)
     p.set_defaults(handler=_runtime, parser=p, audit=None, strict=False, dry_run=True, script=None)
 
     p = commands.add_parser("probe", help="the NPC knowledge-boundary probe (a sampling check, not proof)",

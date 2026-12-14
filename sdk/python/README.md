@@ -71,6 +71,7 @@ seed play <zone> ... --save saves/one                  # 每個動作後寫 worl
 seed play <zone> ... --memory saves/one                # 同上，另外記 NPC 記憶（--memory 就是同一個存檔目錄）
 seed play <zone> ... --memory saves/one --decision-via-text   # 記憶召回用文字模型代答篩選；--models FILE 一次設定全部能力
 seed play <zone> ... --save saves/one --accept-pack-change    # 世界包在存檔後改過：列出改了哪些檔，確認後才接著玩
+seed preview <zone> ... --memory saves/one             # 這個存檔下一回合實際會送出的請求，含 NPC 召回的記憶區塊；只讀：不建目錄、不寫檔、不記錄、不整理
 seed probe <zone> --pack-root <pack> --dry-run
 seed nexus --test
 seed nexus --convert avatar.json --target ballistic_frontier  # 與 MCP 的 nexus_convert 同一套輸入規則

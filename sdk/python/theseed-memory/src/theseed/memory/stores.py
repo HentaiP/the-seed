@@ -20,6 +20,10 @@ The store API never takes a path from its caller: an NPC is named by its id, che
 formats; two ids that differ only in case are refused (some file systems would give them one directory); one NPC's
 directory is never read for another. Keyword search is FTS5 where SQLite has it, otherwise a LIKE search (with a warning,
 once); both rank by the same BM25 (`theseed.memory.ranking`).
+
+`SqliteStore(save_dir, read_only=True)` reads a save and writes nothing at all: the directory is never made, every write
+(record, consolidate, forget, a zone reset) is refused, and the index is built from events.jsonl in memory, so a recall
+ranks exactly as it does on the save's own index while index.sqlite is never opened. `seed preview --memory` uses it.
 """
 
 from __future__ import annotations
@@ -143,10 +147,14 @@ class _StoreLogic:
 
     policy: TierPolicy | None = None
 
+    def _writable(self) -> None:
+        """Raise MemoryRuleError when this store may not be written (a read-only SqliteStore)."""
+
     # ------------------------------------------------------------------ recording
 
     def record(self, event: MemoryEvent):
         """Keep `event` (its id is given here) unless its NPC's tier keeps nothing; the event as stored, or None."""
+        self._writable()
         if not isinstance(event, MemoryEvent):
             raise MemoryRuleError("record takes a MemoryEvent")
         check_npc_id(event.npc_id)
@@ -241,6 +249,7 @@ class _StoreLogic:
         """Consolidate the NPC's memory at the end of its day (see `theseed.memory.consolidation`), when it has events
         newer than the last consolidation. The files are hashed when read and compared before anything is written: a
         change in between is a conflict, and nothing is written."""
+        self._writable()
         check_npc_id(npc_id)
         rule = rule_for(self.policy, npc_id)
         if not rule.records:
@@ -273,6 +282,7 @@ class _StoreLogic:
     def forget(self, npc_id: str, *, event_ids: list[str] | None = None, all: bool = False) -> int:
         """Remove the events `event_ids` (or, with `all`, every event and the core impressions too); how many events went.
         What is removed is backed up in consolidation.md first."""
+        self._writable()
         check_npc_id(npc_id)
         return self._forget(npc_id, event_ids, all, "忘記")
 
@@ -292,6 +302,7 @@ class _StoreLogic:
 
     def reset_zone(self, zone_id: str) -> None:
         """Clear the memories that live in `zone_id` (the VENDOR tier, from the policy); others are untouched."""
+        self._writable()
         if self.policy is None or not isinstance(zone_id, str):
             return
         for npc_id in self.policy.scoped_to(zone_id):
@@ -381,19 +392,26 @@ class InMemoryStore(_StoreLogic):
 
 class SqliteStore(_StoreLogic):
     """The memories of a save, one directory per NPC below `<save>/memory/` (see the module docstring). `save_dir` is a
-    path (opened, and made when missing) or an open SaveRoot (shared, not closed here). Close the store when done."""
+    path (opened, and made when missing) or an open SaveRoot (shared, not closed here). With `read_only` nothing is
+    ever written: a path is opened, never made (OSError when it is not there), every write raises MemoryRuleError, and
+    each NPC's index is built in memory from its events.jsonl. Close the store when done."""
 
     _fts5: bool | None = None
     _warned = False
 
-    def __init__(self, save_dir, *, policy: TierPolicy | None = None):
+    def __init__(self, save_dir, *, policy: TierPolicy | None = None, read_only: bool = False):
+        self.read_only = read_only
         if isinstance(save_dir, SaveRoot):
             self.root, self._owned = save_dir, False
         else:
-            self.root, self._owned = SaveRoot.open(save_dir, create=True), True
+            self.root, self._owned = SaveRoot.open(save_dir, create=not read_only), True
         self.policy = policy
         self._connections: dict[str, sqlite3.Connection] = {}
         self._dirs: dict[str, str] = {}
+
+    def _writable(self) -> None:
+        if self.read_only:
+            raise MemoryRuleError("this memory store is read only: nothing is recorded, consolidated or forgotten")
 
     # ------------------------------------------------------------------ the directory of one NPC
 
@@ -411,6 +429,7 @@ class SqliteStore(_StoreLogic):
         if found is None:
             if not create:
                 return None
+            self._writable()
             self.root.makedirs(rel)
             for name in NPC_FILES:
                 self.root.append(f"{rel}/{name}", b"")       # empty and 0600
@@ -455,7 +474,8 @@ class SqliteStore(_StoreLogic):
     def _connect(self, npc_id: str, rel: str) -> sqlite3.Connection:
         connection = self._connections.get(npc_id)
         if connection is None:
-            connection = sqlite3.connect(self.root.sqlite_path(f"{rel}/{INDEX}"), timeout=2.0, isolation_level=None)
+            where = ":memory:" if self.read_only else self.root.sqlite_path(f"{rel}/{INDEX}")    # read only: a private index
+            connection = sqlite3.connect(where, timeout=2.0, isolation_level=None)
             try:
                 connection.execute("PRAGMA journal_mode=MEMORY")       # no journal file next to the index
                 connection.execute("PRAGMA temp_store=MEMORY")
@@ -509,6 +529,7 @@ class SqliteStore(_StoreLogic):
             stale = self._connections.pop(npc_id, None)
             if stale is not None:
                 stale.close()
+            self._writable()                          # an index in memory is never unusable
             self.root.remove(f"{rel}/{INDEX}")
             connection = self._connect(npc_id, rel)
             self._create(connection, drop=True)
@@ -554,6 +575,7 @@ class SqliteStore(_StoreLogic):
     # ------------------------------------------------------------------ what _StoreLogic asks for
 
     def _append_event(self, event: MemoryEvent) -> MemoryEvent:
+        self._writable()
         rel = self._dir(event.npc_id, create=True)
         connection = self._index(event.npc_id, rel)
         number = int(self._meta(connection).get("next", "1"))

@@ -225,7 +225,9 @@ class StubChat:
         self.server.server_close()
 
 
-class PlayCommandTests(TempPack):
+class CommandHarness(TempPack):
+    """Runs `seed` from the checkout's sources in a child process."""
+
     def seed(self, *args: str) -> tuple[int, str, str]:
         env = {k: v for k, v in os.environ.items() if not k.startswith("SEED_LLM_")}
         env.update({"PYTHONPATH": os.pathsep.join(SOURCES), "PYTHONDONTWRITEBYTECODE": "1"})
@@ -239,6 +241,8 @@ class PlayCommandTests(TempPack):
         return self.seed("play", str(self.zone_dir), "--pack-root", str(self.pack), "--base-url", stub.url, "--model", "m",
                          "--script", str(script), "--start-minute", "25", "--minutes-per-turn", "10", *extra)
 
+
+class PlayCommandTests(CommandHarness):
     def test_play_saves_remembers_and_resumes(self):
         stub = StubChat(self, SCRIPT[:4])
         save = self.base / "save"
@@ -298,6 +302,74 @@ class PlayCommandTests(TempPack):
         code, out, err = self.play(StubChat(self, []), [], "--memory", str(self.base / "a"), "--save", str(self.base / "b"))
         self.assertEqual(code, 2)
         self.assertIn("--memory", err)
+
+
+class PreviewCommandTests(CommandHarness):
+    """`seed preview --save DIR | --memory DIR`: the next turn of a save as it would be sent, and the save only read."""
+
+    def preview(self, *extra):
+        return self.seed("preview", str(self.zone_dir), "--pack-root", str(self.pack), "--start-minute", "25",
+                         "--minutes-per-turn", "10", *extra)
+
+    @staticmethod
+    def snapshot(directory: Path) -> dict:
+        """Every entry below `directory`: its bytes and modification time for a file, None for a directory."""
+        return {p.relative_to(directory).as_posix(): (p.read_bytes(), p.stat().st_mtime_ns) if p.is_file() else None
+                for p in sorted(directory.rglob("*"))}
+
+    @staticmethod
+    def printed(role: str, messages: list[dict]) -> str:
+        """The messages of one request as the preview prints them."""
+        from theseed.core.text import display_text
+        return "".join(f"===== {role}/{m['role']} =====\n{display_text(m['content'])}\n\n" for m in messages)
+
+    def test_the_memory_blocks_are_shown_and_nothing_is_written(self):
+        save = self.base / "save"
+        self.assertEqual(self.play(StubChat(self, SCRIPT[:4]), ["小芮你好。"], "--memory", str(save))[0], 0)
+        (save / "memory" / "npc-mw-ferry-girl" / "index.sqlite").unlink()      # a preview must not make it again
+        before = self.snapshot(save)
+        code, out, err = self.preview("--memory", str(save))
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("===== memory: npc-mw-ferry-girl =====", out)
+        self.assertIn('{"來源": "親眼所見", "時間": "第 1 輪・白晝", "內容": "小芮撐船靠岸"}', out)
+        self.assertIn('{"來源": "有人說過", "時間": "第 1 輪・白晝", "內容": "玩家說：「小芮你好。」"}', out)
+        self.assertNotIn("===== memory: npc-mw-lamp-warden =====", out)       # it keeps no memory
+        self.assertEqual(self.snapshot(save), before)                          # not one byte, not one new file
+
+    def test_a_saved_turn_is_previewed_as_play_would_send_it(self):
+        save = self.base / "save"
+        self.assertEqual(self.play(StubChat(self, SCRIPT[:4]), ["小芮你好。"], "--save", str(save))[0], 0)
+        code, out, err = self.preview("--save", str(save))
+        self.assertEqual((code, err), (0, ""))
+        self.assertNotIn("===== memory: ", out)                                # --save alone keeps no memory
+        stub = StubChat(self, SCRIPT[4:])
+        self.assertEqual(self.play(stub, ["我剛抵達這裡，先看看四周。"], "--save", str(save))[0], 0)
+        self.assertIn(self.printed("planner", stub.requests[0]["messages"]), out)   # the resumed turn, byte for byte
+        writer = stub.requests[1]["messages"]
+        self.assertIn(self.printed("writer", writer[:-1]), out)               # all but the line that ends in the plan
+
+    def test_a_changed_pack_stops_the_preview_as_it_stops_play(self):
+        save = self.base / "save"
+        self.assertEqual(self.play(StubChat(self, SCRIPT[:2]), [], "--save", str(save))[0], 0)
+        readme = self.zone_dir / "README.md"
+        readme.write_bytes(readme.read_bytes() + b"\n")
+        before = self.snapshot(save)
+        code, out, err = self.preview("--save", str(save))
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("changed: zones/zone-001/README.md", err)
+        code, out, err = self.preview("--save", str(save), "--accept-pack-change")
+        self.assertEqual(code, 0)
+        self.assertIn("warning: the world pack changed since this save: changed: zones/zone-001/README.md", err)
+        self.assertEqual(self.snapshot(save), before)
+
+    def test_a_save_that_is_not_there_is_previewed_as_a_new_one_and_not_made(self):
+        save = self.base / "nowhere"
+        code, out, err = self.preview("--memory", str(save))
+        self.assertEqual((code, err), (0, ""))
+        self.assertFalse(os.path.lexists(save))
+        self.assertNotIn("===== memory: npc-", out)                            # nothing remembered yet
+        self.assertIn("===== memory: <npc_id> =====", out)                    # but the rule a remembering writer gets
+        self.assertEqual(self.preview("--memory", str(save), "--save", str(self.base / "other"))[0], 2)
 
 
 if __name__ == "__main__":

@@ -435,6 +435,28 @@ class SqliteIndexTests(Stores):
         self.assertIn("not json at all", store.log(FERRY))
         self.assertNotIn("not json at all", ledger.read_text(encoding="utf-8"))
 
+    def test_a_read_only_store_recalls_the_same_and_writes_nothing(self):
+        store = self.filled()
+        found = store.recall(FERRY, RecallQuery("燈籠 霧 小芮", now_minute=30))
+        store.close()
+        (self.save / "memory" / FERRY / "index.sqlite").unlink()             # read only: it is never made again
+        before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in sorted(self.save.rglob("*")) if p.is_file()}
+        reader = SqliteStore(self.save, read_only=True, policy=TierPolicy({FERRY: "COMPANION"}))
+        self.addCleanup(reader.close)
+        again = reader.recall(FERRY, RecallQuery("燈籠 霧 小芮", now_minute=30))
+        self.assertEqual([(r.event, r.score, r.lanes) for r in again], [(r.event, r.score, r.lanes) for r in found])
+        self.assertEqual(reader.core(FERRY), "")
+        for write in (lambda: reader.record(ev("又一件事。")), lambda: reader.consolidate(FERRY, now_minute=40),
+                      lambda: reader.forget(FERRY, all=True), lambda: reader.reset_zone("zone-001")):
+            with self.assertRaises(MemoryRuleError):
+                write()
+        reader.close()
+        after = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in sorted(self.save.rglob("*")) if p.is_file()}
+        self.assertEqual(after, before)
+        with self.assertRaises(FileNotFoundError):                             # a missing save is not made
+            SqliteStore(self.save.parent / "missing", read_only=True)
+        self.assertFalse((self.save.parent / "missing").exists())
+
     def test_without_fts5_the_like_search_ranks_the_same_and_warns_once(self):
         expected = self.ids(self.filled())
         with mock.patch.object(SqliteStore, "_fts5", False), mock.patch.object(SqliteStore, "_warned", False):
