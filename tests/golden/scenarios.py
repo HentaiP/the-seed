@@ -10,6 +10,10 @@ sent. Nothing here opens a socket. Each scenario returns one JSON document (a fi
   no_plan             three turns without the planner: the writer proposes the flag itself
   probe_ferry_girl    the knowledge-boundary probe of the persona NPC with a scripted writer and judge
   preview             the dry runs, as printed
+  memory_vendor       NPC memory on (a save directory): what is recorded, recalled into the writer request, consolidated
+                      when the day ends, and cleared by a zone reset
+  memory_companion    the ferry girl as a COMPANION: core impressions (a told claim stays an impression), the second
+                      recall lane with a scripted embedding and decision
 
 The engine is reached through `adapter` only.
 """
@@ -298,6 +302,132 @@ def preview() -> dict:
                                       "--start-minute", "75"])}
 
 
+# --------------------------------------------------------------------------- NPC memory
+
+MEMORY_NPCS = ["npc-mw-ferry-girl", "npc-mw-lamp-warden"]
+
+
+def memory_play(name: str, about: str, steps: list, *, zone=None, variant: str | None = None, seed: int = 7,
+                start_minute: int = 25, minutes_per_turn: int = 10, decision=None, embedding=None) -> dict:
+    """Run `steps` through one session that remembers into a fresh save directory. A step is ("act", line, answers),
+    ("advance", minutes) or ("reset", zone id); after each the record holds the engine state, the consolidations that ran
+    and what the memory files hold."""
+    zone = zone if zone is not None else adapter.load_zone(adapter.ZONE, adapter.EXAMPLE)
+    model = ScriptedModel("model", [a for step in steps if step[0] == "act" for a in step[2]])
+    with tempfile.TemporaryDirectory(prefix="seed-golden-memory-") as tmp:
+        save = Path(tmp) / "save"
+        store = adapter.memory_store(save)
+        try:
+            session = adapter.memory_session(zone, model, seed=seed, start_minute=start_minute,
+                                             minutes_per_turn=minutes_per_turn, store=store, decision=decision,
+                                             embedding=embedding)
+            record = {"scenario": name, "about": about, "zone": "kernel/runtime/examples/mistweir/zones/zone-001",
+                      "variant": variant, "seed": seed, "start_minute": start_minute,
+                      "minutes_per_turn": minutes_per_turn, "state_before": adapter.state(session), "steps": []}
+            seen = 0
+            for step in steps:
+                if step[0] == "act":
+                    _, line, answers = step
+                    asked = len(model.calls)
+                    entry = {"act": line, "result": adapter.act_snapshot(session, line)}
+                    entry["requests"] = model.calls[asked:]
+                    if len(entry["requests"]) != len(answers):
+                        raise AssertionError(f"{name}: {line!r} used {len(entry['requests'])} of its {len(answers)} answers")
+                elif step[0] == "advance":
+                    entry = {"advance": step[1], "notes": adapter.advance(session, step[1])}
+                else:
+                    adapter.reset_zone(store, step[1])
+                    entry = {"reset_zone": step[1]}
+                reports = adapter.consolidations(session)
+                entry.update({"state": adapter.state(session), "consolidations": reports[seen:],
+                              "memory": adapter.memory_files(save, MEMORY_NPCS)})
+                seen = len(reports)
+                record["steps"].append(entry)
+            model.done()
+            if decision is not None:
+                record["decision_calls"] = decision.calls
+            if embedding is not None:
+                record["embedded_texts"] = sum(len(call) for call in embedding.calls)
+        finally:
+            store.close()
+    return record
+
+
+ASK_FERRY = "我在淺灘找擺渡人小芮，問她燈籠線是哪裡被撞熄的。"
+BEAST_LINE = "第三根燈桿那裡，蘆葦往岸上倒，那是水獸撞的。"
+
+
+def memory_vendor() -> dict:
+    steps = [
+        ("act", "我帶燈油去蘆葦淺灘，把熄掉的燈籠重新點亮。", [
+            plan("帶燈油去淺灘補燈", "玩家在蘆葦淺灘把熄掉的燈籠重新點亮", "推進劇情", [], ["mw_shallows_relit"]),
+            scene("蘆葦淺灘的泥很軟，你把燈油倒進一盞盞冰冷的燈籠，火光沿著河岸亮起來。", [], [], ["找擺渡人", "回燈守塔"])]),
+        ("act", ASK_FERRY, [
+            plan("向擺渡人打聽燈籠線", "小芮撐船靠岸，艾德溫提著油壺站在堤上", "揭露資訊", [FERRY, WARDEN], []),
+            scene("一艘細長的渡船從霧裡滑出來，艾德溫提著油壺站在堤上，河泥的味道很重。", [FERRY, WARDEN],
+                  [(FERRY, BEAST_LINE), (WARDEN, "油還夠撐四晚。")], ["去第三根燈桿", "問艾德溫燈油"])]),
+        ("act", ASK_FERRY, [
+            plan("再問一次撞痕", "小芮把篙插進泥裡，指著下游", "揭露資訊", [FERRY], []),
+            scene("小芮把竹篙插進泥裡，濕冷的風吹過蘆葦，她朝下游抬了抬下巴。", [FERRY], [(FERRY, BEAST_LINE)],
+                  ["跟她去下游", "謝謝她"])]),
+        ("advance", 40),
+        ("act", "小芮，早安。昨天那段燈籠線還亮著嗎？", [
+            plan("早上向小芮打招呼", "晨霧裡小芮在岸邊收纜", "日常互動", [FERRY], []),
+            scene("晨霧貼著水面，小芮蹲在岸邊收纜繩，篙尾的刻痕沾著露水。", [FERRY], [(FERRY, "亮著。你點的那段，一盞都沒熄。")],
+                  ["上船", "問她今天的水況"])]),
+        ("reset", "zone-001"),
+        ("act", "小芮，你還記得我嗎？", [
+            plan("問小芮記不記得自己", "小芮抬頭打量玩家", "日常互動", [FERRY], []),
+            scene("小芮抬起頭，瞇著眼打量你，手上的纜繩還沒收完。", [FERRY], [(FERRY, "要過堰？先別上船。")],
+                  ["說明來意", "等她收完纜"])]),
+    ]
+    return memory_play("memory_vendor", "the ferry girl is a VENDOR: what she witnesses and is told is recorded, recalled "
+                       "into the writer request, consolidated when the lantern day ends (an echo and a duplicate leave her "
+                       "ledger, backed up first; a vendor keeps no core impressions), then cleared by a zone reset; the "
+                       "lamp warden has no persona and remembers nothing", steps)
+
+
+COMPANION_RULE = ('tier: "VENDOR"\n', 'tier: "COMPANION"\n')
+
+
+def memory_companion() -> dict:
+    with tempfile.TemporaryDirectory(prefix="seed-golden-") as tmp:
+        pack = Path(tmp) / "mistweir"
+        shutil.copytree(adapter.EXAMPLE, pack, ignore=shutil.ignore_patterns("__pycache__"))
+        persona = pack / "zones" / "zone-001" / "personas" / "npc-mw-ferry-girl.md"
+        text = persona.read_text(encoding="utf-8")
+        if text.count(COMPANION_RULE[0]) != 1:
+            raise AssertionError("the example persona no longer has exactly one VENDOR tier")
+        persona.write_text(text.replace(*COMPANION_RULE), encoding="utf-8")
+        zone = adapter.load_zone(pack / "zones" / "zone-001", pack)
+    decision = adapter.fake_decision(None)            # every memory it is asked about is relevant
+    embedding = adapter.fake_embedding(32)
+    steps = [
+        ("act", "我帶燈油去蘆葦淺灘，把熄掉的燈籠重新點亮。", [
+            plan("帶燈油去淺灘補燈", "玩家在蘆葦淺灘把熄掉的燈籠重新點亮", "推進劇情", [], ["mw_shallows_relit"]),
+            scene("你把燈油倒進一盞盞冰冷的燈籠，火光沿著河岸亮起來。", [], [], ["找擺渡人", "回燈守塔"])]),
+        ("act", "小芮，我跟你說，水獸已經被我殺了。", [
+            plan("向小芮誇口", "小芮皺著眉看玩家", "日常互動", [FERRY], []),
+            scene("小芮停下竹篙，皺著眉頭看你，水面上的白線一動也不動。", [FERRY], [(FERRY, "殺了？誰看見了？")],
+                  ["帶她去看", "改口"])]),
+        ("advance", 30),
+        ("act", "燈夜了，我舉著火把，把爬上岸的水獸逼回水裡。", [
+            plan("用火光驅離水獸", "小芮在船上舉燈，水獸在火光前退回水裡", "推進劇情", [FERRY], ["mw_beast_driven_off"]),
+            scene("燈夜的淺灘冷得刺骨，你把火把往前一送，黑影嘶叫著退回水裡，小芮在船頭舉著燈。", [FERRY],
+                  [(FERRY, "牠走了。這次是真的走了。")], ["守到天亮", "回塔上休息"])]),
+        ("advance", 20),
+        ("act", "小芮，昨晚的事你還記得嗎？", [
+            plan("問小芮昨晚的事", "晨霧裡小芮想起昨晚", "日常互動", [FERRY], []),
+            scene("晨霧貼著水面，小芮把船拖上岸，看了你一眼。", [FERRY], [(FERRY, "記得。火把很亮。")],
+                  ["上船", "道別"])]),
+    ]
+    return memory_play("memory_companion", "the ferry girl as a COMPANION (variant): when the day ends her core "
+                       "impressions are built from her ledger, the beast driven off in front of her a fact and the "
+                       "player's claim only what he said; recall uses a scripted embedding and a scripted decision over "
+                       "engine-listed candidates", steps, zone=zone, decision=decision, embedding=embedding,
+                       variant="personas/npc-mw-ferry-girl.md: tier COMPANION")
+
+
 SCENARIOS = {"normal_run": normal_run, "illegal_flag": illegal_flag, "writer_left_out": writer_left_out,
              "writer_format_retry": writer_format_retry, "no_plan": no_plan, "probe_ferry_girl": probe_ferry_girl,
-             "preview": preview}
+             "preview": preview, "memory_vendor": memory_vendor, "memory_companion": memory_companion}

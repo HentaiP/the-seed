@@ -6,12 +6,15 @@ the code moves, only this file changes: the fixtures under `mistweir/` must stay
 This version drives The Seed SDK packages under sdk/python (put on the path from this checkout, installed or not):
 `theseed.pack`, `theseed.world`, `theseed.session`, `theseed.probe`, and the `seed` command line (`theseed.cli`).
 The fixtures were recorded from the phase-1 entry points, `kernel/runtime/seed_runtime.py` and `boundary_probe.py`.
+The memory scenarios (their own fixtures, `memory_*.json`) add `theseed.memory`'s SqliteStore, the scripted
+`theseed.llm` fakes for the second recall lane, and the files a save directory holds.
 """
 
 from __future__ import annotations
 
 import contextlib
 import io
+import json
 import sys
 from pathlib import Path
 
@@ -21,7 +24,8 @@ for _src in sorted((REPO / "sdk" / "python").glob("*/src"), reverse=True):
         sys.path.insert(0, str(_src))
 
 from theseed.cli import main as seed_main  # noqa: E402
-from theseed.llm import parse_model_json, request_parameters  # noqa: E402
+from theseed.llm import FakeDecision, FakeEmbedding, ModelSet, parse_model_json, request_parameters  # noqa: E402
+from theseed.memory import SqliteStore  # noqa: E402
 from theseed.pack import load_zone as _load_zone  # noqa: E402
 from theseed.probe import boundary as probe  # noqa: E402
 from theseed.session import Session  # noqa: E402
@@ -43,6 +47,67 @@ def load_zone(zone_dir: Path, pack_root: Path):
 def new_session(zone, model, *, seed: int, start_minute: int, minutes_per_turn: int, plan: bool):
     world = World(zone, seed=seed, start_minute=start_minute)
     return Session(world, model, plan=plan, minutes_per_turn=minutes_per_turn)
+
+
+def memory_session(zone, model, *, seed: int, start_minute: int, minutes_per_turn: int, store, decision=None,
+                   embedding=None):
+    """A planned session that remembers into `store`; with `decision` or `embedding` the text model comes in a ModelSet
+    that serves the second recall lane too."""
+    world = World(zone, seed=seed, start_minute=start_minute)
+    models = model if decision is None and embedding is None else ModelSet(text=model, decision=decision,
+                                                                           embedding=embedding)
+    return Session(world, models, memory=store, minutes_per_turn=minutes_per_turn)
+
+
+def memory_store(save_dir: Path):
+    """The NPC memory of a save directory."""
+    return SqliteStore(save_dir)
+
+
+def fake_decision(script):
+    return FakeDecision(script)
+
+
+def fake_embedding(dimensions: int):
+    return FakeEmbedding(dimensions, f"fake-{dimensions}")
+
+
+def act_snapshot(session, line: str) -> dict:
+    """`act`, and the world's snapshot the turn result carries."""
+    result = session.act(line)
+    return {"status": result.status, "text": result.text, "flags_set": sorted(result.flags_set),
+            "notes": list(result.notes), "output": result.render(), "world_snapshot": result.world_snapshot}
+
+
+def advance(session, minutes: int) -> list[str]:
+    """Time that passes outside a turn: the notes of a day that ended (none when all went well)."""
+    return session.advance(minutes)
+
+
+def reset_zone(store, zone_id: str) -> None:
+    store.reset_zone(zone_id)
+
+
+def consolidations(session) -> list[dict]:
+    return [report.to_json() for report in session.memory_reports]
+
+
+def memory_files(save_dir: Path, npc_ids: list[str]) -> dict:
+    """What `<save>/memory/<npc>/` holds for each NPC, as a person reading the files would see it: the ledger (one object
+    per line), core.md, intents.jsonl and consolidation.md (None for an NPC that has no directory)."""
+    out = {}
+    for npc_id in npc_ids:
+        folder = save_dir / "memory" / npc_id
+        if not folder.is_dir():
+            out[npc_id] = None
+            continue
+        ledger = (folder / "events.jsonl").read_text(encoding="utf-8").splitlines()
+        out[npc_id] = {"files": sorted(p.name for p in folder.iterdir()),
+                       "events": [json.loads(line) for line in ledger if line.strip()],
+                       "core": (folder / "core.md").read_text(encoding="utf-8"),
+                       "intents": (folder / "intents.jsonl").read_text(encoding="utf-8"),
+                       "consolidation": (folder / "consolidation.md").read_text(encoding="utf-8")}
+    return out
 
 
 def act(session, line: str) -> dict:

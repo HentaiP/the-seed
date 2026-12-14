@@ -3,7 +3,10 @@
 
 Every scenario of `scenarios.py` is run with scripted models and compared, field by field, with its fixture in
 `mistweir/<scenario>.json`: what the engine decided each turn, every request it sent to the planner and the writer, and
-the world and session state after the turn; for the boundary probe, every request, verdict and the reports.
+the world and session state after the turn; for the boundary probe, every request, verdict and the reports; for the
+memory scenarios (`memory_*`), also the world snapshot of every turn, the consolidations and what each NPC's memory
+files hold. The scenarios without memory are the engine with memory off: their fixtures predate memory and must not
+change.
 
     python tests/golden/run_golden.py            # compare; exit 1 and a short field-level diff on any difference
     python tests/golden/run_golden.py --update   # rewrite the fixtures (only for an intended change of behaviour)
