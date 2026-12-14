@@ -29,28 +29,22 @@ Trust boundary
 is a path relative to that root: absolute paths, `..`, NUL bytes and backslashes are
 refused, and the path must stay inside the root.
 
-Containment is enforced on descriptors, not on names. At startup the server opens the root
-and the repository checkout once (`O_DIRECTORY`), checks them with `fstat`, keeps both
-descriptors for its whole life and closes them on shutdown; no request ever reopens either
-one by pathname (each opens "." relative to the retained descriptor), so replacing the root or one of its ancestors afterwards cannot change which
-directory is trusted. Every file and directory a request reads is opened by resolving its
-*complete* relative path from that descriptor: with `openat2(RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS)`
-where the kernel has it, and otherwise by descending one component at a time with
-`O_NOFOLLOW|O_NONBLOCK` and then walking `..` back up to the root descriptor, comparing the
-identity of every directory with the one that was opened on the way down (a directory that was
-moved out of the tree while it was being read is found by that, and anything that cannot be
-shown to lie below the root is refused). A descriptor that was opened earlier is only ever used
-to list a directory, never as the place the next name is resolved from. Each opened descriptor's
-type is checked with `fstat()` before anything is read, and the bytes that get validated are the
-bytes read back from those descriptors: what the validator sees is a private snapshot of what was
-opened. Directories are enumerated with `os.scandir()` on the descriptor and every entry visited
-is charged to a budget before it is looked at. The repository's own `templates/` and specs are
-read the same way, anchored at the checkout that holds this script, never at `--root`. The server
-never opens a socket and never spawns a process.
+Packs are read by the runtime's own loader (`kernel/runtime/seed_runtime.py`) and by nothing
+else: this server has no filesystem-safety code for them. The runtime opens every file by walking
+down from the root with `O_NOFOLLOW`, one component at a time, so a link is refused wherever it is and a
+file swapped for one after it was looked at cannot redirect the read; the type of what was opened is
+checked with `fstat()` before anything is read, at most a fixed number of bytes is read, and directories are
+listed lazily through a descriptor. The budgets this server passes (`ValidationLimits`: entries visited,
+bytes read, directory depth, YAML work, diagnostics, report size) are enforced there too, for every tool, and
+a spent budget is a bounded error, never an exception. The repository's own `templates/` and specs are read the
+same way, anchored at the checkout that holds this script, never at `--root`. The server never opens a socket
+and never spawns a process.
 
-This layer needs POSIX descriptor-relative operations (`dir_fd=`, `O_NOFOLLOW`, `scandir` on a
-descriptor). The server checks for them before it touches the filesystem and, on a platform
-without them, refuses to start (exit status 2, one line on stderr) instead of degrading.
+The two filesystem helpers the server keeps for itself (the scratch directory below and the platform check
+that guards it) are the only places that use descriptor-relative calls (`dir_fd=`, `O_NOFOLLOW`,
+`O_DIRECTORY`) and process signals, so a port to a platform without them replaces those helpers and nothing
+else. Until then the server checks for them before it touches the filesystem and, on a platform without
+them, refuses to start (exit status 2, one line on stderr) instead of degrading.
 
 Writes
 ------
@@ -59,21 +53,20 @@ including when the call fails or the process is asked to stop with SIGTERM or SI
 143 or 129; SIGINT unwinds as well, but is never held back). SIGTERM and SIGHUP are held back only
 while that directory is created and removed (so the two steps cannot be cut in half); the guarantee
 does not cover SIGKILL, a power loss, or a filesystem that refuses the removal (that is reported on
-stderr and the directory stays). `validate_zone_files` writes the caller's file
-contents there; `validate_zone` and `audit_pack` write the snapshot they validate there.
+stderr and the directory stays). Only `validate_zone_files` writes: it puts the caller's file
+contents there, and the runtime validates them where they are.
 
-The scratch directory is anchored the same way the source tree is. Its parent is chosen
+The scratch directory is anchored by descriptor. Its parent is chosen
 explicitly (`TMPDIR` when set, which must be an absolute path and gets no fallback; otherwise
 `/tmp`, `/var/tmp`, `/usr/tmp`; never the current directory) and has to be trusted: owned by the
 server's user or root, and not writable by group or others unless it is sticky. The parent and
 the scratch directory are opened once and pinned; every directory and file below it is created
 relative to a descriptor (`mkdir` with `dir_fd`, `O_CREAT|O_EXCL|O_NOFOLLOW`, written through
 `os.fdopen` on that very descriptor), so renaming the scratch directory or one of its ancestors
-while a call runs cannot redirect a write. The runtime still reads the snapshot by path, so the
+while a call runs cannot redirect a write. The runtime reads what was written by path, so the
 path is checked against the pinned directory before and after validation and a call whose scratch
 directory moved is refused; removal also goes through the descriptor, which is how a directory
-that was moved away is still emptied. A scratch directory inside the audited tree is skipped by
-identity.
+that was moved away is still emptied.
 
     python scripts/seed_mcp.py --root .
     python scripts/test_seed_mcp.py
@@ -94,7 +87,6 @@ import stat
 import sys
 import traceback
 import types
-import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -136,12 +128,7 @@ MARKER_RESERVE_BYTES = 160         # room kept for that marker inside MAX_DIAGNO
 MAX_AUDIT_ZONES = 500              # audit_pack stops collecting zones at this many
 MAX_PATH_LENGTH = 512              # path arguments (also the schema maxLength)
 MAX_TEMPLATE_NAME_LENGTH = 128     # get_template name (also the schema maxLength)
-MAX_ZONE_SNAPSHOT_ENTRIES = 2_048  # files and directories copied for one zone
-MAX_ZONE_SNAPSHOT_BYTES = 8_388_608
-MAX_AUDIT_SNAPSHOT_ENTRIES = 20_000   # entries *visited*, whatever they are and whether or not they are copied
-MAX_AUDIT_SNAPSHOT_BYTES = 67_108_864
-MAX_SNAPSHOT_FILE_BYTES = 1_048_576
-MAX_SNAPSHOT_DEPTH = 32            # directory levels below the audited target
+MAX_REPO_FILE_BYTES = 1_048_576    # one template, spec or script of the checkout
 MAX_TEMPLATE_ENTRIES = 1_024       # entries visited in templates/
 MAX_TITLES = 64                    # nexus_convert: keeps a packet bounded
 MAX_TITLE_CHARS = 200
@@ -593,35 +580,33 @@ def template_description(name: str, text: str) -> str:
     return "(no description)"
 
 
-# --------------------------------------------------------------------------- descriptors
+# --------------------------------------------------------------------------- filesystem helpers (POSIX)
+#
+# What the server itself does to the filesystem: the platform check and the private scratch directory below.
+# Packs, templates and specs are read by the runtime's loader, never from here.
 
-#: Every file is opened before its type is known: a name that was a regular file when it was listed
-#: can be a FIFO by the time it is opened. None of the opens may block the single-threaded server:
-#: O_NONBLOCK makes open() on a FIFO return at once, and the type is then checked on the descriptor
-#: (fstat) before anything is read. O_NOCTTY keeps a terminal device from becoming the controlling
-#: terminal. A flag this platform lacks reads as 0 here, which is why fs_support_problem() checks
-#: for each of them before the server touches the filesystem.
+#: Every open happens before its type is known: a name that was a regular file when it was listed can be a
+#: FIFO by the time it is opened. None of them may block the single-threaded server: O_NONBLOCK makes open() on a
+#: FIFO return at once. O_NOCTTY keeps a terminal device from becoming the controlling terminal. A flag this
+#: platform lacks reads as 0 here, which is why fs_support_problem() checks for each of them first.
 _FD_FLAGS = (getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
              | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0))
 _DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _FD_FLAGS
-_FILE_FLAGS = os.O_RDONLY | _FD_FLAGS
 _NO_FD_OPS = "descriptor-relative filesystem access is not available on this platform"
 #: Creating a file below a directory descriptor: never through a symlink, never over a name that exists.
 _CREATE_FLAGS = (os.O_WRONLY | getattr(os, "O_CREAT", 0) | getattr(os, "O_EXCL", 0)
                  | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOCTTY", 0))
 _SCRATCH_DIR_MODE = 0o700
 _SCRATCH_FILE_MODE = 0o600
-#: Walking `..` back up to the root (see verify_ancestry) needs no read permission where there is O_PATH.
-_UP_FLAGS = getattr(os, "O_PATH", os.O_RDONLY) | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
 
 
 def fs_support_problem() -> str | None:
     """Why descriptor-relative filesystem access cannot be relied on here (None when it can).
 
-    The containment checks need `dir_fd=` operations (reading below the root, and creating and
-    removing the private scratch directory's contents), `scandir` on a descriptor and the
-    no-follow / no-block / directory-only open flags. Nothing falls back to a weaker mode: a
-    platform that lacks any of them is refused before the first filesystem access.
+    The scratch directory needs `dir_fd=` operations (creating and removing what is in it), `scandir` on a
+    descriptor and the no-follow / no-block / directory-only open flags, and the runtime's reads need its own
+    descriptor-relative opens (`runtime.HAVE_DIR_FD`). Nothing falls back to a weaker mode: a platform that
+    lacks any of them is refused before the first filesystem access.
     """
     missing = [name for name in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK", "O_NOCTTY", "O_CLOEXEC")
                if not hasattr(os, name)]
@@ -637,6 +622,8 @@ def fs_support_problem() -> str | None:
             ("scandir(<directory descriptor>)", os.scandir, os.supports_fd)):
         if function not in supported:
             return f"this platform has no {label}"
+    if not runtime.HAVE_DIR_FD:
+        return "the runtime has no descriptor-relative opens here (runtime.HAVE_DIR_FD)"
     return None
 
 
@@ -657,29 +644,6 @@ def _open_error(exc: OSError, label: str, dir_fd: int | None = None,
     return ToolError(f"{label}: cannot be opened ({exc.strerror or exc})")
 
 
-def open_root(path: Path | str, label: str = "pack root", *, follow_symlinks: bool = False) -> int:
-    """An fd for a trusted root directory: opened once, checked with fstat, then never reopened.
-
-    `follow_symlinks` is for the operator's own `--root`, which may be a symlink: the kernel
-    resolves it once, atomically, to the directory the descriptor then names.
-    """
-    problem = fs_support_problem()
-    if problem:
-        raise ToolError(f"{label}: filesystem access is not available here ({problem})")
-    flags = _DIR_FLAGS & ~os.O_NOFOLLOW if follow_symlinks else _DIR_FLAGS
-    try:
-        fd = os.open(os.fspath(path), flags)
-    except OSError as exc:
-        raise _open_error(exc, label) from None
-    try:
-        if not stat.S_ISDIR(os.fstat(fd).st_mode):
-            raise ToolError(f"{label}: not a directory")
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
-
-
 def _same_object(dir_fd: int, name: str, fd: int, label: str) -> None:
     """The opened descriptor must be the inode `name` points at: no symlink, no swap.
 
@@ -697,395 +661,18 @@ def _same_object(dir_fd: int, name: str, fd: int, label: str) -> None:
                         "refusing to read it")
 
 
-def open_dir_below(parent_fd: int, name: str, label: str) -> tuple[int, os.stat_result]:
-    """Open one child directory, refusing a symlink; (descriptor, its fstat). The caller owns the fd."""
-    try:
-        child = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
-    except OSError as exc:
-        raise _open_error(exc, label, parent_fd, name) from None
-    try:
-        _same_object(parent_fd, name, child, label)
-        info = os.fstat(child)
-        if not stat.S_ISDIR(info.st_mode):
-            raise ToolError(f"{label}: not a directory")
-        return child, info
-    except BaseException:
-        os.close(child)
-        raise
-
-
-def reopen(dir_fd: int, label: str, *, detect_removal: bool = False) -> int:
+def reopen(dir_fd: int, label: str) -> int:
     """A new descriptor, with its own directory position, for the directory `dir_fd` names.
 
     It is opened as "." relative to the descriptor, so it is the same inode and never a path lookup.
     It is deliberately not os.dup(): a duplicate shares the open file description, and on some
     filesystems (btrfs, for one) a directory read through a description opened earlier does not list
-    the entries created after that open, which would hide every file written after the server started.
-
-    A directory that has been removed since it was opened still opens (empty); with `detect_removal`
-    its link count of 0 is reported as an error instead, so "gone" is not mistaken for "empty".
+    the entries created after that open, which would hide every file written after the directory was made.
     """
     try:
-        fd = os.open(".", _DIR_FLAGS, dir_fd=dir_fd)
+        return os.open(".", _DIR_FLAGS, dir_fd=dir_fd)
     except OSError as exc:
         raise _open_error(exc, label) from None
-    try:
-        if detect_removal and os.fstat(fd).st_nlink == 0:
-            raise ToolError(f"{label}: has been removed since the server started")
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
-
-
-# ----- resolving a whole relative path from the root descriptor
-#
-# A descriptor stays valid when the directory it names is renamed: a directory that was opened and
-# then moved out of the tree is still readable through it, and so is anything added to it later. So
-# "each component was opened relative to the previous one" does not say the result is below the root.
-# Every file and directory a request reads is therefore opened by its *complete* relative path from
-# the retained root descriptor (open_beneath), never from a descriptor that was opened earlier.
-
-_RESOLVE_NO_MAGICLINKS, _RESOLVE_NO_SYMLINKS, _RESOLVE_BENEATH = 0x02, 0x04, 0x08
-#: the openat2 syscall number on the architectures that use the generic table (the others fall back)
-_OPENAT2_NUMBER = {name: 437 for name in ("x86_64", "aarch64", "riscv64", "ppc64le", "ppc64", "s390x",
-                                         "armv7l", "armv8l", "i386", "i686")}
-
-
-def _load_openat2() -> Callable[[int, str, int], int] | None:
-    """`openat2(dir_fd, relative_path, flags) -> fd` resolving with RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS,
-    or None where the kernel cannot do that (not Linux, before 5.6, a sandbox that filters the call).
-
-    Python has no wrapper for it, so it goes through libc's syscall(). It is only trusted after a probe
-    shows it behaves: it must open `.` and must refuse `..` out of a directory.
-    """
-    if not sys.platform.startswith("linux"):
-        return None
-    number = _OPENAT2_NUMBER.get(os.uname().machine)
-    if number is None:
-        return None
-    try:
-        import ctypes
-        raw = ctypes.CDLL(None, use_errno=True).syscall
-    except (ImportError, OSError, AttributeError):
-        return None
-    raw.restype = ctypes.c_long
-    raw.argtypes = (ctypes.c_long, ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t)
-
-    class OpenHow(ctypes.Structure):
-        _fields_ = (("flags", ctypes.c_uint64), ("mode", ctypes.c_uint64), ("resolve", ctypes.c_uint64))
-
-    def openat2(dir_fd: int, path: str, flags: int) -> int:
-        how = OpenHow(flags, 0, _RESOLVE_BENEATH | _RESOLVE_NO_SYMLINKS | _RESOLVE_NO_MAGICLINKS)
-        encoded = os.fsencode(path)
-        for _ in range(4):                      # EAGAIN: a rename raced the lookup; the kernel asks to retry
-            fd = raw(number, dir_fd, encoded, ctypes.byref(how), ctypes.sizeof(how))
-            if fd >= 0:
-                return fd
-            code = ctypes.get_errno()
-            if code != errno.EAGAIN:
-                raise OSError(code, os.strerror(code), path)
-        raise OSError(errno.EAGAIN, os.strerror(errno.EAGAIN), path)
-
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
-    try:
-        here = os.open("/", flags)
-    except OSError:
-        return None
-    try:
-        opened = openat2(here, ".", flags)
-        try:
-            if os.fstat(opened).st_ino != os.fstat(here).st_ino:
-                return None
-        finally:
-            os.close(opened)
-        for name in ("usr", "etc", "dev", "tmp"):          # a directory with a parent, to see `..` refused
-            try:
-                inner = os.open(name, flags, dir_fd=here)
-            except OSError:
-                continue
-            try:
-                openat2(inner, "..", flags)
-            except OSError as exc:
-                return openat2 if exc.errno == errno.EXDEV else None
-            else:
-                return None                                # `..` was followed out of the directory
-            finally:
-                os.close(inner)
-        return openat2
-    except OSError:
-        return None
-    finally:
-        os.close(here)
-
-
-_OPENAT2 = _load_openat2()
-
-
-def _diagnose(root_fd: int, parts: list[str], label: str, exc: OSError) -> ToolError:
-    """Say why `<root>/parts...` cannot be opened: a symlink in the way, a missing or non-directory
-    component. The kernel reports ELOOP or ENOTDIR for several of these; walking the path with lstat
-    (only after a failure) tells them apart, so every platform and path says the same thing."""
-    try:
-        current = reopen(root_fd, label)
-    except ToolError as err:
-        return err
-    try:
-        for index, part in enumerate(parts):
-            try:
-                info = os.stat(part, dir_fd=current, follow_symlinks=False)
-            except FileNotFoundError:
-                return ToolError(f"{label}: not found")
-            except OSError:
-                break
-            if stat.S_ISLNK(info.st_mode):
-                return ToolError(f"{label}: symlinks are refused")
-            if index == len(parts) - 1:
-                break
-            if not stat.S_ISDIR(info.st_mode):
-                return ToolError(f"{label}: not a directory")
-            try:
-                child = os.open(part, _DIR_FLAGS, dir_fd=current)
-            except OSError:
-                break
-            os.close(current)
-            current = child
-    finally:
-        os.close(current)
-    return _open_error(exc, label)
-
-
-def verify_ancestry(dir_fd: int, chain: list[tuple[int, int]], label: str) -> None:
-    """Fail closed unless the directory `dir_fd` still lies below the root along exactly `chain`.
-
-    `chain` holds the (st_dev, st_ino) of the root and of every directory that was opened on the way
-    down, `dir_fd` being the last one. Walking `..` upwards from the descriptor and comparing each
-    directory with the one recorded for that level shows whether any of them was moved, replaced or
-    taken out of the tree since: after a move out, the upward walk no longer reaches the root.
-    Nothing that cannot be shown to lie below the root is accepted (including a `..` that cannot be
-    opened).
-    """
-    here = os.fstat(dir_fd)
-    if (here.st_dev, here.st_ino) != chain[-1]:
-        raise ToolError(f"{label}: changed while it was being opened; refusing to read it")
-    held: int | None = None
-    current = dir_fd
-    try:
-        for level in range(len(chain) - 2, -1, -1):
-            try:
-                parent = os.open("..", _UP_FLAGS, dir_fd=current)
-            except OSError as exc:
-                raise ToolError(f"{label}: cannot be shown to lie below the pack root "
-                                f"({exc.strerror or exc}); refusing to read it") from None
-            if held is not None:
-                os.close(held)
-            held = current = parent
-            info = os.fstat(parent)
-            if (info.st_dev, info.st_ino) != chain[level]:
-                raise ToolError(f"{label}: was moved or replaced while it was being read, and no longer "
-                                "lies below the pack root; refusing to read it")
-    finally:
-        if held is not None:
-            os.close(held)
-
-
-def _walk_beneath(root_fd: int, parts: list[str], label: str, directory: bool) -> int:
-    """open_beneath without openat2: descend from the root one component at a time, verifying upwards.
-
-    The directories above the last component are verified *before* it is opened (an entry of a
-    directory that has already left the tree is not even touched), and the whole chain once more
-    after it is open (the descriptor that is handed out was reached through a tree that was, at that
-    moment, still below the root).
-    """
-    held: list[int] = []
-    result: int | None = None
-    try:
-        current = reopen(root_fd, label)
-        held.append(current)
-        info = os.fstat(current)
-        chain = [(info.st_dev, info.st_ino)]
-        for part in parts[:-1]:
-            current, info = open_dir_below(current, part, label)
-            held.append(current)
-            chain.append((info.st_dev, info.st_ino))
-        verify_ancestry(current, chain, label)                        # before the last component is opened
-        if directory:
-            result, info = open_dir_below(current, parts[-1], label)
-            chain.append((info.st_dev, info.st_ino))
-            verify_ancestry(result, chain, label)                     # and after
-        else:
-            result = open_file_in(current, parts[-1], label)
-            verify_ancestry(current, chain, label)
-        answer, result = result, None
-        return answer
-    except BaseException:
-        if result is not None:
-            os.close(result)
-        raise
-    finally:
-        for fd in held:
-            os.close(fd)
-
-
-def open_file_in(dir_fd: int, name: str, label: str) -> int:
-    """Open one entry of an open directory for reading without following a symlink or blocking."""
-    try:
-        fd = os.open(name, _FILE_FLAGS, dir_fd=dir_fd)
-    except OSError as exc:
-        raise _open_error(exc, label) from None
-    try:
-        _same_object(dir_fd, name, fd, label)
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
-
-
-def open_beneath(root_fd: int, parts: list[str], label: str, *, directory: bool) -> int:
-    """Open `<root>/parts...` (a directory, or a file to be type-checked by the caller); the caller owns the fd.
-
-    The *whole* relative path is resolved from `root_fd` each time. With openat2 that is one syscall that
-    refuses any symlink and anything that would leave the root; without it the path is descended one
-    component at a time and the directories on the way are then verified from below (verify_ancestry).
-    No intermediate descriptor from an earlier call is ever the starting point.
-    """
-    if not parts:
-        if not directory:
-            raise ToolError(f"{label}: not a file")
-        return reopen(root_fd, label)
-    resolver = _OPENAT2
-    if resolver is None:
-        return _walk_beneath(root_fd, parts, label, directory)
-    try:
-        return resolver(root_fd, "/".join(parts), _DIR_FLAGS if directory else _FILE_FLAGS)
-    except OSError as exc:
-        if exc.errno == errno.EXDEV:
-            raise ToolError(f"{label}: resolves outside the pack root; refusing it") from None
-        raise _diagnose(root_fd, parts, label, exc) from None
-
-
-def open_below(root_fd: int, parts: list[str], label: str) -> int:
-    """Open the directory `<root>/parts...`, refusing symlinks and anything not below the root; the caller owns the fd."""
-    return open_beneath(root_fd, parts, label, directory=True)
-
-
-def open_file_beneath(root_fd: int, parts: list[str], label: str) -> tuple[int, int]:
-    """Open the regular file `<root>/parts...`: (descriptor, size). The caller owns the fd.
-
-    No symlink, no swap, and no hang: the open cannot block (O_NONBLOCK), and the type is checked on
-    the descriptor itself before anything is read, so a FIFO, socket or device that replaced the file
-    after it was listed is refused here.
-    """
-    fd = open_beneath(root_fd, parts, label, directory=False)
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise ToolError(f"{label}: not a regular file")
-        return fd, info.st_size
-    except BaseException:
-        os.close(fd)
-        raise
-
-
-def entry_mode_or_none(dir_fd: int, name: str, label: str) -> int | None:
-    """The lstat() mode of one entry below an open directory (never follows a symlink); None when it is not there."""
-    try:
-        return os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode
-    except FileNotFoundError:
-        return None
-    except NotImplementedError:
-        raise ToolError(_NO_FD_OPS) from None
-    except OSError as exc:
-        raise _open_error(exc, f"{label}/{name}") from None
-
-
-#: What an entry is, as far as the snapshot is concerned (the lstat() view: a symlink is a symlink).
-LINK, DIR, FILE, OTHER = "symlink", "directory", "file", "special"
-
-
-class SnapshotBudget:
-    """Entries and bytes a snapshot may spend before the call is refused.
-
-    An entry is spent for every directory entry *visited*, before it is looked at or filtered, so
-    what a hostile directory can cost is bounded by the budget, not by what it contains.
-    """
-
-    def __init__(self, label: str, entries: int, max_bytes: int):
-        self.label = label
-        self.entries = entries
-        self.max_bytes = max_bytes
-        self.used_entries = 0
-        self.used_bytes = 0
-
-    def spend_entry(self) -> None:
-        self.used_entries += 1
-        if self.used_entries > self.entries:
-            raise ToolError(f"{self.label}: more than {self.entries} entries; too large to snapshot")
-
-    def spend_bytes(self, size: int) -> None:
-        self.used_bytes += size
-        if self.used_bytes > self.max_bytes:
-            raise ToolError(f"{self.label}: more than {self.max_bytes} bytes; too large to snapshot")
-
-
-def entry_kind(entry: os.DirEntry, label: str) -> str:
-    """LINK, DIR, FILE or OTHER for one scandir entry, never following a symlink."""
-    try:
-        if entry.is_symlink():
-            return LINK
-        if entry.is_dir(follow_symlinks=False):
-            return DIR
-        if entry.is_file(follow_symlinks=False):
-            return FILE
-    except OSError as exc:
-        raise ToolError(f"{label}: {entry.name}: cannot be inspected ({exc.strerror or exc})") from None
-    return OTHER
-
-
-def scan_dir(dir_fd: int, label: str, budget: SnapshotBudget) -> list[tuple[str, str]]:
-    """(name, kind) of every entry of an open directory, sorted by name.
-
-    The listing is lazy and every entry is charged to `budget` before it is classified or
-    filtered, so a directory with millions of entries stops at the budget instead of being read
-    into memory; only the bounded collection is sorted.
-    """
-    found: list[tuple[str, str]] = []
-    try:
-        with os.scandir(dir_fd) as entries:
-            for entry in entries:
-                budget.spend_entry()
-                found.append((entry.name, entry_kind(entry, label)))
-    except NotImplementedError:
-        raise ToolError(_NO_FD_OPS) from None
-    except OSError as exc:
-        raise _open_error(exc, label) from None
-    found.sort()
-    return found
-
-
-def read_fd(fd: int, label: str, limit: int = MAX_SNAPSHOT_FILE_BYTES) -> bytes:
-    chunks: list[bytes] = []
-    total = 0
-    while True:
-        try:
-            chunk = os.read(fd, 65536)
-        except OSError as exc:
-            raise ToolError(f"{label}: cannot be read ({exc.strerror or exc})") from None
-        if not chunk:
-            return b"".join(chunks)
-        total += len(chunk)
-        if total > limit:
-            raise ToolError(f"{label}: is larger than the {limit}-byte limit for one file")
-        chunks.append(chunk)
-
-
-def read_below(root_fd: int, parts: list[str], label: str) -> bytes:
-    """Read one regular file below a root fd, resolved by its whole relative path from that root."""
-    fd, _ = open_file_beneath(root_fd, parts, label)
-    try:
-        return read_fd(fd, label)
-    finally:
-        os.close(fd)
 
 
 # ----- writing: only ever relative to a pinned directory descriptor
@@ -1101,9 +688,9 @@ def make_dir_at(parent_fd: int, name: str) -> int:
         os.mkdir(name, _SCRATCH_DIR_MODE, dir_fd=parent_fd)
         fd = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
     except OSError as exc:
-        raise ToolError(f"cannot write the private snapshot: {exc.strerror or exc}") from None
+        raise ToolError(f"cannot write the private scratch directory: {exc.strerror or exc}") from None
     try:
-        _same_object(parent_fd, name, fd, "the private snapshot")
+        _same_object(parent_fd, name, fd, "the private scratch directory")
         return fd
     except BaseException:
         os.close(fd)
@@ -1122,317 +709,14 @@ def write_file_at(parent_fd: int, name: str, data: bytes) -> None:
     try:
         fd = os.open(name, _CREATE_FLAGS, _SCRATCH_FILE_MODE, dir_fd=parent_fd)
     except OSError as exc:
-        raise ToolError(f"cannot write the private snapshot: {exc.strerror or exc}") from None
+        raise ToolError(f"cannot write the private scratch directory: {exc.strerror or exc}") from None
     try:
         with os.fdopen(fd, "wb", closefd=False) as handle:          # flushed when the block ends
             handle.write(data)
     except OSError as exc:
-        raise ToolError(f"cannot write the private snapshot: {exc.strerror or exc}") from None
+        raise ToolError(f"cannot write the private scratch directory: {exc.strerror or exc}") from None
     finally:
         os.close(fd)
-
-
-def kind_of(mode: int) -> str:
-    """LINK, DIR, FILE or OTHER for an lstat() mode."""
-    if stat.S_ISLNK(mode):
-        return LINK
-    if stat.S_ISDIR(mode):
-        return DIR
-    if stat.S_ISREG(mode):
-        return FILE
-    return OTHER
-
-
-def probe_kind(dir_fd: int, name: str, label: str) -> str | None:
-    """What the runtime would find if it looked `name` up in this directory (None when nothing is there).
-
-    The lookup is the filesystem's own, by the exact name the runtime uses: on a filesystem that folds
-    case, `README.md` finds `readme.md`, exactly as it does for the runtime. Listing the directory and
-    comparing names would find a different set of entries there.
-    """
-    mode = entry_mode_or_none(dir_fd, name, label)
-    if mode is None:
-        return None
-    kind = kind_of(mode)
-    if kind == LINK:
-        raise ToolError(f"{label}: {name}: symlinks are refused")
-    return kind
-
-
-def copy_file(root_fd: int, parts: list[str], dest_fd: int, dest_name: str, where: str,
-              budget: SnapshotBudget) -> None:
-    """Copy the regular file `<root>/parts...` into the private snapshot as `dest_name` below `dest_fd`.
-
-    `where` is how the file is named in an error message.
-    """
-    fd, size = open_file_beneath(root_fd, parts, where)
-    try:
-        if size > MAX_SNAPSHOT_FILE_BYTES:
-            raise ToolError(f"{where}: {size} bytes exceeds the "
-                            f"{MAX_SNAPSHOT_FILE_BYTES}-byte limit for one file")
-        data = read_fd(fd, where)
-    finally:
-        os.close(fd)
-    budget.spend_bytes(len(data))
-    write_file_at(dest_fd, dest_name, data)
-
-
-def mirror_file(root_fd: int, parts: list[str], kind: str, dest_fd: int, dest_name: str, where: str,
-                budget: SnapshotBudget) -> None:
-    """Where the runtime reads a regular file: copy it, or put the wrong type in its place.
-
-    A directory (or a FIFO, socket, device) at such a path is something the runtime reports itself
-    ("must be a regular file"). Leaving it out of the snapshot would hide that error and validate a
-    zone the runtime rejects, so an empty directory stands in for it and the runtime says what it
-    says about the original.
-    """
-    if kind == FILE:
-        copy_file(root_fd, parts, dest_fd, dest_name, where, budget)
-    else:
-        os.close(make_dir_at(dest_fd, dest_name))
-
-
-def mirror_folder(root_fd: int, parts: list[str], kind: str, dest_fd: int, dest_name: str, label: str,
-                  budget: SnapshotBudget) -> None:
-    """`npcs/` or `quests/`: copy a directory's runtime-significant files; stand in for anything else.
-
-    The runtime wants a real directory there and every `*.md` inside to be a regular file; a regular
-    file (or special entry) named like the directory is replaced by an empty regular file, so the
-    runtime reports "must be a real directory" about the snapshot exactly as it would about the original.
-    """
-    if kind != DIR:
-        write_file_at(dest_fd, dest_name, b"")
-        return
-    where = f"{label}: {dest_name}"
-    child = open_beneath(root_fd, parts, where, directory=True)
-    try:
-        folder = make_dir_at(dest_fd, dest_name)
-        try:
-            for sub, sub_kind in scan_dir(child, where, budget):
-                if sub_kind == LINK:
-                    raise ToolError(f"{label}: {dest_name}/{sub}: symlinks are refused")
-                if Path(sub).suffix == ".md":              # the runtime's own test for "a file it reads"
-                    mirror_file(root_fd, parts + [sub], sub_kind, folder, sub,
-                                f"{label}: {dest_name}/{sub}", budget)
-        finally:
-            os.close(folder)
-    finally:
-        os.close(child)
-
-
-def locate_zone(root_fd: int, parts: list[str], label: str) -> tuple[int, tuple[list[str], int] | None]:
-    """Open the zone directory below the root and find its manifest on the way down.
-
-    Returns (zone fd, manifest): `manifest` is None, or (the directory's relative path, lstat mode) for
-    the deepest directory on the path (the zone included, the root included) that holds *an entry*
-    named world-pack.yaml. That is where the runtime's discovery stops: the first existing entry wins
-    even when it is not a usable file, and the search never falls back to a manifest further up.
-    Every directory is opened by its complete relative path from the root (open_beneath).
-    """
-    manifest: tuple[list[str], int] | None = None
-    zone_fd = -1
-    try:
-        for depth in range(len(parts) + 1):
-            directory = open_beneath(root_fd, parts[:depth], label, directory=True)
-            try:
-                mode = entry_mode_or_none(directory, "world-pack.yaml", label)
-            except BaseException:
-                os.close(directory)
-                raise
-            if mode is not None:
-                manifest = (parts[:depth], mode)
-            if depth == len(parts):
-                zone_fd = directory
-            else:
-                os.close(directory)
-        return zone_fd, manifest
-    except BaseException:
-        if zone_fd >= 0:
-            os.close(zone_fd)
-        raise
-
-
-def snapshot_zone(root_fd: int, parts: list[str], rel: str, zone_fd: int, dest_fd: int) -> None:
-    """Copy what the runtime reads for one zone into the private directory `dest_fd`.
-
-    That is README.md, environment.yaml, npcs/*.md and quests/*.md. The directory is enumerated (every
-    entry is charged to the budget, a symlink anywhere directly inside it is refused outright), and
-    then each runtime-significant name is *looked up* by exactly the name the runtime uses, so the
-    snapshot holds what the runtime would find even on a filesystem that folds case. Each of those
-    paths is either copied or, when it holds the wrong type, stood in for (see mirror_file).
-    """
-    label = f"zone {rel!r}"
-    budget = SnapshotBudget(f"zone snapshot of {rel!r}",
-                            MAX_ZONE_SNAPSHOT_ENTRIES, MAX_ZONE_SNAPSHOT_BYTES)
-    for name, kind in scan_dir(zone_fd, label, budget):
-        if kind == LINK:
-            raise ToolError(f"{label}: symlinks are refused ({name})")
-    for name in ("README.md", "environment.yaml"):
-        kind = probe_kind(zone_fd, name, label)
-        if kind is not None:
-            mirror_file(root_fd, parts + [name], kind, dest_fd, name, f"{label}: {name}", budget)
-    for name in CARD_DIRS:
-        kind = probe_kind(zone_fd, name, label)
-        if kind is not None:
-            mirror_folder(root_fd, parts + [name], kind, dest_fd, name, label, budget)
-
-
-def mirror_manifest(root_fd: int, manifest: tuple[list[str], int] | None, rel: str, dest_fd: int) -> None:
-    """Put the nearest world-pack.yaml entry the runtime would find into the snapshot zone."""
-    if manifest is None:
-        return
-    parts, mode = manifest
-    label = f"zone {rel!r}"
-    if stat.S_ISLNK(mode):
-        raise ToolError(f"{label}: world-pack.yaml symlinks are refused")
-    budget = SnapshotBudget(f"world-pack.yaml of {rel!r}", 1, MAX_SNAPSHOT_FILE_BYTES)
-    mirror_file(root_fd, parts + ["world-pack.yaml"], FILE if stat.S_ISREG(mode) else OTHER,
-                dest_fd, "world-pack.yaml", f"{label}: world-pack.yaml", budget)
-
-
-def snapshot_zone_tree(root_fd: int, parts: list[str], rel: str, scratch: "Scratch") -> Path:
-    """A private copy of one zone's runtime-significant files plus the manifest the runtime would find.
-
-    Built below the pinned scratch directory, as `<scratch>/zone`, which is what is returned.
-    """
-    label = f"zone {rel!r}"
-    dest_fd = make_dir_at(scratch.fd, "zone")
-    try:
-        zone_fd, manifest = locate_zone(root_fd, parts, label)
-        try:
-            snapshot_zone(root_fd, parts, rel, zone_fd, dest_fd)
-            mirror_manifest(root_fd, manifest, rel, dest_fd)
-        finally:
-            os.close(zone_fd)
-    finally:
-        os.close(dest_fd)
-    return scratch.path / "zone"
-
-
-#: What the runtime opens: these three files, and the `*.md` files directly inside `npcs` and `quests`. It
-#: looks all of them up by exactly this spelling, in any directory it reads.
-RUNTIME_FILES = ("README.md", "environment.yaml", "world-pack.yaml")
-CARD_DIRS = ("npcs", "quests")
-RUNTIME_NAMES = RUNTIME_FILES + CARD_DIRS
-_RUNTIME_FOLDED = {name.casefold(): name for name in RUNTIME_NAMES}
-
-
-def runtime_spelling(dir_fd: int, name: str, siblings: set[str]) -> str:
-    """The name an entry gets in a snapshot: the spelling the runtime looks up, when the filesystem folds case.
-
-    On such a filesystem `Environment.yaml` is what the runtime reaches as `environment.yaml`, but a
-    snapshot written on a filesystem that does not fold case would keep the on-disk spelling and the
-    runtime would never find it. When the exact spelling is not an entry of its own but names the very
-    same inode, the entry is copied under the exact spelling; anywhere else the name is left alone.
-    """
-    exact = _RUNTIME_FOLDED.get(name.casefold())
-    if exact is None or exact == name or exact in siblings:
-        return name
-    try:
-        folded = os.stat(exact, dir_fd=dir_fd, follow_symlinks=False)
-        entry = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-    except OSError:
-        return name
-    return exact if (folded.st_dev, folded.st_ino) == (entry.st_dev, entry.st_ino) else name
-
-
-class _Walk:
-    """One open directory of the iterative tree walk, and the snapshot directory its files are copied into.
-
-    `cards` is set for `npcs` and `quests`, the directories whose `*.md` files the runtime reads.
-    """
-
-    __slots__ = ("fd", "parts", "dest_fd", "owns_dest", "rel", "entries", "siblings", "next", "cards")
-
-    def __init__(self, fd: int, parts: list[str], dest_fd: int, owns_dest: bool, rel: str,
-                 entries: list[tuple[str, str]], cards: bool = False):
-        self.fd, self.parts, self.dest_fd, self.owns_dest = fd, parts, dest_fd, owns_dest
-        self.rel, self.entries, self.next, self.cards = rel, entries, 0, cards
-        self.siblings = {name for name, _ in entries}
-
-    def close(self) -> None:
-        with contextlib.suppress(OSError):
-            os.close(self.fd)
-        if self.owns_dest:
-            with contextlib.suppress(OSError):
-                os.close(self.dest_fd)
-
-
-def snapshot_tree(root_fd: int, parts: list[str], rel: str, dest_fd: int,
-                  skip: tuple[int, int] | None = None) -> None:
-    """Copy what the runtime reads of a whole subtree into the private directory `dest_fd`, for auditing.
-
-    An iterative walk (the number of open descriptors is the depth, never the width), at most
-    MAX_SNAPSHOT_DEPTH directory levels deep, every entry visited charged to the budget. Every file and
-    directory is opened by its complete relative path from the root descriptor (open_beneath). Every
-    directory is recreated (discovery looks for zones anywhere), but a file is copied only when the
-    runtime would open it (RUNTIME_FILES, and `*.md` directly inside `npcs` and `quests`): a model, a
-    texture or a recording is charged as an entry and otherwise ignored, as the runtime ignores it. A file
-    named `npcs` or `quests` is recreated empty, since only its type is ever looked at. Symlinks and
-    special files (FIFO, socket, device node) are refused wherever they are: the audit must see exactly
-    what the runtime's own walk would, and it cannot represent either. `skip` is the (st_dev, st_ino)
-    of a directory that is not part of the pack, namely the scratch directory the snapshot is being
-    built in, which lives inside the audited tree whenever TMPDIR points there.
-    """
-    label = f"audit target {rel!r}"
-    budget = SnapshotBudget(f"audit snapshot of {rel!r}",
-                            MAX_AUDIT_SNAPSHOT_ENTRIES, MAX_AUDIT_SNAPSHOT_BYTES)
-    top = open_beneath(root_fd, parts, label, directory=True)
-    stack: list[_Walk] = []
-    try:
-        stack.append(_Walk(top, list(parts), dest_fd, False, "", scan_dir(top, label, budget)))
-    except BaseException:
-        os.close(top)
-        raise
-    try:
-        while stack:
-            walk = stack[-1]
-            if walk.next >= len(walk.entries):
-                walk.close()
-                stack.pop()
-                continue
-            name, kind = walk.entries[walk.next]
-            walk.next += 1
-            if name == ".git":                 # never part of discovery, and far too big to copy
-                continue
-            relname = f"{walk.rel}/{name}" if walk.rel else name
-            where = f"{label}: {relname}"
-            if kind == LINK:
-                raise ToolError(f"{where}: symlinks are refused")
-            if kind == OTHER:
-                raise ToolError(f"{where}: is a special file (FIFO, socket or device node); "
-                                "a pack that holds one cannot be audited")
-            dest_name = runtime_spelling(walk.fd, name, walk.siblings)
-            if kind == FILE:
-                if dest_name in RUNTIME_FILES or (walk.cards and Path(dest_name).suffix == ".md"):
-                    copy_file(root_fd, walk.parts + [name], walk.dest_fd, dest_name, where, budget)
-                elif dest_name in CARD_DIRS:
-                    write_file_at(walk.dest_fd, dest_name, b"")
-                continue
-            if len(stack) > MAX_SNAPSHOT_DEPTH:
-                raise ToolError(f"{where}: directories are nested more than "
-                                f"{MAX_SNAPSHOT_DEPTH} levels deep below the audit target")
-            child = open_beneath(root_fd, walk.parts + [name], where, directory=True)
-            info = os.fstat(child)
-            if skip is not None and (info.st_dev, info.st_ino) == skip:
-                os.close(child)                # the snapshot's own scratch directory: not part of the pack
-                continue
-            try:
-                dest_child = make_dir_at(walk.dest_fd, dest_name)
-            except BaseException:
-                os.close(child)
-                raise
-            try:
-                entries = scan_dir(child, where, budget)
-            except BaseException:
-                os.close(child)
-                os.close(dest_child)
-                raise
-            stack.append(_Walk(child, walk.parts + [name], dest_child, True, relname, entries,
-                               dest_name in CARD_DIRS))
-    finally:
-        for walk in stack:
-            walk.close()
 
 
 # --------------------------------------------------------------------------- scratch space
@@ -1779,31 +1063,39 @@ def private_scratch():
 # --------------------------------------------------------------------------- templates
 
 
-def template_names(repo_fd: int) -> list[str]:
-    """The regular files in templates/ of the checkout the descriptor names, sorted (dotfiles are not templates)."""
+def refusal(exc: OSError, path: Path) -> str:
+    """Why `path` could not be opened, a link named as one (the kernel says ELOOP, or ENOTDIR, for it)."""
+    if exc.errno in (errno.ELOOP, errno.ENOTDIR) and path.is_symlink():
+        return "symlinks are refused"
+    return exc.strerror or type(exc).__name__
+
+
+def template_names() -> list[str]:
+    """The regular files in templates/ of the checkout, sorted (dotfiles are not templates)."""
+    meter = runtime.Meter(runtime.ValidationLimits(max_entries=MAX_TEMPLATE_ENTRIES))
     try:
-        fd = open_below(repo_fd, ["templates"], "templates/")
-    except ToolError as exc:
-        raise ToolError(f"templates/ is missing from the repository checkout ({exc})") from None
-    try:
-        budget = SnapshotBudget("templates/", MAX_TEMPLATE_ENTRIES, 0)
-        return [name for name, kind in scan_dir(fd, "templates/", budget) if kind == FILE and not name.startswith(".")]
-    finally:
-        os.close(fd)
+        entries = runtime.scan_beneath(REPO_DIR, ["templates"], meter)
+    except OSError as exc:
+        raise ToolError("templates/ is missing from the repository checkout "
+                        f"({refusal(exc, REPO_DIR / 'templates')})") from None
+    except runtime.BudgetSpent:
+        raise ToolError(f"templates/ holds more than {MAX_TEMPLATE_ENTRIES} entries") from None
+    return [name for name, kind in entries if kind == "file" and not name.startswith(".")]
 
 
-def read_repo_text(repo_fd: int, parts: list[str], label: str) -> str:
-    data = read_below(repo_fd, parts, label)
-    try:
-        return data.decode("utf-8")
-    except UnicodeDecodeError:
-        raise ToolError(f"{label}: is not valid UTF-8") from None
+def read_repo_text(parts: list[str], label: str) -> str:
+    """One text file of the checkout, read by the runtime's loader (no link on the way is followed)."""
+    problems: list[str] = []
+    text = runtime.read_text(REPO_DIR.joinpath(*parts), label, problems, limit=MAX_REPO_FILE_BYTES, root=REPO_DIR)
+    if text is None:
+        raise ToolError(problems[0])
+    return text
 
 
-def read_template(repo_fd: int, name: str) -> str:
+def read_template(name: str) -> str:
     if windows_device_stem(name):
         raise ToolError(f"template {bounded_repr(name)} is a reserved device name on Windows")
-    text = read_repo_text(repo_fd, ["templates", name], f"templates/{bounded_repr(name)}")
+    text = read_repo_text(["templates", name], f"templates/{bounded_repr(name)}")
     if not text:
         raise ToolError(f"template {bounded_repr(name)} is empty in the repository checkout")
     return text
@@ -1829,13 +1121,13 @@ def replace_once(text: str, old: str, new: str, template: str) -> str:
 # --------------------------------------------------------------------------- nexus
 
 
-def load_repo_module(repo_fd: int, parts: list[str], name: str) -> types.ModuleType:
-    """Run one module of the checkout as a module (never as a script), from the retained descriptor.
+def load_repo_module(parts: list[str], name: str) -> types.ModuleType:
+    """Run one module of the checkout as a module (never as a script).
 
-    The source is read through the same descriptor as every other repository file, so it cannot come
-    from anywhere but the checkout the server started in.
+    The source is read like every other repository file, so it cannot come from anywhere but the checkout
+    this script is in.
     """
-    source = read_below(repo_fd, parts, "/".join(parts))
+    source = read_repo_text(parts, "/".join(parts))
     module = types.ModuleType(name)
     module.__file__ = str(REPO_DIR.joinpath(*parts))
     try:
@@ -2086,22 +1378,12 @@ def check_scaffold_inputs(args: dict) -> tuple[str, str, str]:
     return zone_id, name, en_name
 
 
-def _close_descriptors(fds: list[int]) -> None:
-    """Close and forget every descriptor in the list (it is the finalizer's only argument)."""
-    while fds:
-        with contextlib.suppress(OSError):
-            os.close(fds.pop())
-
-
 class SeedServer:
     """One MCP session over one trusted pack root.
 
-    The root and the repository checkout are opened once, here, checked with fstat, and their two
-    descriptors are kept until `close()`. A request opens "." relative to the retained descriptor
-    (same inode, fresh directory position) and works relative to that; nothing reopens either
-    directory by pathname, so replacing the root, or an ancestor of it, after startup cannot change
-    which directory is trusted. Where descriptor-relative filesystem access is not available (see
-    fs_support_problem) the server refuses to start.
+    The root is resolved once, here; every request reads it through the runtime's loader (see the module
+    docstring). Where the filesystem helpers the server keeps for itself (see fs_support_problem) are not
+    available the server refuses to start.
     """
 
     def __init__(self, root: Path | str):
@@ -2109,49 +1391,26 @@ class SeedServer:
         if problem:
             raise StartupError(f"unsupported platform: {problem}; the descriptor-based containment "
                                "checks cannot run here, so the server does not start")
-        self._fds: list[int] = []
-        self._finalizer = weakref.finalize(self, _close_descriptors, self._fds)
-        self.root_fd = self.repo_fd = -1
+        shown = os.fspath(root)
+        if not os.path.exists(root):
+            raise StartupError(f"--root {shown!r} cannot be used: not found")
+        if not os.path.isdir(root):
+            raise StartupError(f"--root {shown!r} cannot be used: not a directory")
+        self.root = Path(os.path.realpath(root))      # the operator's own --root may be a symlink: resolved once
         try:
-            try:
-                self.root_fd = open_root(root, "pack root", follow_symlinks=True)
-            except ToolError as exc:
-                raise StartupError(f"--root {os.fspath(root)!r} cannot be used: {exc}") from None
-            self._fds.append(self.root_fd)
-            # A live directory has a link count above 0 almost everywhere; a filesystem that reports 0 for
-            # one cannot tell "removed" from "present", so the removal check is only armed where it can work.
-            self._detect_removal = os.fstat(self.root_fd).st_nlink > 0
-            try:
-                self.repo_fd = open_root(REPO_DIR, "repository checkout")
-                self._fds.append(self.repo_fd)
-                self.templates = template_names(self.repo_fd)
-                self.nexus = load_repo_module(self.repo_fd, ["scripts", "nexus_convert.py"],
-                                              "seed_nexus_convert")
-            except ToolError as exc:
-                raise StartupError(str(exc)) from None
-            self.tools: dict[str, Tool] = self._build_tools()
-        except BaseException:
-            self.close()
-            raise
+            self.templates = template_names()
+            self.nexus = load_repo_module(["scripts", "nexus_convert.py"], "seed_nexus_convert")
+        except ToolError as exc:
+            raise StartupError(str(exc)) from None
+        self.tools: dict[str, Tool] = self._build_tools()
         self.initialized = False
         self.protocol_version: str | None = None
-
-    def close(self) -> None:
-        """Close the retained descriptors (the server's shutdown; safe to call twice)."""
-        self._finalizer()
-        self.root_fd = self.repo_fd = -1
-
-    def __enter__(self) -> "SeedServer":
-        return self
-
-    def __exit__(self, *exc_info) -> None:
-        self.close()
 
     def nexus_profiles(self) -> list[str]:
         return sorted(self.nexus.WORLD_PROFILES)
 
     def template(self, name: str) -> str:
-        return read_template(self.repo_fd, name)
+        return read_template(name)
 
     # ---------------------------------------------------------------- tool registry
 
@@ -2286,11 +1545,12 @@ class SeedServer:
         rel = clean_relpath(value, "path", allow_root=True)
         return rel, ([] if rel == "." else rel.split("/"))
 
-    def pack_fd(self) -> int:
-        """A fresh descriptor for the retained root directory (see reopen); the caller closes it."""
-        if self.root_fd < 0:
-            raise ToolError("the server has been shut down")
-        return reopen(self.root_fd, "pack root", detect_removal=self._detect_removal)
+    def scrub(self, message: str, *places: Path) -> str:
+        """`message` without the absolute path of the pack root (or of any of `places`): an agent is told where
+        in the pack a problem is, not where the pack is on this machine."""
+        for place in (self.root, *places):
+            message = message.replace(str(place), "<root>" if place == self.root else "<scratch>")
+        return message
 
     def load_zone(self, target: Path, boundary: Path):
         # BaseException-only failures (the termination signal) are deliberately not caught here:
@@ -2298,9 +1558,9 @@ class SeedServer:
         try:
             return runtime.load_zone(target, boundary=boundary, limits=LIMITS)
         except SystemExit as exc:
-            raise ToolError(str(exc) or "zone path rejected by the runtime") from None
+            raise ToolError(self.scrub(str(exc), boundary) or "zone path rejected by the runtime") from None
         except OSError as exc:
-            raise ToolError(f"cannot read the zone: {exc.strerror or exc}") from None
+            raise ToolError(f"cannot read the zone: {exc.strerror or type(exc).__name__}") from None
 
     # ---------------------------------------------------------------- tools
 
@@ -2335,7 +1595,7 @@ class SeedServer:
         if not isinstance(name, str) or name not in SPECS:
             raise ToolError(f"unknown spec {bounded_repr(name)}; known specs: "
                             + clip_chars(", ".join(sorted(SPECS)), MAX_ECHO_CHARS))
-        text = read_repo_text(self.repo_fd, SPECS[name].split("/"), SPECS[name])
+        text = read_repo_text(SPECS[name].split("/"), SPECS[name])
         clipped, truncated = clip_text(text, MAX_RESULT_TEXT_BYTES)
         structured = {"ok": True, "name": name, "path": SPECS[name],
                       "bytes": utf8_len(text), "truncated": truncated, "text": clipped}
@@ -2343,16 +1603,8 @@ class SeedServer:
 
     def tool_validate_zone(self, args: dict) -> tuple[dict, str]:
         rel, parts = self.parts(args.get("path"))
-        with private_scratch() as scratch:
-            root_fd = self.pack_fd()
-            try:
-                zone_dir = snapshot_zone_tree(root_fd, parts, rel, scratch)
-            finally:
-                os.close(root_fd)
-            scratch.verify()                   # the runtime reads by path: it must still be the pinned directory
-            zone = self.load_zone(zone_dir, boundary=scratch.path)
-            scratch.verify()                   # ...and must have been all along, or what it read is not ours
-            summary = zone_summary(zone)
+        zone = self.load_zone(self.root.joinpath(*parts), boundary=self.root)
+        summary = zone_summary(zone)
         return summary, zone_text(rel, summary, zone.error_total)
 
     def tool_validate_zone_files(self, args: dict) -> tuple[dict, str]:
@@ -2401,25 +1653,19 @@ class SeedServer:
         return summary, zone_text("validate_zone_files", summary, zone.error_total)
 
     def tool_audit_pack(self, args: dict) -> tuple[dict, str]:
-        # A failure before the audit runs (bad path, unreadable tree, over budget) is a ToolError:
-        # call_tool turns it into an isError result whose exit_status is the default 2.
+        # A failure before the audit runs (bad path, a link in the way) is a ToolError: call_tool turns it
+        # into an isError result whose exit_status is the default 2. The runtime's own "could not run" (a
+        # budget spent while looking for zones) comes back as status 2 in the report.
         rel, parts = self.parts(args.get("path"))
-        with private_scratch() as scratch:
-            pack_fd = make_dir_at(scratch.fd, "pack")
-            try:
-                root_fd = self.pack_fd()
-                try:
-                    # the scratch directory may sit inside the audited tree: it is skipped by identity
-                    snapshot_tree(root_fd, parts, rel, pack_fd, skip=scratch.identity)
-                finally:
-                    os.close(root_fd)
-            finally:
-                os.close(pack_fd)
-            scratch.verify()                   # the runtime reads by path: it must still be the pinned directory
-            audit = runtime.run_audit_report(scratch.path / "pack", strict=True, max_zones=MAX_AUDIT_ZONES,
-                                             limits=LIMITS)
-            scratch.verify()                   # ...and must have been all along, or what it read is not ours
-        text = audit.text
+        target = self.root.joinpath(*parts)
+        try:
+            runtime.check_chain(target, self.root)          # no link between the pack root and the audit target
+        except SystemExit as exc:
+            raise ToolError(self.scrub(str(exc))) from None
+        if not target.is_dir():
+            raise ToolError(f"{rel}: not found or not a directory")
+        audit = runtime.run_audit_report(target, strict=True, max_zones=MAX_AUDIT_ZONES, limits=LIMITS)
+        text = self.scrub(audit.text)
         structured = {"ok": audit.code == 0, "exit_status": audit.code, "report": text}
         # Whether the report will be cut is decided on what is finally serialized (the text appears
         # twice, and JSON escaping makes a newline-heavy text bigger than it looks), not on the raw
@@ -2789,20 +2035,25 @@ OVERSIZE = _Oversize()
 # --------------------------------------------------------------------------- entry point
 
 
+def install_termination_handlers() -> None:
+    """Make SIGTERM and SIGHUP raise (see _exit_on_signal): either would otherwise kill the process with a
+    scratch directory still on disk. The one place the server names a POSIX signal."""
+    for name in ("SIGTERM", "SIGHUP"):
+        try:
+            signal.signal(getattr(signal, name), _exit_on_signal)
+        except (AttributeError, ValueError):     # no such signal here, or not the main thread: nothing to install
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="The Seed — MCP stdio server (read-only specs and templates, offline zone validation)")
     parser.add_argument("--root", default=".",
                         help="trusted pack root for zone validation (default: current directory)")
     args = parser.parse_args(argv)
-    for name in ("SIGTERM", "SIGHUP"):    # either would otherwise kill the process with a temporary directory still on disk
-        try:
-            signal.signal(getattr(signal, name), _exit_on_signal)
-        except (AttributeError, ValueError):     # no such signal here, or not the main thread: nothing to install
-            pass
+    install_termination_handlers()
     out = sys.stdout.buffer
     sys.stdout = sys.stderr               # anything that is not a protocol message goes to stderr
-    server = None
     try:
         server = SeedServer(args.root)
         return server.serve(sys.stdin.buffer, out)
@@ -2813,9 +2064,6 @@ def main(argv: list[str] | None = None) -> int:
         return 130
     except TerminationSignal as exc:      # raised by the signal handler
         return exc.code
-    finally:
-        if server is not None:
-            server.close()                # the retained root and checkout descriptors
 
 
 if __name__ == "__main__":

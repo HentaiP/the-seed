@@ -405,7 +405,6 @@ class TestHelpers(unittest.TestCase):
 
     def test_a_request_keeps_every_entry_it_carries(self):
         server = M.SeedServer(REPO)
-        self.addCleanup(server.close)
         server.initialized = True
         line = ('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_templates",'
                 '"arguments":{"\\ud83d\\ude00":5,"k":1}}}').encode()
@@ -422,7 +421,6 @@ class TestHelpers(unittest.TestCase):
                 raise AssertionError("nothing was written, nothing to flush")
 
         server = M.SeedServer(REPO)
-        self.addCleanup(server.close)
         self.assertFalse(server.write(Failing(), {"jsonrpc": "2.0", "id": 1, "result": {}}))
         ping = b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n'
         self.assertEqual(server.serve(io.BytesIO(ping * 2), Failing()), 0)
@@ -1244,57 +1242,6 @@ class TestTools(ServerTestCase):
         self.assertIn("2 zones", text)
         self.assertIn("cap", text)
 
-    def test_audit_snapshot_entry_budget_is_enforced(self):
-        zone = self.root / "zones" / "zone-big"
-        (zone / "npcs").mkdir(parents=True, exist_ok=True)
-        (self.root / "world-pack.yaml").write_text(MINIMAL_WORLD, encoding="utf-8")
-        (zone / "environment.yaml").write_text(MINIMAL_FILES["environment.yaml"], encoding="utf-8")
-        for index in range(6):
-            (zone / "npcs" / f"npc-{index}.md").write_text("x", encoding="utf-8")
-        server = M.SeedServer(self.root)
-        with mock.patch.object(M, "MAX_AUDIT_SNAPSHOT_ENTRIES", 3):
-            result = server.call_tool({"name": "audit_pack", "arguments": {"path": "."}})
-        structured, text = result["structuredContent"], result["content"][0]["text"]
-        self.assertTrue(result["isError"])
-        self.assertFalse(structured["ok"])
-        self.assertEqual(structured["exit_status"], 2)
-        self.assertIn("entries", text)
-
-    def test_audit_snapshot_byte_budget_is_enforced(self):
-        zone = self.root / "zones" / "zone-fat"
-        zone.mkdir(parents=True)
-        (self.root / "world-pack.yaml").write_text(MINIMAL_WORLD, encoding="utf-8")
-        (zone / "environment.yaml").write_text(MINIMAL_FILES["environment.yaml"], encoding="utf-8")
-        server = M.SeedServer(self.root)
-        with mock.patch.object(M, "MAX_AUDIT_SNAPSHOT_BYTES", 100):
-            result = server.call_tool({"name": "audit_pack", "arguments": {"path": "."}})
-        structured, text = result["structuredContent"], result["content"][0]["text"]
-        self.assertTrue(result["isError"])
-        self.assertFalse(structured["ok"])
-        self.assertEqual(structured["exit_status"], 2)
-        self.assertIn("bytes", text)
-
-    def test_zone_snapshot_budget_is_enforced(self):
-        zone = self.root / "zones" / "zone-many"
-        (zone / "npcs").mkdir(parents=True, exist_ok=True)
-        (zone / "environment.yaml").write_text(MINIMAL_FILES["environment.yaml"], encoding="utf-8")
-        for index in range(6):
-            (zone / "npcs" / f"npc-{index}.md").write_text("x", encoding="utf-8")
-        server = M.SeedServer(self.root)
-        with mock.patch.object(M, "MAX_ZONE_SNAPSHOT_ENTRIES", 3):
-            with self.assertRaises(M.ToolError) as caught:
-                server.tool_validate_zone({"path": "zones/zone-many"})
-        self.assertIn("entries", str(caught.exception))
-
-    def test_oversized_file_on_disk_is_refused(self):
-        zone = self.root / "zones" / "zone-heavy"
-        zone.mkdir(parents=True)
-        (zone / "environment.yaml").write_text("x" * (M.MAX_SNAPSHOT_FILE_BYTES + 1), encoding="utf-8")
-        server = M.SeedServer(self.root)
-        with self.assertRaises(M.ToolError) as caught:
-            server.tool_validate_zone({"path": "zones/zone-heavy"})
-        self.assertIn("limit for one file", str(caught.exception))
-
     def test_tool_text_is_truncated_with_a_marker(self):
         server = M.SeedServer(self.root)
         server.initialized = True
@@ -1334,7 +1281,6 @@ class TestTools(ServerTestCase):
         with mock.patch.object(M, "REPO_DIR", repo), \
                 mock.patch.dict(M.SPECS, {"BIG_SPEC": "big-spec.md"}):
             server = M.SeedServer(self.root)            # the checkout is opened once, here
-            self.addCleanup(server.close)
             structured, text = server.tool_get_spec({"name": "BIG_SPEC"})
         self.assertTrue(structured["truncated"])
         self.assertEqual(structured["text"], text)
@@ -1465,7 +1411,6 @@ class TestTemplateListing(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         self.server = M.SeedServer(self.tmp)
-        self.addCleanup(self.server.close)
 
     def test_dotfiles_are_not_templates(self):
         self.assertEqual(self.server.templates, ["broken.bin", "empty.md", "quest.md"])
@@ -1567,24 +1512,22 @@ class TestContainment(ServerTestCase):
         result = self.server.call_tool("audit_pack", {"path": "escape"})
         self.assertEqual(result["structuredContent"]["exit_status"], 2)
 
-    def test_audit_refuses_a_symlink_inside_the_subtree(self):
-        # The fixture's top-level `escape` symlink sorts first and would be refused before the walk ever
-        # reached the nested one, so it goes: only the nested symlink may be what fails this audit.
-        (self.root / "escape").unlink()
-        os.symlink(self.outside / "world-pack.yaml", self.root / "zones" / "linked.yaml")
+    def test_audit_names_a_linked_directory_inside_the_subtree_and_does_not_follow_it(self):
+        # The fixture's top-level `escape` symlink is reported too; the nested one is what this test is about.
+        os.symlink(self.outside / "zones", self.root / "zones" / "linked")
         result = self.server.call_tool("audit_pack", {"path": "."})
         text = self.assert_is_error(result)
-        self.assertIn("zones/linked.yaml", text)
-        self.assertIn("symlink", text)
-        self.assertNotIn("escape", text)
-        self.assertEqual(result["structuredContent"]["exit_status"], 2)
+        self.assertIn("zones/linked: a symlinked directory is not followed", text)
+        self.assertEqual(text.count("✓ zones/zone-001"), 1)                 # the linked copy was not audited as well
+        self.assertEqual(result["structuredContent"]["exit_status"], 1)
 
-    def test_audit_names_a_symlink_buried_deeper_in_the_tree(self):
+    def test_audit_names_a_symlinked_card_buried_deeper_in_the_tree(self):
         (self.root / "escape").unlink()
         os.symlink(self.outside / "zones" / "zone-001" / "npcs" / "npc-ferry-girl.md",
                    self.root / "zones" / "zone-001" / "npcs" / "ghost.md")
         text = self.assert_is_error(self.server.call_tool("audit_pack", {"path": "."}))
-        self.assertIn("zones/zone-001/npcs/ghost.md", text)
+        self.assertIn("✗ zones/zone-001", text)
+        self.assertIn("npcs/ghost.md: must be a regular file inside the pack root (symlinks are refused)", text)
 
     def test_audit_names_the_top_level_symlink_when_that_is_the_one_it_meets(self):
         text = self.assert_is_error(self.server.call_tool("audit_pack", {"path": "."}))
@@ -1595,30 +1538,9 @@ class TestContainment(ServerTestCase):
         summary = self.assert_ok(self.server.call_tool("validate_zone", {"path": EXAMPLE_ZONE}))
         self.assertTrue(summary["ok"], summary["errors"])
 
-    def test_a_file_replaced_between_inspection_and_opening_is_refused(self):
-        """The directory entry is regular when inspected, a symlink when opened (with either resolver)."""
-        dest_dir = Path(self.tmp) / "dest"
-        dest_dir.mkdir()
-        dest_fd = M.open_root(dest_dir)
-        self.addCleanup(os.close, dest_fd)
-        root_fd = M.open_root(self.root)
-        self.addCleanup(os.close, root_fd)
-        zone_fd = M.open_below(root_fd, ["zones", "zone-001"], "zones/zone-001")
-        self.addCleanup(os.close, zone_fd)
-        name = "environment.yaml"
-        self.assertTrue(stat.S_ISREG(M.entry_mode_or_none(zone_fd, name, "zones/zone-001")))
-        (self.root / "zones" / "zone-001" / name).unlink()
-        os.symlink(self.outside / "zones" / "zone-001" / name, self.root / "zones" / "zone-001" / name)
-        for label, resolver in resolvers():
-            with self.subTest(label), mock.patch.object(M, "_OPENAT2", resolver):
-                budget = M.SnapshotBudget("test", 10, 10_000)
-                with self.assertRaises(M.ToolError) as caught:
-                    M.copy_file(root_fd, ["zones", "zone-001", name], dest_fd, "copy.yaml", "zones/zone-001", budget)
-                self.assertIn("symlink", str(caught.exception))
-                self.assertFalse((dest_dir / "copy.yaml").exists())
-
     def test_same_object_rejects_an_fd_for_a_different_file(self):
-        root_fd = M.open_root(self.root)
+        """The scratch directory's own check: the descriptor must be the inode the name points at."""
+        root_fd = open_dir(self.root)
         try:
             fd = os.open("world-pack.yaml", os.O_RDONLY, dir_fd=root_fd)
             try:
@@ -1630,23 +1552,6 @@ class TestContainment(ServerTestCase):
         finally:
             os.close(root_fd)
 
-    def test_a_swap_after_the_snapshot_cannot_change_what_is_validated(self):
-        server = M.SeedServer(self.root)
-        real = M.runtime.load_zone
-
-        def racing(target, boundary=None, limits=None):
-            # The real pack is broken (and then replaced by a symlink) after the snapshot was
-            # taken: the validated bytes still come from the snapshot.
-            zone = self.root / "zones" / "zone-001"
-            shutil.rmtree(zone)
-            os.symlink(self.outside / "zones" / "zone-001", zone)
-            return real(target, boundary=boundary, limits=limits)
-
-        with mock.patch.object(M.runtime, "load_zone", racing):
-            structured, _ = server.tool_validate_zone({"path": EXAMPLE_ZONE})
-        self.assertTrue(structured["ok"], structured["errors"])
-        self.assertEqual(structured["zone_id"], "zone-001")
-
     def test_a_symlinked_spec_file_is_refused(self):
         repo = fake_checkout(self.base / "repo")
         (repo / "specs").mkdir()
@@ -1654,7 +1559,6 @@ class TestContainment(ServerTestCase):
         os.symlink(self.base / "secret.md", repo / "specs" / "linked.md")
         with mock.patch.object(M, "REPO_DIR", repo), mock.patch.dict(M.SPECS, {"LINKED": "specs/linked.md"}):
             server = M.SeedServer(self.root)
-            self.addCleanup(server.close)
             with self.assertRaises(M.ToolError) as caught:
                 server.tool_get_spec({"name": "LINKED"})
         self.assertIn("symlink", str(caught.exception))
@@ -2046,7 +1950,6 @@ class TestTermination(unittest.TestCase):
         """If an error handler replaces TerminationSignal with some other exception (it happened: a double
         close raised in place of it), the request to stop is not forgotten: the loop ends at the next message."""
         server = M.SeedServer(self.root)
-        self.addCleanup(server.close)
         try:
             M._exit_on_signal(signal.SIGTERM, None)
         except M.TerminationSignal:
@@ -2059,7 +1962,6 @@ class TestTermination(unittest.TestCase):
 
     def test_the_serve_loop_is_unaffected_until_a_signal_has_arrived(self):
         server = M.SeedServer(self.root)
-        self.addCleanup(server.close)
         out = io.BytesIO()
         self.assertEqual(server.serve(io.BytesIO(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n'), out), 0)
         self.assertEqual(json.loads(out.getvalue())["result"], {})
@@ -2093,7 +1995,6 @@ class TestTermination(unittest.TestCase):
         for signum in (signal.SIGTERM, signal.SIGHUP):
             with self.subTest(signal.Signals(signum).name):
                 server = Server(self.root, handshake=False)
-                self.addCleanup(server.close)
                 self.assertEqual(server.request("ping")["result"], {})
                 self.assertEqual(server.terminate(signum), 128 + signum)
                 self.assert_protocol_lines(server)
@@ -2127,14 +2028,7 @@ def call(server: "M.SeedServer", tool: str, **arguments) -> dict:
 
 def local_server(case: unittest.TestCase, root: Path) -> "M.SeedServer":
     server = M.SeedServer(root)
-    case.addCleanup(server.close)
     return server
-
-
-def resolvers() -> list:
-    """The two ways a whole relative path is resolved from the root: the kernel's openat2 (where there is one)
-    and the descent that is verified from below. Tests that are about containment run with both."""
-    return ([("openat2", M._OPENAT2)] if M._OPENAT2 is not None else []) + [("descent", None)]
 
 
 def frames_here() -> int:
@@ -2158,6 +2052,11 @@ class RecordingOs:
         return self._real.open(path, flags, mode, dir_fd=dir_fd)
 
 
+def open_dir(path) -> int:
+    """A descriptor for a directory, opened the way the server opens the scratch directory it pins."""
+    return os.open(os.fspath(path), M._DIR_FLAGS)
+
+
 def run_snippet(code: str, *args: str, timeout: float = 30.0) -> subprocess.CompletedProcess:
     """Run `code` in a fresh interpreter with scripts/ importable; a hang is a TimeoutExpired."""
     prelude = ("import os, sys\nsys.dont_write_bytecode = True\n"
@@ -2168,215 +2067,6 @@ def run_snippet(code: str, *args: str, timeout: float = 30.0) -> subprocess.Comp
 
 
 # --------------------------------------------------------------------------- the root is opened once
-
-
-class TestRootLifetime(ServerTestCase):
-    """The trusted root is opened and verified once, at startup, and then only used through that descriptor.
-
-    Replacing the root directory, or one of its ancestors, with a symlink afterwards must not change
-    which directory is served: the server keeps answering from the original (or refuses cleanly) and
-    never reaches the other tree.
-    """
-
-    def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="seed-mcp-life-")
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.base = Path(self.tmp)
-        self.pack = self.base / "outer" / "inner" / "pack"            # the trusted root
-        shutil.copytree(EXAMPLE, self.pack)
-        self.evil = self.base / "evil" / "inner" / "pack"             # what a swap would like to serve
-        shutil.copytree(EXAMPLE, self.evil)
-        (self.evil / "zones" / "zone-001").rename(self.evil / "zones" / "zone-evil")
-        self.root = self.pack
-        self.start()
-
-    def assert_original(self):
-        summary = self.assert_ok(self.server.call_tool("validate_zone", {"path": EXAMPLE_ZONE}))
-        self.assertEqual(summary["zone_id"], "zone-001")
-        audit = self.assert_ok(self.server.call_tool("audit_pack", {"path": "."}))
-        self.assertIn("✓ zones/zone-001", audit["report"])
-        self.assertNotIn("zone-evil", audit["report"])
-        text = self.assert_is_error(self.server.call_tool("validate_zone", {"path": "zones/zone-evil"}))
-        self.assertIn("not found", text)                 # the swapped-in tree is never reached
-
-    def test_the_root_replaced_by_a_symlink_after_startup(self):
-        self.assert_original()
-        self.pack.rename(self.pack.with_name("pack.orig"))
-        os.symlink(self.evil, self.pack)
-        self.assert_original()
-
-    def test_an_ancestor_replaced_by_a_symlink_after_startup(self):
-        self.assert_original()
-        outer = self.base / "outer"
-        outer.rename(self.base / "outer.orig")
-        os.symlink(self.base / "evil", outer)
-        self.assertTrue((outer / "inner" / "pack" / "zones" / "zone-evil").is_dir())   # the trap is set
-        self.assert_original()
-
-    def test_the_root_replaced_by_an_empty_directory(self):
-        self.pack.rename(self.pack.with_name("pack.orig"))
-        self.pack.mkdir()
-        self.assert_original()
-
-    def test_a_root_that_is_deleted_is_refused_cleanly(self):
-        self.assert_original()
-        shutil.rmtree(self.pack)
-        for tool, args in (("validate_zone", {"path": EXAMPLE_ZONE}), ("audit_pack", {"path": "."})):
-            result = self.server.call_tool(tool, args)
-            self.assert_is_error(result)
-            self.assertNotIn("zone-evil", json.dumps(result))
-        self.assertEqual(self.server.call_tool("audit_pack", {"path": "."})["structuredContent"]["exit_status"], 2)
-        self.assertEqual(self.server.request("ping")["result"], {})
-
-
-class TestRootDescriptorHandling(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="seed-mcp-fd-")
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.root = Path(self.tmp) / "pack"
-        shutil.copytree(EXAMPLE, self.root)
-
-    def test_requests_only_open_relative_to_a_descriptor(self):
-        """Nothing below the trusted root or the checkout is ever opened by a pathname, with either resolver.
-
-        The one open by name is the scratch directory's parent (TMPDIR), which is neither of them."""
-        spool = Path(self.tmp) / "spool"
-        spool.mkdir()
-        server = local_server(self, self.root)
-        for label, resolver in resolvers():
-            with self.subTest(label):
-                opened, kernel = [], []
-
-                def recording(dir_fd, path, flags, real=resolver):
-                    kernel.append((path, dir_fd))
-                    return real(dir_fd, path, flags)
-
-                with mock.patch.dict(os.environ, {"TMPDIR": str(spool)}), \
-                        mock.patch.object(M, "os", RecordingOs(os, opened)), \
-                        mock.patch.object(M, "_OPENAT2", recording if resolver else None):
-                    self.assertTrue(call(server, "validate_zone", path=EXAMPLE_ZONE)["structuredContent"]["ok"])
-                    self.assertTrue(call(server, "audit_pack", path=".")["structuredContent"]["ok"])
-                    self.assertTrue(call(server, "get_spec", name="KERNEL_SPEC")["structuredContent"]["ok"])
-                    self.assertTrue(call(server, "get_template", name="quest.md")["structuredContent"]["ok"])
-                    self.assertTrue(call(server, "scaffold_zone", zone_id="zone-fd", name="fd")["structuredContent"]["ok"])
-                self.assertGreater(len(opened) + len(kernel), 20)
-                by_name = {path for path, dir_fd in opened if dir_fd is None}
-                self.assertEqual(by_name, {str(spool)}, "a request opened something by pathname")
-                if resolver:
-                    self.assertGreater(len(kernel), 20)
-                    for path, dir_fd in kernel:
-                        self.assertGreaterEqual(dir_fd, 0)
-                        self.assertFalse(path.startswith("/") or ".." in path.split("/"), path)
-
-    def test_a_request_never_reuses_the_retained_description_for_listing(self):
-        """A dup() shares the directory position, which hides entries created after the open on btrfs."""
-        root = Path(self.tmp) / "empty"
-        root.mkdir()
-        server = local_server(self, root)                  # the root is empty when the server starts
-        zone_on_disk(root)                                 # ...and the agent writes the pack afterwards
-        self.assertTrue(call(server, "validate_zone", path="zones/zone-a")["structuredContent"]["ok"])
-        audit = call(server, "audit_pack", path=".")["structuredContent"]
-        self.assertTrue(audit["ok"], audit)
-        self.assertIn("✓ zones/zone-a", audit["report"])
-        fd = server.pack_fd()
-        try:
-            self.assertEqual(os.fstat(fd).st_ino, os.fstat(server.root_fd).st_ino)
-            self.assertNotEqual(fd, server.root_fd)
-            self.assertEqual(sorted(os.listdir(fd)), ["world-pack.yaml", "zones"])
-        finally:
-            os.close(fd)
-
-    def test_the_repository_checkout_is_pinned_like_the_root(self):
-        """Specs, templates and the converter come from the checkout opened at startup, not from its path."""
-        trusted = fake_checkout(Path(self.tmp) / "trusted" / "checkout")
-        (trusted / "templates" / "quest.md").write_text("ORIGINAL TEMPLATE\n", encoding="utf-8")
-        (trusted / "specs").mkdir()
-        (trusted / "specs" / "s.md").write_text("ORIGINAL SPEC\n", encoding="utf-8")
-        decoy = fake_checkout(Path(self.tmp) / "decoy" / "checkout")
-        (decoy / "templates" / "quest.md").write_text("DECOY TEMPLATE\n", encoding="utf-8")
-        (decoy / "specs").mkdir()
-        (decoy / "specs" / "s.md").write_text("DECOY SPEC\n", encoding="utf-8")
-        with mock.patch.object(M, "REPO_DIR", trusted), mock.patch.dict(M.SPECS, {"PINNED": "specs/s.md"}):
-            server = local_server(self, self.root)
-            self.assertEqual(call(server, "get_spec", name="PINNED")["structuredContent"]["text"], "ORIGINAL SPEC\n")
-            (Path(self.tmp) / "trusted").rename(Path(self.tmp) / "trusted.orig")        # an ancestor is swapped
-            os.symlink(Path(self.tmp) / "decoy", Path(self.tmp) / "trusted")
-            self.assertTrue((Path(self.tmp) / "trusted" / "checkout" / "specs" / "s.md").is_file())     # the trap is set
-            self.assertEqual(call(server, "get_spec", name="PINNED")["structuredContent"]["text"], "ORIGINAL SPEC\n")
-            self.assertEqual(call(server, "get_template", name="quest.md")["structuredContent"]["text"],
-                             "ORIGINAL TEMPLATE\n")
-            self.assertEqual(call(server, "list_templates")["structuredContent"]["templates"][0]["name"], "quest.md")
-            self.assertTrue(call(server, "nexus_convert", avatar={"avatar_id": "abc", "display_name": "d",
-                                                                   "origin_world": "o"},
-                                 target_profile="ballistic_frontier")["structuredContent"]["ok"])
-
-    def test_close_releases_both_descriptors_and_is_idempotent(self):
-        server = M.SeedServer(self.root)
-        fds = (server.root_fd, server.repo_fd)
-        for fd in fds:
-            os.fstat(fd)
-        server.close()
-        server.close()
-        for fd in fds:
-            with self.assertRaises(OSError):
-                os.fstat(fd)
-        self.assertEqual((server.root_fd, server.repo_fd), (-1, -1))
-        with self.assertRaises(M.ToolError):
-            server.pack_fd()
-        with M.SeedServer(self.root) as managed:
-            held = managed.root_fd
-        with self.assertRaises(OSError):
-            os.fstat(held)
-
-    def test_a_server_that_is_dropped_releases_its_descriptors(self):
-        server = M.SeedServer(self.root)
-        fds = (server.root_fd, server.repo_fd)
-        del server
-        import gc
-        gc.collect()
-        for fd in fds:
-            with self.assertRaises(OSError):
-                os.fstat(fd)
-
-    def test_a_failed_start_leaves_nothing_open(self):
-        before = len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else None
-        with self.assertRaises(M.StartupError):
-            M.SeedServer(Path(self.tmp) / "does-not-exist")
-        with self.assertRaises(M.StartupError):
-            M.SeedServer(self.root / "world-pack.yaml")           # a file, not a directory
-        if before is not None:
-            self.assertEqual(len(os.listdir("/proc/self/fd")), before)
-
-    def test_the_root_is_resolved_once_through_a_symlink(self):
-        """The operator's own --root may be a symlink: the kernel resolves it once, to the descriptor."""
-        link = Path(self.tmp) / "current"
-        os.symlink(self.root, link)
-        server = local_server(self, link)
-        self.assertTrue(call(server, "validate_zone", path=EXAMPLE_ZONE)["structuredContent"]["ok"])
-        link.unlink()
-        os.symlink(Path(self.tmp), link)                       # now points somewhere else entirely
-        self.assertTrue(call(server, "validate_zone", path=EXAMPLE_ZONE)["structuredContent"]["ok"])
-
-    def test_main_closes_the_descriptors_when_the_input_ends(self):
-        made = []
-        real = M.SeedServer
-
-        def tracking(root):
-            server = real(root)
-            made.append((server.root_fd, server.repo_fd))
-            return server
-
-        saved = signal.getsignal(signal.SIGTERM)
-        self.addCleanup(signal.signal, signal.SIGTERM, saved)
-        stdin = types.SimpleNamespace(buffer=io.BytesIO(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n'))
-        stdout = types.SimpleNamespace(buffer=io.BytesIO())
-        with mock.patch.object(M, "SeedServer", tracking), mock.patch.object(sys, "stdin", stdin), \
-                mock.patch.object(sys, "stdout", stdout), mock.patch.object(sys, "stderr", io.StringIO()):
-            self.assertEqual(M.main(["--root", str(self.root)]), 0)
-        self.assertEqual(json.loads(stdout.buffer.getvalue())["result"], {})
-        for fd in made[0]:
-            with self.assertRaises(OSError):
-                os.fstat(fd)
 
 
 # --------------------------------------------------------------------------- a FIFO cannot hang an open
@@ -2392,14 +2082,7 @@ class TestNonBlockingOpens(ServerTestCase):
         self.root.mkdir()
         self.zone = zone_on_disk(self.root)
 
-    def test_the_open_flags_include_o_nonblock_everywhere(self):
-        for flags in (M._FILE_FLAGS, M._DIR_FLAGS):
-            self.assertTrue(flags & os.O_NONBLOCK)
-            self.assertTrue(flags & os.O_NOFOLLOW)
-            self.assertTrue(flags & os.O_NOCTTY)
-        self.assertTrue(M._DIR_FLAGS & os.O_DIRECTORY)
-
-    def test_a_fifo_where_the_snapshot_expects_a_file_is_reported_not_waited_for(self):
+    def test_a_fifo_where_a_file_is_expected_is_reported_not_waited_for(self):
         for name in ("README.md", "environment.yaml"):
             (self.root / self.zone / name).unlink()
             os.mkfifo(self.root / self.zone / name)
@@ -2411,114 +2094,45 @@ class TestNonBlockingOpens(ServerTestCase):
         self.assertTrue(any("environment.yaml" in e for e in errors), errors)
         self.assertEqual(self.server.request("ping")["result"], {})
 
-    def test_a_fifo_swapped_in_after_the_entry_was_listed_never_blocks(self):
-        """The listing says "regular file"; by the time it is opened the entry is a FIFO."""
-        (self.root / self.zone / "environment.yaml").unlink()
-        os.mkfifo(self.root / self.zone / "environment.yaml")
-        for rel in ("README.md", "npcs"):
-            target = self.root / self.zone / rel
-            if target.is_file():
-                target.unlink()
-        os.mkfifo(self.root / self.zone / "README.md")
-        os.mkdir(self.root / self.zone / "npcs")
-        os.mkfifo(self.root / self.zone / "npcs" / "swapped.md")
-        for resolver in ("kernel", "descent"):
-            completed = run_snippet('''
-                from pathlib import Path
-                if sys.argv[3] == "descent":
-                    M._OPENAT2 = None
-                os.environ["TMPDIR"] = sys.argv[2]
-                root = Path(sys.argv[1])
-                real_scan, real_kind = M.scan_dir, M.kind_of
-                def lying_scan(dir_fd, label, budget):          # whatever is listed is claimed to be a plain file
-                    return [(name, M.FILE if kind == M.OTHER else kind) for name, kind in real_scan(dir_fd, label, budget)]
-                def lying_kind(mode):
-                    kind = real_kind(mode)
-                    return M.FILE if kind == M.OTHER else kind
-                M.scan_dir, M.kind_of = lying_scan, lying_kind
-                fd = M.open_root(root)
-                with M.private_scratch() as scratch:
-                    try:
-                        M.snapshot_zone_tree(fd, ["zones", "zone-a"], "zones/zone-a", scratch)
-                    except M.ToolError as exc:
-                        print("refused:", exc)
-                    else:
-                        print("snapshot completed")
-                    for name in ("environment.yaml", "README.md"):
-                        try:
-                            M.copy_file(fd, ["zones", "zone-a", name], scratch.fd, "x", "zone: " + name,
-                                        M.SnapshotBudget("t", 5, 10**6))
-                        except M.ToolError as exc:
-                            print("copy refused:", exc)
-                try:
-                    M.read_below(fd, ["zones", "zone-a", "README.md"], "zones/zone-a/README.md")
-                except M.ToolError as exc:
-                    print("read refused:", exc)
-            ''', str(self.root), self.tmp, resolver, timeout=20)
-            with self.subTest(resolver):
-                self.assertEqual(completed.returncode, 0, completed.stderr)
-                self.assertIn("refused:", completed.stdout)
-                self.assertIn("not a regular file", completed.stdout)
-                self.assertEqual(completed.stdout.count("copy refused:"), 2, completed.stdout)
-                self.assertIn("read refused:", completed.stdout)
-
-    def test_the_blocking_flavour_really_would_hang(self):
-        """Control: without O_NONBLOCK the same open waits for a writer, and a bounded wait proves it."""
-        fifo = Path(self.tmp) / "control.fifo"
-        os.mkfifo(fifo)
-        blocked = subprocess.Popen(
-            [sys.executable, "-c",
-             "import os, sys\nprint('ready', flush=True)\n"
-             "os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW)\nprint('opened')", str(fifo)],
-            stdout=subprocess.PIPE, text=True)
-        self.addCleanup(blocked.stdout.close)
-        self.addCleanup(blocked.wait)
-        self.addCleanup(blocked.kill)
-        self.assertEqual(blocked.stdout.readline().strip(), "ready")
-        with self.assertRaises(subprocess.TimeoutExpired):
-            blocked.wait(timeout=1.0)                              # still inside open(): it has no writer
-        completed = run_snippet('''
-            fd = os.open(sys.argv[1], M._FILE_FLAGS)
-            import stat
-            print("opened", stat.S_ISFIFO(os.fstat(fd).st_mode))
-        ''', str(fifo), timeout=10)
-        self.assertEqual(completed.stdout.strip(), "opened True")
-
     def test_repository_reads_cannot_hang_either(self):
         repo = fake_checkout(Path(self.tmp) / "repo")
         os.mkfifo(repo / "templates" / "weird.md")
         completed = run_snippet('''
             from pathlib import Path
-            fd = M.open_root(sys.argv[1])
+            M.REPO_DIR = Path(sys.argv[1])
             try:
-                M.read_template(fd, "weird.md")
+                M.read_template("weird.md")
             except M.ToolError as exc:
                 print("refused:", exc)
-            names = M.template_names(fd)
+            names = M.template_names()
             print("listed:", names)
         ''', str(repo), timeout=20)
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertIn("refused:", completed.stdout)
         self.assertIn("listed: []", completed.stdout)               # a FIFO is not a template
 
-    def test_a_fifo_in_the_audited_tree_is_refused_not_opened(self):
+    def test_a_fifo_in_the_audited_tree_is_never_opened(self):
+        """A FIFO the runtime has no reason to open is ignored; one where it looks for a card is reported. Neither waits."""
         os.mkfifo(self.root / "zones" / "zone-a" / "pipe")
         self.start()
+        self.assert_ok(self.server.call_tool("audit_pack", {"path": "."}))       # bounded by Server.read's timeout
+        (self.root / "zones" / "zone-a" / "npcs").mkdir()
+        os.mkfifo(self.root / "zones" / "zone-a" / "npcs" / "x.md")
         result = self.server.call_tool("audit_pack", {"path": "."})
         text = self.assert_is_error(result)
-        self.assertEqual(result["structuredContent"]["exit_status"], 2)
-        self.assertIn("zones/zone-a/pipe", text)
-        self.assertIn("special file", text)
+        self.assertEqual(result["structuredContent"]["exit_status"], 1)
+        self.assertIn("npcs/x.md: must be a regular file", text)
+        self.assertEqual(self.server.request("ping")["result"], {})
 
 
 # --------------------------------------------------------------------------- unexpected types are not omitted
 
 
-class TestSnapshotTypes(unittest.TestCase):
-    """The snapshot must reject (or reproduce) every wrong type the runtime rejects.
+class TestWrongTypes(unittest.TestCase):
+    """What the runtime says about a wrong type is what the tools say, word for word.
 
-    Differential: the same malformed layout goes through the MCP snapshot and straight through the
-    runtime on the real tree; the errors have to be the same, not merely both non-empty.
+    Differential: the same malformed layout goes through the MCP tools and straight through the runtime
+    (with the same limits); the errors have to be the same, not merely both non-empty.
     """
 
     def setUp(self):
@@ -2531,7 +2145,7 @@ class TestSnapshotTypes(unittest.TestCase):
 
     def direct(self) -> list[str]:
         try:
-            return list(M.runtime.load_zone(self.zone_dir, boundary=self.root).errors)
+            return list(M.runtime.load_zone(self.zone_dir, boundary=self.root, limits=M.LIMITS).errors)
         except SystemExit as exc:
             return [str(exc)]
 
@@ -2544,7 +2158,7 @@ class TestSnapshotTypes(unittest.TestCase):
         direct = self.direct()
         via_mcp, result = self.through_mcp()
         self.assertEqual(bool(direct), expect_errors, direct)
-        self.assertEqual(via_mcp, direct, "the snapshot and the runtime disagree")
+        self.assertEqual(via_mcp, direct, "the tool and the runtime disagree")
         self.assertEqual(result["isError"], expect_errors)
         return direct
 
@@ -2552,8 +2166,7 @@ class TestSnapshotTypes(unittest.TestCase):
         """audit_pack says what the runtime says when it audits the original tree itself; (status, report)."""
         root = root or self.root
         direct, code = M.runtime.run_audit(root, strict=True, max_zones=M.MAX_AUDIT_ZONES, limits=M.LIMITS)
-        with M.SeedServer(root) as server:
-            result = call(server, "audit_pack", path=".")["structuredContent"]
+        result = call(M.SeedServer(root), "audit_pack", path=".")["structuredContent"]
         self.assertEqual((result["exit_status"], result["report"]), (code, direct))
         return code, direct
 
@@ -2630,44 +2243,23 @@ class TestSnapshotTypes(unittest.TestCase):
         (self.zone_dir / "junk").mkdir()
         self.assert_agree(expect_errors=False)
 
-    def test_symlinks_stay_refused_outright(self):
-        os.symlink(self.root / "world-pack.yaml", self.zone_dir / "npcs-link")
-        server = local_server(self, self.root)
-        result = call(server, "validate_zone", path=self.zone)
-        self.assertIn("symlink", result["content"][0]["text"])
-        self.assertTrue(result["isError"])
+    def test_a_symlink_where_the_runtime_looks_is_refused(self):
+        for name, make in (("README.md", os.symlink), ("npcs", os.symlink)):
+            with self.subTest(name):
+                self.replace(name, lambda p: make(self.root / "world-pack.yaml", p))
+                errors = self.assert_agree()
+                self.assertTrue(any("symlink" in e for e in errors), errors)
 
     def test_a_valid_zone_still_matches(self):
         self.assert_agree(expect_errors=False)
 
-    def test_audit_snapshots_keep_directories_and_files_where_the_runtime_looks(self):
+    def test_an_audit_reports_a_directory_where_a_file_belongs(self):
         other = zone_on_disk(self.root, "zones/zone-b")
         (self.root / other / "README.md").unlink()
         (self.root / other / "README.md").mkdir()
         (self.root / other / "environment.yaml").unlink()
         (self.root / other / "environment.yaml").mkdir()
         self.assertEqual(self.assert_audit_agrees()[0], 1)
-
-    def test_an_audit_snapshot_holds_only_what_the_runtime_opens(self):
-        """Models, audio and textures are charged as entries and then ignored, as the runtime ignores them: they
-        neither hit the per-file limit nor spend the byte budget, and the report is the runtime's own."""
-        big = 2 * M.MAX_SNAPSHOT_FILE_BYTES
-        for rel, size in (("assets/model.glb", big), ("zones/zone-a/portrait.png", big), ("zones/zone-a/npcs/face.png", big),
-                          ("zones/zone-a/quests/map.json", 2), ("docs/notes.md", big), ("docs/README.txt", 3)):
-            target = self.root / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(b"x" * size)
-        self.assertEqual(self.assert_audit_agrees()[0], 0)
-        snapshot = Path(self.tmp) / "snapshot"
-        snapshot.mkdir()
-        root_fd, snapshot_fd = M.open_root(self.root), M.open_root(snapshot)
-        self.addCleanup(os.close, root_fd)
-        self.addCleanup(os.close, snapshot_fd)
-        with mock.patch.object(M, "MAX_AUDIT_SNAPSHOT_BYTES", 4096):                  # a few small files, 8 MiB of assets
-            M.snapshot_tree(root_fd, [], ".", snapshot_fd)
-        self.assertEqual(sorted(p.relative_to(snapshot).as_posix() for p in snapshot.rglob("*")), [
-            "assets", "docs", "world-pack.yaml", "zones", "zones/zone-a", "zones/zone-a/README.md",
-            "zones/zone-a/environment.yaml", "zones/zone-a/npcs", "zones/zone-a/quests", "zones/zone-a/quests/q-x.md"])
 
     def test_random_packs_are_audited_the_way_the_runtime_audits_them(self):
         """What the snapshot leaves out must never change the report: trees built from the names the runtime
@@ -2696,316 +2288,233 @@ class TestSnapshotTypes(unittest.TestCase):
             with self.subTest(seed=seed):
                 self.assert_audit_agrees(root)
 
-    def test_what_the_runtime_does_open_is_still_limited_and_a_file_standing_in_for_a_folder_still_counts(self):
+    def test_a_file_over_the_size_limit_is_that_files_error_and_a_file_where_a_folder_belongs_still_counts(self):
         (self.zone_dir / "npcs").mkdir()
-        (self.zone_dir / "npcs" / "huge.md").write_bytes(b"x" * (M.MAX_SNAPSHOT_FILE_BYTES + 1))
+        (self.zone_dir / "npcs" / "huge.md").write_bytes(b"x" * (M.runtime.MAX_FILE_BYTES + 1))
         result = call(local_server(self, self.root), "audit_pack", path=".")
         self.assertTrue(result["isError"], result)
-        self.assertIn("npcs/huge.md", result["content"][0]["text"])
-        self.assertIn("byte limit for one file", result["content"][0]["text"])
+        self.assertIn("npcs/huge.md: is larger than", result["content"][0]["text"])
         (self.zone_dir / "npcs" / "huge.md").unlink()
         (self.zone_dir / "npcs").rmdir()
-        (self.zone_dir / "npcs").write_bytes(b"x" * (M.MAX_SNAPSHOT_FILE_BYTES + 1))   # a file where a folder belongs
+        (self.zone_dir / "npcs").write_bytes(b"x" * (M.runtime.MAX_FILE_BYTES + 1))   # a file where a folder belongs
         self.assertIn("npcs/: must be a real directory inside the pack root", self.assert_audit_agrees()[1])
 
-    def test_links_and_special_files_are_refused_even_where_nothing_would_be_copied(self):
+    def test_files_the_runtime_never_opens_are_never_read_and_cost_no_bytes(self):
+        """Models, audio and textures are listed and then ignored, as the runtime ignores them: they neither hit
+        the per-file limit nor spend the byte budget, and the report is the runtime's own."""
+        big = 2 * M.runtime.MAX_FILE_BYTES
+        for rel, size in (("assets/model.glb", big), ("zones/zone-a/portrait.png", big), ("zones/zone-a/npcs/face.png", big),
+                          ("zones/zone-a/quests/map.json", 2), ("docs/notes.md", big), ("docs/README.txt", 3)):
+            target = self.root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"x" * size)
+        small = M.runtime.ValidationLimits(max_read_bytes=4096)                  # a few small files, 8 MiB of assets
+        with mock.patch.object(M, "LIMITS", small):
+            self.assertEqual(self.assert_audit_agrees()[0], 0)
+
+    def test_a_link_to_a_directory_is_reported_and_never_followed_and_other_links_and_pipes_are_ignored(self):
         (self.root / "assets").mkdir()
-        os.symlink(self.root / "world-pack.yaml", self.root / "assets" / "link.glb")
-        result = call(local_server(self, self.root), "audit_pack", path=".")
-        self.assertTrue(result["isError"], result)
-        self.assertIn("assets/link.glb: symlinks are refused", result["content"][0]["text"])
-        (self.root / "assets" / "link.glb").unlink()
+        os.symlink(self.root / "world-pack.yaml", self.root / "assets" / "link.glb")      # not something the runtime opens
         os.mkfifo(self.root / "assets" / "pipe.wav")
+        os.symlink(self.root / "zones", self.root / "assets" / "again")                   # a way to audit a zone twice
         result = call(local_server(self, self.root), "audit_pack", path=".")
         self.assertTrue(result["isError"], result)
-        self.assertIn("assets/pipe.wav: is a special file", result["content"][0]["text"])
+        text = result["content"][0]["text"]
+        self.assertIn("assets/again: a symlinked directory is not followed", text)
+        self.assertNotIn("link.glb", text)
+        self.assertNotIn("pipe.wav", text)
+        self.assertEqual(text.count("✓ zones/zone-a"), 1)
+        self.assertEqual(result["structuredContent"]["exit_status"], 1)
 
-    def test_audit_refuses_special_files_anywhere_in_the_tree(self):
-        """The audit cannot represent a FIFO, socket or device, so a pack that holds one is not audited.
-
-        This is deliberately stricter than the runtime's own walk (which ignores a FIFO that is not named
-        like something it reads); the point is that it is never *silently omitted* from the snapshot.
-        """
+    def test_a_pipe_where_the_runtime_looks_is_reported_and_one_elsewhere_is_ignored(self):
         cases = {
-            "where the runtime looks for environment.yaml": lambda r: (
-                (r / "zones/zone-a/environment.yaml").unlink(), os.mkfifo(r / "zones/zone-a/environment.yaml")),
-            "in an unrelated place": lambda r: os.mkfifo(r / "zones" / "stray"),
-            "where an npc card would be": lambda r: (
-                (r / "zones/zone-a/npcs").mkdir(), os.mkfifo(r / "zones/zone-a/npcs/x.md")),
+            "where the runtime looks for environment.yaml": (1, lambda r: (
+                (r / "zones/zone-a/environment.yaml").unlink(), os.mkfifo(r / "zones/zone-a/environment.yaml"))),
+            "in an unrelated place": (0, lambda r: os.mkfifo(r / "zones" / "stray")),
+            "where an npc card would be": (1, lambda r: (
+                (r / "zones/zone-a/npcs").mkdir(), os.mkfifo(r / "zones/zone-a/npcs/x.md"))),
         }
-        for index, (label, mutate) in enumerate(cases.items()):
+        for index, (label, (status, mutate)) in enumerate(cases.items()):
             with self.subTest(label):
                 root = Path(self.tmp) / f"audit-{index}"
                 root.mkdir()
                 zone_on_disk(root)
                 mutate(root)
-                server = local_server(self, root)
-                result = call(server, "audit_pack", path=".")
-                self.assertTrue(result["isError"], result)
-                self.assertFalse(result["structuredContent"]["ok"])
-                self.assertEqual(result["structuredContent"]["exit_status"], 2)
-                self.assertIn("special file", result["content"][0]["text"])
+                result = call(local_server(self, root), "audit_pack", path=".")      # nothing waits on the pipe
+                self.assertEqual(result["structuredContent"]["exit_status"], status, result)
+                self.assertEqual(result["isError"], status != 0)
+                if status:
+                    self.assertRegex(result["content"][0]["text"], r"(must be|not) a regular file")
 
 
 # --------------------------------------------------------------------------- enumeration is bounded
 
 
-class FakeEntry:
-    def __init__(self, name: str, kind: str = "file"):
-        self.name, self.kind = name, kind
-
-    def is_symlink(self):
-        return self.kind == "symlink"
-
-    def is_dir(self, follow_symlinks=True):
-        return self.kind == "dir"
-
-    def is_file(self, follow_symlinks=True):
-        return self.kind == "file"
+# --------------------------------------------------------------------------- the server holds nothing, the runtime reads
 
 
-class FakeScandir:
-    """An endless directory that counts how many entries the caller actually pulled out of it."""
+class TestRootAndDescriptors(unittest.TestCase):
+    """The server keeps no descriptor between requests: each one reads through the runtime, which walks down from the root."""
 
-    def __init__(self, total: int, reverse: bool = False):
-        self.total, self.pulled, self.reverse = total, 0, reverse
-        self.closed = False
-
-    def __call__(self, fd):
-        return self
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        self.closed = True
-        return False
-
-    def __iter__(self):
-        for index in range(self.total):
-            self.pulled += 1
-            number = (self.total - index) if self.reverse else index
-            yield FakeEntry(f"f{number:09d}")
-
-
-class TestEnumerationBudgets(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="seed-mcp-scan-")
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.root = Path(self.tmp) / "pack"
-        self.root.mkdir()
-        self.fd = M.open_root(self.root)
-        self.addCleanup(os.close, self.fd)
-
-    def dest_fd(self, path: Path) -> int:
-        """A snapshot destination: an existing directory, as a descriptor (that is what snapshots are written to)."""
-        fd = M.open_root(path)
-        self.addCleanup(os.close, fd)
-        return fd
-
-    def test_a_huge_directory_stops_at_the_budget_without_being_materialised(self):
-        fake = FakeScandir(10_000_000)
-        with mock.patch.object(M.os, "scandir", fake):
-            with self.assertRaises(M.ToolError) as caught:
-                M.scan_dir(self.fd, "huge", M.SnapshotBudget("huge snapshot", 50, 0))
-        self.assertIn("more than 50 entries", str(caught.exception))
-        self.assertEqual(fake.pulled, 51)                    # never the other 9,999,949
-        self.assertTrue(fake.closed)
-
-    def test_every_visited_entry_is_charged_before_it_is_filtered(self):
-        zone = zone_on_disk(self.root)
-        for index in range(20):
-            (self.root / zone / f"junk-{index}.txt").write_text("x", encoding="utf-8")     # never copied
-        server = local_server(self, self.root)
-        visited = 3 + 20 + 1             # README.md environment.yaml quests + the junk | quests/q-x.md
-        with mock.patch.object(M, "MAX_ZONE_SNAPSHOT_ENTRIES", visited):
-            self.assertTrue(call(server, "validate_zone", path=zone)["structuredContent"]["ok"])
-        with mock.patch.object(M, "MAX_ZONE_SNAPSHOT_ENTRIES", visited - 1):
-            result = call(server, "validate_zone", path=zone)
-        self.assertTrue(result["isError"])
-        self.assertIn(f"more than {visited - 1} entries", result["content"][0]["text"])
-
-    def test_a_real_directory_with_thousands_of_entries_is_cut_off_early(self):
-        crowded = self.root / "zones" / "crowded"
-        crowded.mkdir(parents=True)
-        for index in range(5000):
-            (crowded / f"n{index}.txt").write_text("", encoding="utf-8")
-        server = local_server(self, self.root)
-        started = time.monotonic()
-        with mock.patch.object(M, "MAX_ZONE_SNAPSHOT_ENTRIES", 100):
-            result = call(server, "validate_zone", path="zones/crowded")
-        self.assertLess(time.monotonic() - started, 5.0)
-        self.assertTrue(result["isError"])
-        self.assertIn("more than 100 entries", result["content"][0]["text"])
-
-    def test_the_audit_walk_is_charged_per_entry_and_exact(self):
-        write_tree(self.root, {"a.txt": "", "README.md": "", "b/c.txt": "", "b/d/e.txt": "", "b/d/environment.yaml": ""})
-        (self.root / ".git").mkdir()
-        for name in ("one", "two", "three"):
-            (self.root / ".git" / name).write_text("", encoding="utf-8")      # not descended into: not charged
-        entries = 8                                            # a.txt README.md b .git | c.txt d | e.txt environment.yaml
-        dest = Path(self.tmp) / "snap-ok"
-        dest.mkdir()
-        with mock.patch.object(M, "MAX_AUDIT_SNAPSHOT_ENTRIES", entries):
-            M.snapshot_tree(self.fd, [], ".", self.dest_fd(dest))
-        self.assertEqual(sorted(p.relative_to(dest).as_posix() for p in dest.rglob("*")),
-                         ["README.md", "b", "b/d", "b/d/environment.yaml"])    # all are charged; the runtime's are copied
-        dest = Path(self.tmp) / "snap-over"
-        dest.mkdir()
-        with mock.patch.object(M, "MAX_AUDIT_SNAPSHOT_ENTRIES", entries - 1):
-            with self.assertRaises(M.ToolError) as caught:
-                M.snapshot_tree(self.fd, [], ".", self.dest_fd(dest))
-        self.assertIn("entries", str(caught.exception))
-
-    def test_only_the_bounded_collection_is_sorted(self):
-        fake = FakeScandir(200, reverse=True)
-        with mock.patch.object(M.os, "scandir", fake):
-            found = M.scan_dir(self.fd, "x", M.SnapshotBudget("x", 200, 0))
-        names = [name for name, _ in found]
-        self.assertEqual(names, sorted(names))
-        self.assertEqual(len(names), 200)
-
-    def nest(self, depth: int) -> Path:
-        deep = self.root
-        for _ in range(depth):
-            deep = deep / "d"
-        deep.mkdir(parents=True)
-        (deep / "environment.yaml").write_text("x", encoding="utf-8")
-        return deep
-
-    def test_the_walk_is_iterative_and_depth_limited(self):
-        self.nest(M.MAX_SNAPSHOT_DEPTH)
-        dest = Path(self.tmp) / "deep-ok"
-        dest.mkdir()
-        dest_fd = self.dest_fd(dest)
-        before = len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else None
-        saved = sys.getrecursionlimit()
-        sys.setrecursionlimit(frames_here() + 40)     # a recursive walk needs several frames per level
-        try:
-            M.snapshot_tree(self.fd, [], ".", dest_fd)
-        finally:
-            sys.setrecursionlimit(saved)
-        self.assertTrue(next(dest.rglob("environment.yaml")).is_file())
-        if before is not None:
-            self.assertEqual(len(os.listdir("/proc/self/fd")), before)            # no descriptor left open
-
-    def test_a_tree_below_the_depth_limit_is_refused_with_a_bounded_error(self):
-        self.nest(M.MAX_SNAPSHOT_DEPTH + 1)
-        server = local_server(self, self.root)
-        result = call(server, "audit_pack", path=".")
-        self.assertTrue(result["isError"])
-        self.assertEqual(result["structuredContent"]["exit_status"], 2)
-        self.assertIn(f"more than {M.MAX_SNAPSHOT_DEPTH} levels deep", result["content"][0]["text"])
-        self.assertLessEqual(len(result["content"][0]["text"].encode("utf-8")), M.MAX_MESSAGE_BYTES)
-
-    def test_a_very_deep_tree_does_not_recurse(self):
-        deep = self.root
-        for _ in range(300):
-            deep = deep / "n"
-        deep.mkdir(parents=True)
-        server = local_server(self, self.root)
-        started = time.monotonic()
-        result = call(server, "audit_pack", path=".")
-        self.assertLess(time.monotonic() - started, 5.0)
-        self.assertEqual(result["structuredContent"]["exit_status"], 2)
-        self.assertIn("levels deep", result["content"][0]["text"])
-
-    def test_templates_listing_is_bounded_too(self):
-        repo = fake_checkout(Path(self.tmp) / "repo")
-        for index in range(30):
-            (repo / "templates" / f"t{index}.md").write_text("x", encoding="utf-8")
-        repo_fd = M.open_root(repo)
-        self.addCleanup(os.close, repo_fd)
-        with mock.patch.object(M, "MAX_TEMPLATE_ENTRIES", 10):
-            with self.assertRaises(M.ToolError):
-                M.template_names(repo_fd)
-        self.assertEqual(len(M.template_names(repo_fd)), 30)
-
-
-# --------------------------------------------------------------------------- scratch inside the audited tree
-
-
-class TestScratchInsideTheAuditedTree(ServerTestCase):
-    def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="seed-mcp-inside-")
+        self.tmp = tempfile.mkdtemp(prefix="seed-mcp-fd-")
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.root = Path(self.tmp) / "pack"
         shutil.copytree(EXAMPLE, self.root)
-        self.spool = self.root / "spool"                       # TMPDIR lives inside --root
-        self.spool.mkdir()
-        self.server_env = {"TMPDIR": str(self.spool)}
 
-    def assert_spool_empty(self):
-        self.assertEqual(sorted(p.name for p in self.spool.iterdir()), [], "scratch directory was not removed")
+    def test_nothing_below_the_root_or_the_checkout_is_opened_by_a_pathname(self):
+        """Only the roots themselves are opened by name (the pack root and the checkout by the runtime, the scratch
+        directory's parent by the server); everything below them is opened relative to a descriptor."""
+        spool = Path(self.tmp) / "spool"
+        spool.mkdir()
+        server = local_server(self, self.root)
+        by_server, by_runtime = [], []
+        with mock.patch.dict(os.environ, {"TMPDIR": str(spool)}), \
+                mock.patch.object(M, "os", RecordingOs(os, by_server)), \
+                mock.patch.object(M.runtime, "os", RecordingOs(os, by_runtime)):
+            self.assertTrue(call(server, "validate_zone", path=EXAMPLE_ZONE)["structuredContent"]["ok"])
+            self.assertTrue(call(server, "audit_pack", path=".")["structuredContent"]["ok"])
+            self.assertTrue(call(server, "get_spec", name="KERNEL_SPEC")["structuredContent"]["ok"])
+            self.assertTrue(call(server, "get_template", name="quest.md")["structuredContent"]["ok"])
+            self.assertTrue(call(server, "scaffold_zone", zone_id="zone-fd", name="fd")["structuredContent"]["ok"])
+            scaffold = call(server, "scaffold_zone", zone_id="zone-fd", name="fd")["structuredContent"]
+            self.assertTrue(call(server, "validate_zone_files", files=scaffold["files"],
+                                 world_pack=scaffold["world_pack"])["structuredContent"]["ok"])
+        self.assertGreater(len(by_runtime), 40)
+        roots = (str(self.root), str(M.REPO_DIR), str(spool))
+        for path, dir_fd in by_server + by_runtime:
+            if dir_fd is None:
+                self.assertTrue(str(path).startswith(roots), f"{path} was opened by a pathname")
+            else:
+                self.assertNotIn("/", str(path))              # one component at a time
 
-    def test_audit_of_the_root_with_tmpdir_inside_it(self):
-        self.start()
-        started = time.monotonic()
-        result = self.server.call_tool("audit_pack", {"path": "."})
-        self.assertLess(time.monotonic() - started, 20.0)
-        summary = self.assert_ok(result)
-        self.assertEqual(summary["exit_status"], 0)
-        self.assertIn("✓ zones/zone-001", summary["report"])
-        self.assertNotIn("seed-mcp-", summary["report"])
-        self.assert_spool_empty()
-        self.assertEqual(self.server.request("ping")["result"], {})
+    def test_a_message_names_the_place_in_the_pack_and_not_where_the_pack_is(self):
+        os.symlink(Path(self.tmp), self.root / "escape")
+        server = local_server(self, self.root)
+        for tool, args in (("validate_zone", {"path": "zones/missing"}), ("validate_zone", {"path": "escape/pack/zones"}),
+                           ("audit_pack", {"path": "escape"}), ("audit_pack", {"path": "zones/missing"})):
+            result = call(server, tool, **args)
+            self.assertTrue(result["isError"], (tool, args))
+            self.assertNotIn(str(self.root), json.dumps(result, ensure_ascii=False), (tool, args))
+            self.assertNotIn(self.tmp, json.dumps(result, ensure_ascii=False), (tool, args))
+        text = call(server, "validate_zone", path="zones/missing")["content"][0]["text"]
+        self.assertIn("<root>", text)
 
-    def make_scratch(self) -> "M.Scratch":
-        """A real scratch directory in the spool, which is inside the tree that is about to be snapshotted."""
-        with mock.patch.dict(os.environ, {"TMPDIR": str(self.spool)}):
-            scratch = M.create_scratch()
-        self.addCleanup(scratch.remove)
-        return scratch
+    def test_a_directory_listed_late_is_listed_afresh(self):
+        """A dup() shares the directory position, which hides entries created after the open on btrfs."""
+        root = Path(self.tmp) / "empty"
+        root.mkdir()
+        server = local_server(self, root)                  # the root is empty when the server starts
+        zone_on_disk(root)                                 # ...and the agent writes the pack afterwards
+        self.assertTrue(call(server, "validate_zone", path="zones/zone-a")["structuredContent"]["ok"])
+        audit = call(server, "audit_pack", path=".")["structuredContent"]
+        self.assertTrue(audit["ok"], audit)
+        self.assertIn("✓ zones/zone-a", audit["report"])
 
-    def test_the_scratch_directory_is_not_copied_into_itself(self):
-        """The old behaviour: the snapshot destination existed below the source, so the copy walked into it."""
-        root_fd = M.open_root(self.root)
-        self.addCleanup(os.close, root_fd)
-        scratch = self.make_scratch()
-        dest_fd = M.make_dir_at(scratch.fd, "pack")
-        self.addCleanup(os.close, dest_fd)
-        M.snapshot_tree(root_fd, [], ".", dest_fd, skip=scratch.identity)
-        dest = scratch.path / "pack"
-        names = sorted(p.name for p in dest.iterdir())
-        self.assertIn("spool", names)                          # the pack's own directory is copied...
-        self.assertEqual(list((dest / "spool").iterdir()), [])  # ...without the scratch directory in it
-        self.assertEqual(names, sorted(p.name for p in self.root.iterdir()))
+    def test_a_deleted_root_is_refused_cleanly_and_the_server_goes_on(self):
+        server = local_server(self, self.root)
+        self.assertTrue(call(server, "validate_zone", path=EXAMPLE_ZONE)["structuredContent"]["ok"])
+        shutil.rmtree(self.root)
+        for tool, args in (("validate_zone", {"path": EXAMPLE_ZONE}), ("audit_pack", {"path": "."})):
+            result = call(server, tool, **args)
+            self.assertTrue(result["isError"], result)
+        self.assertEqual(call(server, "audit_pack", path=".")["structuredContent"]["exit_status"], 2)
+        self.assertTrue(call(server, "list_templates")["structuredContent"]["ok"])
 
-    def test_without_the_exclusion_the_copy_does_walk_into_itself(self):
-        """Control for the test above: this is what the exclusion prevents."""
-        root_fd = M.open_root(self.root)
-        self.addCleanup(os.close, root_fd)
-        scratch = self.make_scratch()
-        dest_fd = M.make_dir_at(scratch.fd, "pack")
-        self.addCleanup(os.close, dest_fd)
-        with mock.patch.object(M, "MAX_SNAPSHOT_DEPTH", 4):
-            with self.assertRaises(M.ToolError) as caught:
-                M.snapshot_tree(root_fd, [], ".", dest_fd)
-        self.assertIn("levels deep", str(caught.exception))
+    def test_the_root_is_resolved_once_through_a_symlink(self):
+        """The operator's own --root may be a symlink: it is resolved at startup, once."""
+        link = Path(self.tmp) / "current"
+        os.symlink(self.root, link)
+        server = local_server(self, link)
+        self.assertTrue(call(server, "validate_zone", path=EXAMPLE_ZONE)["structuredContent"]["ok"])
+        link.unlink()
+        os.symlink(Path(self.tmp), link)                       # now points somewhere else entirely
+        self.assertTrue(call(server, "validate_zone", path=EXAMPLE_ZONE)["structuredContent"]["ok"])
 
-    def test_the_scratch_directory_is_excluded_by_identity_not_by_name(self):
-        link = Path(self.tmp) / "spool-link"
-        os.symlink(self.spool, link)                            # TMPDIR is a symlink into the tree
-        self.server_env = {"TMPDIR": str(link)}
-        self.start()
-        summary = self.assert_ok(self.server.call_tool("audit_pack", {"path": "."}))
-        self.assertEqual(summary["exit_status"], 0)
-        self.assert_spool_empty()
+    def test_a_call_leaves_no_descriptor_open_and_neither_does_a_failed_start(self):
+        if not os.path.isdir("/proc/self/fd"):
+            self.skipTest("no /proc/self/fd to count descriptors in")
+        server = local_server(self, self.root)
+        before = len(os.listdir("/proc/self/fd"))
+        for tool, args in (("validate_zone", {"path": EXAMPLE_ZONE}), ("audit_pack", {"path": "."}),
+                           ("get_template", {"name": "quest.md"}), ("get_spec", {"name": "KERNEL_SPEC"})):
+            call(server, tool, **args)
+        with self.assertRaises(M.StartupError):
+            M.SeedServer(Path(self.tmp) / "does-not-exist")
+        with self.assertRaises(M.StartupError):
+            M.SeedServer(self.root / "world-pack.yaml")           # a file, not a directory
+        self.assertEqual(len(os.listdir("/proc/self/fd")), before)
 
-    def test_auditing_the_tmpdir_itself(self):
-        self.start()
-        result = self.server.call_tool("audit_pack", {"path": "spool"})
-        self.assertEqual(result["structuredContent"]["exit_status"], 1)         # no zones in it: strict fails
-        self.assertIn("no zones found", result["content"][0]["text"])
-        self.assert_spool_empty()
+    def test_main_returns_without_a_descriptor_left_open(self):
+        if not os.path.isdir("/proc/self/fd"):
+            self.skipTest("no /proc/self/fd to count descriptors in")
+        saved = signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGTERM, saved)
+        stdin = types.SimpleNamespace(buffer=io.BytesIO(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n'))
+        stdout = types.SimpleNamespace(buffer=io.BytesIO())
+        before = len(os.listdir("/proc/self/fd"))
+        with mock.patch.object(sys, "stdin", stdin), mock.patch.object(sys, "stdout", stdout), \
+                mock.patch.object(sys, "stderr", io.StringIO()):
+            self.assertEqual(M.main(["--root", str(self.root)]), 0)
+        self.assertEqual(json.loads(stdout.buffer.getvalue())["result"], {})
+        self.assertEqual(len(os.listdir("/proc/self/fd")), before)
 
-    def test_validating_a_zone_with_tmpdir_inside_it(self):
-        zone_spool = self.root / "zones" / "zone-001" / "spool"
-        zone_spool.mkdir()
-        self.server_env = {"TMPDIR": str(zone_spool)}
-        self.start()
-        self.assert_ok(self.server.call_tool("validate_zone", {"path": EXAMPLE_ZONE}))
-        self.assertEqual(list(zone_spool.iterdir()), [])
+    def test_the_templates_listing_is_bounded(self):
+        repo = fake_checkout(Path(self.tmp) / "repo")
+        for index in range(30):
+            (repo / "templates" / f"t{index}.md").write_text("x", encoding="utf-8")
+        with mock.patch.object(M, "REPO_DIR", repo):
+            with mock.patch.object(M, "MAX_TEMPLATE_ENTRIES", 10):
+                with self.assertRaises(M.ToolError) as caught:
+                    M.template_names()
+            self.assertIn("more than 10 entries", str(caught.exception))
+            self.assertEqual(len(M.template_names()), 30)
+
+
+class TestBudgetsThroughTheTools(unittest.TestCase):
+    """The budgets live in the runtime; the tools pass M.LIMITS and report what comes back, as a bounded result."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="seed-mcp-budget-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = Path(self.tmp) / "pack"
+        self.root.mkdir()
+        self.zone = zone_on_disk(self.root)
+        for index in range(6):
+            (self.root / self.zone / "npcs").mkdir(exist_ok=True)
+            (self.root / self.zone / "npcs" / f"junk-{index}.txt").write_text("x", encoding="utf-8")
+
+    def limited(self, **fields):
+        return mock.patch.object(M, "LIMITS", M.runtime.ValidationLimits(**fields))
+
+    def test_the_search_for_zones_that_spends_its_budget_is_an_audit_that_could_not_run(self):
+        with self.limited(max_entries=3):
+            result = call(local_server(self, self.root), "audit_pack", path=".")
+        self.assertTrue(result["isError"])
+        self.assertEqual(result["structuredContent"]["exit_status"], 2)
+        self.assertIn("audit could not run", result["content"][0]["text"])
+        self.assertIn("more than 3 entries", result["content"][0]["text"])
+
+    def test_a_zone_that_spends_the_entry_budget_stops_with_one_error(self):
+        with self.limited(max_entries=3):
+            result = call(local_server(self, self.root), "validate_zone", path=self.zone)
+        self.assertTrue(result["isError"])
+        errors = result["structuredContent"]["errors"]
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("more than 3 entries", errors[0])
+
+    def test_the_audit_that_spends_the_read_budget_stops_and_says_so(self):
+        with self.limited(max_read_bytes=100):
+            result = call(local_server(self, self.root), "audit_pack", path=".")
+        self.assertTrue(result["isError"])
+        text = result["content"][0]["text"]
+        self.assertIn("more than 100 bytes", text)
+        self.assertEqual(result["structuredContent"]["exit_status"], 1)
+
+    def test_an_oversized_file_is_refused_in_the_runtimes_words(self):
+        (self.root / self.zone / "environment.yaml").write_text("x" * (M.runtime.MAX_FILE_BYTES + 1), encoding="utf-8")
+        result = call(local_server(self, self.root), "validate_zone", path=self.zone)
+        self.assertTrue(any("environment.yaml: is larger than" in e for e in result["structuredContent"]["errors"]))
 
 
 # --------------------------------------------------------------------------- malformed scalars are file errors
@@ -3177,7 +2686,6 @@ class TestBatchesAndErrorIds(ServerTestCase):
             self._sessions = {}
         if version not in self._sessions:
             server = Server(self.root, handshake=False)
-            self.addCleanup(server.close)
             if version is not None:
                 server.handshake(version)
             self._sessions[version] = server
@@ -3369,7 +2877,6 @@ class TestAuditExitStatus(ServerTestCase):
 
     def test_the_default_of_every_failure_payload_is_status_2(self):
         server = M.SeedServer(self.root)
-        self.addCleanup(server.close)
         self.assertEqual(server.tools["audit_pack"].empty["exit_status"], 2)
         failure = M.tool_failure(server.tools["audit_pack"], "why")
         self.assertEqual((failure["structuredContent"]["exit_status"], failure["structuredContent"]["report"]), (2, "why"))
@@ -3550,7 +3057,6 @@ class TestPaginationAndTasks(ServerTestCase):
 
     def test_the_cursor_check_comes_after_the_initialize_check(self):
         fresh = M.SeedServer(REPO)
-        self.addCleanup(fresh.close)
         response = fresh.process(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list",
                                              "params": {"cursor": "abc"}}).encode())
         self.assertEqual(response["error"]["code"], -32002)
@@ -3573,7 +3079,6 @@ class TestPaginationAndTasks(ServerTestCase):
 
     def test_an_augmented_call_runs_the_tool_exactly_once(self):
         server = M.SeedServer(REPO)
-        self.addCleanup(server.close)
         server.initialized = True
         ran = []
         server.tools["counted"] = M.Tool(
@@ -3632,16 +3137,11 @@ class TestPlatformSupport(unittest.TestCase):
 
     def test_the_server_refuses_to_start_before_it_touches_the_filesystem(self):
         with mock.patch.object(os, "supports_dir_fd", set()), \
-                mock.patch.object(M, "open_root", side_effect=AssertionError("the filesystem was touched")):
+                mock.patch.object(M, "template_names", side_effect=AssertionError("the filesystem was touched")), \
+                mock.patch.object(M, "load_repo_module", side_effect=AssertionError("the filesystem was touched")):
             with self.assertRaises(M.StartupError) as caught:
                 M.SeedServer(self.root)
         self.assertIn("unsupported platform", str(caught.exception))
-
-    def test_the_helpers_refuse_too_instead_of_degrading(self):
-        with mock.patch.object(os, "supports_fd", set()):
-            with self.assertRaises(M.ToolError) as caught:
-                M.open_root(self.root)
-        self.assertIn("not available", str(caught.exception))
 
     def run_main(self, prelude: str, root: Path | str):
         return run_snippet(prelude + "\nsys.exit(M.main(['--root', sys.argv[1]]))\n", str(root), timeout=30)
@@ -3726,7 +3226,7 @@ class TestSigtermDeferral(unittest.TestCase):
         """The regression behind a flaky SIGTERM test: the signal's exception surfaced inside os.fdopen, the
         cleanup closed the descriptor a second time, and the resulting EBADF was raised *instead of* the
         signal -- an ordinary error, which the server answered and went on serving."""
-        directory = M.open_root(self.spool)
+        directory = open_dir(self.spool)
         self.addCleanup(os.close, directory)
         real = os.fdopen
         seen = []
@@ -3809,7 +3309,6 @@ class TestSigtermDeferral(unittest.TestCase):
                     self.fail("no directory could have been created")
             self.assertIn("TMPDIR", str(caught.exception))
             server = M.SeedServer(REPO)
-            self.addCleanup(server.close)
             result = call(server, "validate_zone_files", files=MINIMAL_FILES, world_pack=MINIMAL_WORLD)
             self.assertTrue(result["isError"])
             self.assertIn("cannot create the private temporary directory", result["content"][0]["text"])
@@ -3881,7 +3380,6 @@ class TestSignalsMidCall(unittest.TestCase):
                 self.marker.unlink(missing_ok=True)
                 launch = [sys.executable, "-c", HOLD_AT, str(HERE), str(self.root), str(self.marker), target, str(passed)]
                 server = Server(self.root, env={"TMPDIR": str(self.spool)}, launch=launch)
-                self.addCleanup(server.close)
                 server.send({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": request})
                 self.wait_for(self.marker.exists, "the call to reach the point where it is held")
                 self.assertTrue(any(self.spool.glob(scratch_has)), "the scratch directory had nothing in it yet")
@@ -3894,13 +3392,6 @@ class TestSignalsMidCall(unittest.TestCase):
         self.interrupt("runtime.load_zone", 0,
                        {"name": "validate_zone_files", "arguments": {"files": MINIMAL_FILES, "world_pack": MINIMAL_WORLD}},
                        "seed-mcp-*/zones/zone/README.md")
-
-    def test_a_signal_halfway_through_a_snapshot_cleans_up_as_well(self):
-        zone_on_disk(self.root / "pack")
-        # world-pack.yaml and README.md are copied, environment.yaml is the call that is held
-        self.interrupt("seed_mcp.copy_file", 2, {"name": "audit_pack", "arguments": {"path": "pack"}},
-                       "seed-mcp-*/pack/zones/zone-a/README.md")
-
 
 # --------------------------------------------------------------------------- flag analysis through the transport
 
@@ -4008,333 +3499,6 @@ class TestFlagAnalysisOverTheTransport(ServerTestCase):
 # --------------------------------------------------------------------------- containment across the whole path
 
 
-def move_out_on_open(case: unittest.TestCase, resolver, victim: Path, away: Path, when) -> tuple[list, object]:
-    """Patches that move `victim` to `away` at the moment `when(name_or_path)` first holds during a walk.
-
-    With the kernel resolver the hook sees the complete relative path; with the descent it sees the single
-    name being opened below an already open directory. Returns (patches to enter, list that records the move).
-    """
-    moved: list[bool] = []
-
-    def relocate():
-        if not moved:
-            os.rename(victim, away)
-            moved.append(True)
-
-    if resolver is not None:
-        def hooked(dir_fd, path, flags):
-            if when(path):
-                relocate()
-            return resolver(dir_fd, path, flags)
-
-        return [mock.patch.object(M, "_OPENAT2", hooked)], moved
-
-    class Hook(RecordingOs):
-        def open(self, path, flags, mode=0o777, *, dir_fd=None):
-            if dir_fd is not None and when(path):
-                relocate()
-            return self._real.open(path, flags, mode, dir_fd=dir_fd)
-
-    return [mock.patch.object(M, "_OPENAT2", None), mock.patch.object(M, "os", Hook(os, []))], moved
-
-
-class TestContainmentAcrossThePath(unittest.TestCase):
-    """An opened directory can be moved out of the tree; nothing read through it may be trusted.
-
-    A descriptor stays valid across a rename, so "each component was opened relative to the previous one"
-    does not say the result is below the root. Every open therefore resolves the complete relative path from
-    the root descriptor: with openat2 where the kernel has it, otherwise by a descent that is checked from
-    below afterwards. Each scenario runs with both.
-    """
-
-    def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="seed-mcp-moved-")
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.base = Path(self.tmp)
-        self.root = self.base / "pack"
-        shutil.copytree(EXAMPLE, self.root)
-        self.away = self.base / "elsewhere"
-        self.away.mkdir()
-
-    def fresh(self):
-        """A pristine copy of the example pack at `root`, and an empty directory to move things to."""
-        shutil.rmtree(self.root, True)
-        shutil.rmtree(self.away, True)
-        shutil.copytree(EXAMPLE, self.root)
-        self.away.mkdir()
-
-    def enter(self, patches):
-        for patch in patches:
-            patch.start()
-            self.addCleanup(patch.stop)
-
-    def test_the_premise_a_stale_descriptor_still_opens_children_of_a_moved_directory(self):
-        root_fd = M.open_root(self.root)
-        self.addCleanup(os.close, root_fd)
-        zones = os.open("zones", M._DIR_FLAGS, dir_fd=root_fd)
-        self.addCleanup(os.close, zones)
-        os.rename(self.root / "zones", self.away / "zones")
-        child = os.open("zone-001", M._DIR_FLAGS, dir_fd=zones)                # still works: the hole
-        os.close(child)
-        for label, resolver in resolvers():
-            with self.subTest(label), mock.patch.object(M, "_OPENAT2", resolver):
-                with self.assertRaises(M.ToolError):                           # a fresh resolution from the root does not
-                    M.open_below(root_fd, ["zones", "zone-001"], "zone")
-
-    def test_a_zone_directory_moved_out_while_it_is_read_is_refused(self):
-        for label, resolver in resolvers():
-            with self.subTest(label):
-                self.fresh()
-                server = M.SeedServer(self.root)
-                patches, moved = move_out_on_open(
-                    self, resolver, self.root / "zones", self.away / "zones",
-                    lambda name: name.endswith("environment.yaml"))
-                spy = mock.Mock(side_effect=AssertionError("something that had left the tree was validated"))
-                with mock.patch.object(M.runtime, "load_zone", spy):
-                    for patch in patches:
-                        patch.start()
-                    try:
-                        result = server.call_tool({"name": "validate_zone", "arguments": {"path": EXAMPLE_ZONE}})
-                    finally:
-                        for patch in reversed(patches):
-                            patch.stop()
-                server.close()
-                self.assertEqual(moved, [True])
-                self.assertTrue(result["isError"], result)
-                text = result["content"][0]["text"]
-                self.assertTrue("not found" in text or "moved" in text, text)
-                spy.assert_not_called()
-
-    def test_files_added_to_a_moved_directory_are_never_read(self):
-        """The case: the directory was opened, moved out, and then given content of someone's choosing."""
-        for label, resolver in resolvers():
-            with self.subTest(label):
-                self.fresh()
-                planted = self.away / "zones" / "zone-001" / "npcs" / "planted.md"
-                real_rename = os.rename
-
-                def move_and_plant(src, dst):
-                    real_rename(src, dst)
-                    planted.write_text("```yaml\nnpc_id: planted\nname: Planted\n```\n", encoding="utf-8")
-
-                server = M.SeedServer(self.root)
-                patches, moved = move_out_on_open(
-                    self, resolver, self.root / "zones", self.away / "zones",
-                    lambda name: name.endswith("npcs"))
-                with mock.patch.object(os, "rename", move_and_plant):
-                    for patch in patches:
-                        patch.start()
-                    try:
-                        result = server.call_tool({"name": "validate_zone", "arguments": {"path": EXAMPLE_ZONE}})
-                    finally:
-                        for patch in reversed(patches):
-                            patch.stop()
-                server.close()
-                self.assertEqual(moved, [True])
-                self.assertTrue(planted.is_file())
-                self.assertTrue(result["isError"], result)
-                self.assertNotIn("planted", json.dumps(result))
-
-    def test_an_intermediate_directory_moved_out_during_the_audit_walk_is_refused(self):
-        for label, resolver in resolvers():
-            with self.subTest(label):
-                self.fresh()
-                deep = self.root / "a" / "b" / "c"
-                deep.mkdir(parents=True)
-                (deep / "leaf.txt").write_text("x", encoding="utf-8")
-                server = M.SeedServer(self.root)
-                patches, moved = move_out_on_open(
-                    self, resolver, self.root / "a", self.away / "a",
-                    lambda name: name == "a/b/c" or name == "c")
-                for patch in patches:
-                    patch.start()
-                try:
-                    result = server.call_tool({"name": "audit_pack", "arguments": {"path": "."}})
-                finally:
-                    for patch in reversed(patches):
-                        patch.stop()
-                server.close()
-                self.assertEqual(moved, [True])
-                self.assertTrue(result["isError"], result)
-                self.assertEqual(result["structuredContent"]["exit_status"], 2)
-
-    def test_a_manifest_directory_moved_out_before_the_manifest_is_read_is_refused(self):
-        """world-pack.yaml is read last, from the directory the search found it in: by its complete path too."""
-        for label, resolver in resolvers():
-            with self.subTest(label):
-                self.fresh()
-                shutil.copytree(EXAMPLE, self.root / "sub")
-                server = M.SeedServer(self.root)
-                patches, moved = move_out_on_open(
-                    self, resolver, self.root / "sub", self.away / "sub",
-                    lambda name: name.endswith("world-pack.yaml"))
-                for patch in patches:
-                    patch.start()
-                try:
-                    result = server.call_tool({"name": "validate_zone",
-                                               "arguments": {"path": f"sub/{EXAMPLE_ZONE}"}})
-                finally:
-                    for patch in reversed(patches):
-                        patch.stop()
-                server.close()
-                self.assertEqual(moved, [True])
-                self.assertTrue(result["isError"], result)
-                self.assertFalse(result["structuredContent"]["ok"])                      # not a clean pass
-                text = result["content"][0]["text"]
-                self.assertTrue("not found" in text or "moved" in text, text)
-
-    def test_verify_ancestry_follows_the_chain_back_to_the_root(self):
-        (self.root / "x" / "y").mkdir(parents=True)
-        root_fd = M.open_root(self.root)
-        self.addCleanup(os.close, root_fd)
-        chain, fds = [], []
-        current = os.dup(root_fd)
-        fds.append(current)
-        info = os.fstat(current)
-        chain.append((info.st_dev, info.st_ino))
-        for name in ("x", "y"):
-            current, info = M.open_dir_below(current, name, "t")
-            fds.append(current)
-            chain.append((info.st_dev, info.st_ino))
-        self.addCleanup(lambda: [os.close(fd) for fd in fds])
-        M.verify_ancestry(current, chain, "x/y")                              # intact: fine
-        os.rename(self.root / "x", self.away / "x")
-        with self.assertRaises(M.ToolError) as caught:
-            M.verify_ancestry(current, chain, "x/y")
-        self.assertIn("moved or replaced", str(caught.exception))
-        os.rename(self.away / "x", self.root / "x")
-        M.verify_ancestry(current, chain, "x/y")                              # back where it was: fine again
-        os.rename(self.root / "x" / "y", self.root / "y")                     # one level up the tree: still below
-        with self.assertRaises(M.ToolError):                                  # ...but not along the chain it was opened by
-            M.verify_ancestry(current, chain, "x/y")
-
-    def test_what_cannot_be_shown_to_lie_below_the_root_is_refused(self):
-        (self.root / "x").mkdir()
-        root_fd = M.open_root(self.root)
-        self.addCleanup(os.close, root_fd)
-        x_fd, info = M.open_dir_below(root_fd, "x", "x")
-        self.addCleanup(os.close, x_fd)
-        chain = [(os.fstat(root_fd).st_dev, os.fstat(root_fd).st_ino), (info.st_dev, info.st_ino)]
-        real_open = os.open
-
-        def refusing(path, flags, mode=0o777, *, dir_fd=None):
-            if path == "..":
-                raise OSError(13, "Permission denied")
-            return real_open(path, flags, mode, dir_fd=dir_fd)
-
-        with mock.patch.object(M.os, "open", refusing):
-            with self.assertRaises(M.ToolError) as caught:
-                M.verify_ancestry(x_fd, chain, "x")
-        self.assertIn("cannot be shown to lie below the pack root", str(caught.exception))
-        with self.assertRaises(M.ToolError):                                  # the chain's last entry must be the directory
-            M.verify_ancestry(root_fd, chain, "x")
-
-    def test_the_descent_checks_after_the_final_open_not_only_before_it(self):
-        (self.root / "p" / "q").mkdir(parents=True)
-        (self.root / "p" / "q" / "f.txt").write_text("data", encoding="utf-8")
-        root_fd = M.open_root(self.root)
-        self.addCleanup(os.close, root_fd)
-        patches, moved = move_out_on_open(self, None, self.root / "p", self.away / "p", lambda name: name == "f.txt")
-        self.enter(patches)
-        with self.assertRaises(M.ToolError) as caught:
-            M.read_below(root_fd, ["p", "q", "f.txt"], "p/q/f.txt")
-        self.assertEqual(moved, [True])
-        self.assertIn("no longer lies below the pack root", str(caught.exception))
-
-    def test_the_descent_checks_before_the_final_open_too(self):
-        """A file of a directory that has already left the tree is not even opened."""
-        (self.root / "p" / "q").mkdir(parents=True)
-        (self.root / "p" / "q" / "f.txt").write_text("data", encoding="utf-8")
-        root_fd = M.open_root(self.root)
-        self.addCleanup(os.close, root_fd)
-        opened, moved = [], []
-        root, away = self.root, self.away
-
-        class Hook(RecordingOs):
-            def open(self, path, flags, mode=0o777, *, dir_fd=None):
-                opened.append(path)
-                if path == "q" and dir_fd is not None and not moved:       # as the last directory is opened, `p` leaves the tree
-                    os.rename(root / "p", away / "p")
-                    moved.append(True)
-                return self._real.open(path, flags, mode, dir_fd=dir_fd)
-
-        with mock.patch.object(M, "_OPENAT2", None), mock.patch.object(M, "os", Hook(os, [])):
-            with self.assertRaises(M.ToolError) as caught:
-                M.read_below(root_fd, ["p", "q", "f.txt"], "p/q/f.txt")
-        self.assertEqual(moved, [True])
-        self.assertIn("no longer lies below the pack root", str(caught.exception))
-        self.assertNotIn("f.txt", opened, "the file was opened although its directory had left the tree")
-
-    @unittest.skipIf(M._OPENAT2 is None, "the kernel (or its sandbox) does not offer openat2")
-    def test_openat2_refuses_what_leaves_the_root_or_follows_a_symlink(self):
-        os.symlink(self.away, self.root / "escape")
-        root_fd = M.open_root(self.root)
-        self.addCleanup(os.close, root_fd)
-        for path, errnos in (("../elsewhere", {errno.EXDEV}), ("escape", {errno.ENOTDIR, errno.ELOOP}),
-                             ("escape/x", {errno.ELOOP}), ("zones/zone-001/../../..", {errno.EXDEV})):
-            with self.subTest(path):
-                with self.assertRaises(OSError) as caught:
-                    M._OPENAT2(root_fd, path, M._DIR_FLAGS)
-                self.assertIn(caught.exception.errno, errnos)
-        fd = M._OPENAT2(root_fd, "zones/zone-001", M._DIR_FLAGS)
-        os.close(fd)
-
-    @unittest.skipIf(M._OPENAT2 is None, "the kernel (or its sandbox) does not offer openat2")
-    def test_the_kernel_resolver_is_what_is_used_when_it_is_there(self):
-        root_fd = M.open_root(self.root)
-        self.addCleanup(os.close, root_fd)
-        calls = []
-
-        def spying(dir_fd, path, flags, real=M._OPENAT2):
-            calls.append(path)
-            return real(dir_fd, path, flags)
-
-        with mock.patch.object(M, "_OPENAT2", spying):
-            os.close(M.open_below(root_fd, ["zones", "zone-001"], "zone"))
-            M.read_below(root_fd, ["zones", "zone-001", "environment.yaml"], "env")
-        self.assertEqual(calls, ["zones/zone-001", "zones/zone-001/environment.yaml"])
-
-    def test_without_openat2_every_platform_still_fails_closed(self):
-        os.symlink(self.away, self.root / "escape")
-        root_fd = M.open_root(self.root)
-        self.addCleanup(os.close, root_fd)
-        with mock.patch.object(M, "_OPENAT2", None):
-            for path in (["escape"], ["escape", "x"], ["zones", "nope"], ["world-pack.yaml", "x"]):
-                with self.subTest(path), self.assertRaises(M.ToolError):
-                    M.open_below(root_fd, path, "t")
-            os.close(M.open_below(root_fd, ["zones"], "zones"))
-            self.assertIn(b"magic_system", M.read_below(root_fd, ["world-pack.yaml"], "world-pack.yaml"))
-
-    def test_both_resolvers_say_the_same_thing_about_the_same_problem(self):
-        os.symlink(self.away, self.root / "escape")
-        (self.root / "afile").write_text("x", encoding="utf-8")
-        root_fd = M.open_root(self.root)
-        self.addCleanup(os.close, root_fd)
-        for parts, needle in ((["escape"], "symlinks are refused"), (["escape", "x"], "symlinks are refused"),
-                              (["nope"], "not found"), (["afile", "x"], "not a directory"),
-                              (["zones", "nope", "deeper"], "not found")):
-            messages = []
-            for _, resolver in resolvers():
-                with mock.patch.object(M, "_OPENAT2", resolver):
-                    with self.assertRaises(M.ToolError) as caught:
-                        M.open_below(root_fd, parts, "label")
-                    messages.append(str(caught.exception))
-            for message in messages:
-                self.assertIn(needle, message, (parts, messages))
-            self.assertEqual(len(set(messages)), 1, (parts, messages))
-
-    def test_both_resolvers_serve_a_normal_request_identically(self):
-        results = []
-        for _, resolver in resolvers():
-            with mock.patch.object(M, "_OPENAT2", resolver):
-                server = local_server(self, self.root)
-                results.append((call(server, "validate_zone", path=EXAMPLE_ZONE),
-                                call(server, "audit_pack", path=".")))
-        for other in results[1:]:
-            self.assertEqual(other, results[0])
-        self.assertTrue(results[0][0]["structuredContent"]["ok"])
-
-
 # --------------------------------------------------------------------------- writes are anchored to the scratch descriptor
 
 
@@ -4428,54 +3592,6 @@ class TestScratchWritesAreAnchored(unittest.TestCase):
         # the pinned parent still names the original directory, so the original is removed where it now is
         self.assertEqual(list((self.base / "outer.orig" / "inner" / "spool").iterdir()), [])
 
-    def test_the_snapshot_of_validate_zone_is_anchored_too(self):
-        moved = self.base / "moved-snap"
-
-        def attack():
-            name = self.scratch_name()
-            os.rename(self.spool / name, moved)
-            os.symlink(self.escape, self.spool / name)
-
-        zone = zone_on_disk(self.root, "zones/zone-b")
-        real = M.make_dir_at
-        state = {"n": 0}
-
-        def maker(parent_fd, name):
-            fd = real(parent_fd, name)
-            state["n"] += 1
-            if state["n"] == 2:                                       # `zone`, then its first inner directory
-                attack()
-            return fd
-
-        with mock.patch.object(M, "make_dir_at", maker):
-            result = call(self.server, "validate_zone", path=zone)
-        self.assertGreaterEqual(state["n"], 2)
-        self.assertTrue(result["isError"], result)
-        self.assertEqual(self.files_below(self.escape), [])
-        if os.path.isdir("/proc/self/fd"):
-            self.assertFalse(moved.exists())
-
-    def test_the_audit_snapshot_is_anchored_too(self):
-        moved = self.base / "moved-audit"
-        state = {"n": 0}
-        real = M.write_file_at
-
-        def writer(parent_fd, name, data):
-            real(parent_fd, name, data)
-            state["n"] += 1
-            if state["n"] == 3:
-                scratch = self.scratch_name()
-                os.rename(self.spool / scratch, moved)
-                os.symlink(self.escape, self.spool / scratch)
-
-        with mock.patch.object(M, "write_file_at", writer):
-            result = call(self.server, "audit_pack", path=".")
-        self.assertTrue(result["isError"], result)
-        self.assertEqual(self.files_below(self.escape), [])
-        self.assertIn("moved or replaced", result["content"][0]["text"])
-        if os.path.isdir("/proc/self/fd"):
-            self.assertFalse(moved.exists())
-
     def test_without_an_attack_nothing_changes_and_nothing_is_left(self):
         result = call(self.server, "validate_zone_files", files=self.FILES, world_pack=MINIMAL_WORLD)
         self.assertTrue(result["structuredContent"]["ok"], result)
@@ -4497,10 +3613,10 @@ class TestScratchWritesAreAnchored(unittest.TestCase):
         zone = zone_on_disk(self.root, "zones/zone-c")
         with mock.patch.object(M, "os", Recording(os, [])):
             call(self.server, "validate_zone_files", files=self.FILES, world_pack=MINIMAL_WORLD)
-            call(self.server, "validate_zone", path=zone)
+            call(self.server, "validate_zone", path=zone)              # reads only: nothing is created for these two
             call(self.server, "audit_pack", path=".")
-        self.assertGreater(len(made), 5)
-        self.assertGreater(len(created), 10)
+        self.assertGreater(len(made), 2)
+        self.assertGreaterEqual(len(created), 4)                     # every file of FILES, and world-pack.yaml
         for path, dir_fd in made:
             self.assertIsNotNone(dir_fd, path)                       # mkdirat, never mkdir(path)
             self.assertNotIn("/", path)                              # one component at a time
@@ -4511,7 +3627,7 @@ class TestScratchWritesAreAnchored(unittest.TestCase):
                 self.assertTrue(flags & flag, (path, flags))
 
     def test_creation_never_reuses_a_name_and_never_follows_a_symlink(self):
-        fd = M.open_root(self.escape)
+        fd = open_dir(self.escape)
         self.addCleanup(os.close, fd)
         (self.base / "victim").write_text("untouched", encoding="utf-8")
         os.symlink(self.base / "victim", self.escape / "link")
@@ -4530,7 +3646,7 @@ class TestScratchWritesAreAnchored(unittest.TestCase):
         self.assertEqual(stat.S_IMODE((self.escape / "sub").stat().st_mode) & 0o077, 0)     # private directories
 
     def test_a_write_goes_out_through_the_descriptor_it_created(self):
-        fd = M.open_root(self.escape)
+        fd = open_dir(self.escape)
         self.addCleanup(os.close, fd)
         opened = []
         real = os.fdopen
@@ -4657,7 +3773,6 @@ class TestTempDirSelection(unittest.TestCase):
 
     def run_with(self, tmpdir, action) -> tuple[dict, Server]:
         server = Server(self.root, env={"TMPDIR": tmpdir})
-        self.addCleanup(server.close)
         result = action(server)
         self.assertEqual(server.request("ping")["result"], {})                 # the server is still serving
         return result, server
@@ -4682,7 +3797,7 @@ class TestTempDirSelection(unittest.TestCase):
         self.assertEqual(self.scratch_dirs_in("/tmp") - tmp_before, set())      # and not /tmp behind the operator's back
         self.assertEqual(server.proc.poll(), None)
 
-    def test_every_tool_that_writes_reports_it_the_same_way(self):
+    def test_only_the_tool_that_writes_needs_a_usable_tmpdir(self):
         (self.root / "world-pack.yaml").write_text(MINIMAL_WORLD, encoding="utf-8")
         zone_on_disk(self.root)
         bad = str(self.base / "nope")
@@ -4693,10 +3808,10 @@ class TestTempDirSelection(unittest.TestCase):
                     server.call_tool("audit_pack", {"path": "."})]
 
         results, _ = self.run_with(bad, all_three)
-        for result in results:
-            self.assertTrue(result["isError"])
-            self.assertIn("TMPDIR", result["content"][0]["text"])
-        self.assertEqual(results[2]["structuredContent"]["exit_status"], 2)
+        self.assertTrue(results[0]["isError"])                    # validate_zone_files writes: it needs the directory
+        self.assertIn("TMPDIR", results[0]["content"][0]["text"])
+        for result in results[1:]:                                # the two that only read do not
+            self.assertFalse(result["isError"], result)
 
     def test_a_relative_tmpdir_is_refused(self):
         result, _ = self.run_with("relative/dir", self.validate)
@@ -4741,7 +3856,6 @@ class TestTempDirSelection(unittest.TestCase):
         before = self.scratch_dirs_in("/tmp") if Path("/tmp").is_dir() else set()
         for value in (None, ""):
             server = Server(self.root, env={"TMPDIR": value})
-            self.addCleanup(server.close)
             result = self.validate(server)
             self.assertTrue(result["structuredContent"]["ok"], (value, result))
         self.assertEqual(self.scratch_dirs_in("/tmp") - before, set())
@@ -4751,204 +3865,6 @@ class TestTempDirSelection(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- case-insensitive lookups
-
-
-class FoldingOs(RecordingOs):
-    """Stands in for `os` inside seed_mcp only: a name looked up below a directory descriptor matches an
-    entry whose name differs only in case, the way it does on APFS and NTFS. (This machine's filesystem
-    is case-sensitive, so the behaviour is injected; creating files and listing are left exactly as they are.)"""
-
-    def __init__(self, real):
-        super().__init__(real, [])
-
-    def fold(self, dir_fd, name):
-        if dir_fd is None or "/" in name or name in (".", ".."):
-            return name
-        names = self._real.listdir(dir_fd)
-        if name in names:
-            return name
-        return next((n for n in names if n.casefold() == name.casefold()), name)
-
-    def stat(self, path, *, dir_fd=None, follow_symlinks=True):
-        return self._real.stat(self.fold(dir_fd, path), dir_fd=dir_fd, follow_symlinks=follow_symlinks)
-
-    def open(self, path, flags, mode=0o777, *, dir_fd=None):
-        if not flags & self._real.O_CREAT:
-            path = self.fold(dir_fd, path)
-        return self._real.open(path, flags, mode, dir_fd=dir_fd)
-
-
-def folding_resolver(real):
-    """The kernel resolver as a case-folding filesystem would resolve a path: component by component."""
-    def resolve(dir_fd, path, flags):
-        actual, current, held = [], dir_fd, []
-        try:
-            for part in path.split("/"):
-                names = os.listdir(current)
-                name = part if part in names else next((n for n in names if n.casefold() == part.casefold()), part)
-                actual.append(name)
-                try:
-                    current = os.open(name, os.O_RDONLY | os.O_DIRECTORY, dir_fd=current)
-                except OSError:
-                    break
-                held.append(current)
-        finally:
-            for fd in held:
-                os.close(fd)
-        return real(dir_fd, "/".join(actual), flags)
-
-    return resolve
-
-
-class TestCaseInsensitiveParity(unittest.TestCase):
-    """What the snapshot holds must be what the runtime would find, on a filesystem that folds case.
-
-    Differential: the same content once under the exact names the runtime uses (read directly by the
-    runtime, which is what a case-insensitive filesystem makes of the variant spelling) and once under
-    variant spellings (read through the MCP server with case-folding lookups injected): the errors agree.
-    """
-
-    def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="seed-mcp-fold-")
-        self.addCleanup(shutil.rmtree, self.tmp, True)
-        self.base = Path(self.tmp)
-
-    BAD_README = '---\nzone_id: "zone-x"\nname: "X"\nsurprise: 1\n---\n\n# X\n'
-    BAD_NPC = "```yaml\nnpc_id: npc-a\nname: A\n```\n"
-    BAD_QUEST = '---\nquest_id: "q-x"\nflag_rules:\n  r: 5\n---\n\n# q\n'
-    BAD_ENV = BROKEN_ENV
-    BAD_WORLD = "display_name: t\nruleset:\n  magic_system: none\nsurprise: 1\n"
-
-    def build(self, name: str, spelling: dict, content: dict) -> Path:
-        """A pack whose zone files carry the given spellings (`spelling` maps the runtime's name to the on-disk one)."""
-        root = self.base / name
-        zone = root / "zones" / "zone-a"
-        zone.mkdir(parents=True)
-        defaults = {"world-pack.yaml": MINIMAL_WORLD, "README.md": MINIMAL_FILES["README.md"],
-                    "environment.yaml": MINIMAL_FILES["environment.yaml"], "npcs": None, "quests": None}
-        defaults.update(content)
-        for runtime_name, text in defaults.items():
-            on_disk = spelling.get(runtime_name, runtime_name)
-            if runtime_name == "world-pack.yaml":
-                (root / on_disk).write_text(text, encoding="utf-8")
-            elif runtime_name == "npcs":
-                if "npcs" in content:
-                    (zone / on_disk).mkdir()
-                    (zone / on_disk / "a.md").write_text(content["npcs"], encoding="utf-8")
-            elif runtime_name == "quests":
-                if "quests" in content:
-                    (zone / on_disk).mkdir()
-                    (zone / on_disk / "q.md").write_text(content["quests"], encoding="utf-8")
-            else:
-                (zone / on_disk).write_text(text, encoding="utf-8")
-        return root
-
-    def direct(self, root: Path) -> list[str]:
-        return list(M.runtime.load_zone(root / "zones" / "zone-a", boundary=root).errors)
-
-    def through_mcp(self, root: Path, resolver_label: str, resolver, fold: bool = True):
-        server = M.SeedServer(root)
-        self.addCleanup(server.close)
-        patches = [mock.patch.object(M, "_OPENAT2", folding_resolver(resolver) if resolver else None)]
-        if fold:
-            patches.append(mock.patch.object(M, "os", FoldingOs(os)))
-        for patch in patches:
-            patch.start()
-        try:
-            return call(server, "validate_zone", path="zones/zone-a")
-        finally:
-            for patch in reversed(patches):
-                patch.stop()
-
-    SPELLINGS = {
-        "README.md": ("readme.md", "Readme.MD", "README.MD"),
-        "environment.yaml": ("Environment.yaml", "ENVIRONMENT.YAML"),
-        "npcs": ("NPCS", "Npcs"),
-        "quests": ("Quests", "QUESTS"),
-        "world-pack.yaml": ("World-Pack.yaml", "WORLD-PACK.YAML"),
-    }
-    BAD = {"README.md": ("README.md", BAD_README), "environment.yaml": ("environment.yaml", BAD_ENV),
-           "npcs": ("npcs", BAD_NPC), "quests": ("quests", BAD_QUEST), "world-pack.yaml": ("world-pack.yaml", BAD_WORLD)}
-
-    def test_an_invalid_runtime_file_does_not_disappear_when_its_name_differs_only_in_case(self):
-        for runtime_name, variants in self.SPELLINGS.items():
-            _, text = self.BAD[runtime_name]
-            for variant in variants:
-                for label, resolver in resolvers():
-                    with self.subTest(file=runtime_name, spelled=variant, resolver=label):
-                        exact = self.build(f"exact-{runtime_name}-{variant}-{label}", {}, {runtime_name: text})
-                        spelled = self.build(f"spelled-{runtime_name}-{variant}-{label}", {runtime_name: variant},
-                                             {runtime_name: text})
-                        expected = self.direct(exact)
-                        self.assertTrue(expected, "the control must be invalid")
-                        result = self.through_mcp(spelled, label, resolver)
-                        self.assertEqual(result["structuredContent"]["errors"], expected)
-                        self.assertTrue(result["isError"])
-
-    def test_without_case_folding_the_variant_is_simply_not_a_runtime_file(self):
-        """Control: on this (case-sensitive) filesystem the runtime itself does not see `readme.md`."""
-        spelled = self.build("plain", {"README.md": "readme.md"}, {"README.md": self.BAD_README})
-        self.assertEqual(self.direct(spelled), [])                                        # nothing found, nothing wrong
-        result = self.through_mcp(spelled, "descent", None, fold=False)
-        self.assertEqual(result["structuredContent"]["errors"], [])
-
-    def test_a_valid_pack_in_variant_spellings_validates_like_the_exact_one(self):
-        spellings = {name: variants[0] for name, variants in self.SPELLINGS.items()}
-        exact = self.build("exact-valid", {}, {"npcs": scaffold_npc(), "quests": MINIMAL_FILES["quests/q-x.md"]})
-        spelled = self.build("spelled-valid", spellings, {"npcs": scaffold_npc(), "quests": MINIMAL_FILES["quests/q-x.md"]})
-        self.assertEqual(self.direct(exact), [])
-        for label, resolver in resolvers():
-            with self.subTest(label):
-                result = self.through_mcp(spelled, label, resolver)
-                self.assertEqual(result["structuredContent"]["errors"], [])
-                self.assertTrue(result["structuredContent"]["ok"], result)
-                self.assertEqual(result["structuredContent"]["npcs"], ["npc-a"])
-                self.assertEqual(result["structuredContent"]["quests"], ["q-x"])
-
-    def test_a_wrong_type_under_a_variant_spelling_is_reproduced_not_hidden(self):
-        """A file where `npcs/` should be: the runtime says "must be a real directory", whatever the spelling."""
-        spelled = self.build("wrongtype", {}, {})
-        (spelled / "zones" / "zone-a" / "NPCS").write_text("not a directory", encoding="utf-8")
-        exact = self.build("wrongtype-exact", {}, {})
-        (exact / "zones" / "zone-a" / "npcs").write_text("not a directory", encoding="utf-8")
-        expected = self.direct(exact)
-        self.assertIn("npcs/: must be a real directory inside the pack root", expected)
-        for label, resolver in resolvers():
-            with self.subTest(label):
-                self.assertEqual(self.through_mcp(spelled, label, resolver)["structuredContent"]["errors"], expected)
-
-    def test_the_audit_copies_a_variant_spelling_under_the_name_the_runtime_looks_up(self):
-        """audit_pack copies by listing, and the runtime then reads the copy on a filesystem that may not fold."""
-        exact = self.build("audit-exact", {}, {"environment.yaml": self.BAD_ENV})
-        spelled = self.build("audit-spelled", {"environment.yaml": "Environment.yaml", "README.md": "Readme.md"},
-                             {"environment.yaml": self.BAD_ENV})
-        want, code = M.runtime.run_audit(exact, strict=True, limits=M.LIMITS)
-        self.assertEqual(code, 1)
-        for label, resolver in resolvers():
-            with self.subTest(label):
-                server = M.SeedServer(spelled)
-                self.addCleanup(server.close)
-                with mock.patch.object(M, "_OPENAT2", folding_resolver(resolver) if resolver else None), \
-                        mock.patch.object(M, "os", FoldingOs(os)):
-                    result = call(server, "audit_pack", path=".")
-                self.assertEqual(result["structuredContent"]["report"], want)
-                self.assertEqual(result["structuredContent"]["exit_status"], 1)
-
-    def test_the_audit_leaves_alone_a_name_that_only_looks_like_a_runtime_file(self):
-        """On a case-sensitive filesystem `Readme.md` is not README.md: it is not renamed, and it is not an error."""
-        spelled = self.build("audit-plain", {"README.md": "Readme.md"}, {"README.md": self.BAD_README})
-        server = M.SeedServer(spelled)
-        self.addCleanup(server.close)
-        result = call(server, "audit_pack", path=".")
-        self.assertEqual(result["structuredContent"]["exit_status"], 0, result["content"][0]["text"])
-
-    def test_a_folded_hard_link_is_not_renamed_over_a_real_entry(self):
-        zone = self.build("hardlink", {}, {})
-        os.link(zone / "zones" / "zone-a" / "README.md", zone / "zones" / "zone-a" / "readme.md")
-        server = M.SeedServer(zone)
-        self.addCleanup(server.close)
-        result = call(server, "audit_pack", path=".")                 # both names are entries of their own here
-        self.assertEqual(result["structuredContent"]["exit_status"], 0, result["content"][0]["text"])
 
 
 def scaffold_npc() -> str:
@@ -5205,7 +4121,6 @@ class TestStdoutAssertion(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp(prefix="seed-mcp-harness-"))
         self.addCleanup(shutil.rmtree, tmp, True)
         server = Server(tmp, handshake=False)
-        self.addCleanup(server.close)
         server.send_raw(b'[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"x"},7,'
                         b'{"jsonrpc":"2.0","id":true,"method":"ping"},{"id":4,"result":{}}]\n')
         server.read()
@@ -5268,12 +4183,11 @@ class TestDocumentation(unittest.TestCase):
         self.assertIn("the private scratch directory was moved or replaced while the call was running", M.MOVED_SCRATCH)
         self.assertNotIn("暫存目錄建不起來（`TMPDIR` 不可寫）是一般的工具錯誤", self.text)
 
-    def test_whole_path_resolution_is_documented(self):
-        self.assert_mentions("**完整的相對路徑**", "`openat2()`", "`RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS`", "`..`", "**一路走回根目錄的描述符**",
-                             "無法證明在根目錄之下的結果一律拒絕", "描述符只用來**列舉**目錄")
-
-    def test_case_folding_lookups_are_documented(self):
-        self.assert_mentions("快照取的是 runtime 會「查到」的東西", "`readme.md`", "`Environment.yaml`", "`lstat`")
+    def test_the_read_layer_is_the_runtimes_and_says_so(self):
+        self.assert_mentions("讀檔的安全層只有一套，在 runtime 裡", "`O_NOFOLLOW`", "`fstat()`", "`ValidationLimits`", "`open_beneath`",
+                             "`scan_beneath`", "`O_NONBLOCK`", "型別不對的項目，報的就是 runtime 的錯")
+        self.assertNotIn("快照", self.text)                          # nothing is copied any more
+        self.assertNotIn("openat2", self.text)
 
     def test_bounded_diagnostics_and_the_aggregate_budget_are_documented(self):
         limits = M.LIMITS
@@ -5298,11 +4212,14 @@ class TestDocumentation(unittest.TestCase):
         self.assertNotIn("會碰到檔案系統的工具會回報不支援", self.text)
 
     def test_the_root_lifetime_policy_is_documented(self):
-        self.assert_mentions("各開啟一次", "沒有任何要求會再用路徑名稱重開它們", "has been removed since the server started",
-                             "btrfs")
+        self.assert_mentions("這一層不保證的事", "啟動時解析成一個真實路徑", "不再握著 `--root` 的描述符")
+        self.assertNotIn("沒有任何要求會再用路徑名稱重開它們", self.text)
 
-    def test_enumeration_and_scratch_policies_are_documented(self):
-        self.assert_mentions("os.scandir()", "計入預算", f"最多 {M.MAX_SNAPSHOT_DEPTH} 層", "inode 身分", "不悄悄略過")
+    def test_enumeration_policies_are_documented(self):
+        limits = M.LIMITS
+        self.assert_mentions("os.scandir()", "計入預算", f"最多 {limits.max_depth} 層", "a symlinked directory is not followed",
+                             f"項目預算 {limits.max_entries:,}")
+        self.assertEqual((limits.max_entries, limits.max_read_bytes, limits.max_depth), (20_000, 64 * 1024 * 1024, 32))
 
     def test_the_sigterm_guarantee_is_qualified(self):
         self.assert_mentions("SIGKILL", "斷電", "只被記下", "這項保證有範圍", "SIGINT")
@@ -5322,17 +4239,14 @@ class TestDocumentation(unittest.TestCase):
         self.assertEqual((M.MAX_ERRORS, M.MAX_DIAGNOSTIC_BYTES, M.MAX_MESSAGE_BYTES), (200, 32_768, 4_096))
         self.assert_mentions("最多 200 條，最後那條", "32 KiB", "4 KiB", "UTF-8 位元組計",
                              f"最多 {M.MAX_LISTED_NAMES} 個", f"每個最多 {M.MAX_NAME_ECHO_CHARS} 字元")
-        self.assert_mentions("2,048", "20,000", "64 MiB", "8 MiB")
+        self.assert_mentions("20,000", "64 MiB")
         limits = M.LIMITS
         self.assert_mentions(f"{limits.max_flags:,}", f"{limits.max_dependency_edges:,}", f"{limits.max_graph_steps:,}",
                              f"{limits.max_diagnostics}", f"{limits.yaml_nodes:,}")
 
-    def test_the_audit_snapshot_copy_rule_is_documented(self):
-        self.assert_mentions("只複製 runtime 會打開的檔案", "走訪整棵樹、每個項目都計入預算", "素材", "（素材也計）", "`run_audit_report`")
+    def test_the_audit_walk_is_documented(self):
+        self.assert_mentions("稽核的走訪與 runtime 的 `--audit` 是同一個走訪", "素材", "`run_audit_report`", "discovery")
         self.assertNotIn("整棵樹照列舉複製", self.text)
-        self.assertNotIn("直接呼叫 `run_audit`，", self.text)
-        self.assertEqual(M.RUNTIME_FILES, ("README.md", "environment.yaml", "world-pack.yaml"))
-        self.assertEqual(M.CARD_DIRS, ("npcs", "quests"))
 
     def test_the_number_cap_and_the_signals_are_documented(self):
         cap = M.LIMITS.yaml_number_chars
