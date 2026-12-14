@@ -29,7 +29,8 @@ from .contracts import (Capability, CloneSpeech, Decision, Embedding, EmbeddingC
                         TextGeneration, Transcription, UnconfiguredDecision, UnconfiguredEmbedding, UnconfiguredSpeech,
                         UnconfiguredText, UnconfiguredTranscription, is_configured)
 from .decision import (MAX_CRITERIA, MAX_DECISION_BYTES, Answer, DecisionHTTP, DecisionInputError, DecisionResult,
-                       FakeDecision, Question, TextBackedDecision, check_request, check_result, decision_schema)
+                       FakeDecision, Question, TextBackedDecision, check_request, check_result, criteria_keys,
+                       criteria_pairs, decision_schema)
 from .fakes import FakeEmbedding, FakeSpeech, FakeText, FakeTranscription, ScriptError, parse_script, silent_wav
 from .models import CAPABILITIES, ModelSet, parse_config
 from .replies import MAX_RESPONSE_DEPTH, check_decoded_json, parse_model_json, unwrap
@@ -44,7 +45,7 @@ __all__ = ["Answer", "CAPABILITIES", "Capability", "CloneSpeech", "DECODE_ERRORS
            "TextGeneration", "Transcription", "USER_AGENT", "UnconfiguredDecision", "UnconfiguredEmbedding",
            "UnconfiguredSpeech", "UnconfiguredText", "UnconfiguredTranscription", "VERSION", "bind_session",
            "check_decoded_json", "check_extra_body", "check_headers", "check_request", "check_result",
-           "check_user_agent", "decision_schema", "decode_json_response", "encode_multipart", "error_category",
-           "is_configured", "new_session_id", "parse_config", "parse_extra_body", "parse_header_options",
-           "parse_model_json", "parse_script", "request_parameters", "resolve_api_key", "sanitize_endpoint",
-           "silent_wav", "unwrap"]
+           "check_user_agent", "criteria_keys", "criteria_pairs", "decision_schema", "decode_json_response",
+           "encode_multipart", "error_category", "is_configured", "new_session_id", "parse_config", "parse_extra_body",
+           "parse_header_options", "parse_model_json", "parse_script", "request_parameters", "resolve_api_key",
+           "sanitize_endpoint", "silent_wav", "unwrap"]

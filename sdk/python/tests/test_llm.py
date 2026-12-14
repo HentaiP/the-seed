@@ -21,11 +21,11 @@ for _src in sorted(HERE.parent.glob("*/src"), reverse=True):      # run from a c
         sys.path.insert(0, str(_src))
 
 from theseed.llm import (CAPABILITIES, MAX_DECISION_BYTES, Capability, CloneSpeech, Decision, DecisionHTTP,  # noqa: E402
-                         Embedding, EmbeddingCapability, FakeDecision, FakeEmbedding, FakeSpeech, FakeText, FakeTranscription, ModelSet, NotConfigured,
+                         DecisionInputError, Embedding, EmbeddingCapability, FakeDecision, FakeEmbedding, FakeSpeech, FakeText, FakeTranscription, ModelSet, NotConfigured,
                          OpenAICompatible, OpenAIEmbedding, OpenAISpeech, OpenAITranscription, ScriptError, Speech,
                          TextBackedDecision, TextGeneration, Transcription, UnconfiguredDecision, UnconfiguredEmbedding,
                          UnconfiguredSpeech, UnconfiguredText, UnconfiguredTranscription, check_request, check_result,
-                         decision_schema, is_configured, parse_config)
+                         criteria_keys, decision_schema, is_configured, parse_config)
 from theseed.core.errors import MalformedResponse, UnusableResponse  # noqa: E402
 
 QUESTIONS = {"who": {"type": "choice", "instructions": "誰先開口？", "criteria": {"warden": "燈守", "ferry": "擺渡人"}},
@@ -209,6 +209,33 @@ class DecisionTests(unittest.TestCase):
         for raw in (None, [], {"status": "maybe"}, {"status": "selected"}):
             self.assertEqual(check_result(QUESTIONS, raw)["status"], "error")
         self.assertEqual(check_result(QUESTIONS, {"status": "not_configured"})["status"], "not_configured")
+
+    def test_a_score_lists_its_levels_in_order_as_pairs_or_an_object(self):
+        levels = [["thin", "薄霧"], ["thick", "濃霧"], ["blind", "伸手不見五指"]]
+        for criteria in (levels, [tuple(pair) for pair in levels], dict(levels)):
+            with self.subTest(criteria=type(criteria).__name__):
+                questions = {"fog": {"type": "score", "instructions": "霧有多濃？", "criteria": criteria}}
+                self.assertGreater(check_request({}, questions), 0)
+                self.assertEqual(criteria_keys(questions["fog"]), ["thin", "thick", "blind"])
+                self.assertEqual(decision_schema(questions)["properties"]["fog"]["properties"]["choice"]["enum"],
+                                 ["thin", "thick", "blind"])
+                self.assertEqual(FakeDecision().evaluate({}, questions)["answers"]["fog"],
+                                 {"choice": "thin", "yes": None, "probability": 1.0})        # the first level is the lowest
+                self.assertEqual(check_result(questions, {"status": "selected", "answers": {
+                    "fog": {"choice": "blind", "probability": 0.6}}})["answers"]["fog"]["choice"], "blind")
+                self.assertEqual(check_result(questions, {"status": "selected", "answers": {
+                    "fog": {"choice": "濃霧", "probability": 0.6}}})["status"], "error")     # a level's text is not its key
+                text = Scripted({"fog": {"choice": "thick", "probability": 0.7}})
+                self.assertEqual(TextBackedDecision(text).evaluate({}, questions)["answers"]["fog"]["choice"], "thick")
+                sent = json.loads(text.calls[0]["messages"][1]["content"])["questions"]["fog"]["criteria"]
+                self.assertEqual(list(sent.items()), [tuple(pair) for pair in levels])     # one object, in order
+        for criteria in ([["thin"]], [["thin", "a", "b"]], [["thin", 1]], [[1, "a"]], [["bad key", "a"]],
+                         [["thin", "a"], ["thin", "b"]], [], "thin", [{"thin": "a"}], [["k%d" % i, "x"] for i in range(65)]):
+            with self.subTest(criteria=str(criteria)[:40]):
+                with self.assertRaises(DecisionInputError):
+                    check_request({}, {"fog": {"type": "score", "instructions": "x", "criteria": criteria}})
+        with self.assertRaises(DecisionInputError):                                         # a choice's are an object
+            check_request({}, {"who": {"type": "choice", "instructions": "x", "criteria": [["a", "A"]]}})
 
     def test_fake_decision_follows_its_script(self):
         self.assertEqual(FakeDecision().evaluate({}, QUESTIONS)["answers"]["who"]["choice"], "warden")   # the first listed
