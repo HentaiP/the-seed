@@ -10,7 +10,9 @@ Transport
 Newline-delimited JSON-RPC 2.0 on stdin/stdout (one JSON object per line). Logs and
 diagnostics go to stderr only; stdout carries protocol messages and nothing else.
 Supported methods: initialize, notifications/initialized, ping, tools/list, tools/call.
-Batch arrays, oversized lines and malformed JSON are rejected without stopping the loop.
+Batch arrays, oversized lines, malformed JSON and requests that cannot be represented as
+UTF-8 JSON (unpaired surrogates, NaN/Infinity, bottomless nesting) are rejected without
+stopping the loop.
 
 Trust boundary
 --------------
@@ -23,7 +25,8 @@ script, never from `--root`. The server never opens a socket and never spawns a 
 Writes
 ------
 Only `validate_zone_files` writes anything, and only into a private
-`tempfile.TemporaryDirectory()` that is removed when the call ends.
+`tempfile.TemporaryDirectory()` that is removed when the call ends — including when the
+call fails or the process is asked to stop with SIGTERM.
 
     python scripts/seed_mcp.py --root .
     python scripts/test_seed_mcp.py
@@ -34,8 +37,10 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import math
 import os
 import re
+import signal
 import sys
 import tempfile
 import traceback
@@ -61,12 +66,18 @@ SERVER_VERSION = "1.0.0"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
 DEFAULT_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
 
-MAX_REQUEST_BYTES = 1_048_576      # one JSON-RPC line
+MAX_REQUEST_BYTES = 1_048_576      # one JSON-RPC line, terminator not counted
 MAX_TEXT_BYTES = 262_144           # human-readable text returned per tool call
+MAX_DUPLICATED_TEXT_BYTES = MAX_TEXT_BYTES // 2   # text that a result carries twice
 MAX_FILES = 64                     # validate_zone_files
 MAX_FILE_BYTES = 262_144
-MAX_TOTAL_BYTES = 2_097_152
-TRUNCATION_MARKER = "\n…（內容超過 256 KiB，已截斷）"
+MAX_TOTAL_BYTES = 786_432          # 768 KiB: below the line limit, so the check is reachable
+MAX_ERRORS = 200                   # errors[] listed in one structured result
+MAX_AUDIT_ZONES = 500              # audit_pack stops collecting zones at this many
+MAX_PATH_LENGTH = 512              # path arguments (also the schema maxLength)
+MAX_TEMPLATE_NAME_LENGTH = 128     # get_template name (also the schema maxLength)
+TRUNCATION_MARKER = "\n…（內容超過上限，已截斷）"
+AUDIT_CHANGED = "audit target changed while it was being audited; the report was discarded"
 
 #: relpaths accepted by validate_zone_files: the files a zone may contain.
 ZONE_FILE_RE = re.compile(r"\A(?:README\.md|environment\.yaml|(?:npcs|quests)/[a-z0-9][a-z0-9-]{0,63}\.md)\Z")
@@ -120,7 +131,113 @@ def rpc_error(req_id, code: int, message: str) -> dict:
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
 
 
+_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+
+
+class _NonFiniteNumber(ValueError):
+    """`NaN`, `Infinity` and `-Infinity` are not JSON, so json.loads has to refuse them."""
+
+
+def _reject_constant(name: str):
+    raise _NonFiniteNumber(f"{name} is not a JSON number")
+
+
+def _repair_text(text: str) -> str | None:
+    """Combine escaped surrogate pairs into one character; None when a surrogate is unpaired."""
+    if not _SURROGATE_RE.search(text):
+        return text
+    try:
+        return text.encode("utf-16", "surrogatepass").decode("utf-16")
+    except UnicodeDecodeError:
+        return None
+
+
+def repair_surrogates(value) -> str | None:
+    """Rewrite escaped surrogate pairs in place (they are valid JSON for any non-BMP character).
+
+    Returns the reason when a surrogate is left unpaired — that text cannot be written back as
+    UTF-8, so it must not reach a response. Iterative: a deeply nested request must not recurse.
+    """
+    if isinstance(value, str):          # a bare string is never echoed, but it must still be sound
+        return None if _repair_text(value) is not None else "an unpaired surrogate escape"
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            for key in list(item.keys()):
+                val = item[key]
+                if isinstance(key, str) and _SURROGATE_RE.search(key):
+                    fixed_key = _repair_text(key)
+                    if fixed_key is None:
+                        return "an unpaired surrogate escape"
+                    del item[key]
+                    key = fixed_key
+                if isinstance(val, str):
+                    fixed = _repair_text(val)
+                    if fixed is None:
+                        return "an unpaired surrogate escape"
+                    item[key] = fixed
+                else:
+                    stack.append(val)
+        elif isinstance(item, list):
+            for index, val in enumerate(item):
+                if isinstance(val, str):
+                    fixed = _repair_text(val)
+                    if fixed is None:
+                        return "an unpaired surrogate escape"
+                    item[index] = fixed
+                else:
+                    stack.append(val)
+    return None
+
+
+def non_finite_reason(value: Any) -> str | None:
+    """Why `value` holds a number JSON cannot represent (None when every number is finite)."""
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, float):
+            if not math.isfinite(item):
+                return "a number that is not finite (NaN or Infinity)"
+        elif isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+    return None
+
+
+def encode_message(payload: dict) -> bytes:
+    """One stdout line: UTF-8 JSON plus LF. Never raises, always parseable."""
+    for ensure_ascii in (False, True):
+        try:
+            text = json.dumps(payload, ensure_ascii=ensure_ascii, allow_nan=False,
+                              separators=(",", ":"))
+            return text.encode("utf-8") + b"\n"
+        except (TypeError, ValueError, UnicodeEncodeError):
+            continue
+    return (b'{"jsonrpc":"2.0","id":null,"error":{"code":-32603,'
+            b'"message":"internal error: response is not valid JSON"}}\n')
+
+
 # --------------------------------------------------------------------------- helpers
+
+
+def cap_errors(errors: list[str], limit: int = MAX_ERRORS) -> list[str]:
+    """Bound an unbounded error list; the last entry says how many were left out."""
+    if len(errors) <= limit:
+        return list(errors)
+    kept = list(errors[:limit])
+    kept.append(f"…另有 {len(errors) - limit} 個錯誤未列出（共 {len(errors)} 個）")
+    return kept
+
+
+def utf8_len(text: str, field: str) -> int:
+    """Byte count of `text`, or a ToolError when it cannot be encoded as UTF-8."""
+    try:
+        return len(text.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise ToolError(f"{field} is not valid UTF-8 text (unpaired surrogate)") from None
 
 
 def clip_text(text: str, limit: int = MAX_TEXT_BYTES) -> tuple[str, bool]:
@@ -152,6 +269,8 @@ def clean_relpath(value: Any, field: str = "path", *, allow_root: bool = False) 
         raise ToolError(f"{field} must not contain control characters")
     if any(part in ("", ".", "..") for part in value.split("/")):
         raise ToolError(f"{field} must not contain empty, '.' or '..' segments: {value!r}")
+    if len(value) > MAX_PATH_LENGTH:
+        raise ToolError(f"{field} must be at most {MAX_PATH_LENGTH} characters")
     return value
 
 
@@ -169,7 +288,7 @@ def zone_summary(zone) -> dict:
                 flags.append(flag)
     return {
         "ok": not zone.errors,
-        "errors": list(zone.errors),
+        "errors": cap_errors(list(zone.errors)),
         "zone_id": zone_id if isinstance(zone_id, str) and zone_id.strip() else None,
         "npcs": sorted({npc.id for npc in zone.npcs}),
         "quests": sorted(str(q.meta.get("quest_id") or q.path.stem) for q in zone.quests),
@@ -275,8 +394,10 @@ def nexus_profiles() -> list[str]:
 
 
 def input_schema(properties: dict, required: list[str] | tuple = ()) -> dict:
-    return {"type": "object", "additionalProperties": False,
-            "properties": properties, "required": list(required)}
+    schema = {"type": "object", "additionalProperties": False, "properties": properties}
+    if required:                      # an empty `required` is rejected by draft-04 validators
+        schema["required"] = list(required)
+    return schema
 
 
 def output_schema(properties: dict, required: list[str] | tuple = ()) -> dict:
@@ -377,6 +498,11 @@ def check_avatar(avatar: Any) -> dict:
     return checked
 
 
+def _printable(value: str) -> bool:
+    """YAML can carry any printable scalar; DEL, C1 controls and noncharacters are refused."""
+    return all(ch.isprintable() for ch in value)
+
+
 def check_scaffold_inputs(args: dict) -> tuple[str, str, str]:
     zone_id = args.get("zone_id")
     name = args.get("name")
@@ -390,11 +516,15 @@ def check_scaffold_inputs(args: dict) -> tuple[str, str, str]:
         raise ToolError("name must not be empty")
     if len(name) > 80:
         raise ToolError("name must be at most 80 characters")
+    if not _printable(name):
+        raise ToolError("name must not contain control characters or unassigned code points")
     if not isinstance(en_name, str):
         raise ToolError("en_name must be a string")
     en_name = " ".join(en_name.split()) or name
     if len(en_name) > 120:
         raise ToolError("en_name must be at most 120 characters")
+    if not _printable(en_name):
+        raise ToolError("en_name must not contain control characters or unassigned code points")
     return zone_id, name, en_name
 
 
@@ -504,8 +634,9 @@ class SeedServer:
                             "suspended_skills": {"type": "object", "additionalProperties":
                                                  {"type": "integer", "minimum": 0, "maximum": 1000}},
                             "height_m": {"type": "number", "exclusiveMinimum": 0, "maximum": 10},
-                            "combat_level_normalized": {"type": "integer", "minimum": 1},
-                            "titles": {"type": "array", "items": {"type": "string"}},
+                            "combat_level_normalized": {"type": "integer", "minimum": 1, "maximum": 1000},
+                            "titles": {"type": "array",
+                                       "items": {"type": "string", "minLength": 1}},
                             "exclusive_items_count": {"type": "integer", "minimum": 0},
                         }},
                     "target_profile": {"type": "string", "enum": nexus_profiles()},
@@ -589,10 +720,10 @@ class SeedServer:
 
     def tool_get_template(self, args: dict) -> tuple[dict, str]:
         name = args.get("name")
-        if not isinstance(name, str) or name not in self.templates:
+        if not isinstance(name, str) or len(name) > MAX_TEMPLATE_NAME_LENGTH or name not in self.templates:
             raise ToolError(f"unknown template {name!r}; known templates: {', '.join(self.templates)}")
         text = read_template(name)
-        clipped, truncated = clip_text(text)
+        clipped, truncated = clip_text(text, MAX_DUPLICATED_TEXT_BYTES)
         structured = {"ok": True, "name": name, "bytes": len(text.encode("utf-8")),
                       "truncated": truncated, "text": clipped}
         return structured, clipped
@@ -605,7 +736,7 @@ class SeedServer:
         if not path.is_file():
             raise ToolError(f"{SPECS[name]} is missing from the repository checkout")
         text = path.read_text(encoding="utf-8")
-        clipped, truncated = clip_text(text)
+        clipped, truncated = clip_text(text, MAX_DUPLICATED_TEXT_BYTES)
         structured = {"ok": True, "name": name, "path": SPECS[name],
                       "bytes": len(text.encode("utf-8")), "truncated": truncated, "text": clipped}
         return structured, clipped
@@ -633,7 +764,7 @@ class SeedServer:
                     "npcs/<slug>.md, quests/<slug>.md (slug [a-z0-9][a-z0-9-]{0,63})")
             if not isinstance(content, str):
                 raise ToolError(f"{rel}: content must be a string")
-            size = len(content.encode("utf-8"))
+            size = utf8_len(content, rel)
             if size > MAX_FILE_BYTES:
                 raise ToolError(f"{rel}: {size} bytes exceeds the {MAX_FILE_BYTES}-byte limit per file")
             total += size
@@ -644,7 +775,7 @@ class SeedServer:
         if world_pack is not None:
             if not isinstance(world_pack, str):
                 raise ToolError("world_pack must be a string holding world-pack.yaml")
-            size = len(world_pack.encode("utf-8"))
+            size = utf8_len(world_pack, "world_pack")
             if size > MAX_FILE_BYTES:
                 raise ToolError(f"world_pack: {size} bytes exceeds the {MAX_FILE_BYTES}-byte limit")
         with tempfile.TemporaryDirectory(prefix="seed-mcp-") as tmp:
@@ -669,8 +800,12 @@ class SeedServer:
             raise ToolError(f"cannot inspect {rel}: {exc.strerror or exc}") from None
         if not is_dir:
             raise ToolError(f"audit root is not a directory below the pack root: {rel}")
-        report, code = runtime.run_audit(target, strict=True)
-        clipped, _ = clip_text(report)
+        report, code = runtime.run_audit(target, strict=True, max_zones=MAX_AUDIT_ZONES)
+        # run_audit realpaths its own target, so a directory swapped for a symlink mid-audit
+        # would be audited outside --root: discard that report instead of trusting it.
+        if os.path.realpath(target) != str(target):
+            raise ToolError(AUDIT_CHANGED)
+        clipped, _ = clip_text(report, MAX_DUPLICATED_TEXT_BYTES)
         return {"ok": code == 0, "exit_status": code, "report": clipped}, clipped
 
     def tool_nexus_convert(self, args: dict) -> tuple[dict, str]:
@@ -725,12 +860,21 @@ class SeedServer:
             f"npcs/{npc_id}.md": npc,
             f"quests/{qid}.md": quest,
         }
+        payload = {"files": files, "world_pack": world_pack}
         lines = [f"已依 templates/ 產生區域 {zone_id}（{len(files)} 個檔案；尚未寫入磁碟）"]
-        lines += [f"- {rel}（{len(text.encode('utf-8'))} bytes）" for rel, text in files.items()]
-        lines += [f"- world_pack：world-pack.yaml（{len(world_pack.encode('utf-8'))} bytes，另附在 structuredContent）",
+        lines += [f"- {rel}（{utf8_len(text, rel)} bytes）" for rel, text in files.items()]
+        lines += [f"- world_pack：world-pack.yaml（{utf8_len(world_pack, 'world_pack')} bytes）",
                   f"旗標：{flag}；NPC id：{npc_id}；任務 id：{qid}",
-                  "下一步：把 files 與 world_pack 交給 validate_zone_files，errors 清空後再寫入磁碟。"]
-        return {"ok": True, "files": files, "world_pack": world_pack}, "\n".join(lines)
+                  "下一步：把下面 JSON 的 files 與 world_pack 交給 validate_zone_files，"
+                  "errors 清空後再寫入磁碟。",
+                  "",
+                  "```json",
+                  json.dumps(payload, ensure_ascii=False, indent=2),
+                  "```"]
+        text = "\n".join(lines)
+        if utf8_len(text, "scaffold output") > MAX_TEXT_BYTES:
+            raise ToolError("scaffold output does not fit in one tool result")
+        return {"ok": True, **payload}, text
 
     # ---------------------------------------------------------------- JSON-RPC
 
@@ -773,15 +917,20 @@ class SeedServer:
             raise RpcError(-32602, f"unknown tool: {name}")
         known = set(tool.input_schema["properties"])
         unknown = sorted(set(arguments) - known)
-        if unknown:
-            raise RpcError(-32602, f"invalid params: unknown argument(s) {unknown}")
         missing = [key for key in tool.input_schema.get("required", []) if key not in arguments]
-        if missing:
-            raise RpcError(-32602, f"invalid params: missing argument(s) {missing}")
+        if unknown or missing:
+            problems = []
+            if missing:
+                problems.append(f"missing argument(s) {missing}")
+            if unknown:
+                problems.append(f"unknown argument(s) {unknown}")
+            # a model can fix its own arguments, so this is a tool result, not a protocol error
+            return self.failure(tool, "invalid input: " + "; ".join(problems)
+                                + f"; allowed arguments: {sorted(known)}")
         try:
             structured, text = tool.handler(arguments)
         except ToolError as exc:
-            structured, text = dict(tool.empty, ok=False, error=str(exc)), str(exc)
+            return self.failure(tool, str(exc))
         # ok: false is a tool-level failure (bad input or a failed validation), reported as a result
         is_error = not bool(structured.get("ok"))
         clipped, truncated = clip_text(text)
@@ -791,6 +940,12 @@ class SeedServer:
                 "structuredContent": structured,
                 "isError": is_error}
 
+    @staticmethod
+    def failure(tool: Tool, message: str) -> dict:
+        structured = dict(tool.empty, ok=False, error=message)
+        return {"content": [{"type": "text", "text": message}],
+                "structuredContent": structured, "isError": True}
+
     def process(self, raw: bytes) -> dict | None:
         """One request line in, one response object out (None = no response)."""
         try:
@@ -798,9 +953,17 @@ class SeedServer:
         except UnicodeDecodeError:
             return rpc_error(None, -32700, "parse error: request is not valid UTF-8")
         try:
-            message = json.loads(text)
-        except ValueError:
+            message = json.loads(text, parse_constant=_reject_constant)
+        except _NonFiniteNumber:
+            return rpc_error(None, -32700, "parse error: NaN and Infinity are not valid JSON")
+        except (ValueError, RecursionError):
             return rpc_error(None, -32700, "parse error: request is not valid JSON")
+        problem = repair_surrogates(message)
+        if problem is not None:
+            return rpc_error(None, -32700, f"parse error: request contains {problem}")
+        problem = non_finite_reason(message)
+        if problem is not None:
+            return rpc_error(None, -32700, f"parse error: request contains {problem}")
         if isinstance(message, list):
             return rpc_error(None, -32600,
                              "invalid request: batch arrays are not supported (send one object per line)")
@@ -808,19 +971,23 @@ class SeedServer:
             return rpc_error(None, -32600, "invalid request: expected a JSON-RPC object")
         is_request = "id" in message
         req_id = message.get("id")
-        if is_request and isinstance(req_id, (dict, list)):
-            return rpc_error(None, -32600, "invalid request: id must be a string, number or null")
+        if is_request and not (isinstance(req_id, str) or (isinstance(req_id, int) and not isinstance(req_id, bool))):
+            return rpc_error(None, -32600, "invalid request: id must be a string or an integer")
         if message.get("jsonrpc") != "2.0":
             if is_request:
                 return rpc_error(req_id, -32600, 'invalid request: jsonrpc must be "2.0"')
             return None
         method = message.get("method")
+        if method is None and ("result" in message or "error" in message):
+            return None                  # a response to a server request; this server sends none
         if not isinstance(method, str) or not method:
             if is_request:
                 return rpc_error(req_id, -32600, "invalid request: method must be a non-empty string")
             return None
         if method.startswith("notifications/"):
-            return None                      # client notifications are never answered
+            if is_request:
+                return rpc_error(req_id, -32601, f"method not found: {method}")
+            return None                  # client notifications are never answered
         params = message.get("params", {})
         if params is None:
             params = {}
@@ -842,7 +1009,7 @@ class SeedServer:
     # ---------------------------------------------------------------- transport
 
     def write(self, stdout, payload: dict) -> bool:
-        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+        data = encode_message(payload)
         try:
             stdout.write(data)
             stdout.flush()
@@ -865,22 +1032,32 @@ class SeedServer:
                 continue
             if not line.strip():
                 continue
-            response = self.process(line)
+            try:
+                response = self.process(line)
+            except Exception as exc:         # last resort: the loop keeps serving whatever happens
+                traceback.print_exc(file=sys.stderr)
+                response = rpc_error(None, -32603, f"internal error: {type(exc).__name__}")
             if response is not None and not self.write(stdout, response):
                 break
         return 0
 
     @staticmethod
     def read_line(stream):
-        """One line, at most MAX_REQUEST_BYTES of content; OVERSIZE when the limit is passed."""
-        chunk = stream.readline(MAX_REQUEST_BYTES + 1)
+        """One line, at most MAX_REQUEST_BYTES of content; OVERSIZE when the limit is passed.
+        The terminator (LF or CRLF) is read and does not count against the limit."""
+        chunk = stream.readline(MAX_REQUEST_BYTES + 2)
         if not chunk:
             return None
-        if len(chunk) > MAX_REQUEST_BYTES and not chunk.endswith(b"\n"):
-            while True:                       # drain the rest so the stream stays in sync
-                rest = stream.readline(MAX_REQUEST_BYTES + 1)
-                if not rest or rest.endswith(b"\n"):
-                    break
+        terminated = chunk.endswith(b"\n")
+        content = chunk[:-1] if terminated else chunk
+        if terminated and content.endswith(b"\r"):
+            content = content[:-1]
+        if len(content) > MAX_REQUEST_BYTES:
+            if not terminated:
+                while True:                   # drain the rest so the stream stays in sync
+                    rest = stream.readline(MAX_REQUEST_BYTES + 2)
+                    if not rest or rest.endswith(b"\n"):
+                        break
             return OVERSIZE
         return chunk
 
@@ -895,6 +1072,11 @@ OVERSIZE = _Oversize()
 # --------------------------------------------------------------------------- entry point
 
 
+def _exit_on_signal(signum, _frame) -> None:
+    """Turn a termination signal into an exception so `with` blocks can clean up."""
+    raise SystemExit(128 + signum)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="The Seed — MCP stdio server (read-only specs and templates, offline zone validation)")
@@ -905,12 +1087,19 @@ def main(argv: list[str] | None = None) -> int:
     if not root.is_dir():
         print(f"seed_mcp: --root is not a directory: {args.root}", file=sys.stderr)
         return 2
+    try:
+        # SIGTERM would otherwise kill the process with a temporary directory still on disk.
+        signal.signal(signal.SIGTERM, _exit_on_signal)
+    except ValueError:                    # not the main thread: nothing to install
+        pass
     out = sys.stdout.buffer
     sys.stdout = sys.stderr               # anything that is not a protocol message goes to stderr
     try:
         return SeedServer(root).serve(sys.stdin.buffer, out)
     except KeyboardInterrupt:
         return 130
+    except SystemExit as exc:             # raised by the signal handler above
+        return exc.code if isinstance(exc.code, int) else 1
 
 
 if __name__ == "__main__":

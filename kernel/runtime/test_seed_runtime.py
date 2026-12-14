@@ -972,5 +972,62 @@ class WrappedResponseEdgeCasesTests(unittest.TestCase):
         self.assertIn("風很冷", out)
 
 
+class BoundedWorkTests(unittest.TestCase):
+    """Parsing and discovery stay bounded: one bad file is an error, never an exception."""
+
+    def test_duplicate_yaml_keys_are_rejected(self):
+        with self.assertRaises(S.yaml.YAMLError):
+            S.load_yaml("a: 1\na: 2\n")
+
+    def test_large_mapping_still_rejects_a_duplicate(self):
+        keys = "".join(f"k{i}: {i}\n" for i in range(5000))
+        data = S.load_yaml(keys)
+        self.assertEqual(len(data), 5000)
+        with self.assertRaises(S.yaml.YAMLError):
+            S.load_yaml(keys + "k4999: 0\n")
+
+    def test_deeply_nested_yaml_is_a_file_error(self):
+        deep = "[" * 50_000 + "]" * 50_000
+        with self.assertRaises(S.yaml.YAMLError):
+            S.load_yaml(deep)
+        errs = errors({"z/environment.yaml": deep})
+        self.assertTrue(any("environment.yaml" in e for e in errs), errs)
+        self.assertFalse(any("Traceback" in e for e in errs), errs)
+
+    def test_deeply_nested_frontmatter_is_a_file_error(self):
+        deep = "[" * 50_000 + "]" * 50_000
+        errs = errors({"z/README.md": "---\n" + deep + "\n---\n\n# z\n"})
+        self.assertTrue(any("README.md" in e for e in errs), errs)
+
+    def test_audit_reports_a_deeply_nested_zone_instead_of_raising(self):
+        deep = "[" * 50_000 + "]" * 50_000
+        with TempPack({"z/environment.yaml": deep}) as root:
+            report, code = S.run_audit(root, strict=True)
+        self.assertEqual(code, 1)
+        self.assertIn("✗ z", report)
+
+    def test_audit_zone_walk_is_capped(self):
+        with TempPack({}) as root:
+            for index in range(3):
+                zone = root / f"z{index}" / "zones" / "zone"
+                zone.mkdir(parents=True)
+                (zone / "environment.yaml").write_text(ENV, encoding="utf-8")
+            self.assertEqual(len(S.find_zone_dirs(root)), 4)
+            self.assertEqual(len(S.find_zone_dirs(root, max_zones=2)), 2)
+            report, code = S.run_audit(root, strict=True, max_zones=2)
+        self.assertEqual(code, 1)
+        self.assertIn("cap", report)
+        self.assertIn("discovery", report)
+
+    def test_audit_zone_cap_at_the_exact_count_is_not_an_error(self):
+        with TempPack({}) as root:
+            self.assertEqual(len(S.find_zone_dirs(root)), 1)
+            errors_found: list[str] = []
+            self.assertEqual(len(S.find_zone_dirs(root, errors_found, max_zones=1)), 1)
+            self.assertEqual(errors_found, [])
+            report, code = S.run_audit(root, strict=True, max_zones=1)
+        self.assertEqual(code, 0, report)
+
+
 if __name__ == "__main__":
     unittest.main()

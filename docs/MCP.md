@@ -35,9 +35,11 @@ python3 scripts/test_seed_mcp.py
 | `nexus_convert {avatar, target_profile}` | 用 `scripts/nexus_convert.py` 的規則轉換角色，回傳含 `integrity_hash` 的 packet | 否 |
 | `scaffold_zone {zone_id, name, en_name?}` | 依 `templates/` 產生最小合規區域（回傳內容、不寫檔），本身可以通過 `validate_zone_files` | 否 |
 
-每個工具都有 `inputSchema`（JSON Schema，`additionalProperties: false`）與 `outputSchema`；成功與失敗都是**一般的工具結果**，不是 JSON-RPC 錯誤。`structuredContent` 帶著同一份資料的機器可讀版本，`content` 是給人或代理直接讀的文字。
+每個工具都有 `inputSchema`（JSON Schema，`additionalProperties: false`；沒有必填欄位時就不帶 `required`）與 `outputSchema`。**輸入的問題也是工具結果**：參數缺漏、多出不認得的參數、型別或範圍不對、路徑不合法，都是 `isError: true` 的一般結果，代理可以讀錯誤訊息自己修正。JSON-RPC 錯誤只留給「連工具都叫不出來」的情況：`tools/call` 少了 `name`、`arguments` 不是物件、工具名稱不存在（都是 `-32602`）。`structuredContent` 帶著同一份資料的機器可讀版本，`content` 是給人或代理直接讀的文字；兩者描述同一件事，也共同受 256 KiB 上限約束。
 
 `ok: false` 一律對應 `isError: true`：可能是輸入不合法（路徑、檔名、大小、形狀），也可能是驗證真的沒過。`ok: true` 代表這個工具把它該做的事做完了；對 `validate_zone`／`validate_zone_files`／`audit_pack` 而言就是「沒有錯誤」。
+
+`scaffold_zone` 的 `files` 與 `world_pack` 除了在 `structuredContent`，也以一段 `json` 圍籬完整附在 `content[0].text` 裡（整份回傳仍在上限內）——只讀文字內容的用戶端也能直接解析後交給 `validate_zone_files`，不必依賴 2025-03-26 之後才有的 `structuredContent`。
 
 ### `validate_zone` 與 `validate_zone_files` 的回傳
 
@@ -79,19 +81,26 @@ python3 scripts/test_seed_mcp.py
 - 換行分隔的 JSON-RPC 2.0，一行一個物件。
 - 方法：`initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call`。
 - `initialize` 支援 `2025-11-25`、`2025-06-18`、`2025-03-26`：用戶端要求的版本在清單裡就照抄，否則回最新支援的版本。能力宣告是 `{"tools": {"listChanged": false}}`，`serverInfo.name` 固定為 `the-seed`。
-- 錯誤碼：未知方法 `-32601`、參數不是物件或缺必填欄位 `-32602`、不是合法 JSON `-32700`（`id` 為 `null`）。批次陣列不支援（回 `-32600`）。
-- 通知（沒有 `id`）永遠不回覆，`notifications/*` 也一律不回。
-- 單行請求上限 1 MiB：超過就回一個錯誤，然後繼續服務（伺服器會先把該行剩下的位元組讀掉，協定不會因此錯位）。
+- `id` 只接受字串或整數（JSON-RPC 允許的 `null`、布林、浮點數一律回 `-32600`）：用戶端用什麼就照抄回去。
+- 錯誤碼：未知方法 `-32601`（含帶著 `id` 的 `notifications/*`）、`tools/call` 的封包本身不合法（缺 `name`、`arguments` 不是物件、工具不存在）或 `params` 不是物件 `-32602`、不是合法 JSON `-32700`（`id` 為 `null`）。
+- `-32700` 也擋下那些能解析、但無法原樣寫回 UTF-8 JSON 的請求：未成對的代理對跳脫（`"\ud800"`，成對的會組成一個字元）、`NaN`／`Infinity`／`1e999`、以及深到會把遞迴用盡的嵌套（例如一整行 `[`）。
+- 伺服器只回應用戶端的請求：通知（沒有 `id`）不回，用戶端回覆給伺服器的 `result`／`error` 訊息直接忽略。
+- 單行請求上限 1 MiB（不含行尾換行；`\n` 與 `\r\n` 都算行尾）：超過就回一個錯誤，然後繼續服務（伺服器會先把該行剩下的位元組讀掉，協定不會因此錯位）。
 - 單次工具回傳的文字上限 256 KiB：超過會截斷並附上標記。
+- **批次陣列不支援（有意偏離 2025-03-26）**：該修訂要求接收方接受 JSON 陣列，但本伺服器一律回 `-32600` 並請用戶端一行一個訊息。實作與測試都只走單一物件，這樣錯誤回應的 `id` 對應關係與「一行一個回應」的不變量最簡單；需要批次語意的用戶端請自行拆送。
 
 ## 信任邊界與限制
 
 - **不連網**：沒有任何 socket，不呼叫外部服務。
 - **不執行外部程式**：不 spawn 子行程，也不把使用者給的內容當程式執行。
-- **只有私有暫存目錄會被寫入**：`validate_zone_files` 用 `tempfile.TemporaryDirectory()` 組出 `<tmp>/world-pack.yaml` 與 `<tmp>/zones/zone/...`；成功、驗證失敗、丟錯都會在呼叫結束時刪除。
-- **路徑規則**：所有路徑都相對於 `--root`。絕對路徑、`..`、NUL、反斜線、`~`、磁碟機代號一律拒絕；每一段都不能是符號連結；解析後必須留在 `--root` 內。`templates/` 與規格永遠讀本倉庫。
+- **只有私有暫存目錄會被寫入**：`validate_zone_files` 用 `tempfile.TemporaryDirectory()` 組出 `<tmp>/world-pack.yaml` 與 `<tmp>/zones/zone/...`；成功、驗證失敗、丟錯、呼叫中途收到 `SIGTERM`（伺服器會把它轉成例外，讓 `with` 區塊收尾）都會在呼叫結束時刪除。`SIGKILL` 與斷電沒有辦法保證。
+- **路徑規則**：所有路徑都相對於 `--root`。絕對路徑、`..`、NUL、反斜線、`~`、磁碟機代號、超過 512 字元一律拒絕；每一段都不能是符號連結；解析後必須留在 `--root` 內。`templates/` 與規格永遠讀本倉庫。
 - **`--root` 就是你的信任宣告**：它底下的東西會被讀進驗證器。從網路下載的世界包，請自己判斷是否信任（與 `kernel/runtime/README.md` 的說明一致）。
+- **`audit_pack` 會再確認一次自己審的東西**：稽核前後都要求目標的 realpath 等於它自己的路徑；稽核期間被換成符號連結就丟棄該份報告，不會把 `--root` 外的目錄算成通過。
+- **一次只做一件事，而且不能中斷**：伺服器是單執行緒的，呼叫期間不讀 stdin、也不處理 `ping`；`audit_pack` 最多走訪 500 個區域（超過即列為 discovery 錯誤，`--strict` 下就是不通過），耗時與世界包大小成正比。要中斷長時間的驗證，只能送訊號結束行程。
 - 已知限制：
-  - `validate_zone_files` 的規格上限是 64 個檔案、單檔 256 KiB、總量 2 MiB；但單行 JSON-RPC 上限 1 MiB 更嚴，實務上單次請求塞不到 2 MiB。
+  - `validate_zone_files` 上限是 64 個檔案、單檔 256 KiB、總量 768 KiB（比單行上限低，所以總量檢查真的會被觸發）。
+  - `content` 與 `structuredContent` 各佔一份時（`get_spec`、`get_template`、`audit_pack` 的報告）單份上限降為 128 KiB，讓整份回傳仍不超過 256 KiB。
+  - `validate_zone`／`validate_zone_files` 的 `errors` 最多列出 200 條，第 201 條是「另有 N 個錯誤未列出（共 M 個）」。
   - `nexus_convert` 的 `target_profile` 只接受 `scripts/nexus_convert.py` 目前的三個世界設定檔（schema 的 enum 就是那份清單）。
   - 驗證結果只反映 runtime 目前支援的格式；`boss.md`、`item.md`、`skill.yaml`、`audio.md`、`guild.md` 這些範本還沒有 runtime 層級的驗證，`scaffold_zone` 也不會產生它們。

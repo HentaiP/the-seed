@@ -198,12 +198,22 @@ class _UniqueKeyLoader(yaml.SafeLoader):
 
 
 def _construct_unique_mapping(loader, node, deep=False):
-    seen = []
+    # A set keeps the duplicate check linear in the number of keys; YAML allows unhashable
+    # keys (a sequence or mapping as a key), so those fall back to a comparison list.
+    seen: set = set()
+    seen_unhashable: list = []
     for key_node, _ in node.value:
         key = loader.construct_object(key_node, deep=deep)
-        if key in seen:
+        try:
+            duplicate = key in seen
+        except TypeError:
+            duplicate = any(key == other for other in seen_unhashable)
+            if not duplicate:
+                seen_unhashable.append(key)
+        else:
+            seen.add(key)
+        if duplicate:
             raise yaml.constructor.ConstructorError(None, None, f"duplicate key {key!r}", key_node.start_mark)
-        seen.append(key)
     return yaml.SafeLoader.construct_mapping(loader, node, deep=deep)
 
 
@@ -219,6 +229,8 @@ def load_yaml(text: str):
         return yaml.load(text, Loader=_UniqueKeyLoader)  # noqa: S506 - SafeLoader subclass
     except yaml.YAMLError:
         raise
+    except RecursionError as e:  # deeply nested input is this file's problem, not the caller's
+        raise yaml.YAMLError(f"nesting is too deep ({_short(e)})") from None
     except (ValueError, TypeError, OverflowError) as e:
         raise yaml.YAMLError(str(e)) from e
 
@@ -772,9 +784,10 @@ def cross_validate(zone: Zone) -> None:
             errors.append(f"quests/{q.path.name}: declares no world flags")
 
 
-def find_zone_dirs(root: Path, errors: list[str] | None = None) -> list[Path]:
+def find_zone_dirs(root: Path, errors: list[str] | None = None, max_zones: int | None = None) -> list[Path]:
     """Directories (below ROOT, excluding .git/ and templates/) that hold an environment.yaml.
-    Directories that cannot be read are reported in `errors` instead of being skipped silently."""
+    Directories that cannot be read are reported in `errors` instead of being skipped silently.
+    `max_zones` stops the walk at that many zones and reports the truncation in `errors`."""
     root = root if Path(root).is_absolute() else Path(os.getcwd()) / root
     out = []
 
@@ -787,6 +800,12 @@ def find_zone_dirs(root: Path, errors: list[str] | None = None) -> list[Path]:
         dirnames[:] = sorted(d for d in dirnames if not (not rel and d in (".git", "templates")) and d != ".git")
         if "environment.yaml" in filenames or os.path.lexists(Path(dirpath) / "environment.yaml"):
             out.append(Path(dirpath))
+            if max_zones is not None and len(out) > max_zones:
+                out = out[:max_zones]
+                if errors is not None:
+                    errors.append(f"more than {max_zones} zones below {Path(root).name or root}: "
+                                  "the walk stopped at the cap")
+                break
     return sorted(out)
 
 
@@ -1478,11 +1497,11 @@ class Session:
 
 # --------------------------------------------------------------------------- audit
 
-def run_audit(root: Path, strict: bool = False) -> tuple[str, int]:
+def run_audit(root: Path, strict: bool = False, max_zones: int | None = None) -> tuple[str, int]:
     if not root.is_dir():
         return f"audit root not found: {root}", 2
     discovery: list[str] = []
-    zone_dirs = find_zone_dirs(root, discovery)
+    zone_dirs = find_zone_dirs(root, discovery, max_zones=max_zones)
     lines = ["# World-pack validation", "",
              "Every zone must match the Seed formats exactly (kernel/runtime/README.md). Zones with errors refuse to run.", ""]
     failed = 0
