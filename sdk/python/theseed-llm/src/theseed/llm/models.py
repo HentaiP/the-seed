@@ -12,7 +12,7 @@ A configuration object (strict: unknown keys are refused, numbers are finite):
                        "headers": {"X-Example-Session": "{session}"}},
      "decision":      {"via": "text"}  or  {"model": "..."}           (a dedicated service: POST <base>/decide)
                       or  {"model": "...", "endpoint": "https://host/path"}   (a typed-questions service at that URL)
-     "embedding":     {"model": "...", "dimensions": 256},
+     "embedding":     {"model": "...", "dimensions": 256}     (POST <base>/embeddings; or "endpoint": its whole URL)
      "speech":        {"model": "...", "voice": "..."},
      "transcription": {"model": "..."}}
 
@@ -48,7 +48,7 @@ _STAND_INS = {"text": UnconfiguredText, "decision": UnconfiguredDecision, "embed
 _COMMON = {"model", "base_url", "api_key_env", "timeout", "user_agent", "headers"}       # headers: never at the top
 _SECTION_KEYS = {"text": _COMMON | {"temperature", "max_tokens", "extra_body"},
                  "decision": _COMMON | {"via", "temperature", "endpoint"},
-                 "embedding": _COMMON | {"dimensions"},
+                 "embedding": _COMMON | {"dimensions", "endpoint"},
                  "speech": _COMMON | {"voice"},
                  "transcription": set(_COMMON)}
 _TOP_KEYS = {"base_url", "api_key_env", "timeout", "user_agent", *CAPABILITIES}
@@ -141,6 +141,8 @@ def _build(config: Mapping, environ: Mapping) -> ModelSet:
         unknown = sorted(str(k) for k in set(section) - _SECTION_KEYS[name])
         if unknown:
             raise ValueError(f"{name}: unknown keys {unknown}; the section takes {sorted(_SECTION_KEYS[name])}")
+        if "endpoint" in section and "base_url" in section:
+            raise ValueError(f"{name}: give the endpoint (the whole URL) or a base_url, not both")
         sections[name] = {**defaults, **section}
     built = {}
     for name in ("text", "embedding", "speech", "transcription"):
@@ -165,8 +167,6 @@ def _build(config: Mapping, environ: Mapping) -> ModelSet:
         elif via != "http":
             raise ValueError("decision: via is text or http")
         elif "endpoint" in decision:
-            if "base_url" in config["decision"]:
-                raise ValueError("decision: give the endpoint (the whole URL) or a base_url, not both")
             if "model" not in decision:
                 raise ValueError("decision: a typed-questions endpoint needs a model")
             try:
@@ -221,7 +221,8 @@ def _make(name: str, section: Mapping, environ: Mapping):
         dimensions = section.get("dimensions")
         if dimensions is not None:
             _number(dimensions, "dimensions", 1, 16_384, True)
-        return OpenAIEmbedding(base_url, model, api_key=key, dimensions=dimensions, timeout=timeout, **agent)
+        return OpenAIEmbedding(base_url, model, api_key=key, dimensions=dimensions, timeout=timeout,
+                               route=None if where == "endpoint" else "embeddings", **agent)
     if name == "speech":
         voice = section.get("voice")
         return OpenAISpeech(base_url, model, voice=voice, api_key=key, timeout=timeout, **agent)

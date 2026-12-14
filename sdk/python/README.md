@@ -96,6 +96,8 @@ seed-mcp --root <pack> --checkout <the-seed 的 clone>          # 不是從 chec
 
 決策也可以交給型別化問題的決策服務（`TypedQuestionsHTTP`）：`--decision-endpoint <URL> --decision-model <name>`，或 models 設定檔 `decision` 區段的 `endpoint` 加 `model`（`endpoint` 與 `base_url`、`via: text` 不能同時給）。請求原樣送到這個完整的 URL，不另外接任何路徑：`{"model", "state", "questions"}`，其中 `state` 是狀態的精簡 JSON 文字（鍵排序，送出前同樣受 24 KB 上限），`yes_no` 以 `noul` 型別送出，`choice` 送出它的候選物件，`score` 送出各等級的說明（依序，即服務回答時用的標籤）。回覆裡每一題都要有答案且型別相符：`noul` 是 0 到 1 的機率（≥ 0.5 算是）；`choice` 必須是列出的候選，機率表只能列候選；`score` 的 `legend` 必須依序就是送出的等級說明，答案取機率最高的等級（同分取較低的）。任何一題不合，整個結果就是 `error`（不引用回覆內容）；多出來的答案不理會。
 
+向量模型也可以用一個完整的 URL 設定：`--embedding-endpoint <URL>`（或 models 設定檔 `embedding` 區段的 `endpoint`，不能和 `base_url` 同時給），因為有些服務的向量端點和文字端點不在同一個基底底下。請求原樣送到這個 URL（不另外接 `/embeddings`），其餘規則相同；有設定 `--embedding-dimensions`／`dimensions` 時照樣送出 `dimensions`。
+
 每個 `seed` 子指令跑的都是它所取代的舊入口的同一段程式，輸出相同（`tests/test_cli.py` 逐位元組比對）。不安裝也能用：舊的入口（`kernel/runtime/seed_runtime.py`、`kernel/runtime/boundary_probe.py`、`scripts/seed_mcp.py`、`scripts/nexus_convert.py`）會自己把 `sdk/python/*/src` 加進 `sys.path`，參數與輸出照舊，也照舊提供原本的名稱給 import 它們的程式。
 
 ## 開發

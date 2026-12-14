@@ -104,7 +104,7 @@ def add_model_options(ap: argparse.ArgumentParser) -> None:
 
 
 SIDE_CAPABILITIES = ("decision", "embedding", "speech", "transcription")
-ENDPOINT_CAPABILITIES = ("decision",)       # those that can be given as one whole URL (--<capability>-endpoint)
+ENDPOINT_CAPABILITIES = ("decision", "embedding")    # those that can be given as one whole URL (--<capability>-endpoint)
 
 
 def add_capability_options(ap: argparse.ArgumentParser) -> None:
@@ -121,6 +121,8 @@ def add_capability_options(ap: argparse.ArgumentParser) -> None:
                        help="a typed-questions decision service at exactly this URL (with --decision-model)")
     group.add_argument("--decision-via-text", action="store_true",
                        help="answer decisions with the text model (memory recall filtering)")
+    group.add_argument("--embedding-endpoint", metavar="URL",
+                       help="the embedding endpoint as one whole URL, nothing appended (instead of --embedding-base-url)")
     group.add_argument("--embedding-dimensions", type=int, metavar="N", help="the vector size to ask for")
 
 

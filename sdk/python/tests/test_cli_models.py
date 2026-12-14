@@ -28,7 +28,8 @@ for _src in reversed(SOURCES):
         sys.path.insert(0, _src)
 
 from theseed.cli import commands, runtime  # noqa: E402
-from theseed.llm import USER_AGENT, DecisionHTTP, ModelSet, TextBackedDecision, TypedQuestionsHTTP  # noqa: E402
+from theseed.llm import (USER_AGENT, DecisionHTTP, ModelSet, OpenAIEmbedding, TextBackedDecision,  # noqa: E402
+                         TypedQuestionsHTTP)
 
 EXAMPLE = REPO / "kernel" / "runtime" / "examples" / "mistweir"
 ZONE = EXAMPLE / "zones" / "zone-001"
@@ -226,6 +227,15 @@ class CapabilityOptionTests(unittest.TestCase):
         with self.assertRaises(ValueError) as caught:                                    # run() reports it as a usage error
             self.configure("--decision-endpoint", url)
         self.assertIn("needs a model", str(caught.exception))
+
+    def test_an_embedding_endpoint_is_its_whole_url(self):
+        url = "http://127.0.0.1:9/inference/v2/vectors"
+        models = self.configure("--embedding-endpoint", url, "--embedding-model", "vec", "--embedding-dimensions", "256")
+        self.assertIsInstance(models.embedding, OpenAIEmbedding)
+        self.assertEqual((models.embedding.endpoint.url(models.embedding.route), models.embedding.asked), (url, 256))
+        under_base = self.configure("--embedding-model", "vec").embedding
+        self.assertEqual(under_base.endpoint.url(under_base.route), "http://127.0.0.1:9/v1/embeddings")
+        self.assertIn("do not go together", self.refused("--embedding-endpoint", url, "--embedding-base-url", url))
 
 
 if __name__ == "__main__":

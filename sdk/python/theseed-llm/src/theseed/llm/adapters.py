@@ -1,7 +1,8 @@
 """OpenAI-compatible adapters for embeddings, speech and transcription, on the one HTTP client (`Endpoint`).
 
 * `OpenAIEmbedding(base_url, model)`: `POST <base>/embeddings` with `{"model", "input": [texts]}` (and `dimensions` when
-  one is asked for), answered by `{"data": [{"index", "embedding"}, ...]}`.
+  one is asked for), answered by `{"data": [{"index", "embedding"}, ...]}`; with `route=None`, `base_url` is the whole
+  endpoint URL (some services serve embeddings under another base than chat) and nothing is appended to it.
 * `OpenAISpeech(base_url, model, voice=)`: `POST <base>/audio/speech` with `{"model", "voice", "input",
   "response_format": "wav"}`, answered by the audio bytes.
 * `OpenAITranscription(base_url, model)`: `POST <base>/audio/transcriptions`, multipart `file`, `model` and (when given)
@@ -38,18 +39,21 @@ def _language(lang: str | None) -> str | None:
 
 
 class OpenAIEmbedding(EndpointAdapter):
-    """Vectors from an OpenAI-compatible `/embeddings` endpoint. `dimensions`, when given, is sent and every vector must
-    have it; otherwise the first answer fixes it and every later one must agree. `capabilities()` states `model_id` (the
-    model's name) and `dimensions` (0 until known): the key an index of these vectors is versioned by."""
+    """Vectors from an OpenAI-compatible `/embeddings` endpoint: `route` below `base_url`, or `base_url` itself when
+    `route` is None (the whole URL, as configured). `dimensions`, when given, is sent and every vector must have it;
+    otherwise the first answer fixes it and every later one must agree. `capabilities()` states `model_id` (the model's
+    name) and `dimensions` (0 until known): the key an index of these vectors is versioned by."""
 
     def __init__(self, base_url: str, model: str, *, api_key: str | None = None, dimensions: int | None = None,
-                 timeout: float = 60, user_agent: str | None = None, headers=None, session_id: str | None = None):
+                 timeout: float = 60, user_agent: str | None = None, headers=None, session_id: str | None = None,
+                 route: str | None = "embeddings"):
         if dimensions is not None and (isinstance(dimensions, bool) or not isinstance(dimensions, int)
                                        or not 1 <= dimensions <= MAX_DIMENSIONS):
             raise ValueError(f"dimensions is a number from 1 to {MAX_DIMENSIONS}")
         self.endpoint = Endpoint(base_url, api_key=api_key, timeout=timeout, user_agent=user_agent, headers=headers,
                                  session_id=session_id)
         self.model, self.asked, self.dimensions = model, dimensions, dimensions or 0
+        self.route = route
 
     def capabilities(self) -> EmbeddingCapability:
         return EmbeddingCapability(configured=True, dimensions=self.dimensions, model_id=self.model)
@@ -67,7 +71,7 @@ class OpenAIEmbedding(EndpointAdapter):
         payload = {"model": self.model, "input": texts}
         if self.asked:
             payload["dimensions"] = self.asked
-        answer = self.endpoint.post_json("embeddings", payload)
+        answer = self.endpoint.post_json(self.route, payload)
         rows = answer.get("data") if isinstance(answer, dict) else None
         if not isinstance(rows, list) or len(rows) != len(texts):
             raise ValueError("malformed embeddings: one vector per text is expected")

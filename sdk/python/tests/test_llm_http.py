@@ -622,6 +622,27 @@ class AdapterShapeTests(unittest.TestCase):
         self.assertEqual(learned.capabilities().dimensions, 2)
         self.assertEqual(model.embed([]), [])
 
+    def test_an_embedding_endpoint_can_be_its_whole_url(self):
+        answer = json_answer({"data": [{"index": 0, "embedding": [0.5, 0.5, 0.0, 0.0]}]})
+        stub = Stub(self, {"/inference/v2/vectors": answer, "/v1/embeddings": answer})
+        url = stub.base + "/inference/v2/vectors?tier=b"
+        whole = OpenAIEmbedding(url, "vec-model", dimensions=4, route=None)
+        self.assertEqual(whole.embed(["燈亮了"]), [[0.5, 0.5, 0.0, 0.0]])
+        models = ModelSet.from_config({"base_url": stub.base + "/v1", "text": {"model": "t"},
+                                       "embedding": {"model": "vec-model", "endpoint": url, "dimensions": 4}}, environ={})
+        models.embedding.embed(["燈亮了"])
+        ModelSet.from_config({"base_url": stub.base + "/v1", "embedding": {"model": "e"}}, environ={}).embedding.embed(["x"])
+        self.assertEqual([r["path"] for r in stub.requests], ["/inference/v2/vectors?tier=b"] * 2 + ["/v1/embeddings"])
+        self.assertEqual([json.loads(r["body"]).get("dimensions") for r in stub.requests], [4, 4, None])
+        for section, why in (({"model": "e", "endpoint": url, "base_url": url}, "not both"),
+                             ({"model": "e", "endpoint": "file:///etc/x"}, "base URL must be")):
+            with self.subTest(section=section), self.assertRaises(ValueError) as caught:
+                ModelSet.from_config({"embedding": section}, environ={})
+            self.assertIn(why, str(caught.exception))
+        with self.assertRaises(ValueError) as caught:                         # the text model takes a base URL only
+            ModelSet.from_config({"text": {"model": "t", "endpoint": url}}, environ={})
+        self.assertIn("unknown keys", str(caught.exception))
+
     def test_embeddings_that_do_not_fit_the_request_are_refused(self):
         bad = {"count": [{"index": 0, "embedding": [1.0]}],
                "index twice": [{"index": 0, "embedding": [1.0]}, {"index": 0, "embedding": [1.0]}],
