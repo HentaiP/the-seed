@@ -71,6 +71,7 @@ SaveGame(store.root).write(session, lock)              # saves/one/world.json（
 
 ```bash
 seed validate kernel/runtime/examples/mistweir/zones/zone-001 --pack-root kernel/runtime/examples/mistweir
+python -m theseed.cli validate kernel/runtime/examples/mistweir/zones/zone-001 --pack-root kernel/runtime/examples/mistweir   # 同 seed
 seed audit kernel/runtime/examples/mistweir --strict
 seed preview kernel/runtime/examples/mistweir/zones/zone-001 --pack-root kernel/runtime/examples/mistweir
 seed play <zone> --pack-root <pack> --base-url <url> --model <name>      # 金鑰只從 SEED_LLM_API_KEY 讀

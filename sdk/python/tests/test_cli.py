@@ -52,6 +52,10 @@ def seed(*args: str, stdin: str | None = None):
     return run([sys.executable, "-B", "-c", SEED, *args], stdin)
 
 
+def seed_module(*args: str, stdin: str | None = None):
+    return run([sys.executable, "-B", "-m", "theseed.cli", *args], stdin)
+
+
 class SameOutputTests(unittest.TestCase):
     def assert_same(self, new, legacy):
         self.assertEqual(new, legacy)
@@ -104,6 +108,16 @@ class SameOutputTests(unittest.TestCase):
         legacy = old(OLD_PROBE, "--zone", str(ZONE), "--pack-root", str(EXAMPLE))
         self.assertEqual((code, out), (legacy[0], legacy[1]))
         self.assertEqual(err.splitlines()[-1].split(": error: ")[1], legacy[2].splitlines()[-1].split(": error: ")[1])
+
+    def test_python_m_theseed_cli_is_seed(self):
+        for args in (["validate", str(ZONE), "--pack-root", str(EXAMPLE)], ["audit", str(EXAMPLE), "--strict"],
+                     ["preview", str(ZONE), "--pack-root", str(EXAMPLE)], ["nexus", "--test"], ["--help"], ["play", "--help"],
+                     [], ["validate", str(EXAMPLE / "no-such-zone"), "--pack-root", str(EXAMPLE)]):
+            with self.subTest(args=args[:1]):
+                self.assert_same(seed_module(*args), seed(*args))
+        code, out, _ = seed_module("--help")
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith("usage: seed "))
 
     def test_nexus(self):
         for flag in ("--test", "--demo"):

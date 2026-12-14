@@ -2,7 +2,7 @@
 # Install check for The Seed SDK, in two fresh virtual environments:
 #   1. every package installed editable, one by one in dependency order, then the meta package `the-seed`;
 #   2. the meta package installed normally (not editable) from wheels built from these local paths.
-# In each: `seed --help`, `seed-mcp --help`, `seed audit kernel/runtime/examples/mistweir --strict` and
+# In each: `seed --help`, `python -m theseed.cli --help`, `seed-mcp --help`, `seed audit kernel/runtime/examples/mistweir --strict` and
 # `seed nexus --test`, and the packages must come from where that kind of install puts them. `seed-mcp` must start: from
 # the checkout it runs from (editable), or, installed outside any checkout, only with `--checkout` (without it, it exits 2
 # with one line naming the option).
@@ -56,12 +56,13 @@ commands_in() {   # commands_in <venv> <label>
     label=$2
     cd "$REPO"
     "$venv/bin/seed" --help >/dev/null
+    "$venv/bin/python" -m theseed.cli --help >/dev/null
     "$venv/bin/seed-mcp" --help >/dev/null
     "$venv/bin/seed" audit kernel/runtime/examples/mistweir --strict >"$WORK/audit.out"
     grep -q "## ✓ zones/zone-001" "$WORK/audit.out"
     "$venv/bin/seed" nexus --test >/dev/null
     where=$("$venv/bin/python" -c "import theseed.core, theseed.cli; print(theseed.core.__file__)")
-    echo "$label: seed --help, seed-mcp --help, seed audit --strict, seed nexus --test passed (theseed.core from $where)"
+    echo "$label: seed --help, python -m theseed.cli --help, seed-mcp --help, seed audit --strict, seed nexus --test passed (theseed.core from $where)"
     found=$("$venv/bin/python" -c "from theseed.mcp import tools; print(tools.REPO_DIR or '')")
     if [ -z "$found" ]; then
         if "$venv/bin/seed-mcp" --root kernel/runtime/examples/mistweir </dev/null 2>"$WORK/mcp.err"; then

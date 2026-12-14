@@ -1,8 +1,8 @@
 """The Seed command line: `seed` (validate, audit, play, preview, probe, nexus) and `seed-mcp`.
 
-The `the-seed` distribution installs both and depends on every SDK package at the same version. The runtime's own
-command (`kernel/runtime/seed_runtime.py`) is `theseed.cli.runtime`; `theseed.cli.signals` is how a command ends when
-it is asked to.
+The `the-seed` distribution installs both and depends on every SDK package at the same version; `python -m theseed.cli`
+is `seed` too. The runtime's own command (`kernel/runtime/seed_runtime.py`) is `theseed.cli.runtime`;
+`theseed.cli.signals` is how a command ends when it is asked to.
 """
 
 
