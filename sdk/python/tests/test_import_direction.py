@@ -16,7 +16,9 @@ A package may import what it depends on, directly or through the packages it dep
 no IO at all. Descriptor-relative file access (`dir_fd`, `O_NOFOLLOW`, `O_DIRECTORY`, `os.open`, `fstat`) and the
 operating system's own interfaces (`ctypes`, `msvcrt`, `_winapi`, `winreg`, `fcntl`: the windows backend's handles) are
 `theseed.fs`'s alone, and process signals are named only by the command line's helper and the MCP stdio transport.
-Each distribution's pyproject.toml declares the siblings it imports, and none outside the graph.
+Each distribution's pyproject.toml declares the siblings it imports, and none outside the graph. The server
+(server/seed-server, `theseed_server`) stands outside the SDK: no SDK module imports it or anything the server depends on,
+and the server declares the SDK packages it imports.
 
     python sdk/python/tests/test_import_direction.py
 """
@@ -29,6 +31,7 @@ import unittest
 from pathlib import Path
 
 SDK = Path(__file__).resolve().parents[1]
+SERVER = SDK.parents[1] / "server" / "seed-server"
 
 #: The direct edges of the graph above.
 GRAPH: dict[str, set[str]] = {
@@ -235,6 +238,34 @@ class ImportDirectionTests(unittest.TestCase):
                 self.assertIn(f'"{distribution}==0.1.0"', text)
         for distribution in DISTRIBUTIONS.values():
             self.assertIn('requires-python = ">=3.11"', (SDK / distribution / "pyproject.toml").read_text(encoding="utf-8"))
+
+
+class ServerOutsideTheSdkTests(unittest.TestCase):
+    """The server may depend on the SDK; the SDK never depends on the server, nor on what the server depends on."""
+
+    def server_requirements(self) -> list[str]:
+        text = (SERVER / "pyproject.toml").read_text(encoding="utf-8")
+        block = re.search(r"^dependencies = \[(.*?)\]", text, re.S | re.M)
+        return [re.split(r"[<>=!~ ;\[]", r, maxsplit=1)[0] for r in re.findall(r'"([^"]+)"', block.group(1))]
+
+    def test_no_sdk_module_imports_the_server_or_its_dependencies(self):
+        others = {name.lower().replace("-", "_") for name in self.server_requirements()
+                  if name not in DISTRIBUTIONS.values()}
+        problems = []
+        for _, module, path in modules():
+            imported = {name.lower() for name in top_level_imports(ast.parse(path.read_text(encoding="utf-8")))}
+            problems += [f"{module} imports {name}" for name in sorted(imported & (others | {"theseed_server"}))]
+        self.assertEqual(problems, [])
+
+    def test_the_server_declares_the_sdk_packages_it_imports(self):
+        declared = {name for name in self.server_requirements() if name in DISTRIBUTIONS.values()}
+        used = set()
+        for path in sorted((SERVER / "src" / "theseed_server").glob("*.py")):
+            imported = theseed_imports(ast.parse(path.read_text(encoding="utf-8")), "theseed.server") - {"server"}
+            used |= {DISTRIBUTIONS[p] for p in imported}             # ("server": its own relative imports)
+        self.assertTrue(used)
+        self.assertLessEqual(used, declared)
+        self.assertNotIn("the-seed", declared)                  # not the command line: the packages it serves
 
 
 class TheChecksCatchWhatTheyAreForTests(unittest.TestCase):

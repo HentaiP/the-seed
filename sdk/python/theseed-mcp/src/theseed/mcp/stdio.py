@@ -124,12 +124,33 @@ def encode_message(payload: dict | list, *, omit_null_id: bool = False) -> bytes
 
 
 class SeedServer(SeedTools):
-    """One MCP session over one trusted pack root: the tools (`SeedTools`) behind the JSON-RPC protocol."""
+    """One MCP session over one trusted pack root: the tools (`SeedTools`) behind the JSON-RPC protocol.
+
+    `SeedServer(root, checkout)` opens its own roots (the stdio transport: one process, one session).
+    `SeedServer.over(tools)` is a session over tools that are open already (a transport that serves many sessions over
+    one pinned root, as the HTTP server does): it has its own protocol state and shares everything else."""
 
     def __init__(self, root, checkout=None):
         super().__init__(root, checkout)
         self.initialized = False
         self.protocol_version: str | None = None
+
+    @classmethod
+    def over(cls, tools: SeedTools) -> "SeedServer":
+        """A new session over `tools`, opened already: the same roots, the same tools and the same answers as a session
+        that opened them itself, a protocol state of its own (not initialized yet). Closing it closes nothing: the
+        roots belong to `tools` and to whoever opened them."""
+        session = cls.__new__(cls)
+        session.__dict__.update(tools.__dict__)
+        session.__dict__["_shared_tools"] = tools
+        session.initialized = False
+        session.protocol_version = None
+        return session
+
+    def close(self) -> None:
+        """Release the roots this session opened (a session made by `over` opened none)."""
+        if "_shared_tools" not in self.__dict__:
+            super().close()
 
     # ---------------------------------------------------------------- JSON-RPC
 

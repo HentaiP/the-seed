@@ -1,0 +1,482 @@
+#!/usr/bin/env python3
+"""The seed-server, in this process on 127.0.0.1 (offline): the token, the routes, the limits, the sessions, and answers
+that are byte for byte the stdio transport's for the same requests.
+
+    python server/seed-server/tests/test_server.py
+"""
+
+from __future__ import annotations
+
+import http.client
+import io
+import json
+import os
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[2]
+SOURCES = [str(p) for p in sorted((REPO / "sdk" / "python").glob("*/src"))] + [str(HERE.parent / "src")]
+for _src in reversed(SOURCES):
+    if _src not in sys.path:
+        sys.path.insert(0, _src)
+
+from theseed.mcp.stdio import SeedServer  # noqa: E402
+from theseed.mcp.tools import SeedTools  # noqa: E402
+from theseed_server import token as tokens  # noqa: E402
+from theseed_server.app import start  # noqa: E402
+from theseed_server.settings import Settings, read_config  # noqa: E402
+
+EXAMPLE = REPO / "kernel" / "runtime" / "examples" / "mistweir"
+WINDOWS = os.name == "nt"
+WORLD = 'display_name: 測試世界\nruleset:\n  magic_system: none\n'
+ZONE_FILES = {
+    "README.md": '---\nzone_id: "zone-x"\nname: "X"\n---\n\n# X\n',
+    "environment.yaml": ('zone_id: "zone-x"\natmosphere:\n  temperature_c: 18\nhearing:\n  layers: [wind]\n'
+                         "touch:\n  ground_materials: [stone]\nsmell:\n  ambient_scents: [moss]\nvision:\n  sky_preset: clear\n"),
+}
+
+
+def initialize(version: str = "2025-11-25", rid=1) -> dict:
+    return {"jsonrpc": "2.0", "id": rid, "method": "initialize",
+            "params": {"protocolVersion": version, "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}}
+
+
+def call(rid, tool, **arguments) -> dict:
+    return {"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}
+
+
+class Running(unittest.TestCase):
+    """A server started in this process, served from a thread, stopped and closed when the test ends."""
+
+    def setUp(self):
+        self.base = Path(os.path.realpath(tempfile.mkdtemp(prefix="seed-server-")))
+        self.addCleanup(shutil.rmtree, self.base, True)
+
+    def start(self, root: Path = EXAMPLE, **overrides):
+        self.log = io.StringIO()
+        settings = Settings(root=root, data=self.base / "data", checkout=REPO, port=0, **overrides).check()
+        server, app, made = start(settings, log=self.log)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+
+        def stop():
+            server.shutdown()
+            server.server_close()
+            app.close()
+        self.addCleanup(stop)
+        self.server, self.app, self.made = server, app, made
+        self.port = server.server_address[1]
+        return app
+
+    def request(self, method: str, path: str, body=None, headers: dict | None = None, auth: str | None = "token"):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
+        try:
+            sent = dict(headers or {})
+            if auth == "token":
+                sent["Authorization"] = f"Bearer {self.app.token}"
+            elif auth is not None:
+                sent["Authorization"] = auth
+            data = None
+            if body is not None:
+                data = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+                sent.setdefault("Content-Type", "application/json")
+                sent.setdefault("Accept", "application/json, text/event-stream")
+            connection.request(method, path, body=data, headers=sent)
+            answer = connection.getresponse()
+            return answer.status, {k.lower(): v for k, v in answer.getheaders()}, answer.read()
+        finally:
+            connection.close()
+
+    def rpc(self, message, sid: str | None = None, version: str | None = None, **headers):
+        sent = dict(headers)
+        if sid is not None:
+            sent["Mcp-Session-Id"] = sid
+        if version is not None:
+            sent["MCP-Protocol-Version"] = version
+        return self.request("POST", "/mcp", message, sent)
+
+    def session(self, version: str = "2025-11-25") -> str:
+        status, headers, body = self.rpc(initialize(version))
+        self.assertEqual(status, 200, body)
+        sid = headers["mcp-session-id"]
+        self.assertEqual(self.rpc({"jsonrpc": "2.0", "method": "notifications/initialized"}, sid)[0], 202)
+        return sid
+
+
+class TokenTests(Running):
+    def test_the_token_is_made_once_privately_and_shown_only_by_its_fingerprint(self):
+        self.start()
+        token_file = self.base / "data" / "secrets" / "token"
+        token = token_file.read_bytes().decode("ascii")
+        self.assertEqual((self.made, token), (True, self.app.token))
+        self.assertRegex(token, r"\A[A-Za-z0-9_-]{43}\Z")
+        if not WINDOWS:
+            self.assertEqual(stat.S_IMODE(token_file.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(token_file.parent.stat().st_mode), 0o700)
+        else:
+            from theseed.fs import SaveRoot, _windows
+            with SaveRoot.open(self.base / "data") as data, _windows.open_file(data.handle, ["secrets", "token"]) as h:
+                self.assertEqual(_windows.security_text(h), f"D:P(A;;FA;;;{_windows.current_user_sid()})")
+        self.assertEqual(tokens.fingerprint(token), __import__("hashlib").sha256(token_file.read_bytes()).hexdigest()[:8])
+        self.assertIn(f"fingerprint {tokens.fingerprint(token)}", self.log.getvalue())
+        self.assertNotIn(token, self.log.getvalue())
+        self.request("GET", "/health")
+        self.request("POST", "/mcp", initialize())
+        self.assertNotIn(token, self.log.getvalue())                 # nor in a line about a request
+        again = Settings(root=EXAMPLE, data=self.base / "data", checkout=REPO, port=0).check()
+        server, app, made = start(again, log=io.StringIO())
+        server.server_close()
+        app.close()
+        self.assertEqual((made, app.token), (False, token))         # the next start uses the same token
+
+    def test_a_token_file_that_holds_no_token_stops_the_start(self):
+        (self.base / "data" / "secrets").mkdir(parents=True)
+        (self.base / "data" / "secrets" / "token").write_bytes(b"short")
+        with self.assertRaises(tokens.TokenError) as caught:
+            self.start()
+        self.assertNotIn("short", str(caught.exception))
+
+    def test_the_comparison_takes_the_whole_token(self):
+        self.assertTrue(tokens.matches("a" * 40, "a" * 40))
+        for given in (None, "", "a" * 39, "a" * 41, "b" + "a" * 39, "a" * 40 + "é"):
+            self.assertFalse(tokens.matches(given, "a" * 40), given)
+
+
+class RouteTests(Running):
+    def setUp(self):
+        super().setUp()
+        self.start()
+
+    def test_every_route_but_health_needs_the_token(self):
+        for method, path, body in (("POST", "/mcp", initialize()), ("GET", "/mcp", None), ("DELETE", "/mcp", None),
+                                   ("GET", "/play/session", None), ("GET", "/assets/a.glb", None), ("GET", "/nope", None)):
+            for auth in (None, "Bearer wrong-token-of-the-right-length-not-the-token", "Basic dXNlcjpwYXNz",
+                         f"Bearer {self.app.token}x", self.app.token):
+                with self.subTest(method=method, path=path, auth=auth and auth[:12]):
+                    status, headers, _ = self.request(method, path, body, auth=auth)
+                    self.assertEqual(status, 401)
+                    self.assertEqual(headers["www-authenticate"], 'Bearer realm="seed-server"')
+        self.assertEqual(self.request("POST", "/mcp", initialize(), auth=f"bearer {self.app.token}")[0], 200)
+
+    def test_health_says_ok_or_fail_and_nothing_else(self):
+        self.assertEqual(self.request("GET", "/health", auth=None), (200, mock.ANY, b"ok\n"))
+        status, headers, body = self.request("HEAD", "/health", auth=None)
+        self.assertEqual((status, body, headers["content-length"]), (200, b"", "3"))
+        self.assertEqual(self.request("POST", "/health", b"{}", auth=None)[0], 405)
+
+    def test_the_reserved_routes_answer_501_in_one_line(self):
+        for path in ("/play", "/play/turn", "/assets", "/assets/models/a.glb"):
+            with self.subTest(path):
+                status, headers, body = self.request("GET", path)
+                self.assertEqual(status, 501)
+                self.assertEqual(body.count(b"\n"), 1)
+                self.assertIn(b"RFC", body)
+
+    def test_unknown_routes_and_methods(self):
+        self.assertEqual(self.request("GET", "/nope")[0], 404)
+        status, headers, body = self.request("GET", "/mcp")
+        self.assertEqual((status, headers["allow"]), (405, "POST, DELETE"))
+        self.assertEqual(self.request("PUT", "/mcp", b"{}")[0], 405)
+
+    def test_an_origin_that_was_not_allowed_is_refused(self):
+        self.assertEqual(self.rpc(initialize(), Origin="http://evil.example")[0], 403)
+        self.assertEqual(self.rpc(initialize(), Origin="null")[0], 403)
+        self.assertEqual(self.rpc(initialize())[0], 200)                       # no Origin: not a browser page
+
+
+class BodyTests(Running):
+    def setUp(self):
+        super().setUp()
+        self.start(max_body_bytes=4096)
+
+    def raw(self, head: bytes) -> bytes:
+        with socket.create_connection(("127.0.0.1", self.port), timeout=30) as s:
+            s.sendall(head)
+            chunks = []
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            return b"".join(chunks)
+
+    def test_an_oversized_body_is_refused_before_it_is_read(self):
+        answer = self.raw(b"POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + self.app.token.encode()
+                          + b"\r\nContent-Type: application/json\r\nContent-Length: 10000000\r\n\r\n")
+        self.assertTrue(answer.startswith(b"HTTP/1.1 413 "), answer[:80])       # answered without the body ever coming
+        self.assertEqual(self.rpc(b"[" + b"1," * 2100 + b"1]")[0], 413)
+
+    def test_the_body_must_be_json_with_a_length(self):
+        self.assertEqual(self.request("POST", "/mcp", b"{}", {"Content-Type": "text/plain"})[0], 415)
+        self.assertEqual(self.request("POST", "/mcp", b"{}", {"Accept": "text/html"})[0], 406)
+        answer = self.raw(b"POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + self.app.token.encode()
+                          + b"\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n")
+        self.assertTrue(answer.startswith(b"HTTP/1.1 411 "), answer[:80])
+        status, _, body = self.rpc(b"{not json")
+        self.assertEqual((status, json.loads(body)["error"]["code"]), (400, -32700))
+
+
+class SessionTests(Running):
+    def setUp(self):
+        super().setUp()
+        self.start(max_sessions=2)
+
+    def test_a_session_is_named_by_its_id_until_it_ends(self):
+        status, headers, body = self.rpc(initialize())
+        self.assertEqual(status, 200)
+        sid = headers["mcp-session-id"]
+        self.assertTrue(len(sid) >= 32 and all(0x21 <= ord(c) <= 0x7E for c in sid))
+        self.assertEqual(json.loads(body)["result"]["protocolVersion"], "2025-11-25")
+        ping = {"jsonrpc": "2.0", "id": 2, "method": "ping"}
+        status, _, body = self.rpc(ping)
+        self.assertEqual((status, json.loads(body)["error"]["code"]), (400, -32600))         # no session named
+        self.assertEqual(self.rpc(ping, "no-such-session")[0], 404)
+        self.assertEqual(self.rpc(ping, sid)[0], 200)
+        self.assertEqual(self.rpc(ping, sid, "2025-11-25")[0], 200)
+        self.assertEqual(self.rpc(ping, sid, "2025-06-18")[0], 400)                         # not what was negotiated
+        self.assertEqual(self.rpc(ping, sid, "2024-11-05")[0], 400)                         # not a version this server speaks
+        self.assertEqual(self.request("DELETE", "/mcp", headers={"Mcp-Session-Id": sid})[0], 200)
+        self.assertEqual(self.rpc(ping, sid)[0], 404)
+        self.assertEqual(self.request("DELETE", "/mcp", headers={"Mcp-Session-Id": sid})[0], 404)
+
+    def test_tools_need_the_session_initialized_and_a_failed_initialize_opens_none(self):
+        bad = initialize()
+        del bad["params"]["clientInfo"]
+        status, headers, body = self.rpc(bad)
+        self.assertEqual((status, json.loads(body)["error"]["code"]), (200, -32602))
+        self.assertNotIn("mcp-session-id", headers)
+
+    def test_sessions_are_bounded(self):
+        self.session()
+        self.session()
+        status, headers, _ = self.rpc(initialize())
+        self.assertEqual((status, headers.get("retry-after")), (503, "5"))
+
+    def test_a_march_session_may_send_a_batch(self):
+        sid = self.session("2025-03-26")
+        status, _, body = self.rpc([{"jsonrpc": "2.0", "id": 7, "method": "ping"},
+                                    {"jsonrpc": "2.0", "method": "notifications/progress"}], sid)
+        self.assertEqual((status, json.loads(body)), (200, [{"jsonrpc": "2.0", "id": 7, "result": {}}]))
+        later = self.session()
+        status, _, body = self.rpc([{"jsonrpc": "2.0", "id": 8, "method": "ping"}], later)
+        self.assertEqual(json.loads(body)["error"]["code"], -32600)                       # batches only in 2025-03-26
+
+
+class ParityTests(Running):
+    """The same requests, through the stdio transport and through HTTP: the same bytes back."""
+
+    MESSAGES = [initialize("2025-11-25"), {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                call(3, "validate_zone", path="zones/zone-001"), call(4, "audit_pack", path="."),
+                call(5, "get_spec", name="KERNEL_SPEC"), call(6, "list_templates"),
+                call(7, "get_template", name="quest.md"), call(8, "scaffold_zone", zone_id="zone-x", name="X"),
+                call(9, "nexus_convert", avatar={"avatar_id": "abc", "display_name": "d", "origin_world": "o"},
+                     target_profile="ballistic_frontier"),
+                call(10, "validate_zone_files", files=ZONE_FILES, world_pack=WORLD),
+                call(11, "validate_zone", path="zones/nowhere"), call(12, "no_such_tool"),
+                {"jsonrpc": "2.0", "id": 13, "method": "ping"}, {"jsonrpc": "2.0", "id": 14, "method": "nope/nope"},
+                call(15, "audit_pack", path="../outside")]
+
+    def stdio_lines(self) -> list[bytes]:
+        stdin = io.BytesIO(b"".join(json.dumps(m).encode("utf-8") + b"\n" for m in self.MESSAGES))
+        out = io.BytesIO()
+        server = SeedServer(EXAMPLE, REPO)
+        try:
+            with mock.patch.dict(os.environ, {"TMPDIR": str(self.base)}):
+                server.serve(stdin, out)
+        finally:
+            server.close()
+        return out.getvalue().splitlines(keepends=True)
+
+    def test_every_answer_is_byte_for_byte_the_stdio_answer(self):
+        expected = self.stdio_lines()
+        self.start()
+        sid, answers = None, []
+        with mock.patch.dict(os.environ, {"TMPDIR": str(self.base)}):
+            for message in self.MESSAGES:
+                status, headers, body = self.rpc(message, sid)
+                if sid is None:
+                    sid = headers["mcp-session-id"]
+                if "id" not in message:
+                    self.assertEqual((status, body), (202, b""))
+                    continue
+                self.assertEqual(status, 200, body)
+                answers.append(body)
+        self.assertEqual(len(answers), len(expected))
+        for message, http_body, stdio_line in zip([m for m in self.MESSAGES if "id" in m], answers, expected):
+            with self.subTest(message.get("params", {}).get("name") or message["method"]):
+                self.assertEqual(http_body, stdio_line)
+        self.assertEqual([p.name for p in self.base.iterdir() if p.name.startswith("seed-mcp-")], [])
+
+    def test_a_session_over_shared_tools_closes_nothing(self):
+        tools = SeedTools(EXAMPLE, REPO)
+        try:
+            session = SeedServer.over(tools)
+            self.assertFalse(session.initialized)
+            session.close()
+            self.assertTrue(tools.pack.read_bytes("world-pack.yaml", limit=1 << 20))   # still open
+        finally:
+            tools.close()
+
+
+class LimitTests(Running):
+    def blocking(self, release: threading.Event, entered: threading.Event):
+        real = SeedTools.run_tool
+
+        def run_tool(tool_self, tool, arguments):
+            entered.set()
+            release.wait(30)
+            return real(tool_self, tool, arguments)
+        return mock.patch.object(SeedTools, "run_tool", run_tool)
+
+    def test_requests_beyond_the_concurrency_limit_are_turned_away(self):
+        self.start(max_concurrency=1, max_connections=8)
+        sid = self.session()
+        release, entered = threading.Event(), threading.Event()
+        results = []
+        with self.blocking(release, entered):
+            worker = threading.Thread(target=lambda: results.append(self.rpc(call(2, "list_templates"), sid)))
+            worker.start()
+            self.assertTrue(entered.wait(30))
+            status, headers, _ = self.rpc(call(3, "list_templates"), sid)
+            self.assertEqual((status, headers.get("retry-after")), (503, "1"))
+            release.set()
+            worker.join(60)
+        self.assertEqual(results[0][0], 200)
+        self.assertEqual(self.rpc(call(4, "list_templates"), sid)[0], 200)                  # the slot came back
+
+    def test_a_request_that_runs_too_long_is_answered_with_its_id_and_keeps_its_slot(self):
+        self.start(max_concurrency=1, request_timeout_seconds=0.5)
+        sid = self.session()
+        release, entered = threading.Event(), threading.Event()
+        with self.blocking(release, entered):
+            status, _, body = self.rpc(call(2, "list_templates"), sid)
+            self.assertEqual(status, 504)
+            error = json.loads(body)
+            self.assertEqual((error["id"], error["error"]["code"]), (2, -32603))
+            self.assertEqual(self.rpc(call(3, "list_templates"), sid)[0], 503)             # still at work: still counted
+            release.set()
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and self.rpc({"jsonrpc": "2.0", "id": 4, "method": "ping"}, sid)[0] == 503:
+            time.sleep(0.05)
+        self.assertEqual(self.rpc(call(5, "list_templates"), sid)[0], 200)
+
+    def test_connections_beyond_the_limit_are_closed(self):
+        self.start(max_concurrency=1, max_connections=1)
+        held = socket.create_connection(("127.0.0.1", self.port), timeout=30)      # a connection that sends nothing
+        self.addCleanup(held.close)
+        time.sleep(0.2)
+        with socket.create_connection(("127.0.0.1", self.port), timeout=30) as second:
+            second.sendall(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+            self.assertEqual(second.recv(100), b"")                                 # closed, nothing answered
+
+    def test_the_default_address_is_the_loopback(self):
+        self.assertEqual(Settings(root=EXAMPLE, data=self.base).host, "127.0.0.1")
+        app = self.start()
+        self.assertEqual(self.server.server_address[0], "127.0.0.1")
+        self.assertIs(app, self.app)
+
+
+class HealthTests(Running):
+    def test_health_follows_the_pack(self):
+        pack = self.base / "pack"
+        shutil.copytree(EXAMPLE, pack, ignore=shutil.ignore_patterns("__pycache__"))
+        self.start(root=pack, health_cache_seconds=0.05)
+        self.assertEqual(self.request("GET", "/health", auth=None)[2], b"ok\n")
+        (pack / "zones" / "zone-001" / "environment.yaml").write_bytes(b"atmosphere: [unclosed\n")
+        time.sleep(0.1)
+        self.assertEqual(self.request("GET", "/health", auth=None)[:3:2], (503, b"fail\n"))
+
+    def test_a_pack_with_no_zone_is_not_healthy(self):
+        (self.base / "empty").mkdir()
+        self.start(root=self.base / "empty")
+        self.assertEqual(self.request("GET", "/health", auth=None)[:3:2], (503, b"fail\n"))
+
+
+class SettingsTests(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp(prefix="seed-server-settings-"))
+        self.addCleanup(shutil.rmtree, self.base, True)
+
+    def test_a_configuration_file_sets_known_keys_only(self):
+        config = self.base / "server.json"
+        config.write_text(json.dumps({"port": 9000, "max_concurrency": 2, "allowed_origins": ["http://localhost:3000"]}),
+                          encoding="utf-8")
+        self.assertEqual(read_config(config), {"port": 9000, "max_concurrency": 2,
+                                               "allowed_origins": ("http://localhost:3000",)})
+        for bad, why in (({"port": "9000"}, "wrong type"), ({"token": "x"}, "unknown configuration key"),
+                         ([1], "one JSON object"), ({"max_concurrency": True}, "wrong type")):
+            with self.subTest(bad):
+                config.write_text(json.dumps(bad), encoding="utf-8")
+                with self.assertRaises(ValueError) as caught:
+                    read_config(config)
+                self.assertIn(why, str(caught.exception))
+
+    def test_settings_are_checked(self):
+        base = Settings(root=EXAMPLE, data=self.base)
+        for change, why in (({"host": "localhost"}, "IP address"), ({"port": 70000}, "port"),
+                            ({"max_concurrency": 0}, "at least 1"), ({"request_timeout_seconds": float("inf")}, "seconds"),
+                            ({"max_connections": 1, "max_concurrency": 4}, "max_connections"),
+                            ({"allowed_origins": ("http://x/",)}, "origin")):
+            with self.subTest(change):
+                with self.assertRaises(ValueError) as caught:
+                    Settings(**{**base.__dict__, **change}).check()
+                self.assertIn(why, str(caught.exception))
+        self.assertEqual(Settings(**{**base.__dict__, "host": "::1"}).check().host, "::1")
+
+
+class CommandTests(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(os.path.realpath(tempfile.mkdtemp(prefix="seed-server-cmd-")))
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.env = {**os.environ, "PYTHONPATH": os.pathsep.join(SOURCES), "PYTHONDONTWRITEBYTECODE": "1"}
+
+    def test_a_start_that_cannot_happen_is_one_line_and_status_2(self):
+        for argv, why in ((["--root", str(self.base / "missing"), "--data", str(self.base / "d")], "not found"),
+                          (["--root", str(EXAMPLE), "--data", str(self.base / "d"), "--host", "localhost"], "IP address")):
+            with self.subTest(why):
+                done = subprocess.run([sys.executable, "-m", "theseed_server", *argv, "--checkout", str(REPO)],
+                                      capture_output=True, encoding="utf-8", errors="replace", timeout=60, env=self.env)
+                self.assertEqual((done.returncode, done.stdout), (2, ""))
+                self.assertEqual(len(done.stderr.strip().splitlines()), 1, done.stderr)
+                self.assertIn(why, done.stderr)
+
+    @unittest.skipIf(WINDOWS, "on Windows a signal cannot be sent to another process (os.kill ends it outright)")
+    def test_sigterm_stops_the_server_after_the_running_requests(self):
+        proc = subprocess.Popen([sys.executable, "-m", "theseed_server", "--root", str(EXAMPLE), "--data",
+                                 str(self.base / "d"), "--checkout", str(REPO), "--port", "0"],
+                                stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, env=self.env)
+        try:
+            port = None
+            deadline = time.monotonic() + 60
+            while port is None and time.monotonic() < deadline:
+                line = proc.stderr.readline().decode("utf-8", "replace")
+                if "serving MCP at http://127.0.0.1:" in line:
+                    port = int(line.split("http://127.0.0.1:")[1].split("/")[0])
+            self.assertIsNotNone(port)
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+            connection.request("GET", "/health")
+            self.assertEqual(connection.getresponse().read(), b"ok\n")
+            connection.close()
+            proc.send_signal(signal.SIGTERM)
+            self.assertEqual(proc.wait(timeout=60), 128 + signal.SIGTERM)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            proc.stderr.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
