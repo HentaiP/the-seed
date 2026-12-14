@@ -33,6 +33,8 @@ from theseed.session.prompts import quest_board
 from theseed.session.save import PackChanged, SaveError, SaveGame, pack_lock
 from theseed.world.state import World, npc_gates, routine_now
 
+from . import streams
+
 HELP = "指令：/look（不耗時） /wait 分鐘 /time /flags /npcs /quests /quit；其他輸入都是行動，每回合推進 {m} 分鐘。"
 FIRST_ACTION = "我剛抵達這裡，先看看四周。"
 
@@ -155,6 +157,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    streams.utf8_output()
     ap = build_parser()
     return run(ap.parse_args(argv), ap)
 

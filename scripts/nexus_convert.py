@@ -21,4 +21,6 @@ for _src in sorted(_SDK.glob("*/src"), reverse=True):
 from theseed.nexus.convert import WORLD_PROFILES, compute_integrity_hash, convert_avatar, main, run_self_tests  # noqa: E402,F401
 
 if __name__ == "__main__":
+    from theseed.cli.streams import utf8_output      # what it prints is UTF-8, whatever the code page
+    utf8_output()
     sys.exit(main())

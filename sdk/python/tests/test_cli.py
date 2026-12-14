@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import signal
@@ -15,6 +16,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
@@ -37,8 +39,8 @@ def environment() -> dict:
 
 
 def run(command: list[str], stdin: str | None = None) -> tuple[int, str, str]:
-    done = subprocess.run(command, input=stdin, capture_output=True, text=True, timeout=120, cwd=str(REPO),
-                          env=environment())
+    done = subprocess.run(command, input=stdin, capture_output=True, encoding="utf-8", errors="replace", timeout=120,
+                          cwd=str(REPO), env=environment())
     return done.returncode, done.stdout, done.stderr
 
 
@@ -127,6 +129,39 @@ class SameOutputTests(unittest.TestCase):
         self.assertEqual(len(new[1].splitlines()), 7)
         self.assert_same(run([sys.executable, "-B", "-c", SEED_MCP, "--root", str(REPO / "README.md")]),
                          old(OLD_MCP, "--root", str(REPO / "README.md")))
+
+
+class OutputEncodingTests(unittest.TestCase):
+    """What a command prints is UTF-8 whatever the code page a redirected stream would get (`theseed.cli.streams`)."""
+
+    def run_with(self, encoding: str, environ: dict | None = None):
+        sys.path[:0] = [p for p in SOURCES if p not in sys.path]
+        from theseed.cli import streams
+        raw = io.BytesIO()
+        stream = io.TextIOWrapper(raw, encoding=encoding, errors="strict")
+        quiet = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")       # the runner's own stderr is not touched
+        with mock.patch.object(sys, "stdout", stream), mock.patch.object(sys, "stderr", quiet), \
+                mock.patch.dict(os.environ, environ or {}, clear=False):
+            if environ is None:
+                os.environ.pop("PYTHONIOENCODING", None)
+            changed = streams.utf8_output()
+            print("\u2713 \u9727\u5830\u30fb\u7b2c 1 \u8f2a")
+            stream.flush()
+        return changed, raw.getvalue()
+
+    def test_a_code_page_stream_is_switched_to_utf8(self):
+        for encoding in ("cp950", "cp1252", "ascii"):
+            with self.subTest(encoding):
+                changed, written = self.run_with(encoding)
+                self.assertIn("stdout", changed)
+                self.assertEqual(written.decode("utf-8"), "\u2713 \u9727\u5830\u30fb\u7b2c 1 \u8f2a\n")
+
+    def test_a_utf8_stream_and_a_chosen_encoding_are_left_alone(self):
+        changed, written = self.run_with("utf-8")
+        self.assertNotIn("stdout", changed)
+        self.assertEqual(written.decode("utf-8"), "\u2713 \u9727\u5830\u30fb\u7b2c 1 \u8f2a\n")
+        with self.assertRaises(UnicodeEncodeError):              # PYTHONIOENCODING is the user's choice: kept as it is
+            self.run_with("cp1252", {"PYTHONIOENCODING": "cp1252"})
 
 
 @unittest.skipUnless(hasattr(signal, "SIGTERM") and os.name == "posix", "POSIX termination signals")

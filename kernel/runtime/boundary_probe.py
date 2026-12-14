@@ -45,4 +45,6 @@ from theseed.probe.boundary import (add_arguments, ANCHOR, apply_evidence_rule, 
                                     WRITER_NAME, writer_request, WRITER_TEMPERATURE, Zone, zone_label)
 
 if __name__ == "__main__":
+    from theseed.cli.streams import utf8_output      # what it prints is UTF-8, whatever the code page
+    utf8_output()
     sys.exit(main())

@@ -170,13 +170,16 @@ class SaveGameTests(TempPack):
                 with self.assertRaises(SaveError):
                     game.resume(Session(World(zone), None), now)
 
-    @unittest.skipUnless(POSIX and hasattr(os, "symlink"), "POSIX links")
+    @unittest.skipUnless(hasattr(os, "symlink"), "needs symbolic links")
     def test_world_json_is_never_written_through_a_link(self):
         session, lock = self.played()
         outside = self.base / "outside.json"
         outside.write_text("untouched", encoding="utf-8")
         root = self.open_save()
-        os.symlink(outside, self.base / "save" / "world.json")
+        try:
+            os.symlink(outside, self.base / "save" / "world.json")
+        except OSError:
+            self.skipTest("this process may not make symbolic links (Windows: Developer Mode or an elevated session)")
         with self.assertRaises(OSError):
             SaveGame(root).write(session, lock)
         self.assertEqual(outside.read_text(encoding="utf-8"), "untouched")
@@ -231,8 +234,8 @@ class CommandHarness(TempPack):
     def seed(self, *args: str) -> tuple[int, str, str]:
         env = {k: v for k, v in os.environ.items() if not k.startswith("SEED_LLM_")}
         env.update({"PYTHONPATH": os.pathsep.join(SOURCES), "PYTHONDONTWRITEBYTECODE": "1"})
-        done = subprocess.run([sys.executable, "-B", "-c", SEED, *args], capture_output=True, text=True, timeout=120,
-                              cwd=str(self.base), env=env)
+        done = subprocess.run([sys.executable, "-B", "-c", SEED, *args], capture_output=True, encoding="utf-8",
+                              timeout=120, cwd=str(self.base), env=env)
         return done.returncode, done.stdout, done.stderr
 
     def play(self, stub, script_lines, *extra):

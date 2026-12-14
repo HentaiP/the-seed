@@ -18,7 +18,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from . import signals
+from . import signals, streams
 
 
 def _validate(args, parser) -> int:
@@ -158,7 +158,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """`seed`: termination signals end it through `signals.Terminated` (exit 128 + the signal), Ctrl+C with 130."""
+    """`seed`: termination signals end it through `signals.Terminated` (exit 128 + the signal), Ctrl+C with 130. What it
+    prints is UTF-8 (`streams.utf8_output`)."""
+    streams.utf8_output()
     signals.install()
     try:
         ap = build_parser()

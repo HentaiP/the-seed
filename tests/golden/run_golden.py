@@ -107,4 +107,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    from theseed.cli.streams import utf8_output      # the check marks print on any code page
+    utf8_output()
     sys.exit(main())
