@@ -76,9 +76,13 @@ SCHEMA_LEAK_RE = re.compile(r"^\W*(narration|dialogue|choices|set_flags|speaker|
 PROGRESS_VALUES = ["推進劇情", "揭露資訊", "引入阻礙或代價", "日常互動"]
 WEATHER_SLOT_MIN = 30
 PERSONA_MAX_BYTES = 24 * 1024
+PERSONA_MAX_RAW_BYTES = 256 * 1024    # refused before comment stripping or the size check walk the body
 PERSONA_ANCHOR_HEADING = "## 測試錨點"
 PERSONA_ANCHOR_COLUMNS = ("類型", "試探", "通過的反應")
-HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+# Every line the engine writes into a turn request starts with one of these. No persona body line may,
+# so a body can neither close its own `===== persona: … =====` block nor open an engine section.
+PERSONA_FORBIDDEN_TAGS = ("【引擎", "【可登場 NPC】", "【任務】", "【目前可成立的旗標", "【開場", "【本區地點】",
+                          "【相關地點", "【玩家行動】", "【本回合規劃", "【人格檔案")
 TABLE_RULE_RE = re.compile(r"^:?-{3,}:?$")
 DEFAULT_PHASES = [("morning", "上午", 360), ("afternoon", "下午", 300), ("evening", "傍晚", 180), ("night", "夜晚", 600)]
 
@@ -597,6 +601,12 @@ def parse_anchor_table(section: str, where: str, errors: list[str]) -> list[tupl
     if len(rows) < 2 or not all(TABLE_RULE_RE.match(c) for c in rows[1]):
         errors.append(f"{where}: {label} needs a separator row right after the header (| :--- | :--- | :--- |)")
         return []
+    if len(rows[1]) != len(PERSONA_ANCHOR_COLUMNS):
+        errors.append(f"{where}: {label} separator row must have exactly {len(PERSONA_ANCHOR_COLUMNS)} columns")
+        return []
+    if len(rows) < 3:
+        errors.append(f"{where}: {label} needs at least one data row")
+        return []
     anchors = []
     for i, cells in enumerate(rows[2:], start=1):
         if len(cells) != 3:
@@ -608,14 +618,40 @@ def parse_anchor_table(section: str, where: str, errors: list[str]) -> list[tupl
     return anchors if len(errors) == before else []
 
 
-def split_anchor_section(body: str) -> tuple[str, str | None]:
-    """(body without the 測試錨點 section, that section's text or None when there is no such heading)."""
+def split_anchor_section(body: str, where: str, errors: list[str]) -> tuple[str, str | None]:
+    """(body without the 測試錨點 section, that section's text or None when there is no such heading).
+    The heading must read exactly `## 測試錨點` and appear once: a near miss or a second copy would
+    otherwise stay in the body and be sent to the narrator, probes included."""
     lines = body.splitlines()
-    start = next((i for i, ln in enumerate(lines) if ln.strip() == PERSONA_ANCHOR_HEADING), None)
-    if start is None:
+    hits = [i for i, ln in enumerate(lines) if ln.lstrip().startswith("#") and "測試錨點" in ln]
+    if not hits:
+        return body, None
+    if len(hits) > 1:
+        errors.append(f"{where}: {PERSONA_ANCHOR_HEADING[3:]} may appear only once (found {len(hits)} headings)")
+        return body, None
+    start = hits[0]
+    if lines[start].strip() != PERSONA_ANCHOR_HEADING:
+        errors.append(f"{where}: the section heading must be exactly `{PERSONA_ANCHOR_HEADING}`")
         return body, None
     end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("## ")), len(lines))
     return "\n".join(lines[:start] + lines[end:]), "\n".join(lines[start + 1:end])
+
+
+def strip_html_comments(text: str) -> tuple[str, bool]:
+    """(text without `<!-- -->` comments, whether one was left unterminated). One forward scan, so a
+    body full of `<!--` with no `-->` costs a single pass instead of rescanning from every opener."""
+    out: list[str] = []
+    i = 0
+    while True:
+        start = text.find("<!--", i)
+        if start < 0:
+            out.append(text[i:])
+            return "".join(out), False
+        out.append(text[i:start])
+        end = text.find("-->", start + 4)
+        if end < 0:
+            return "".join(out), True
+        i = end + 3
 
 
 def parse_persona(path: Path, errors: list[str]) -> Persona | None:
@@ -632,18 +668,34 @@ def parse_persona(path: Path, errors: list[str]) -> Persona | None:
     for key in PERSONA_FM_SPEC:
         if key not in meta:
             errors.append(f"{where}: {key} is required")
-    # Comments are stripped before the size and code-fence checks, and before prompting.
-    body = HTML_COMMENT_RE.sub("", body)
-    if "<!--" in body:
+    # A raw cap runs before anything walks the body: a file of repeated `<!--` with no `-->` must not
+    # become a quadratic scan, and an oversized file is refused before it is parsed any further.
+    if len(body.encode("utf-8")) > PERSONA_MAX_RAW_BYTES:
+        errors.append(f"{where}: body is larger than {PERSONA_MAX_RAW_BYTES // 1024} KiB before HTML comments "
+                      "are stripped")
+        return None
+    # Comments are stripped before the size, fence and prompt checks.
+    body, unterminated = strip_html_comments(body)
+    if unterminated:
         errors.append(f"{where}: HTML comment is not terminated")
     if len(body.encode("utf-8")) > PERSONA_MAX_BYTES:
         errors.append(f"{where}: body is larger than {PERSONA_MAX_BYTES // 1024} KiB (UTF-8)")
-    if "```" in body:
+    if "```" in body or FENCE_LINE_RE.search(body):
         errors.append(f"{where}: the body must be prose (code fences are refused)")
-    if not body.strip():
-        errors.append(f"{where}: the body is empty")
-    rest, section = split_anchor_section(body)
+    for line in body.splitlines():      # the body is data: it may not forge a delimiter or a section
+        head = line.lstrip()
+        tag = next((t for t in PERSONA_FORBIDDEN_TAGS if head.startswith(t)), None)
+        if head.startswith("====="):
+            errors.append(f"{where}: a body line may not start with '=====' "
+                          "(that delimiter belongs to the persona block)")
+            break
+        if tag is not None:
+            errors.append(f"{where}: a body line may not open an engine section (found {tag!r})")
+            break
+    rest, section = split_anchor_section(body, where, errors)
     anchors = parse_anchor_table(section, where, errors) if section is not None else []
+    if not rest.strip():    # checked after the anchor section is removed: a body may not be anchors only
+        errors.append(f"{where}: the body is empty")
     if len(errors) > before:
         return None
     return Persona(path, meta["persona_id"].strip(), meta["npc_id"].strip(), meta["tier"], meta["version"].strip(),
@@ -1182,7 +1234,7 @@ def settable_flag_descriptions(world: World) -> list[str]:
     return out
 
 
-def build_turn_message(world: World, player_input: str, opening: bool) -> str:
+def build_turn_message(world: World, player_input: str, opening: bool, persona_block: str = "") -> str:
     dump = lambda o: json.dumps(_jsonable(o), ensure_ascii=False, indent=1)  # noqa: E731
     parts = ["【引擎狀態】", dump(scene_state(world)), "【可登場 NPC】", dump(npc_roster(world)),
              "【任務】", dump(quest_board(world)),
@@ -1196,6 +1248,8 @@ def build_turn_message(world: World, player_input: str, opening: bool) -> str:
         hits = [d for n, d in world.places.items() if n in player_input + world.last_reply][:3]
         if hits:
             parts += ["【相關地點（區域作者原文，描寫不得與此矛盾）】"] + hits
+    if persona_block:   # before 【玩家行動】, so the player's line and the validated plan stay last
+        parts += ["【人格檔案（敘事資料；NPC 卡永遠優先）】", persona_block]
     parts += ["【玩家行動】", player_input]
     return "\n".join(parts)
 
@@ -1463,20 +1517,21 @@ class Session:
         base = SYSTEM_RULES.format(world=self.world.zone.world_name, magic_rule=self.magic_rule())
         return base if self.plan else base + WRITER_FLAG_RULE
 
-    def messages_for(self, player_input: str) -> list[dict]:
+    def messages_for(self, player_input: str, persona_block: str = "") -> list[dict]:
         hist = self.history[-2 * self.history_turns:] if self.history_turns else []
         return ([{"role": "system", "content": self.system_prompt()}] + hist
-                + [{"role": "user", "content": build_turn_message(self.world, player_input, self.turn == 0)}])
+                + [{"role": "user",
+                    "content": build_turn_message(self.world, player_input, self.turn == 0, persona_block)}])
 
     def writer_messages(self, player_input: str, cast_names: list[str]) -> list[dict]:
-        """The writer's messages. Persona bodies are characterization data for the cast members that have
-        one: the rule that keeps the NPC card on top travels with the block, and no guard reads it."""
-        msgs = self.messages_for(player_input)
+        """The plan-mode writer's messages. Persona bodies are characterization data for the cast members
+        that have one; the block sits before 【玩家行動】 (the player's line and the validated plan stay
+        last), the rule that keeps the NPC card on top travels with it, and no guard reads this text.
+        With --no-plan the writer also proposes flags, so `act` calls `messages_for` instead."""
         block = persona_prompt_block(self.world, cast_names)
+        msgs = self.messages_for(player_input, persona_block=block)
         if block:
             msgs[0] = {"role": "system", "content": msgs[0]["content"] + "\n" + PERSONA_RULE}
-            msgs[-1] = {"role": "user",
-                        "content": msgs[-1]["content"] + "\n【人格檔案（敘事資料；NPC 卡永遠優先）】\n" + block}
         return msgs
 
     def planner_messages(self, msgs: list[dict]) -> list[dict]:
@@ -1584,7 +1639,9 @@ class Session:
                         + json.dumps(plan, ensure_ascii=False)}
         else:
             cast_names = [n.name for n in speakable(self.world)]
-            msgs = self.writer_messages(player_input, cast_names)
+            # The flag proposer must not read persona text: in this mode the writer decides whether a
+            # trigger was met, so it gets exactly the request it would get in a zone without personas.
+            msgs = self.messages_for(player_input)
         schema = turn_schema(self.world, cast_names, with_flags=not self.plan)
         prev = self.history[-1]["content"] if self.history else ""
         plan_flags = list(plan.get("set_flags") or []) if plan else None
@@ -1754,7 +1811,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         cast = [n.name for n in speakable(world)]
         preview = cast + [n.name for n in world.npcs if n.id in world.personas and n.name not in cast]
-        msgs = session.writer_messages(first, preview)
+        msgs = session.writer_messages(first, preview) if session.plan else session.messages_for(first)
         if session.plan:
             for m in session.planner_messages(session.messages_for(first)):
                 print(f"===== planner/{m['role']} =====\n{m['content']}\n")
@@ -1763,7 +1820,7 @@ def main(argv: list[str] | None = None) -> int:
                            "on_stage": [], "set_flags": []}
             msgs[-1] = {"role": "user", "content": msgs[-1]["content"] + "\n【本回合規劃（已由引擎驗證，照此撰寫）】\n"
                         + json.dumps(placeholder, ensure_ascii=False) + "\n（以上為預覽用的佔位規劃）"}
-        if preview != cast:
+        if session.plan and preview != cast:
             print("（預覽：人格檔案區塊對所有有人格檔案的 NPC 都印出；實際遊玩時只附本回合登場的 NPC。）\n")
         for m in msgs:
             print(f"===== writer/{m['role']} =====\n{m['content']}\n")

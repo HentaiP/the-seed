@@ -1,9 +1,9 @@
 ---
 persona_id: "persona-npc-blacksmith-01"   # 建議與 npc_id 對應：persona-<npc_id>
 npc_id: "npc-blacksmith-01"               # 對應 npcs/ 裡的 NPC 卡（templates/npc-persona.md）
-tier: "WORLD_UNIQUE"                   # AMBIENT / VENDOR / QUEST_GIVER / COMPANION / WORLD_UNIQUE（任何等級都能寫；Tier 4、5 建議必寫）
+tier: "WORLD_UNIQUE"                      # AMBIENT / VENDOR / QUEST_GIVER / COMPANION / WORLD_UNIQUE（任何等級都能寫；Tier 4、5 建議必寫）
 version: "0.1.0"
-source: "original"                     # original：完全原創 | derived：改編自本世界包其他原創文件（不得引用商業作品）
+source: "original"                        # original：完全原創 | derived：改編自本世界包其他原創文件（不得引用商業作品）
 license: "CC-BY-SA-4.0"
 ---
 
