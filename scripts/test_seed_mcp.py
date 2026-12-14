@@ -5338,7 +5338,8 @@ class TestDocumentation(unittest.TestCase):
         cap = M.LIMITS.yaml_number_chars
         self.assert_mentions(f"每個數字（整數或浮點數）最多 {cap} 個字元", "`SIGHUP`", "結束碼 143（`SIGHUP` 是 129）")
         self.assertIn(f"每個數字最多 {cap} 個字元", self.runtime_text)
-        self.assertIn("invalid value [1, 2, {'a': 'b'}]", self.runtime_text)
+        self.assertIn("invalid value (a list)", self.runtime_text)
+        self.assertIn("invalid value (a list)", self.text)
         self.assertNotIn("（MCP 這條路徑才有，CLI 不變）：一個映射最多逐一列出", self.text)
 
     def test_the_listing_and_schema_behaviour_is_documented(self):
