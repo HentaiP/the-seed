@@ -5,14 +5,14 @@
 | 套件 | 模組 | 負責 |
 | :--- | :--- | :--- |
 | `theseed-core` | `theseed.core` | 共用型別（`Phase`、`Npc`、`Quest`、`Persona`、`Zone`）、錯誤型別、驗證預算（`ValidationLimits`）、文字安全（`visible_form`、`display_text`、`report_text`、`safe_line`、`dump_json`）、ID 規則、引擎請求的段落標記。不做任何 IO |
-| `theseed-fs` | `theseed.fs` | 唯一會開檔的地方：`PackRoot`（根目錄只開一次，之後的讀檔、列目錄與檢查都從那個描述符逐層以 `O_NOFOLLOW` 往下走）、`Scratch`（私有暫存目錄）、報告的原子替換寫入、`backend_name()`（`posix` 或 `fallback`；`windows` 只有介面） |
+| `theseed-fs` | `theseed.fs` | 唯一會開檔的地方：`PackRoot`（根目錄只開一次，之後的讀檔、列目錄與檢查都從那個描述符逐層以 `O_NOFOLLOW` 往下走；`record_reads()` 記下讀過的每個檔案的 SHA-256）、`SaveRoot`（唯一可寫的根目錄：存檔，同樣釘住描述符，目錄 0700、檔案 0600，原子替換與附加寫入，拒符號連結與特殊檔）、`Scratch`（私有暫存目錄）、報告的原子替換寫入、`backend_name()`（`posix` 或 `fallback`；`windows` 只有介面） |
 | `theseed-pack` | `theseed.pack` | 世界包：受限的 YAML 載入器、各格式的解析、跨檔案分析、`load_zone`／`validate_zone`／`audit` |
-| `theseed-world` | `theseed.world` | 世界狀態：時鐘與週期、氣溫、天氣（同一個 seed 得到同樣的天氣）、旗標規則、登場、作息、地點 |
-| `theseed-llm` | `theseed.llm` | 模型能力契約：`TextGeneration`、`OpenAICompatible`（任何 OpenAI 相容的 `/chat/completions` 端點）、`UnconfiguredText` |
-| `theseed-memory` | `theseed.memory` | NPC 記憶（保留，尚未實作） |
-| `theseed-session` | `theseed.session` | 回合引擎：規劃者 → 守門 → 敘事者 → 守門 → 提交；`Session.act()` 回傳 `TurnResult`，`Session.preview()` 回傳一回合會送出的請求 |
+| `theseed-world` | `theseed.world` | 世界狀態：時鐘與週期、氣溫、天氣（同一個 seed 得到同樣的天氣）、旗標規則、登場、作息、地點；`snapshot()`／`restore()`（存檔與黃金測試用，只存引擎決定的東西，其餘都由它推得） |
+| `theseed-llm` | `theseed.llm` | 模型能力契約，五種：`TextGeneration`、`Decision`（引擎列出候選的題目，答案不在候選內就是 error，狀態與題目合計 24 KB 上限）、`Embedding`、`Speech`／`CloneSpeech`、`Transcription`；每種都有 `Unconfigured*`（沒接就關掉該功能）與 `Fake*`（腳本化、可重現）；OpenAI 相容的 adapter（`OpenAICompatible`、`OpenAIEmbedding`、`OpenAISpeech`、`OpenAITranscription`）、`TextBackedDecision`、`DecisionHTTP`（`POST <base>/decide` 的介面）全部走同一個 HTTP client（`Endpoint`）；`ModelSet` 一次帶齊五種，可由設定檔建立 |
+| `theseed-memory` | `theseed.memory` | NPC 記憶：事件（來源封閉集合：親眼所見、有人說過、推論、作者設定）、召回（關鍵字 BM25 × 世界時間衰減 × 重要度；選填的向量與決策篩選）、日終整理（規則版；模型版只有介面）、Tier 政策；`InMemoryStore` 與 `SqliteStore`（存檔裡每位 NPC 一個目錄，`events.jsonl` 為準、`index.sqlite` 可重建） |
+| `theseed-session` | `theseed.session` | 回合引擎：規劃者 → 守門 → 敘事者 → 守門 → 提交；`Session.act()` 回傳 `TurnResult`（含 `world_snapshot`），`Session.preview()` 回傳一回合會送出的請求；給了記憶庫就記錄、召回、日終整理（規劃者從不看記憶，記憶出錯不擋回合）；`theseed.session.save` 是存檔格式 v1（`world.json`） |
 | `theseed-probe` | `theseed.probe` | 知識邊界抽樣檢查 |
-| `theseed-nexus` | `theseed.nexus` | Seed Nexus 跨世界化身轉換 |
+| `theseed-nexus` | `theseed.nexus` | Seed Nexus 跨世界化身轉換；輸入規則（`check_avatar`、`check_packet`、`convert_checked`）MCP 工具與命令列共用 |
 | `theseed-mcp` | `theseed.mcp` | MCP：`theseed.mcp.tools`（工具本身，不含傳輸層）與 `theseed.mcp.stdio`（JSON-RPC 與行程訊號） |
 | `the-seed` | `theseed.cli` | 總包：以 `==` 依賴以上全部，提供 `seed` 與 `seed-mcp` 指令 |
 
@@ -27,6 +27,8 @@ core ◄── fs ◄── pack ◄── world ◄── session ◄── pro
   └── mcp ──────────┴── (pack, nexus)
 the-seed（cli）→ 全部
 ```
+
+`llm` 只用 `core`；`memory` 只用 `core` 與 `fs`（寫存檔要經過 `fs`），召回第二條路線用的向量與決策模型隨查詢傳進來，透過 Protocol 使用。
 
 ## 用法
 
@@ -44,14 +46,36 @@ session = Session(World(zone, seed=0), text_model)   # text_model：OpenAICompat
 result = session.act("我走到燈守塔下。")              # result.status、result.text、result.flags_set、result.notes
 ```
 
+記憶與存檔（預設關閉；關閉時每個請求都和以前一樣）：
+
+```python
+from theseed.llm import ModelSet, OpenAICompatible, TextBackedDecision
+from theseed.memory import SqliteStore
+from theseed.session.save import SaveGame
+
+text = OpenAICompatible(base_url, model)
+store = SqliteStore("saves/one")                       # saves/one/memory/<npc_id>/：core.md、events.jsonl、…
+session = Session(World(zone), ModelSet(text=text, decision=TextBackedDecision(text)), memory=store)
+session.act("小芮，燈籠線是哪裡被撞熄的？")             # 在場且會記憶的 NPC 記下這一回合；敘事者看得到他們召回的記憶
+SaveGame(store.root).write(session, lock)              # saves/one/world.json（lock：PackRoot.record_reads() 的結果）
+```
+
+誰會記憶由 persona 的 `tier` 決定：沒有 persona 就是 AMBIENT（不記）；VENDOR 只記在本區、區域重置就清空；QUEST_GIVER 不另記；COMPANION 與 WORLD_UNIQUE 另有核心印象。玩家說的話是「有人說過」，整理時永遠不會變成 NPC 認定的事實。
+
 ```bash
 seed validate kernel/runtime/examples/mistweir/zones/zone-001 --pack-root kernel/runtime/examples/mistweir
 seed audit kernel/runtime/examples/mistweir --strict
 seed preview kernel/runtime/examples/mistweir/zones/zone-001 --pack-root kernel/runtime/examples/mistweir
 seed play <zone> --pack-root <pack> --base-url <url> --model <name>      # 金鑰只從 SEED_LLM_API_KEY 讀
+seed play <zone> ... --save saves/one                  # 每個動作後寫 world.json；目錄裡已有存檔就接著玩
+seed play <zone> ... --memory saves/one                # 同上，另外記 NPC 記憶（--memory 就是同一個存檔目錄）
+seed play <zone> ... --memory saves/one --decision-via-text   # 記憶召回用文字模型代答篩選；--models FILE 一次設定全部能力
+seed play <zone> ... --save saves/one --accept-pack-change    # 世界包在存檔後改過：列出改了哪些檔，確認後才接著玩
 seed probe <zone> --pack-root <pack> --dry-run
 seed nexus --test
+seed nexus --convert avatar.json --target ballistic_frontier  # 與 MCP 的 nexus_convert 同一套輸入規則
 seed-mcp --root kernel/runtime/examples/mistweir
+seed-mcp --root <pack> --checkout <the-seed 的 clone>          # 不是從 checkout 安裝時，指定範本與規格的來源
 ```
 
 每個 `seed` 子指令跑的都是它所取代的舊入口的同一段程式，輸出相同（`tests/test_cli.py` 逐位元組比對）。不安裝也能用：舊的入口（`kernel/runtime/seed_runtime.py`、`kernel/runtime/boundary_probe.py`、`scripts/seed_mcp.py`、`scripts/nexus_convert.py`）會自己把 `sdk/python/*/src` 加進 `sys.path`，參數與輸出照舊，也照舊提供原本的名稱給 import 它們的程式。
@@ -64,6 +88,8 @@ sdk/python/dev-install.sh                    # 依相依順序以 editable 模�
 sdk/python/check_install.sh python3          # 兩個全新的 venv：editable 逐一安裝，以及從本機 wheel 一般安裝總包
 
 python sdk/python/tests/test_import_direction.py
-python sdk/python/tests/test_fs.py           # 以及 test_pack.py、test_llm.py、test_session.py、test_cli.py
+python sdk/python/tests/test_fs.py           # 以及 sdk/python/tests/ 的其他 test_*.py，每個檔案各自執行
 python tests/golden/run_golden.py            # 黃金回合：mistweir 的腳本化回合，逐欄比對 tests/golden/mistweir/*.json
 ```
+
+測試全部離線：模型一律用 `Fake*` 或本機 `http.server` 樁（`test_llm_http.py` 對每一條網路規則各有一個測試）。黃金回合裡 `memory_*` 是開啟記憶的情境；其餘情境就是記憶關閉的引擎，它們的檔案不得改變。
