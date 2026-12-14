@@ -12,6 +12,7 @@ failure never blocks a turn: the turn goes on without it and a note says so.
 
 from __future__ import annotations
 
+import inspect
 import json
 from dataclasses import dataclass
 
@@ -293,15 +294,23 @@ class Session:
         for npc in sorted(self.world.npcs, key=lambda n: n.id):
             if not self.memory_policy.records(npc.id):
                 continue
+            extra = {"half_life": max(1, self.world.cycle_minutes())} if self._takes_half_life() else {}
             try:
-                report = self.memory.consolidate(npc.id, now_minute=self.world.minute, models=self.models,
-                                                 half_life=max(1, self.world.cycle_minutes()))
+                report = self.memory.consolidate(npc.id, now_minute=self.world.minute, models=self.models, **extra)
             except Exception as failure:
                 notes.append(f"（記憶：{npc.name}的記憶整理失敗（{error_category(failure)}））")
                 continue
             self.memory_reports.append(report)
             if getattr(report, "status", None) == "conflict":
                 notes.append(f"（記憶：{npc.name}的記憶檔在整理時被改動，留待下一次整理）")
+
+    def _takes_half_life(self) -> bool:
+        """Whether the store's consolidate() takes `half_life` (the contract's minimum does not)."""
+        try:
+            parameters = inspect.signature(self.memory.consolidate).parameters.values()
+        except (TypeError, ValueError):
+            return False
+        return any(p.name == "half_life" or p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters)
 
     def advance(self, minutes: int) -> list[str]:
         """Move the clock on outside a turn (a wait); the notes of the end of a day, when one ended."""

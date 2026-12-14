@@ -107,6 +107,17 @@ class RecordingTests(unittest.TestCase):
         s.act("小芮，你今天要撐船嗎？")
         self.assertEqual({e.npc_id for e in store.kept}, {FERRY})               # the warden (AMBIENT) is never sent
 
+    def test_a_store_without_half_life_is_consolidated_all_the_same(self):
+        class Minimal(InMemoryStore):
+            def consolidate(self, npc_id, *, now_minute, models=None):     # the contract's minimum
+                return super().consolidate(npc_id, now_minute=now_minute, models=models)
+        store = Minimal()
+        s, _ = session(RELIGHT + MEET, memory=store)
+        s.act("點燈。")
+        s.act("小芮你好。")
+        self.assertEqual(s.advance(60), [])
+        self.assertEqual([r.status for r in s.memory_reports], ["unchanged"])
+
     def test_a_flag_turn_is_important_and_a_silent_one_is_not(self):
         store = InMemoryStore(policy=TierPolicy({FERRY: "COMPANION", WARDEN: "COMPANION"}))
         script = [plan("艾德溫陪玩家把燈籠點亮", ["艾德溫"], ["mw_shallows_relit"]),

@@ -64,8 +64,9 @@ WINDOWS_DEVICE_STEMS = frozenset({"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i
 class MemoryStore(Protocol):
     """What the engine asks of a memory store (TDD §6.8). `record` keeps an event (and returns it with the id the store
     gave it, or None when the NPC's tier keeps nothing); `recall` ranks an NPC's memories for a query; `core` is its core
-    impressions; `consolidate` runs at the end of its day; `forget` removes events (or all of them); `reset_zone` clears
-    the memories that live in one zone (VENDOR)."""
+    impressions; `consolidate` runs at the end of its day (`half_life`, the world minutes after which a memory weighs
+    half when the ledger is trimmed, is optional: the session passes the world's day length to a store that takes it);
+    `forget` removes events (or all of them); `reset_zone` clears the memories that live in one zone (VENDOR)."""
 
     def record(self, event: MemoryEvent): ...
 
@@ -73,7 +74,7 @@ class MemoryStore(Protocol):
 
     def core(self, npc_id: str) -> str: ...
 
-    def consolidate(self, npc_id: str, *, now_minute: int, models=None) -> ConsolidationReport: ...
+    def consolidate(self, npc_id: str, *, now_minute: int, models=None, half_life: int = 1440) -> ConsolidationReport: ...
 
     def forget(self, npc_id: str, *, event_ids: list[str] | None = None, all: bool = False) -> int: ...
 
