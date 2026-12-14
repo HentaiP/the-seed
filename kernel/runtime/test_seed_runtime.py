@@ -32,6 +32,7 @@ sys.path.insert(0, str(HERE))
 import seed_runtime as S  # noqa: E402
 from theseed.fs import _posix as FS_POSIX, access as FS_ACCESS  # noqa: E402  (patch targets: where that code lives)
 from theseed.pack import auditing as PACK_AUDIT, loader as PACK_LOADER  # noqa: E402
+from theseed.cli import runtime as CLI_RUNTIME  # noqa: E402
 
 EXAMPLE = HERE / "examples" / "mistweir"
 ZONE = EXAMPLE / "zones" / "zone-001"
@@ -3065,7 +3066,7 @@ class DisplayTextTests(unittest.TestCase):
             script.write_text("/look\n" + chr(0x1B) + "[31m我四處看看\n", encoding="utf-8")
             llm = FakeLLM([x for turn in turns for x in (PLAN, turn)])
             out = io.StringIO()
-            with mock.patch.object(S, "LLM", return_value=llm), redirect_stdout(out):
+            with mock.patch.object(CLI_RUNTIME, "OpenAICompatible", return_value=llm), redirect_stdout(out):
                 self.assertEqual(S.main(["--zone", str(ZONE), "--pack-root", str(EXAMPLE), "--script", str(script),
                                          "--base-url", "http://127.0.0.1:9/v1", "--model", "m"]), 0)
         shown = out.getvalue()
@@ -4150,7 +4151,7 @@ class EntryBudgetTests(unittest.TestCase):
     def test_a_huge_directory_stops_at_the_budget_without_being_materialised(self):
         fake = FakeScandir(10_000_000)
         meter = S.Meter(S.ValidationLimits(max_entries=50))
-        with mock.patch.object(S.os, "scandir", fake):
+        with mock.patch.object(os, "scandir", fake):
             with self.assertRaises(S.BudgetSpent) as caught:
                 S.scan_beneath(Path("/nonexistent"), ["huge"], meter)
         self.assertIn("more than 50 entries", str(caught.exception))
@@ -4159,7 +4160,7 @@ class EntryBudgetTests(unittest.TestCase):
 
     def test_only_the_bounded_collection_is_sorted(self):
         fake = FakeScandir(200, reverse=True)
-        with mock.patch.object(S.os, "scandir", fake):
+        with mock.patch.object(os, "scandir", fake):
             found = S.scan_beneath(Path("/nonexistent"), [], S.Meter(S.ValidationLimits(max_entries=200)))
         names = [name for name, _ in found]
         self.assertEqual((names, len(names)), (sorted(names), 200))

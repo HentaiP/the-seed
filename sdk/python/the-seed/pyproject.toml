@@ -21,6 +21,10 @@ dependencies = [
     "theseed-mcp==0.1.0",
 ]
 
+[project.scripts]
+seed = "theseed.cli:main"
+seed-mcp = "theseed.cli:mcp_main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["theseed.cli", "theseed.cli.*"]
