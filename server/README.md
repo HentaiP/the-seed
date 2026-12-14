@@ -73,7 +73,7 @@ seed-server --root kernel/runtime/examples/mistweir --data ./seed-data
 - **非 root**：映像裡的使用者是 `10001:10001`；啟動腳本在 Linux 與 macOS 改用你自己的 uid／gid（`SEED_UID`、`SEED_GID`），所以 `/data` 裡的檔案（包括 token）是你的。
 - **健康檢查**：`HEALTHCHECK` 每 30 秒問一次 `/health`，只有世界包稽核通過才算健康。
 
-掛載照 Kars 的規矩，寫在 `compose.yaml`：
+掛載規則寫在 `compose.yaml`：
 
 | 容器內 | 來源（變數） | 模式 |
 | :--- | :--- | :--- |
