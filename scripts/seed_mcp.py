@@ -37,8 +37,10 @@ checked with `fstat()` before anything is read, at most a fixed number of bytes 
 listed lazily through a descriptor. The budgets this server passes (`ValidationLimits`: entries visited,
 bytes read, directory depth, YAML work, diagnostics, report size) are enforced there too, for every tool, and
 a spent budget is a bounded error, never an exception. The repository's own `templates/` and specs are read the
-same way, anchored at the checkout that holds this script, never at `--root`. The server never opens a socket
-and never spawns a process.
+same way, anchored at the checkout that holds this script, never at `--root`. Both the root and the checkout are
+opened once, at startup, and kept open (`theseed.fs.PackRoot`): every walk starts from those descriptors, so
+renaming or replacing either directory, or an ancestor of it, afterwards changes nothing that is served. The
+server never opens a socket and never spawns a process.
 
 The two filesystem helpers the server keeps for itself (the scratch directory below and the platform check
 that guards it) are the only places that use descriptor-relative calls (`dir_fd=`, `O_NOFOLLOW`,
@@ -99,6 +101,7 @@ if str(RUNTIME_DIR) not in sys.path:
     sys.path.insert(0, str(RUNTIME_DIR))
 import seed_runtime as runtime  # noqa: E402  (the reference implementation next door)
 from theseed.core.text import bounded_repr  # noqa: E402
+from theseed.fs.access import PackRoot, is_dir_beneath  # noqa: E402
 from theseed.fs.scratch import (MOVED_SCRATCH, TEMP_PARENT_DEFAULTS, Scratch, ScratchError,  # noqa: E402,F401
                                 _CREATE_FLAGS, _DIR_FLAGS, _FD_FLAGS, _NO_FD_OPS, _SCRATCH_DIR_MODE,
                                 _SCRATCH_FILE_MODE, _empty_directory, _open_error, _same_object, create_scratch,
@@ -662,32 +665,38 @@ def refusal(exc: OSError, path: Path) -> str:
     return exc.strerror or type(exc).__name__
 
 
-def template_names() -> list[str]:
-    """The regular files in templates/ of the checkout, sorted (dotfiles are not templates)."""
+def template_names(checkout: PackRoot | None = None) -> list[str]:
+    """The regular files in templates/ of the checkout, sorted (dotfiles are not templates). `checkout` is the checkout
+    the server opened at startup; without it REPO_DIR is opened for this one call."""
     meter = runtime.Meter(runtime.ValidationLimits(max_entries=MAX_TEMPLATE_ENTRIES))
+    root = checkout if checkout is not None else REPO_DIR
+    base = checkout.path if checkout is not None else REPO_DIR
     try:
-        entries = runtime.scan_beneath(REPO_DIR, ["templates"], meter)
+        entries = runtime.scan_beneath(root, ["templates"], meter)
     except OSError as exc:
         raise ToolError("templates/ is missing from the repository checkout "
-                        f"({refusal(exc, REPO_DIR / 'templates')})") from None
+                        f"({refusal(exc, base / 'templates')})") from None
     except runtime.BudgetSpent:
         raise ToolError(f"templates/ holds more than {MAX_TEMPLATE_ENTRIES} entries") from None
     return [name for name, kind in entries if kind == "file" and not name.startswith(".")]
 
 
-def read_repo_text(parts: list[str], label: str) -> str:
-    """One text file of the checkout, read by the runtime's loader (no link on the way is followed)."""
+def read_repo_text(parts: list[str], label: str, checkout: PackRoot | None = None) -> str:
+    """One text file of the checkout, read by the runtime's loader (no link on the way is followed): through the
+    checkout the server opened at startup, or REPO_DIR opened for this one call."""
     problems: list[str] = []
-    text = runtime.read_text(REPO_DIR.joinpath(*parts), label, problems, limit=MAX_REPO_FILE_BYTES, root=REPO_DIR)
+    base = checkout.path if checkout is not None else REPO_DIR
+    text = runtime.read_text(base.joinpath(*parts), label, problems, limit=MAX_REPO_FILE_BYTES,
+                             root=checkout if checkout is not None else REPO_DIR)
     if text is None:
         raise ToolError(problems[0])
     return text
 
 
-def read_template(name: str) -> str:
+def read_template(name: str, checkout: PackRoot | None = None) -> str:
     if windows_device_stem(name):
         raise ToolError(f"template {bounded_repr(name)} is a reserved device name on Windows")
-    text = read_repo_text(["templates", name], f"templates/{bounded_repr(name)}")
+    text = read_repo_text(["templates", name], f"templates/{bounded_repr(name)}", checkout)
     if not text:
         raise ToolError(f"template {bounded_repr(name)} is empty in the repository checkout")
     return text
@@ -713,13 +722,13 @@ def replace_once(text: str, old: str, new: str, template: str) -> str:
 # --------------------------------------------------------------------------- nexus
 
 
-def load_repo_module(parts: list[str], name: str) -> types.ModuleType:
+def load_repo_module(parts: list[str], name: str, checkout: PackRoot | None = None) -> types.ModuleType:
     """Run one module of the checkout as a module (never as a script).
 
     The source is read like every other repository file, so it cannot come from anywhere but the checkout
     this script is in.
     """
-    source = read_repo_text(parts, "/".join(parts))
+    source = read_repo_text(parts, "/".join(parts), checkout)
     module = types.ModuleType(name)
     module.__file__ = str(REPO_DIR.joinpath(*parts))
     try:
@@ -973,9 +982,10 @@ def check_scaffold_inputs(args: dict) -> tuple[str, str, str]:
 class SeedServer:
     """One MCP session over one trusted pack root.
 
-    The root is resolved once, here; every request reads it through the runtime's loader (see the module
-    docstring). Where the filesystem helpers the server keeps for itself (see fs_support_problem) are not
-    available the server refuses to start.
+    The root is opened once, here, and so is the repository checkout the specs and templates come from: every request
+    reads them through those two descriptors (`theseed.fs.PackRoot`), so swapping either directory, or an ancestor of
+    it, after startup cannot change what is served. Where the descriptor-relative calls are not available (see
+    fs_support_problem) the server refuses to start.
     """
 
     def __init__(self, root: Path | str):
@@ -988,21 +998,37 @@ class SeedServer:
             raise StartupError(f"--root {shown!r} cannot be used: not found")
         if not os.path.isdir(root):
             raise StartupError(f"--root {shown!r} cannot be used: not a directory")
-        self.root = Path(os.path.realpath(root))      # the operator's own --root may be a symlink: resolved once
+        try:          # the operator's own --root may be a symlink: resolved once, here, and pinned
+            self.pack = PackRoot.open(root)
+        except OSError as exc:
+            raise StartupError(f"--root {shown!r} cannot be used: {exc.strerror or type(exc).__name__}") from None
+        self.root = self.pack.path
         try:
-            self.templates = template_names()
-            self.nexus = load_repo_module(["scripts", "nexus_convert.py"], "seed_nexus_convert")
+            try:
+                self.checkout = PackRoot.open(REPO_DIR)
+            except OSError as exc:
+                raise ToolError("templates/ is missing from the repository checkout "
+                                f"({exc.strerror or type(exc).__name__})") from None
+            self.templates = template_names(self.checkout)
+            self.nexus = load_repo_module(["scripts", "nexus_convert.py"], "seed_nexus_convert", self.checkout)
         except ToolError as exc:
+            self.close()
             raise StartupError(str(exc)) from None
         self.tools: dict[str, Tool] = self._build_tools()
         self.initialized = False
         self.protocol_version: str | None = None
 
+    def close(self) -> None:
+        """Release the descriptors of the pack root and the checkout."""
+        for held in (getattr(self, "pack", None), getattr(self, "checkout", None)):
+            if held is not None:
+                held.close()
+
     def nexus_profiles(self) -> list[str]:
         return sorted(self.nexus.WORLD_PROFILES)
 
     def template(self, name: str) -> str:
-        return read_template(name)
+        return read_template(name, self.checkout)
 
     # ---------------------------------------------------------------- tool registry
 
@@ -1144,13 +1170,14 @@ class SeedServer:
             message = message.replace(str(place), "<root>" if place == self.root else "<scratch>")
         return message
 
-    def load_zone(self, target: Path, boundary: Path):
+    def load_zone(self, target: Path, boundary: PackRoot | Path):
         # BaseException-only failures (the termination signal) are deliberately not caught here:
         # `except SystemExit` must not turn "the supervisor asked us to stop" into a tool error.
+        place = boundary.path if isinstance(boundary, PackRoot) else boundary
         try:
             return runtime.load_zone(target, boundary=boundary, limits=LIMITS)
         except SystemExit as exc:
-            raise ToolError(self.scrub(str(exc), boundary) or "zone path rejected by the runtime") from None
+            raise ToolError(self.scrub(str(exc), place) or "zone path rejected by the runtime") from None
         except OSError as exc:
             raise ToolError(f"cannot read the zone: {exc.strerror or type(exc).__name__}") from None
 
@@ -1187,7 +1214,7 @@ class SeedServer:
         if not isinstance(name, str) or name not in SPECS:
             raise ToolError(f"unknown spec {bounded_repr(name)}; known specs: "
                             + clip_chars(", ".join(sorted(SPECS)), MAX_ECHO_CHARS))
-        text = read_repo_text(SPECS[name].split("/"), SPECS[name])
+        text = read_repo_text(SPECS[name].split("/"), SPECS[name], self.checkout)
         clipped, truncated = clip_text(text, MAX_RESULT_TEXT_BYTES)
         structured = {"ok": True, "name": name, "path": SPECS[name],
                       "bytes": utf8_len(text), "truncated": truncated, "text": clipped}
@@ -1195,7 +1222,7 @@ class SeedServer:
 
     def tool_validate_zone(self, args: dict) -> tuple[dict, str]:
         rel, parts = self.parts(args.get("path"))
-        zone = self.load_zone(self.root.joinpath(*parts), boundary=self.root)
+        zone = self.load_zone(self.root.joinpath(*parts), boundary=self.pack)
         summary = zone_summary(zone)
         return summary, zone_text(rel, summary, zone.error_total)
 
@@ -1238,9 +1265,10 @@ class SeedServer:
             for rel, content in checked:
                 scratch.write(["zones", "zone", *rel.split("/")], content.encode("utf-8"))
             zone_dir = scratch.path / "zones" / "zone"
-            scratch.verify()                   # the runtime reads by path: it must still be the pinned directory
-            zone = self.load_zone(zone_dir, boundary=scratch.path)
-            scratch.verify()                   # ...and must have been all along, or what it read is not ours
+            scratch.verify()                   # the name must still be the pinned directory before and after:
+            with scratch.root() as written:    # what is read is reached from its descriptor, and a moved directory
+                zone = self.load_zone(zone_dir, boundary=written)      # is refused rather than read where it went
+            scratch.verify()
             summary = zone_summary(zone)
         return summary, zone_text("validate_zone_files", summary, zone.error_total)
 
@@ -1251,12 +1279,17 @@ class SeedServer:
         rel, parts = self.parts(args.get("path"))
         target = self.root.joinpath(*parts)
         try:
-            runtime.check_chain(target, self.root)          # no link between the pack root and the audit target
+            runtime.check_chain(target, self.pack)          # no link between the pack root and the audit target
         except SystemExit as exc:
             raise ToolError(self.scrub(str(exc))) from None
-        if not target.is_dir():
+        if not is_dir_beneath(self.pack, parts):
             raise ToolError(f"{rel}: not found or not a directory")
-        audit = runtime.run_audit_report(target, strict=True, max_zones=MAX_AUDIT_ZONES, limits=LIMITS)
+        try:
+            audited = self.pack.sub(parts)                  # reached from the pinned root, not by its name
+        except OSError:
+            raise ToolError(f"{rel}: not found or not a directory") from None
+        with audited:
+            audit = runtime.run_audit_report(audited, strict=True, max_zones=MAX_AUDIT_ZONES, limits=LIMITS)
         text = self.scrub(audit.text)
         structured = {"ok": audit.code == 0, "exit_status": audit.code, "report": text}
         # Whether the report will be cut is decided on what is finally serialized (the text appears
@@ -1648,7 +1681,10 @@ def main(argv: list[str] | None = None) -> int:
     sys.stdout = sys.stderr               # anything that is not a protocol message goes to stderr
     try:
         server = SeedServer(args.root)
-        return server.serve(sys.stdin.buffer, out)
+        try:
+            return server.serve(sys.stdin.buffer, out)
+        finally:
+            server.close()
     except StartupError as exc:           # unsupported platform, unusable --root or checkout
         print(f"seed_mcp: {exc}", file=sys.stderr)
         return 2

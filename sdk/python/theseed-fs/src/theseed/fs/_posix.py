@@ -16,6 +16,23 @@ HAVE_DIR_FD = (hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
                and all(f in os.supports_dir_fd for f in (os.open, os.stat, os.mkdir, os.unlink, os.rename)))
 
 
+def open_root(path) -> int:
+    """A read-only descriptor for the directory `path`, the trusted root a PackRoot pins. The path is its owner's trust
+    declaration: the kernel resolves it once, here, links included; nothing below it is resolved by name again."""
+    return os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | os.O_DIRECTORY)
+
+
+def _start(root, base: int) -> int:
+    """The descriptor a walk starts from: a description of its own for the pinned root of a PackRoot (`root.fd`, opened
+    as `.` below it, never by a name), else the directory `root` opened by path."""
+    if isinstance(root, (str, bytes, os.PathLike)):
+        return os.open(root, base | os.O_DIRECTORY)
+    pinned = getattr(root, "fd", None)
+    if pinned is None:
+        raise OSError(errno.ENOTSUP, "this root has no descriptor to walk from")
+    return os.open(".", base | os.O_DIRECTORY, dir_fd=pinned)
+
+
 def open_beneath(root, parts, directory: bool = False, create: bool = False) -> int:
     """A read-only descriptor for `root/parts[0]/parts[1]/...`, reached by walking down from an opened `root`: each component
     is opened relative to the descriptor of the one before it with O_NOFOLLOW, so no link is ever followed and a path that
@@ -23,11 +40,13 @@ def open_beneath(root, parts, directory: bool = False, create: bool = False) -> 
     anyone reads it, and only a regular file is returned; O_NONBLOCK keeps a FIFO swapped in from blocking the open. With
     `directory` the last component is a directory too; with `create` a missing directory is made relative to its parent's
     descriptor, so a new directory is never made through a link. A component is a plain name: `..`, `.`, an empty one or one
-    holding a separator would walk out of `root` or past a check, and is refused. Raises OSError. Needs HAVE_DIR_FD."""
+    holding a separator would walk out of `root` or past a check, and is refused. `root` is a path, opened here, or a
+    PackRoot, whose pinned descriptor the walk starts from: then nothing is resolved by name at all. Raises OSError.
+    Needs HAVE_DIR_FD."""
     if any(part in ("", ".", "..") or os.sep in part for part in parts):
         raise OSError(errno.EINVAL, "not a plain path below the root")
     base = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(root, base | os.O_DIRECTORY)
+    fd = _start(root, base)
     try:
         for i, part in enumerate(parts):
             want_dir = directory or i < len(parts) - 1

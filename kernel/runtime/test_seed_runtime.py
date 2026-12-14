@@ -4313,6 +4313,23 @@ class DescriptorReadTests(unittest.TestCase):
                 if dir_fd is not None:
                     self.assertNotIn("/", str(path))              # one component at a time
 
+    def test_a_pack_root_opened_once_is_what_is_validated_after_its_name_moves(self):
+        """The command line opens its root once per run (`load_zone`, `run_audit_report`); a caller that holds a PackRoot
+        keeps validating the directory it opened, whatever the root's name points at afterwards."""
+        base = Path(os.path.realpath(tempfile.mkdtemp(prefix="seed-pinned-")))
+        self.addCleanup(shutil.rmtree, base, True)
+        pack_dir, evil = base / "pack", base / "evil"
+        for copy in (pack_dir, evil):
+            shutil.copytree(EXAMPLE, copy, ignore=shutil.ignore_patterns("__pycache__"))
+        (evil / "zones" / "zone-001" / "environment.yaml").write_text("broken: [\n", encoding="utf-8")
+        with S.PackRoot.open(pack_dir) as pack:
+            pack_dir.rename(base / "pack.orig")
+            os.symlink(evil, pack_dir)
+            self.assertEqual(S.load_zone(pack_dir / "zones" / "zone-001", pack).errors, [])
+            report = S.run_audit_report(pack, strict=True)
+            self.assertEqual((report.code, report.zones), (0, 1), report.text)
+        self.assertTrue(S.load_zone(pack_dir / "zones" / "zone-001", pack_dir).errors)    # by name it is the other tree
+
     def test_a_file_swapped_for_a_link_after_it_was_inspected_is_refused(self):
         files = {"z/npcs/a.md": npc()}
         with TempPack(files) as root:

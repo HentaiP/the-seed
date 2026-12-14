@@ -81,7 +81,8 @@ from theseed.core.text import (ALLOWED_FORMAT, MAX_LISTED_ITEMS, SHOWN_CHARS, _B
                                strip_format_characters, visible_form)
 from theseed.core.types import Npc, Persona, Phase, Quest, Zone  # noqa: E402,F401
 from theseed.fs._posix import HAVE_DIR_FD, _kind, open_beneath  # noqa: E402,F401
-from theseed.fs.access import _inside, _link_below, read_limited, safe_file, scan_beneath, single_root  # noqa: E402,F401
+from theseed.fs.access import (PackRoot, _inside, _link_below, is_dir_beneath, is_link_beneath,  # noqa: E402,F401
+                               kind_beneath, lexists_beneath, read_limited, safe_file, scan_beneath, single_root)
 
 # --------------------------------------------------------------------------- constants
 
@@ -496,23 +497,29 @@ def _unknown(d: dict, allowed: set[str], where: str, errors: list[str]) -> None:
 
 # --------------------------------------------------------------------------- trust boundary
 
-def check_chain(zone: Path, boundary: Path) -> None:
+def check_chain(zone: Path, boundary) -> None:
     """Zone must sit inside the trusted boundary with no symlinked directory in between. A path is user input: it
-    reaches a message only through `safe_line`, so it cannot carry a terminal escape into the error."""
-    if zone != boundary and boundary not in zone.parents:
-        raise SystemExit(f"zone {safe_line(zone)} is outside the trusted pack root {safe_line(boundary)} (use --pack-root)")
-    cur = boundary
-    for part in zone.relative_to(boundary).parts:
+    reaches a message only through `safe_line`, so it cannot carry a terminal escape into the error. `boundary` is a path
+    or a PackRoot (then every component is looked at through its pinned descriptor)."""
+    base = boundary.path if isinstance(boundary, PackRoot) else boundary
+    if zone != base and base not in zone.parents:
+        raise SystemExit(f"zone {safe_line(zone)} is outside the trusted pack root {safe_line(base)} (use --pack-root)")
+    cur = base
+    parts = zone.relative_to(base).parts
+    for depth, part in enumerate(parts, 1):
         cur = cur / part
-        if cur.is_symlink():
+        if is_link_beneath(boundary, parts[:depth]) if isinstance(boundary, PackRoot) else cur.is_symlink():
             raise SystemExit(f"zone path contains a symlinked directory below the pack root: {safe_line(cur)}")
 
 
-def find_manifest(zone: Path, boundary: Path) -> Path | None:
+def find_manifest(zone: Path, boundary) -> Path | None:
+    """The nearest directory from `zone` up to the trusted boundary (a path or a PackRoot) that holds a world-pack.yaml."""
+    base = boundary.path if isinstance(boundary, PackRoot) else boundary
     for d in [zone, *zone.parents]:
-        if d != boundary and boundary not in d.parents:
+        if d != base and base not in d.parents:
             return None
-        if os.path.lexists(d / "world-pack.yaml"):
+        if (lexists_beneath(boundary, boundary.parts(d / "world-pack.yaml")) if isinstance(boundary, PackRoot)
+                else os.path.lexists(d / "world-pack.yaml")):
             return d
     return None
 
@@ -932,25 +939,25 @@ def parse_quest(path: Path, errors: list[str], root: Path | None, session: "Vali
     return Quest(path, meta, body, flags, rules)
 
 
-def _files(folder: Path, root: Path, errors: list[str], boundary: Path | None = None,
-           meter: "Meter | None" = None) -> list[Path]:
+def _files(folder: Path, root: PackRoot, errors: list[str], meter: "Meter | None" = None) -> list[Path]:
     """The `*.md` files directly inside `folder` (a zone's npcs/, personas/ or quests/), sorted; a folder that is
-    not there is no files. `root` is the directory the checks hold the folder to, `boundary` the trusted pack root the
-    listing is anchored at (see `scan_beneath`; default `root`), and every entry is charged to `meter`."""
-    if not os.path.lexists(folder):
+    not there is no files. `root` is the trusted pack root, opened once: the folder is looked at, listed (see
+    `scan_beneath`) and its entries checked through it, and every entry is charged to `meter`."""
+    rel = root.parts(folder)
+    if not lexists_beneath(root, rel):
         return []
     try:
-        link = folder.is_symlink()
-        bad = link or not folder.is_dir() or not _inside(folder, root)
+        kind = kind_beneath(root, rel)
+        link = kind == "link"
+        bad = kind != "dir"
     except OSError as e:
         errors.append(f"{folder.name}/: cannot be inspected ({e.strerror or type(e).__name__})")
         return []
     if bad:
         errors.append(f"{folder.name}/: must be a real directory inside the pack root" + (" (symlinks are refused)" if link else ""))
         return []
-    anchor = root if boundary is None else boundary
     try:
-        entries = scan_beneath(anchor, folder.relative_to(anchor).parts, meter)
+        entries = scan_beneath(root, rel, meter)
     except OSError as e:
         errors.append(f"{folder.name}/: cannot be listed ({e.strerror or type(e).__name__})")
         return []
@@ -1011,13 +1018,19 @@ class ValidationSession:
 def load_zone(path: Path, boundary: Path | None = None,
               limits: ValidationLimits | None = None,
               session: ValidationSession | None = None) -> Zone:
-    """Load and fully validate a zone. `boundary` is the trusted pack root (default: cwd).
+    """Load and fully validate a zone. `boundary` is the trusted pack root (default: cwd): a path, opened here once for
+    this zone, or a PackRoot that is open already. Either way every file and directory of the pack is looked at, listed
+    and read through that one root descriptor (see `theseed.fs.PackRoot`), never resolved by name again.
     Zone.errors is empty only if everything matches the Seed formats.
     `limits` is optional (the command line passes the defaults): see ValidationLimits. `session` is what an
     audit shares between its zones (see ValidationSession); a single zone gets a session of its own."""
-    raw_root = Path(boundary if boundary is not None else os.getcwd())
-    given = single_root(raw_root if raw_root.is_absolute() else Path(os.getcwd()) / raw_root)   # no '..' collapsing yet
-    boundary = Path(os.path.realpath(given))                                         # resolve in filesystem order
+    pack = boundary if isinstance(boundary, PackRoot) else None
+    if pack is not None:
+        given, boundary = pack.given, pack.path
+    else:
+        raw_root = Path(boundary if boundary is not None else os.getcwd())
+        given = single_root(raw_root if raw_root.is_absolute() else Path(os.getcwd()) / raw_root)   # no '..' collapsing yet
+        boundary = Path(os.path.realpath(given))                                         # resolve in filesystem order
     raw_zone = single_root(Path(path) if Path(path).is_absolute() else Path(os.getcwd()) / Path(path))
     for prefix in (given, boundary):  # textual prefix (given or canonical spelling): rebase onto the real root
         if raw_zone.parts[:len(prefix.parts)] == prefix.parts:
@@ -1028,14 +1041,27 @@ def load_zone(path: Path, boundary: Path | None = None,
             break
     else:
         raise SystemExit(f"zone {safe_line(raw_zone)} is outside the trusted pack root {safe_line(given)} (use --pack-root)")
-    if not path.is_dir():
+    if pack is not None:
+        return _load_zone(path, pack, limits, session)
+    try:
+        pack = PackRoot.open(given)
+    except OSError:
+        raise SystemExit(f"zone directory not found: {safe_line(path)}") from None
+    with pack:
+        return _load_zone(path, pack, limits, session)
+
+
+def _load_zone(path: Path, pack: PackRoot, limits: ValidationLimits | None,
+               session: ValidationSession | None) -> Zone:
+    """`load_zone` once the zone path is known to lie below the open pack root `pack`."""
+    if not is_dir_beneath(pack, pack.parts(path)):
         raise SystemExit(f"zone directory not found: {safe_line(path)}")
-    check_chain(path, boundary)
+    check_chain(path, pack)
     session = session if session is not None else ValidationSession(limits)
     meter = session.meter
     errors: list[str] = Diagnostics(limits) if limits is not None else []
-    mdir = find_manifest(path, boundary)
-    if mdir is not None and os.path.islink(mdir / "world-pack.yaml"):
+    mdir = find_manifest(path, pack)
+    if mdir is not None and is_link_beneath(pack, pack.parts(mdir / "world-pack.yaml")):
         errors.append("world-pack.yaml: symlinks are refused")
     root = mdir or path
     world: dict = {}
@@ -1048,32 +1074,32 @@ def load_zone(path: Path, boundary: Path | None = None,
     try:
         if mdir is None:
             errors.append("world-pack.yaml: not found between the zone and the pack root")
-        elif not safe_file(mdir / "world-pack.yaml", mdir):
+        elif not safe_file(mdir / "world-pack.yaml", pack):
             errors.append("world-pack.yaml: must be a regular file")
         else:
-            world = session.manifest(mdir / "world-pack.yaml", errors, boundary)
-        if os.path.lexists(path / "README.md"):
-            if safe_file(path / "README.md", root):
+            world = session.manifest(mdir / "world-pack.yaml", errors, pack)
+        if lexists_beneath(pack, pack.parts(path / "README.md")):
+            if safe_file(path / "README.md", pack):
                 with _file_scope(errors, "README.md"):
-                    text = read_text(path / "README.md", "README.md", errors, root=boundary, meter=session.meter)
+                    text = read_text(path / "README.md", "README.md", errors, root=pack, meter=session.meter)
                     if text is not None:
                         m, readme_body = parse_frontmatter(text, "README.md", errors, session)
                         readme_meta = m or {}
                         check_fields(readme_meta, ZONE_README_SPEC, "README.md", errors)
             else:
                 errors.append("README.md: must be a regular file inside the pack root (symlinks are refused)")
-        if not safe_file(path / "environment.yaml", root):
+        if not safe_file(path / "environment.yaml", pack):
             errors.append("environment.yaml: missing, or not a regular file inside the pack root")
         else:
             with _file_scope(errors, "environment.yaml"):
-                env, primary, extra = parse_environment(path / "environment.yaml", errors, boundary, session)
+                env, primary, extra = parse_environment(path / "environment.yaml", errors, pack, session)
         for folder, parse, found in (("npcs", parse_npc, npcs), ("personas", parse_persona, personas),
                                      ("quests", parse_quest, quests)):
             with _file_scope(errors, f"{folder}/"):
-                files = _files(path / folder, root, errors, boundary, session.meter)
+                files = _files(path / folder, pack, errors, session.meter)
             for p in files:
                 with _file_scope(errors, f"{folder}/{p.name}"):
-                    if (item := parse(p, errors, boundary, session)):
+                    if (item := parse(p, errors, pack, session)):
                         found.append(item)
     except BudgetSpent as spent:
         # The YAML of this validation (or of the whole audit it belongs to) is more than the budget
@@ -1355,8 +1381,8 @@ def _analyse_prerequisites(zone: Zone, rules: dict[str, dict], npc_req: dict[str
                 "(the NPC can never appear)")
 
 
-def find_zone_dirs(root: Path, errors: list[str] | None = None, max_zones: int | None = None,
-                   meter: "Meter | None" = None) -> list[Path]:
+def find_zone_dirs(root, errors: list[str] | None = None, max_zones: int | None = None,
+                   meter: "Meter | None" = None, *, pack: PackRoot | None = None) -> list[Path]:
     """Directories (below ROOT, excluding .git/ and templates/) that hold an environment.yaml.
     Directories that cannot be read, and links to directories (never followed, so a zone behind one would silently
     never be audited), are reported in `errors` instead of being skipped silently.
@@ -1364,8 +1390,27 @@ def find_zone_dirs(root: Path, errors: list[str] | None = None, max_zones: int |
 
     The walk is iterative and every directory is listed by `scan_beneath`. With a `meter` each entry is charged to it
     and the walk goes at most `meter.limits.max_depth` levels down: a walk that stopped half-way would be an audit of
-    something else, so passing either budget is BudgetSpent, not a shorter list."""
+    something else, so passing either budget is BudgetSpent, not a shorter list.
+
+    `root` is a path or a PackRoot. Everything is looked at and listed through one root descriptor: `pack` when the
+    caller has the root open already (the paths returned are then still spelled from `root`), else ROOT opened here."""
+    if isinstance(root, PackRoot):
+        pack, root = root, root.path
     root = root if Path(root).is_absolute() else Path(os.getcwd()) / root
+    if pack is not None:
+        return _find_zone_dirs(root, pack, errors, max_zones, meter)
+    try:
+        pack = PackRoot.open(root)
+    except OSError as e:
+        if errors is not None:
+            errors.append(f"{root}: cannot be read during discovery ({e.strerror or type(e).__name__})")
+        return []
+    with pack:
+        return _find_zone_dirs(root, pack, errors, max_zones, meter)
+
+
+def _find_zone_dirs(root: Path, pack: PackRoot, errors: list[str] | None, max_zones: int | None,
+                    meter: "Meter | None") -> list[Path]:
     depth_cap = meter.limits.max_depth if meter is not None else None
     out: list[Path] = []
     pending: list[tuple[str, ...]] = [()]
@@ -1373,12 +1418,13 @@ def find_zone_dirs(root: Path, errors: list[str] | None = None, max_zones: int |
         parts = pending.pop()
         here = root.joinpath(*parts)
         try:
-            entries = scan_beneath(root, parts, meter)
+            entries = scan_beneath(pack, parts, meter)
         except OSError as e:
             if errors is not None:
                 errors.append(f"{here}: cannot be read during discovery ({e.strerror or type(e).__name__})")
             continue
-        if any(name == "environment.yaml" for name, _ in entries) or os.path.lexists(here / "environment.yaml"):
+        if (any(name == "environment.yaml" for name, _ in entries)
+                or lexists_beneath(pack, parts + ("environment.yaml",))):
             out.append(here)
             if max_zones is not None and len(out) > max_zones:
                 out = out[:max_zones]
@@ -1393,7 +1439,7 @@ def find_zone_dirs(root: Path, errors: list[str] | None = None, max_zones: int |
                 if depth_cap is not None and len(parts) + 1 > depth_cap:
                     raise BudgetSpent(f"directories below the audit target are nested more than {depth_cap} levels deep")
                 pending.append(parts + (name,))
-            elif kind == "link" and errors is not None and os.path.isdir(here / name):
+            elif kind == "link" and errors is not None and is_dir_beneath(pack, parts + (name,)):
                 errors.append(f"{here / name}: a symlinked directory is not followed (a zone behind it would not be audited)")
     return sorted(out)
 
@@ -2378,7 +2424,7 @@ class _ReportBuffer:
         return "\n".join(self.lines).rstrip()
 
 
-def run_audit_report(root: Path, strict: bool = False, max_zones: int | None = None,
+def run_audit_report(root, strict: bool = False, max_zones: int | None = None,
                      limits: ValidationLimits | None = None) -> AuditReport:
     """Validate every zone below `root`: the report and the counters (see AuditReport).
 
@@ -2386,14 +2432,26 @@ def run_audit_report(root: Path, strict: bool = False, max_zones: int | None = N
     and the bytes of the whole audit are bounded by one budget each (the walk that finds the zones has an
     entry budget of its own; spending it, or the depth cap, is an audit that could not run: status 2). With
     limits the report is accumulated under a byte cap while the counters keep the full totals; without them
-    nothing is capped.
+    nothing is capped. `root` is a path, opened here once for the whole audit, or a PackRoot that is open already:
+    every zone of the audit is found, looked at and read through that one descriptor.
     """
-    if not root.is_dir():
+    if isinstance(root, PackRoot):
+        return _run_audit_report(root.path, root, strict, max_zones, limits)
+    try:
+        pack = PackRoot.open(root)
+    except OSError:
         return AuditReport(f"audit root not found: {safe_line(root)}", 2)
+    with pack:
+        return _run_audit_report(root, pack, strict, max_zones, limits)
+
+
+def _run_audit_report(root: Path, pack: PackRoot, strict: bool, max_zones: int | None,
+                      limits: ValidationLimits | None) -> AuditReport:
+    """`run_audit_report` once the audit root is open: the zones are found, looked at and read through `pack`."""
     discovery: list[str] = []
     try:
         zone_dirs = find_zone_dirs(root, discovery, max_zones=max_zones,
-                                   meter=Meter(limits) if limits is not None else None)
+                                   meter=Meter(limits) if limits is not None else None, pack=pack)
     except BudgetSpent as spent:
         return AuditReport(f"audit could not run: {spent}", 2)
     session = ValidationSession(limits)
@@ -2406,7 +2464,7 @@ def run_audit_report(root: Path, strict: bool = False, max_zones: int | None = N
     for index, d in enumerate(zone_dirs):
         zone = None
         try:
-            zone = load_zone(d, boundary=root, limits=limits, session=session)
+            zone = load_zone(d, boundary=pack, limits=limits, session=session)
             errs, total = zone.errors, zone.error_total
         except SystemExit as e:
             errs = [str(e)]

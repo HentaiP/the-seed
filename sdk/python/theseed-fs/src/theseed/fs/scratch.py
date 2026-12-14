@@ -320,6 +320,12 @@ class Scratch:
         """Create the file `<scratch>/parts...` (its directories as needed) and write `data` to it."""
         write_file_at(self.dir(parts[:-1]), parts[-1], data)
 
+    def root(self) -> "PackRoot":
+        """The scratch directory as a PackRoot, pinned to the directory this Scratch made (opened from its descriptor,
+        never by name): what is read through it is what was written, wherever the directory's name points by then."""
+        from .access import PackRoot
+        return PackRoot(self.path, self.path, reopen(self.fd, "the private scratch directory"), "posix")
+
     def verify(self) -> None:
         """The path the runtime will read still names the pinned directory: nothing moved or replaced it."""
         try:

@@ -1,31 +1,254 @@
-"""Reading and listing below a trusted root, and the looks at a path that come before an open.
+"""Reading, listing and looking below a trusted root.
 
-The reads and listings go through `_posix` where the platform has descriptor-relative calls (containment is then
-enforced by the open itself) and by path elsewhere; the path checks give a refusal its message.
+`PackRoot` opens the root once and keeps the descriptor: every later read, listing or look below it walks down from that
+descriptor one component at a time with O_NOFOLLOW (the `posix` backend), so neither a link planted below the root nor a
+swap of the root or of one of its ancestors after it was opened can redirect anything. Where the platform has no
+descriptor-relative calls the same operations are made by path (the `fallback` backend: a check, then an open, with the
+race between the two that no path-based reader can close); `backend_name()` says which one serves this platform.
+
+The functions below take the root either as a PackRoot or, as the loader's older callers do, as a path that is opened
+for the one call.
 """
 
 from __future__ import annotations
 
 import errno
 import os
+import stat
 from pathlib import Path
+from typing import NamedTuple
 
-from theseed.core.limits import Meter
+from theseed.core.limits import Meter, ValidationLimits
 
-from . import _posix
+from . import _posix, _windows
 from ._posix import _kind, open_beneath
 
 
-def _inside(path: Path, root: Path) -> bool:
+class Entry(NamedTuple):
+    """One entry of a directory listing: its name, and its kind as lstat sees it ("dir", "file", "link" or "other")."""
+
+    name: str
+    kind: str
+
+
+def backend_name() -> str:
+    """The backend that serves this platform: "posix" where descriptor-relative calls exist (containment is enforced by
+    every open), else "fallback" (paths are checked and then opened by name). The "windows" backend is defined
+    (`theseed.fs._windows`) but is not selected yet."""
+    if _posix.HAVE_DIR_FD:
+        return "posix"
+    if _windows.available():          # pragma: no cover - never true yet
+        return _windows.NAME
+    return "fallback"
+
+
+def _plain_parts(rel) -> tuple[str, ...]:
+    """The components of `rel`: a `/`-separated path below a root (`.` or "" is the root itself) or a sequence of names.
+    Every component is a plain name: `..`, `.`, an empty one or one holding a separator is refused (OSError EINVAL)."""
+    if isinstance(rel, (list, tuple)):
+        parts = tuple(rel)
+    else:
+        text = os.fspath(rel)
+        parts = () if text in ("", ".") else tuple(text.split("/"))
+    if any(not isinstance(p, str) or p in ("", ".", "..") or os.sep in p or "/" in p for p in parts):
+        raise OSError(errno.EINVAL, "not a plain path below the root")
+    return parts
+
+
+class PackRoot:
+    """A trusted directory, opened once; everything below it is reached from it.
+
+    `PackRoot.open(path)` resolves `path` once (it is its owner's trust declaration, links included) and, with the posix
+    backend, keeps a descriptor of the directory: every read, listing and look below it walks down from that descriptor
+    with O_NOFOLLOW per component, so renaming or replacing the root, an ancestor of it or a directory on the way after
+    it was opened cannot send anything elsewhere. `path` is where the root was when it was opened (for messages and
+    labels); `given` is that path as it was spelled, before links were resolved. Close it when done (it is a context
+    manager); one that is never closed gives its descriptor back when it is collected.
+    """
+
+    def __init__(self, path: Path, given: Path, fd: int | None, backend: str):
+        self.path, self.given, self.fd, self.backend = path, given, fd, backend
+
+    @classmethod
+    def open(cls, path) -> "PackRoot":
+        """Open the directory `path` (relative to the working directory unless absolute). Raises OSError when it is not
+        a directory that can be opened."""
+        raw = Path(os.fspath(path))
+        given = single_root(raw if raw.is_absolute() else Path(os.getcwd()) / raw)
+        real = Path(os.path.realpath(given))
+        backend = backend_name()
+        if backend == "posix":
+            return cls(real, given, _posix.open_root(real), backend)
+        if not os.path.isdir(real):
+            raise NotADirectoryError(errno.ENOTDIR, "not a directory", str(real))
+        return cls(real, given, None, backend)
+
+    def sub(self, rel) -> "PackRoot":
+        """The directory `rel` below this root as a PackRoot of its own, reached from this one (no link on the way is
+        followed, nothing is resolved by name) and pinned from then on. Raises OSError."""
+        parts = _plain_parts(rel)
+        if self.fd is not None:
+            fd = open_beneath(self, parts, directory=True)
+            return PackRoot(self.path.joinpath(*parts), self.given.joinpath(*parts), fd, self.backend)
+        if kind_beneath(self, parts) != "dir":
+            raise NotADirectoryError(errno.ENOTDIR, "not a directory", str(self.path.joinpath(*parts)))
+        return PackRoot(self.path.joinpath(*parts), self.given.joinpath(*parts), None, self.backend)
+
+    def parts(self, path: Path) -> tuple[str, ...]:
+        """The components of `path` below this root (none for the root itself). A path that is not below it is refused
+        (OSError EXDEV)."""
+        if path == self.path:
+            return ()
+        if self.path not in path.parents:
+            raise OSError(errno.EXDEV, "outside the pack root")
+        return path.relative_to(self.path).parts
+
+    def read_bytes(self, rel, *, limit: int) -> bytes:
+        """The bytes of the regular file `rel`, at most `limit` of them. A link, a directory or a special file is refused,
+        and so is a file larger than `limit` (OSError EFBIG), of which no more than `limit + 1` bytes are read."""
+        parts = _plain_parts(rel)
+        if self.fd is None and kind_beneath(self, parts) != "file":         # the fallback checks, then opens
+            raise OSError(errno.EINVAL, "not a regular file")
+        data = read_limited(self.path.joinpath(*parts), limit, self)
+        if len(data) > limit:
+            raise OSError(errno.EFBIG, f"larger than {limit} bytes")
+        return data
+
+    def listdir(self, rel=".", *, limit: int | None = None, meter: Meter | None = None) -> list[Entry]:
+        """The entries of the directory `rel`, sorted by name. Each is charged to `meter` (or, with `limit`, to a budget of
+        that many entries) before it is looked at: BudgetSpent ends a listing that is larger."""
+        if meter is None and limit is not None:
+            meter = Meter(ValidationLimits(max_entries=limit))
+        return [Entry(name, kind) for name, kind in scan_beneath(self, _plain_parts(rel), meter)]
+
+    def exists(self, rel) -> bool:
+        """Whether something (a link included) is at `rel`."""
+        return lexists_beneath(self, _plain_parts(rel))
+
+    def kind(self, rel) -> str | None:
+        """"dir", "file", "link" or "other" for the entry at `rel` as lstat sees it, None when there is none."""
+        try:
+            return kind_beneath(self, _plain_parts(rel))
+        except OSError:
+            return None
+
+    def is_dir(self, rel=".") -> bool:
+        """Whether `rel` is a directory (a link to one included, as `Path.is_dir` says)."""
+        return is_dir_beneath(self, _plain_parts(rel))
+
+    def close(self) -> None:
+        fd, self.fd = self.fd, None
+        if fd is not None:
+            os.close(fd)
+
+    def __enter__(self) -> "PackRoot":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def __del__(self):
+        fd = getattr(self, "fd", None)
+        if fd is not None:
+            try:
+                os.close(fd)
+            except (OSError, TypeError):      # TypeError: `os` is already gone at interpreter shutdown
+                pass
+
+    def __repr__(self) -> str:
+        return f"PackRoot({str(self.path)!r}, backend={self.backend!r}, {'open' if self.fd is not None else 'no descriptor'})"
+
+
+def _pinned(root) -> bool:
+    return isinstance(root, PackRoot) and root.fd is not None
+
+
+def _base(root) -> Path:
+    return root.path if isinstance(root, PackRoot) else Path(root)
+
+
+def _mode_kind(mode: int) -> str:
+    if stat.S_ISLNK(mode):
+        return "link"
+    if stat.S_ISDIR(mode):
+        return "dir"
+    if stat.S_ISREG(mode):
+        return "file"
+    return "other"
+
+
+def kind_beneath(root, parts) -> str | None:
+    """"dir", "file", "link" or "other" for the entry `root/parts...` as lstat sees it, None when there is none. Below a
+    pinned root the directories on the way are walked from its descriptor without following a link (one that is a link or
+    not a directory raises OSError) and the entry is looked at relative to its parent's descriptor; the root itself, once
+    removed, is no directory any more. Elsewhere it is an lstat of the path."""
+    parts = _plain_parts(parts)
+    if _pinned(root):
+        if not parts:
+            return "dir" if os.fstat(root.fd).st_nlink > 0 else None
+        parent = open_beneath(root, parts[:-1], directory=True)
+        try:
+            info = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        finally:
+            os.close(parent)
+        return _mode_kind(info.st_mode)
     try:
-        path.resolve().relative_to(root.resolve())
+        return _mode_kind(os.lstat(_base(root).joinpath(*parts)).st_mode)
+    except FileNotFoundError:
+        return None
+
+
+def lexists_beneath(root, parts) -> bool:
+    """Whether there is an entry at `root/parts...` (a link included); False when it cannot be looked at."""
+    try:
+        return kind_beneath(root, parts) is not None
+    except OSError:
+        return False
+
+
+def is_link_beneath(root, parts) -> bool:
+    """Whether the entry at `root/parts...` is a symlink; False when it cannot be looked at."""
+    try:
+        return kind_beneath(root, parts) == "link"
+    except OSError:
+        return False
+
+
+def is_dir_beneath(root, parts) -> bool:
+    """Whether `root/parts...` is a directory, a link to one included (what `Path.is_dir` says). This is a look, never an
+    open: below a pinned root the kernel resolves the path from the root's descriptor."""
+    parts = _plain_parts(parts)
+    try:
+        if _pinned(root):
+            if not parts:
+                return os.fstat(root.fd).st_nlink > 0
+            return stat.S_ISDIR(os.stat("/".join(parts), dir_fd=root.fd).st_mode)
+        return os.path.isdir(_base(root).joinpath(*parts))
+    except (OSError, ValueError):
+        return False
+
+
+def _inside(path: Path, root) -> bool:
+    try:
+        path.resolve().relative_to(_base(root).resolve())
         return True
     except ValueError:
         return False
 
 
-def safe_file(path: Path, root: Path) -> bool:
-    """Regular, non-symlink file whose resolved path stays inside `root`."""
+def safe_file(path: Path, root) -> bool:
+    """Regular, non-symlink file whose resolved path stays inside `root`. Below a pinned PackRoot the look goes through
+    its descriptor (no link on the way is followed, the entry is looked at with lstat), so it is the same tree the read
+    will see."""
+    if _pinned(root):
+        try:
+            return kind_beneath(root, root.parts(path)) == "file"
+        except OSError as e:
+            if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EXDEV, errno.EINVAL):
+                return False
+            raise
     return path.is_file() and not path.is_symlink() and _inside(path, root)
 
 
@@ -36,11 +259,12 @@ def scan_beneath(root, parts, meter: "Meter | None" = None) -> list[tuple[str, s
     Every entry is charged to `meter` before it is looked at, and the listing is lazy: a directory of millions of
     entries stops at the budget (BudgetSpent) without ever being read into memory. Raises OSError."""
     fd = None
-    if _posix.HAVE_DIR_FD and os.scandir in os.supports_fd:
+    descriptors = _pinned(root) if isinstance(root, PackRoot) else _posix.HAVE_DIR_FD
+    if descriptors and os.scandir in os.supports_fd:
         fd = open_beneath(root, parts, directory=True)
     found = []
     try:
-        with os.scandir(fd if fd is not None else Path(root).joinpath(*parts)) as entries:
+        with os.scandir(fd if fd is not None else _base(root).joinpath(*parts)) as entries:
             for entry in entries:
                 if meter is not None:
                     meter.entry()
@@ -52,22 +276,41 @@ def scan_beneath(root, parts, meter: "Meter | None" = None) -> list[tuple[str, s
     return found
 
 
-def _link_below(path: Path, root: Path) -> bool:
+def _link_below(path: Path, root) -> bool:
     """Whether `path` or a directory between it and `root` is a symlink. The kernel says ELOOP for a link as the
     last component and ENOTDIR for one above it: a failed open asks this to say what it was."""
+    if _pinned(root):
+        try:
+            parts = root.parts(path)
+        except OSError:
+            return False
+        for depth in range(1, len(parts) + 1):
+            try:
+                kind = kind_beneath(root, parts[:depth])
+            except OSError:
+                return False
+            if kind == "link":
+                return True
+            if kind != "dir":
+                return False
+        return False
+    base = _base(root)
     try:
-        return any(p.is_symlink() for p in (path, *path.parents) if root in p.parents)
+        return any(p.is_symlink() for p in (path, *path.parents) if base in p.parents)
     except OSError:
         return False
 
 
-def read_limited(path: Path, limit: int, root: Path | None = None) -> bytes:
+def read_limited(path: Path, limit: int, root=None) -> bytes:
     """At most `limit + 1` bytes of the file at `path`: one more than the caller accepts, so a file that is too large is
     recognised without reading the rest of it. With `root` (the trusted pack root, which `path` must lie below) the file
     is opened by `open_beneath`: containment is enforced by the open itself, not by an earlier look at the path, so a
-    file or directory replaced after that look cannot redirect the read outside the pack. Where the platform has no such
-    calls (not HAVE_DIR_FD) the read is a plain open and the caller's checks are all there is. Raises OSError."""
-    if root is not None and _posix.HAVE_DIR_FD:
+    file or directory replaced after that look cannot redirect the read outside the pack; a PackRoot's walk starts from
+    its pinned descriptor. Where the platform has no such calls (not HAVE_DIR_FD, the fallback backend) the read is a
+    plain open and the caller's checks are all there is. Raises OSError."""
+    if _pinned(root):
+        f = os.fdopen(open_beneath(root, root.parts(path)), "rb")
+    elif root is not None and not isinstance(root, PackRoot) and _posix.HAVE_DIR_FD:
         if root not in path.parents:
             raise OSError(errno.EXDEV, "outside the pack root")
         f = os.fdopen(open_beneath(root, path.relative_to(root).parts), "rb")

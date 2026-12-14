@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Offline tests for theseed.fs: a root opened once is the root read from, whatever happens to its name afterwards.
+
+    python sdk/python/tests/test_fs.py
+"""
+
+from __future__ import annotations
+
+import errno
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+for _src in sorted(HERE.parent.glob("*/src"), reverse=True):      # run from a checkout, installed or not
+    if str(_src) not in sys.path:
+        sys.path.insert(0, str(_src))
+
+from theseed import fs  # noqa: E402
+from theseed.fs import _posix, _windows  # noqa: E402
+from theseed.fs.access import PackRoot, backend_name  # noqa: E402
+
+POSIX = _posix.HAVE_DIR_FD
+
+
+class OsWithOpen:
+    """Stands in for `os` inside theseed.fs._posix only: every attribute is the real one but `open`, which calls `hook`
+    after each open (the descriptor is already made)."""
+
+    def __init__(self, hook):
+        self._hook = hook
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+    def open(self, path, flags, mode=0o777, *, dir_fd=None):
+        fd = os.open(path, flags, mode, dir_fd=dir_fd)
+        self._hook(path, dir_fd)
+        return fd
+
+
+class TempTree(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(os.path.realpath(tempfile.mkdtemp(prefix="theseed-fs-")))
+        self.addCleanup(shutil.rmtree, self.base, True)
+
+    def tree(self, root: Path, files: dict) -> Path:
+        for rel, text in files.items():
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        return root
+
+    def opened(self, path: Path) -> PackRoot:
+        pack = PackRoot.open(path)
+        self.addCleanup(pack.close)
+        return pack
+
+
+class BackendTests(TempTree):
+    @unittest.skipUnless(POSIX, "needs descriptor-relative calls")
+    def test_this_platform_is_served_by_the_posix_backend(self):
+        self.assertEqual(backend_name(), "posix")
+        pack = self.opened(self.base)
+        self.assertEqual(pack.backend, "posix")
+        self.assertIsInstance(pack.fd, int)
+        self.assertEqual(pack.path, self.base)
+
+    def test_without_descriptor_calls_the_fallback_backend_is_selected_and_says_so(self):
+        self.tree(self.base, {"a.txt": "A"})
+        os.symlink(self.base / "a.txt", self.base / "link.txt")
+        with mock.patch.object(_posix, "HAVE_DIR_FD", False):
+            self.assertEqual(backend_name(), "fallback")
+            pack = self.opened(self.base)
+            self.assertEqual((pack.backend, pack.fd), ("fallback", None))
+            self.assertEqual(pack.read_bytes("a.txt", limit=10), b"A")
+            with self.assertRaises(OSError):                    # checked before it is opened: a link is not a file
+                pack.read_bytes("link.txt", limit=10)
+            self.assertEqual(pack.listdir(), [("a.txt", "file"), ("link.txt", "link")])
+
+    def test_the_windows_backend_is_an_interface_that_is_never_selected(self):
+        self.assertFalse(_windows.available())
+        self.assertNotEqual(backend_name(), _windows.NAME)
+        with self.assertRaises(NotImplementedError):
+            _windows.WindowsRoot.open(self.base)
+
+
+class PackRootTests(TempTree):
+    def setUp(self):
+        super().setUp()
+        self.root = self.tree(self.base / "pack", {"a.txt": "A" * 10, "d/b.txt": "B", "d/e/c.txt": "C"})
+
+    def test_reads_are_bounded_and_only_regular_files_are_read(self):
+        pack = self.opened(self.root)
+        self.assertEqual(pack.read_bytes("a.txt", limit=10), b"A" * 10)              # exactly at the cap is fine
+        with self.assertRaises(OSError) as caught:
+            pack.read_bytes("a.txt", limit=9)
+        self.assertEqual(caught.exception.errno, errno.EFBIG)
+        self.assertEqual(pack.read_bytes("d/e/c.txt", limit=10), b"C")
+        self.assertEqual(pack.read_bytes(["d", "b.txt"], limit=10), b"B")
+        os.symlink(self.root / "a.txt", self.root / "link.txt")
+        for bad in ("link.txt", "d", "missing.txt"):
+            with self.subTest(bad), self.assertRaises(OSError):
+                pack.read_bytes(bad, limit=10)
+
+    def test_a_path_that_is_not_plainly_below_the_root_is_refused_before_anything_is_opened(self):
+        pack = self.opened(self.root)
+        for bad in ("../pack/a.txt", "d/../a.txt", "/etc/passwd", "d//b.txt", "./a.txt", ["d", ".."]):
+            with self.subTest(bad), self.assertRaises(OSError) as caught:
+                pack.read_bytes(bad, limit=10)
+            self.assertEqual(caught.exception.errno, errno.EINVAL)
+
+    @unittest.skipUnless(POSIX and hasattr(os, "mkfifo"), "needs descriptor-relative calls and FIFOs")
+    def test_a_fifo_is_refused_without_waiting(self):
+        os.mkfifo(self.root / "pipe")
+        pack = self.opened(self.root)
+        with self.assertRaises(OSError):
+            pack.read_bytes("pipe", limit=10)
+        self.assertEqual(pack.kind("pipe"), "other")
+
+    def test_listing_exists_and_kinds(self):
+        os.symlink(self.root / "d", self.root / "dirlink")
+        pack = self.opened(self.root)
+        self.assertEqual(pack.listdir(), [("a.txt", "file"), ("d", "dir"), ("dirlink", "link")])
+        self.assertEqual([e.name for e in pack.listdir("d")], ["b.txt", "e"])
+        self.assertTrue(pack.exists("dirlink") and pack.exists("d/e/c.txt") and not pack.exists("nope"))
+        self.assertEqual((pack.kind("a.txt"), pack.kind("d"), pack.kind("dirlink"), pack.kind("nope")),
+                         ("file", "dir", "link", None))
+        self.assertTrue(pack.is_dir() and pack.is_dir("d") and pack.is_dir("dirlink") and not pack.is_dir("a.txt"))
+        with self.assertRaises(OSError):                                             # no link on the way is followed
+            pack.listdir("dirlink")
+
+    def test_a_listing_is_bounded(self):
+        pack = self.opened(self.root)
+        from theseed.core.errors import BudgetSpent
+        with self.assertRaises(BudgetSpent):                         # two entries, a budget of one
+            pack.listdir(limit=1)
+        self.assertEqual(len(pack.listdir(limit=2)), 2)
+
+    def test_entries_made_after_the_root_was_opened_are_listed(self):
+        pack = self.opened(self.root)
+        (self.root / "later.txt").write_text("L", encoding="utf-8")
+        self.assertIn(("later.txt", "file"), pack.listdir())
+        self.assertEqual(pack.read_bytes("later.txt", limit=10), b"L")
+
+    @unittest.skipUnless(POSIX, "needs descriptor-relative calls")
+    def test_a_sub_root_is_reached_without_following_a_link(self):
+        os.symlink(self.root / "d", self.root / "dirlink")
+        pack = self.opened(self.root)
+        with pack.sub("d") as below:
+            self.assertEqual(below.path, self.root / "d")
+            self.assertEqual(below.read_bytes("e/c.txt", limit=10), b"C")
+        with self.assertRaises(OSError):
+            pack.sub("dirlink")
+
+    @unittest.skipUnless(POSIX and os.path.isdir("/proc/self/fd"), "needs /proc to count descriptors")
+    def test_close_gives_the_descriptor_back_once(self):
+        before = len(os.listdir("/proc/self/fd"))
+        with PackRoot.open(self.root) as pack:
+            pack.read_bytes("a.txt", limit=10)
+            pack.listdir("d")
+            self.assertEqual(len(os.listdir("/proc/self/fd")), before + 1)            # the pinned root, nothing else
+        self.assertEqual(len(os.listdir("/proc/self/fd")), before)
+        pack.close()                                                                  # a second close does nothing
+        self.assertEqual(len(os.listdir("/proc/self/fd")), before)
+
+    def test_a_root_that_cannot_be_opened_is_an_error(self):
+        for bad in (self.base / "missing", self.root / "a.txt"):
+            with self.subTest(bad.name), self.assertRaises(OSError):
+                PackRoot.open(bad)
+
+
+@unittest.skipUnless(POSIX, "needs descriptor-relative calls")
+class PinnedRootTests(TempTree):
+    """The root is opened once: swapping it, or an ancestor of it, afterwards does not redirect a single read."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.tree(self.base / "outer" / "inner" / "pack", {"zone/card.md": "ORIGINAL"})
+        self.evil = self.tree(self.base / "evil" / "inner" / "pack", {"zone/card.md": "EVIL", "zone/planted.md": "EVIL"})
+
+    def assert_original(self, pack: PackRoot) -> None:
+        self.assertEqual(pack.read_bytes("zone/card.md", limit=100), b"ORIGINAL")
+        self.assertEqual(pack.listdir("zone"), [("card.md", "file")])
+        self.assertFalse(pack.exists("zone/planted.md"))
+        self.assertEqual(fs.read_limited(pack.path / "zone" / "card.md", 100, pack), b"ORIGINAL")
+        self.assertTrue(fs.safe_file(pack.path / "zone" / "card.md", pack))
+        self.assertFalse(fs.safe_file(pack.path / "zone" / "planted.md", pack))
+
+    def test_the_root_replaced_by_a_symlink_after_it_was_opened(self):
+        pack = self.opened(self.root)
+        self.assert_original(pack)
+        self.root.rename(self.root.with_name("pack.orig"))
+        os.symlink(self.evil, self.root)
+        self.assertEqual((self.root / "zone" / "card.md").read_text(encoding="utf-8"), "EVIL")      # the trap is set
+        self.assert_original(pack)
+
+    def test_the_root_replaced_by_another_directory_after_it_was_opened(self):
+        pack = self.opened(self.root)
+        self.root.rename(self.root.with_name("pack.orig"))
+        shutil.copytree(self.evil, self.root)
+        self.assert_original(pack)
+
+    def test_an_ancestor_replaced_by_a_symlink_after_the_root_was_opened(self):
+        pack = self.opened(self.root)
+        outer = self.base / "outer"
+        outer.rename(self.base / "outer.orig")
+        os.symlink(self.base / "evil", outer)
+        self.assertTrue((outer / "inner" / "pack" / "zone" / "planted.md").is_file())             # the trap is set
+        self.assert_original(pack)
+
+    def test_a_root_that_was_deleted_is_gone_and_nothing_else_is_read(self):
+        pack = self.opened(self.root)
+        shutil.rmtree(self.root)
+        os.symlink(self.evil, self.root)
+        self.assertIsNone(pack.kind("."))
+        self.assertFalse(pack.is_dir())
+        self.assertFalse(pack.exists("zone/card.md"))
+        with self.assertRaises(FileNotFoundError):
+            pack.read_bytes("zone/card.md", limit=100)
+        self.assertEqual(pack.listdir(), [])
+
+    def test_renaming_a_directory_mid_descent_cannot_escape_the_root(self):
+        """The walk holds each directory it opened: a directory renamed away while the walk is in it is still the one
+        walked (its content was inside the root), and one swapped for a link before the walk reaches it is refused."""
+        outside = self.tree(self.base / "outside", {"card.md": "OUTSIDE"})
+
+        def swap_zone():
+            os.rename(self.root / "zone", self.root / "zone.moved")
+            os.symlink(outside, self.root / "zone")
+
+        for moment in ("after the zone directory was opened", "before the zone directory is opened"):
+            with self.subTest(moment):
+                if (self.root / "zone").is_symlink():
+                    os.unlink(self.root / "zone")
+                    os.rename(self.root / "zone.moved", self.root / "zone")
+                pack = self.opened(self.root)
+                done = []
+
+                def hook(path, dir_fd):
+                    trigger = "zone" if moment.startswith("after") else "."
+                    if not done and path == trigger and dir_fd is not None:
+                        done.append(path)
+                        swap_zone()
+
+                with mock.patch.object(_posix, "os", OsWithOpen(hook)):
+                    try:
+                        data = pack.read_bytes("zone/card.md", limit=100)
+                    except OSError:
+                        data = None                                         # refused: the swapped-in link is not followed
+                self.assertEqual(done, ["zone" if moment.startswith("after") else "."])
+                self.assertNotEqual(data, b"OUTSIDE")
+                if moment.startswith("after"):
+                    self.assertEqual(data, b"ORIGINAL")
+                else:
+                    self.assertIsNone(data)
+
+    def test_every_open_below_the_root_is_one_component_relative_to_a_descriptor(self):
+        pack = self.opened(self.root)
+        opened = []
+        with mock.patch.object(_posix, "os", OsWithOpen(lambda path, dir_fd: opened.append((path, dir_fd)))):
+            self.assert_original(pack)
+        self.assertGreater(len(opened), 10)
+        for path, dir_fd in opened:
+            self.assertIsNotNone(dir_fd, path)                              # nothing below the root is opened by name
+            self.assertNotIn("/", path)
+
+
+@unittest.skipUnless(POSIX and fs.fs_support_problem() is None, "needs descriptor-relative calls")
+class ScratchRootTests(TempTree):
+    def test_what_a_scratch_directory_holds_is_read_back_through_its_descriptor(self):
+        with mock.patch.dict(os.environ, {"TMPDIR": str(self.base)}):
+            scratch = fs.create_scratch()
+        try:
+            scratch.write(["zone", "card.md"], b"WRITTEN")
+            with scratch.root() as written:
+                self.assertEqual(written.path, scratch.path)
+                os.rename(scratch.path, self.base / "moved")                # wherever its name points by then
+                os.symlink(self.tree(self.base / "elsewhere", {"zone/card.md": "ELSEWHERE"}), scratch.path)
+                self.assertEqual(written.read_bytes("zone/card.md", limit=100), b"WRITTEN")
+            with self.assertRaises(fs.ScratchError):
+                scratch.verify()                                            # and the name no longer leads to it
+        finally:
+            self.assertEqual(scratch.remove(), [])
+        self.assertFalse((self.base / "moved").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

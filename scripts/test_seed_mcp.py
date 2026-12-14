@@ -12,6 +12,7 @@ newline-delimited JSON-RPC 2.0, which is exactly what an MCP client does: the ha
 from __future__ import annotations
 
 import collections
+import gc
 import errno
 import json
 import io
@@ -2028,8 +2029,17 @@ def call(server: "M.SeedServer", tool: str, **arguments) -> dict:
 
 
 def local_server(case: unittest.TestCase, root: Path) -> "M.SeedServer":
+    """An in-process server for `root`; it holds the root and the checkout open until the test ends."""
     server = M.SeedServer(root)
+    case.addCleanup(server.close)
     return server
+
+
+def open_descriptors() -> int:
+    """How many descriptors this process holds, once whatever is already garbage has been collected (a server is
+    freed by the cycle collector, at a time of its choosing, and gives its pinned roots back then)."""
+    gc.collect()
+    return len(os.listdir("/proc/self/fd"))
 
 
 def frames_here() -> int:
@@ -2068,6 +2078,97 @@ def run_snippet(code: str, *args: str, timeout: float = 30.0) -> subprocess.Comp
 
 
 # --------------------------------------------------------------------------- the root is opened once
+
+
+class TestRootLifetime(ServerTestCase):
+    """The trusted root is opened once, at startup, and then only used through that descriptor.
+
+    Replacing the root directory, or one of its ancestors, with a symlink afterwards must not change which directory is
+    served: the server keeps answering from the original (or refuses cleanly) and never reaches the other tree.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="seed-mcp-life-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.base = Path(self.tmp)
+        self.pack = self.base / "outer" / "inner" / "pack"            # the trusted root
+        shutil.copytree(EXAMPLE, self.pack, ignore=shutil.ignore_patterns("__pycache__"))
+        self.evil = self.base / "evil" / "inner" / "pack"             # what a swap would like to serve
+        shutil.copytree(EXAMPLE, self.evil, ignore=shutil.ignore_patterns("__pycache__"))
+        (self.evil / "zones" / "zone-001").rename(self.evil / "zones" / "zone-evil")
+        self.root = self.pack
+        self.start()
+
+    def assert_original(self):
+        summary = self.assert_ok(self.server.call_tool("validate_zone", {"path": EXAMPLE_ZONE}))
+        self.assertEqual(summary["zone_id"], "zone-001")
+        audit = self.assert_ok(self.server.call_tool("audit_pack", {"path": "."}))
+        self.assertIn("✓ zones/zone-001", audit["report"])
+        self.assertNotIn("zone-evil", audit["report"])
+        below = self.server.call_tool("audit_pack", {"path": "zones"})["structuredContent"]["report"]
+        self.assertIn("zone-001", below)                 # an audit below the root is reached from it too
+        self.assertNotIn("zone-evil", below)
+        text = self.assert_is_error(self.server.call_tool("validate_zone", {"path": "zones/zone-evil"}))
+        self.assertIn("not found", text)                 # the swapped-in tree is never reached
+
+    def test_the_root_replaced_by_a_symlink_after_startup(self):
+        self.assert_original()
+        self.pack.rename(self.pack.with_name("pack.orig"))
+        os.symlink(self.evil, self.pack)
+        self.assert_original()
+
+    def test_an_ancestor_replaced_by_a_symlink_after_startup(self):
+        self.assert_original()
+        outer = self.base / "outer"
+        outer.rename(self.base / "outer.orig")
+        os.symlink(self.base / "evil", outer)
+        self.assertTrue((outer / "inner" / "pack" / "zones" / "zone-evil").is_dir())   # the trap is set
+        self.assert_original()
+
+    def test_the_root_replaced_by_an_empty_directory(self):
+        self.pack.rename(self.pack.with_name("pack.orig"))
+        self.pack.mkdir()
+        self.assert_original()
+
+    def test_a_root_that_is_deleted_is_refused_cleanly(self):
+        self.assert_original()
+        shutil.rmtree(self.pack)
+        os.symlink(self.evil, self.pack)                 # and something else takes its name
+        for tool, args in (("validate_zone", {"path": EXAMPLE_ZONE}), ("audit_pack", {"path": "."})):
+            result = self.server.call_tool(tool, args)
+            self.assert_is_error(result)
+            self.assertNotIn("zone-evil", json.dumps(result))
+        self.assertEqual(self.server.call_tool("audit_pack", {"path": "."})["structuredContent"]["exit_status"], 2)
+        self.assertEqual(self.server.request("ping")["result"], {})
+
+
+class TestCheckoutLifetime(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="seed-mcp-checkout-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = Path(self.tmp) / "pack"
+        shutil.copytree(EXAMPLE, self.root, ignore=shutil.ignore_patterns("__pycache__"))
+
+    def test_the_repository_checkout_is_pinned_like_the_root(self):
+        """Specs and templates come from the checkout opened at startup, not from its path."""
+        trusted = fake_checkout(Path(self.tmp) / "trusted" / "checkout")
+        (trusted / "templates" / "quest.md").write_text("ORIGINAL TEMPLATE\n", encoding="utf-8")
+        (trusted / "specs").mkdir()
+        (trusted / "specs" / "s.md").write_text("ORIGINAL SPEC\n", encoding="utf-8")
+        decoy = fake_checkout(Path(self.tmp) / "decoy" / "checkout")
+        (decoy / "templates" / "quest.md").write_text("DECOY TEMPLATE\n", encoding="utf-8")
+        (decoy / "specs").mkdir()
+        (decoy / "specs" / "s.md").write_text("DECOY SPEC\n", encoding="utf-8")
+        with mock.patch.object(M, "REPO_DIR", trusted), mock.patch.dict(M.SPECS, {"PINNED": "specs/s.md"}):
+            server = local_server(self, self.root)
+            self.assertEqual(call(server, "get_spec", name="PINNED")["structuredContent"]["text"], "ORIGINAL SPEC\n")
+            (Path(self.tmp) / "trusted").rename(Path(self.tmp) / "trusted.orig")        # an ancestor is swapped
+            os.symlink(Path(self.tmp) / "decoy", Path(self.tmp) / "trusted")
+            self.assertTrue((Path(self.tmp) / "trusted" / "checkout" / "specs" / "s.md").is_file())     # the trap is set
+            self.assertEqual(call(server, "get_spec", name="PINNED")["structuredContent"]["text"], "ORIGINAL SPEC\n")
+            self.assertEqual(call(server, "get_template", name="quest.md")["structuredContent"]["text"],
+                             "ORIGINAL TEMPLATE\n")
+            self.assertEqual(call(server, "list_templates")["structuredContent"]["templates"][0]["name"], "quest.md")
 
 
 # --------------------------------------------------------------------------- a FIFO cannot hang an open
@@ -2355,7 +2456,8 @@ class TestWrongTypes(unittest.TestCase):
 
 
 class TestRootAndDescriptors(unittest.TestCase):
-    """The server keeps no descriptor between requests: each one reads through the runtime, which walks down from the root."""
+    """The server holds the root and the checkout open, and nothing else between requests: each request reads through the
+    runtime, which walks down from those descriptors."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="seed-mcp-fd-")
@@ -2364,8 +2466,8 @@ class TestRootAndDescriptors(unittest.TestCase):
         shutil.copytree(EXAMPLE, self.root)
 
     def test_nothing_below_the_root_or_the_checkout_is_opened_by_a_pathname(self):
-        """Only the roots themselves are opened by name (the pack root and the checkout by the runtime, the scratch
-        directory's parent by the server); everything below them is opened relative to a descriptor."""
+        """The pack root and the checkout are opened by name once, at startup; during a request the only open by name is
+        the scratch directory's parent, and everything else is opened relative to a descriptor."""
         spool = Path(self.tmp) / "spool"
         spool.mkdir()
         server = local_server(self, self.root)
@@ -2382,11 +2484,10 @@ class TestRootAndDescriptors(unittest.TestCase):
             self.assertTrue(call(server, "validate_zone_files", files=scaffold["files"],
                                  world_pack=scaffold["world_pack"])["structuredContent"]["ok"])
         self.assertGreater(len(by_runtime), 40)
-        roots = (str(self.root), str(M.REPO_DIR), str(spool))
+        by_name = {str(path) for path, dir_fd in by_server + by_runtime if dir_fd is None}
+        self.assertEqual(by_name, {str(spool)}, "a request opened something by a pathname")
         for path, dir_fd in by_server + by_runtime:
-            if dir_fd is None:
-                self.assertTrue(str(path).startswith(roots), f"{path} was opened by a pathname")
-            else:
+            if dir_fd is not None:
                 self.assertNotIn("/", str(path))              # one component at a time
 
     def test_a_message_names_the_place_in_the_pack_and_not_where_the_pack_is(self):
@@ -2436,7 +2537,7 @@ class TestRootAndDescriptors(unittest.TestCase):
         if not os.path.isdir("/proc/self/fd"):
             self.skipTest("no /proc/self/fd to count descriptors in")
         server = local_server(self, self.root)
-        before = len(os.listdir("/proc/self/fd"))
+        before = open_descriptors()
         for tool, args in (("validate_zone", {"path": EXAMPLE_ZONE}), ("audit_pack", {"path": "."}),
                            ("get_template", {"name": "quest.md"}), ("get_spec", {"name": "KERNEL_SPEC"})):
             call(server, tool, **args)
@@ -2444,7 +2545,9 @@ class TestRootAndDescriptors(unittest.TestCase):
             M.SeedServer(Path(self.tmp) / "does-not-exist")
         with self.assertRaises(M.StartupError):
             M.SeedServer(self.root / "world-pack.yaml")           # a file, not a directory
-        self.assertEqual(len(os.listdir("/proc/self/fd")), before)
+        self.assertEqual(open_descriptors(), before)
+        server.close()                                            # the two it holds, the root and the checkout
+        self.assertEqual(open_descriptors(), before - 2)
 
     def test_main_returns_without_a_descriptor_left_open(self):
         if not os.path.isdir("/proc/self/fd"):
@@ -2453,12 +2556,12 @@ class TestRootAndDescriptors(unittest.TestCase):
         self.addCleanup(signal.signal, signal.SIGTERM, saved)
         stdin = types.SimpleNamespace(buffer=io.BytesIO(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n'))
         stdout = types.SimpleNamespace(buffer=io.BytesIO())
-        before = len(os.listdir("/proc/self/fd"))
+        before = open_descriptors()
         with mock.patch.object(sys, "stdin", stdin), mock.patch.object(sys, "stdout", stdout), \
                 mock.patch.object(sys, "stderr", io.StringIO()):
             self.assertEqual(M.main(["--root", str(self.root)]), 0)
         self.assertEqual(json.loads(stdout.buffer.getvalue())["result"], {})
-        self.assertEqual(len(os.listdir("/proc/self/fd")), before)
+        self.assertEqual(open_descriptors(), before)
 
     def test_the_templates_listing_is_bounded(self):
         repo = fake_checkout(Path(self.tmp) / "repo")
