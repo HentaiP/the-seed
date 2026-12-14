@@ -40,10 +40,14 @@ from typing import Any, Callable
 from theseed.core.errors import BudgetSpent
 from theseed.core.ids import FLAG_SET_RE
 from theseed.core.limits import Meter, ValidationLimits
-from theseed.core.text import bounded_repr
+from theseed.core.text import LISTED_NAMES, NAME_ECHO_CHARS, bounded_repr, describe_names
 from theseed.fs.access import PackRoot, is_dir_beneath, scan_beneath
 from theseed.fs.scratch import ScratchError, create_scratch, fs_support_problem
 from theseed.nexus import convert as nexus_convert
+from theseed.nexus import rules as nexus_rules
+from theseed.nexus.rules import (AVATAR_ID_RE, AVATAR_KEYS, AVATAR_REQUIRED, COMBAT_LEVEL_RANGE,  # noqa: F401
+                                 DISPLAY_NAME_MAX, HEIGHT_RANGE, INTEGRITY_RE, MAX_SKILL_NAME, MAX_SKILLS,
+                                 MAX_TITLE_CHARS, MAX_TITLES, PACKET_SCHEMA_ID, SKILL_RANGE, TEXT_FIELD_MAX)
 from theseed.pack.auditing import run_audit_report
 from theseed.pack.loader import check_chain, load_zone_at, read_text
 
@@ -68,8 +72,8 @@ MAX_RESULT_TEXT_BYTES = MAX_RESULT_BYTES // 2     # text that a result carries t
 MAX_MESSAGE_BYTES = 4_096          # one error message, after clipping
 MAX_DIAGNOSTIC_BYTES = 32_768      # all error strings of one result together
 MAX_ERROR_ENTRY_CHARS = 400        # one error string (and never more than MAX_MESSAGE_BYTES)
-MAX_LISTED_NAMES = 8               # user-supplied names quoted in one message
-MAX_NAME_ECHO_CHARS = 40           # characters of each of them
+MAX_LISTED_NAMES = LISTED_NAMES    # user-supplied names quoted in one message (describe_names)
+MAX_NAME_ECHO_CHARS = NAME_ECHO_CHARS     # characters of each of them
 MAX_ECHO_CHARS = 200               # user input echoed back inside a message
 MAX_FILES = 64                     # validate_zone_files
 MAX_FILE_BYTES = 262_144
@@ -81,8 +85,6 @@ MAX_PATH_LENGTH = 512              # path arguments (also the schema maxLength)
 MAX_TEMPLATE_NAME_LENGTH = 128     # get_template name (also the schema maxLength)
 MAX_REPO_FILE_BYTES = 1_048_576    # one template, spec or script of the checkout
 MAX_TEMPLATE_ENTRIES = 1_024       # entries visited in templates/
-MAX_TITLES = 64                    # nexus_convert: keeps a packet bounded
-MAX_TITLE_CHARS = 200
 TRUNCATION_MARKER = "\n…（內容超過上限，已截斷）"
 OMISSION_PREFIX = "…另有 "           # starts the last errors[] entry when some errors are not listed
 RESULT_TOO_LARGE = ("the result would exceed the 256 KiB response budget; "
@@ -200,14 +202,6 @@ def clip_bytes(text: str, limit: int, marker: str = "…") -> str:
         return raw.decode("utf-8")
     room = max(0, limit - len(marker.encode("utf-8")))
     return raw[:room].decode("utf-8", errors="ignore") + marker
-
-
-def describe_names(names, limit: int = MAX_LISTED_NAMES, width: int = MAX_NAME_ECHO_CHARS) -> str:
-    """A short, bounded rendering of user-supplied names (a request can hold thousands of them)."""
-    ordered = sorted(names, key=str)
-    shown = [bounded_repr(name, width) for name in ordered[:limit]]
-    hidden = len(ordered) - len(shown)
-    return "[" + ", ".join(shown) + (f", … and {hidden} more" if hidden else "") + "]"
 
 
 def utf8_len(text: str) -> int:
@@ -590,22 +584,8 @@ class Tool:
 
 
 #: nexus/character-conversion.schema.json, mirrored: the MCP input has to accept exactly what
-#: produces a canonical packet, so the two can never drift apart again.
-AVATAR_ID_RE = re.compile(r"\A[a-z0-9_-]{3,40}\Z")
-DISPLAY_NAME_MAX = 48
-HEIGHT_RANGE = (0.8, 2.6)
-COMBAT_LEVEL_RANGE = (1, 200)
-SKILL_RANGE = (0, 1000)
-PACKET_SCHEMA_ID = "the-seed/nexus-avatar/v1"
-INTEGRITY_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
-
-AVATAR_KEYS = {"avatar_id", "display_name", "origin_world", "skills", "suspended_skills",
-               "height_m", "combat_level_normalized", "titles", "exclusive_items_count"}
-AVATAR_REQUIRED = ("avatar_id", "display_name", "origin_world")
-TEXT_FIELD_MAX = 200
-MAX_SKILLS = 256
-MAX_SKILL_NAME = 64
-
+#: produces a canonical packet, so the two can never drift apart again. The bounds and the checks are
+#: theseed.nexus.rules (the command line applies the same); this is the input schema an agent sees.
 _SKILLS = {"type": "object", "maxProperties": MAX_SKILLS,
            "propertyNames": {"minLength": 1, "maxLength": MAX_SKILL_NAME},
            "additionalProperties": {"type": "integer", "minimum": SKILL_RANGE[0], "maximum": SKILL_RANGE[1]}}
@@ -628,73 +608,19 @@ AVATAR_SCHEMA = {
 
 
 def _skill_map(value: Any, field: str) -> dict:
-    if not isinstance(value, dict):
-        raise ToolError(f"{field} must be an object mapping skill name to an integer (0-1000)")
-    if len(value) > MAX_SKILLS:
-        raise ToolError(f"{field} must have at most {MAX_SKILLS} entries")
-    out = {}
-    low, high = SKILL_RANGE
-    for key, val in value.items():
-        if not isinstance(key, str) or not key.strip():
-            raise ToolError(f"{field} keys must be non-empty strings")
-        if len(key) > MAX_SKILL_NAME:
-            raise ToolError(f"{field} keys must be at most {MAX_SKILL_NAME} characters")
-        if isinstance(val, bool) or not isinstance(val, int):
-            raise ToolError(f"{field}[{bounded_repr(key, MAX_NAME_ECHO_CHARS)}] must be an integer (0-1000)")
-        if not low <= val <= high:
-            raise ToolError(f"{field}[{bounded_repr(key, MAX_NAME_ECHO_CHARS)}] must be between 0 and 1000")
-        out[key] = val
-    return out
+    """theseed.nexus.rules' check of one skill map, its refusal a tool error with the same message."""
+    try:
+        return nexus_rules._skill_map(value, field)
+    except nexus_rules.AvatarError as exc:
+        raise ToolError(str(exc)) from None
 
 
 def check_avatar(avatar: Any) -> dict:
-    if not isinstance(avatar, dict):
-        raise ToolError("avatar must be an object")
-    unknown = set(avatar) - AVATAR_KEYS
-    if unknown:
-        raise ToolError(f"avatar has unknown keys {describe_names(unknown)}; allowed: {sorted(AVATAR_KEYS)}")
-    avatar_id = avatar.get("avatar_id")
-    if not isinstance(avatar_id, str) or not AVATAR_ID_RE.match(avatar_id):
-        raise ToolError("avatar.avatar_id must match [a-z0-9_-]{3,40}")
-    name = avatar.get("display_name")
-    if not isinstance(name, str) or not name.strip():
-        raise ToolError("avatar.display_name must be a non-empty string")
-    if len(name) > DISPLAY_NAME_MAX:
-        raise ToolError(f"avatar.display_name must be at most {DISPLAY_NAME_MAX} characters")
-    origin = avatar.get("origin_world")
-    if not isinstance(origin, str) or not origin.strip():
-        raise ToolError("avatar.origin_world must be a non-empty string")
-    if len(origin) > TEXT_FIELD_MAX:
-        raise ToolError(f"avatar.origin_world must be at most {TEXT_FIELD_MAX} characters")
-    checked = {"avatar_id": avatar_id, "display_name": name, "origin_world": origin}
-    checked["skills"] = _skill_map(avatar.get("skills", {}), "avatar.skills")
-    if "suspended_skills" in avatar:
-        checked["suspended_skills"] = _skill_map(avatar["suspended_skills"], "avatar.suspended_skills")
-    if "height_m" in avatar:
-        height = avatar["height_m"]
-        low, high = HEIGHT_RANGE
-        if isinstance(height, bool) or not isinstance(height, (int, float)) or not low <= height <= high:
-            raise ToolError(f"avatar.height_m must be a number in [{low}, {high}]")
-        checked["height_m"] = height
-    if "combat_level_normalized" in avatar:
-        level = avatar["combat_level_normalized"]
-        low, high = COMBAT_LEVEL_RANGE
-        if isinstance(level, bool) or not isinstance(level, int) or not low <= level <= high:
-            raise ToolError(f"avatar.combat_level_normalized must be an integer between {low} and {high}")
-        checked["combat_level_normalized"] = level
-    if "titles" in avatar:
-        titles = avatar["titles"]
-        if (not isinstance(titles, list) or len(titles) > MAX_TITLES
-                or not all(isinstance(t, str) and t.strip() and len(t) <= MAX_TITLE_CHARS for t in titles)):
-            raise ToolError(f"avatar.titles must be a list of at most {MAX_TITLES} non-empty strings "
-                            f"of at most {MAX_TITLE_CHARS} characters")
-        checked["titles"] = list(titles)
-    if "exclusive_items_count" in avatar:
-        count = avatar["exclusive_items_count"]
-        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
-            raise ToolError("avatar.exclusive_items_count must be a non-negative integer")
-        checked["exclusive_items_count"] = count
-    return checked
+    """theseed.nexus.rules.check_avatar, its refusal a tool error with the same message."""
+    try:
+        return nexus_rules.check_avatar(avatar)
+    except nexus_rules.AvatarError as exc:
+        raise ToolError(str(exc)) from None
 
 
 def _printable(value: str) -> bool:
@@ -703,45 +629,11 @@ def _printable(value: str) -> bool:
 
 
 def check_packet(packet: Any) -> None:
-    """Refuse to hand back a packet that the repository's packet schema would reject."""
-    if not isinstance(packet, dict):
-        raise ToolError("the conversion did not produce an object")
-    problems: list[str] = []
-    if packet.get("schema") != PACKET_SCHEMA_ID:
-        problems.append("schema")
-    avatar_id = packet.get("avatar_id")
-    if not isinstance(avatar_id, str) or not AVATAR_ID_RE.match(avatar_id):
-        problems.append("avatar_id")
-    name = packet.get("display_name")
-    if not isinstance(name, str) or not 1 <= len(name) <= DISPLAY_NAME_MAX:
-        problems.append("display_name")
-    height = packet.get("height_m")
-    low, high = HEIGHT_RANGE
-    if isinstance(height, bool) or not isinstance(height, (int, float)) or not low <= height <= high:
-        problems.append("height_m")
-    level = packet.get("combat_level_normalized")
-    low, high = COMBAT_LEVEL_RANGE
-    if isinstance(level, bool) or not isinstance(level, int) or not low <= level <= high:
-        problems.append("combat_level_normalized")
-    for field in ("skills", "suspended_skills"):
-        skills = packet.get(field, {})
-        if not isinstance(skills, dict) or any(
-                isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 1000
-                for v in skills.values()):
-            problems.append(field)
-    if not isinstance(packet.get("titles"), list):
-        problems.append("titles")
-    vaulted = packet.get("vaulted_origin_assets")
-    if not (isinstance(vaulted, dict) and isinstance(vaulted.get("currency_vaulted"), bool)
-            and isinstance(vaulted.get("exclusive_items_count"), int)
-            and not isinstance(vaulted.get("exclusive_items_count"), bool)
-            and vaulted["exclusive_items_count"] >= 0):
-        problems.append("vaulted_origin_assets")
-    if not isinstance(packet.get("integrity_hash"), str) or not INTEGRITY_RE.match(packet["integrity_hash"]):
-        problems.append("integrity_hash")
-    if problems:
-        raise ToolError("the conversion produced a packet outside nexus/character-conversion.schema.json: "
-                        + ", ".join(problems))
+    """Refuse to hand back a packet that the repository's packet schema would reject (theseed.nexus.rules.check_packet)."""
+    try:
+        nexus_rules.check_packet(packet)
+    except nexus_rules.AvatarError as exc:
+        raise ToolError(str(exc)) from None
 
 
 def check_scaffold_inputs(args: dict) -> tuple[str, str, str]:

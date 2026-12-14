@@ -5,7 +5,7 @@
     seed play <zone> [--pack-root DIR] [--script FILE] [--base-url URL --model NAME] [...]
     seed preview <zone> [--pack-root DIR] [--no-plan] [...]
     seed probe <zone> [--pack-root DIR] [--npc ID] [--base-url URL --model NAME] [--dry-run] [...]
-    seed nexus [--test | --demo]
+    seed nexus [--test | --demo | --convert AVATAR.json --target PROFILE]
     seed-mcp [--root DIR]
 
 Each subcommand runs the same code as the entry point it replaces (`seed_runtime.py`, `boundary_probe.py`,
@@ -38,7 +38,60 @@ def _probe(args, parser) -> int:
 
 def _nexus(args, parser) -> int:
     from theseed.nexus import convert
+    if args.convert is not None or args.target is not None:
+        if args.convert is None or args.target is None:
+            parser.error("--convert and --target go together")
+        if args.test or args.demo:
+            parser.error("--convert cannot be combined with --test or --demo")
+        return _convert_avatar(args.convert, args.target)
     return convert.main(["--test"] if args.test else ["--demo"] if args.demo else [])
+
+
+MAX_AVATAR_BYTES = 1_048_576        # one avatar file
+
+
+def _unique_keys(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError("a key is repeated")
+        out[key] = value
+    return out
+
+
+def _not_json(name: str):
+    raise ValueError(f"{name} is not a JSON number")
+
+
+def _convert_avatar(path: Path, target: str) -> int:
+    """`seed nexus --convert`: the avatar in `path` (a JSON object), checked by the rules the MCP `nexus_convert` tool
+    applies (`theseed.nexus.rules`), converted to `target`; the packet is printed as that tool returns its text."""
+    import json
+
+    from theseed.core.text import safe_line
+    from theseed.nexus import AvatarError, convert_checked
+    try:
+        with open(path, "rb") as f:
+            data = f.read(MAX_AVATAR_BYTES + 1)
+    except OSError as exc:
+        print(f"seed nexus: {safe_line(path)}: cannot be read ({exc.strerror or type(exc).__name__})", file=sys.stderr)
+        return 2
+    if len(data) > MAX_AVATAR_BYTES:
+        print(f"seed nexus: the avatar file is larger than {MAX_AVATAR_BYTES // 1024} KiB", file=sys.stderr)
+        return 2
+    try:
+        avatar = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_keys, parse_constant=_not_json)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        print("seed nexus: the avatar file is not one valid JSON document (UTF-8, no repeated keys, no NaN)",
+              file=sys.stderr)
+        return 2
+    try:
+        packet = convert_checked(avatar, target)
+    except AvatarError as exc:
+        print(f"seed nexus: {safe_line(exc)}", file=sys.stderr)
+        return 2
+    print(json.dumps(packet, ensure_ascii=False, indent=2))
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -90,6 +143,9 @@ def build_parser() -> argparse.ArgumentParser:
                             description="The Seed Nexus Cross-World Character Converter")
     p.add_argument("--demo", action="store_true", help="Run a live cross-world conversion demo")
     p.add_argument("--test", action="store_true", help="Run built-in unit self-tests")
+    p.add_argument("--convert", type=Path, metavar="AVATAR_JSON",
+                   help="convert the avatar in this JSON file (checked like the MCP nexus_convert tool's input)")
+    p.add_argument("--target", metavar="PROFILE", help="the target world profile of --convert")
     p.set_defaults(handler=_nexus, parser=p)
     return ap
 

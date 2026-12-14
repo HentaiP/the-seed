@@ -92,6 +92,19 @@ def bounded_repr(value, limit: int = ECHO_CHARS) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
+LISTED_NAMES = 8           # caller-supplied names one message quotes
+NAME_ECHO_CHARS = 40       # characters of each of them
+
+
+def describe_names(names, limit: int = LISTED_NAMES, width: int = NAME_ECHO_CHARS) -> str:
+    """A short, bounded rendering of caller-supplied names (a request can hold thousands of them): sorted, at most
+    `limit` of them, each cut at `width` characters, and how many more there are."""
+    ordered = sorted(names, key=str)
+    shown = [bounded_repr(name, width) for name in ordered[:limit]]
+    hidden = len(ordered) - len(shown)
+    return "[" + ", ".join(shown) + (f", … and {hidden} more" if hidden else "") + "]"
+
+
 def safe_line(value) -> str:
     """Zone text as one printable line for terminal and audit output: line breaks, control characters and invisible
     or bidi marks (fillers and variation selectors included) become visible escapes (`\\n`, `\\x1b`, `\\u202e`), so a
