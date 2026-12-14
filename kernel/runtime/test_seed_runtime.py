@@ -1575,7 +1575,7 @@ class TerminalOutputTests(unittest.TestCase):
 # --------------------------------------------------------------------------- portability of the source itself
 
 REPO = HERE.parents[1]
-OLDEST_GRAMMAR = (3, 10)         # what the README promises; CI runs 3.11
+OLDEST_GRAMMAR = (3, 11)         # what the README promises, and what CI runs
 _STRING_PREFIX = re.compile(r"[rRbBuUfF]*")
 _SKIPPED_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", "env"}
 
@@ -1643,22 +1643,14 @@ def pep701_problems(source):
 
 
 def portability_problems(source, name="<source>"):
-    """Everything in `source` that Python 3.10 would refuse, as `name:line: why`. Three layers, because no one of them is
-    enough on its own: the running interpreter's parser with `feature_version` (newer syntax such as `type` statements,
-    generics, `except*`), a check for the starred subscript that no `feature_version` gate reports, and the PEP 701
-    token reader above for the f-string forms that gate never reports."""
+    """Everything in `source` that Python 3.11 would refuse, as `name:line: why`. Two layers, because neither is
+    enough on its own: the running interpreter's parser with `feature_version` (newer syntax such as `type` statements
+    and generics) and the PEP 701 token reader above for the f-string forms that gate never reports."""
     try:
-        tree = ast.parse(source, name, feature_version=OLDEST_GRAMMAR)
+        ast.parse(source, name, feature_version=OLDEST_GRAMMAR)
     except SyntaxError as e:
         return [f"{name}:{e.lineno}: {e.msg}"]
-    found = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Subscript):
-            parts = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
-            if any(isinstance(p, ast.Starred) for p in parts):
-                found.append(f"{name}:{node.lineno}: starred expression in a subscript (Python 3.11+)")
-    found += [f"{name}:{line}: {why}" for line, why in pep701_problems(source)]
-    return found
+    return [f"{name}:{line}: {why}" for line, why in pep701_problems(source)]
 
 
 def pep701_corpus():
@@ -1696,13 +1688,16 @@ def pep701_corpus():
 
 GRAMMAR_CORPUS = [("type statement", "type X = int\n"),
                   ("generic function", "def f[T](x: T) -> T:\n    return x\n"),
-                  ("generic class", "class A[T]:\n    pass\n"),
-                  ("exception group", "try:\n    pass\nexcept* ValueError:\n    pass\n"),
-                  ("starred subscript", "d = {}\na = [1]\nx = d[*a]\n")]
+                  ("generic class", "class A[T]:\n    pass\n")]
+
+
+# What 3.11 itself introduced is allowed now that it is the floor: these must not be reported.
+GRAMMAR_OF_THE_FLOOR = [("exception group", "try:\n    pass\nexcept* ValueError:\n    pass\n"),
+                        ("starred subscript", "d = {}\na = [1]\nx = d[*a]\n")]
 
 
 class SourcePortabilityTests(unittest.TestCase):
-    """CI runs Python 3.11 and the README promises 3.10+, while whoever edits runs a newer interpreter whose parser
+    """CI runs Python 3.11 and the README promises 3.11+, while whoever edits runs a newer interpreter whose parser
     accepts more: f-string expressions with backslashes, comments or reused quotes (PEP 701), `type` statements,
     generic syntax. None of it may reach the repository, and these checks find it on whichever interpreter runs them."""
 
@@ -1735,6 +1730,11 @@ class SourcePortabilityTests(unittest.TestCase):
         for name, source in GRAMMAR_CORPUS:
             with self.subTest(name):
                 self.assertTrue(portability_problems(source, name))
+
+    def test_the_grammar_gate_lets_the_floor_through(self):
+        for name, source in GRAMMAR_OF_THE_FLOOR:
+            with self.subTest(name):
+                self.assertEqual(portability_problems(source, name), [])
 
     def test_the_form_that_once_broke_ci_is_caught(self):
         source = "q = str\nfiles = {'a': f\"role: {q('x" + chr(92) + "ny')}\"}\n"

@@ -26,7 +26,7 @@ python3 scripts/seed_mcp.py --root .
 python3 scripts/test_seed_mcp.py
 ```
 
-需要 Python 3.10+ 與 PyYAML，以及 POSIX 的檔案描述符相對操作（**不支援 Windows**：那裡沒有這些操作，伺服器會以結束碼 2 退出；Linux 與 macOS 可用）：`dir_fd=`（`open`、`stat`、`mkdir`、`unlink`、`rmdir`——讀來源樹與建立、清除私有暫存目錄都靠它）、不跟隨符號連結的 `stat`、對目錄描述符的 `os.scandir()`，與 `O_NOFOLLOW`、`O_NONBLOCK`、`O_DIRECTORY`、`O_NOCTTY`、`O_CLOEXEC` 這五個旗標（Linux 與 macOS 都有）。Linux 上若核心有 `openat2()`（5.6 以後）會優先用它解析路徑，沒有也不影響啟動（見「信任邊界與限制」）。**伺服器在碰任何檔案之前先檢查這些**：少了任何一項就不啟動——stderr 一行 `seed_mcp: unsupported platform: …`、結束碼 2、stdout 沒有任何輸出——不會退化成較弱的讀取，也不會啟動後才讓個別工具報錯。`--root` 不存在或不是目錄同樣是 stderr 一行加結束碼 2。stdout 只輸出協定訊息，其餘一律走 stderr；伺服器不寫 `.pyc`。
+需要 Python 3.11+ 與 PyYAML，以及 POSIX 的檔案描述符相對操作（**不支援 Windows**：那裡沒有這些操作，伺服器會以結束碼 2 退出；Linux 與 macOS 可用）：`dir_fd=`（`open`、`stat`、`mkdir`、`unlink`、`rmdir`——讀來源樹與建立、清除私有暫存目錄都靠它）、不跟隨符號連結的 `stat`、對目錄描述符的 `os.scandir()`，與 `O_NOFOLLOW`、`O_NONBLOCK`、`O_DIRECTORY`、`O_NOCTTY`、`O_CLOEXEC` 這五個旗標（Linux 與 macOS 都有）。Linux 上若核心有 `openat2()`（5.6 以後）會優先用它解析路徑，沒有也不影響啟動（見「信任邊界與限制」）。**伺服器在碰任何檔案之前先檢查這些**：少了任何一項就不啟動——stderr 一行 `seed_mcp: unsupported platform: …`、結束碼 2、stdout 沒有任何輸出——不會退化成較弱的讀取，也不會啟動後才讓個別工具報錯。`--root` 不存在或不是目錄同樣是 stderr 一行加結束碼 2。stdout 只輸出協定訊息，其餘一律走 stderr；伺服器不寫 `.pyc`。
 
 ## 工具一覽
 
@@ -76,7 +76,7 @@ python3 scripts/test_seed_mcp.py
 
 ## 用戶端設定
 
-把這段放進支援 MCP 的用戶端設定（`command` 換成你環境裡的 Python 3.10+ 直譯器，`--root` 指向世界包根目錄）：
+把這段放進支援 MCP 的用戶端設定（`command` 換成你環境裡的 Python 3.11+ 直譯器，`--root` 指向世界包根目錄）：
 
 ```json
 {"mcpServers": {"the-seed": {"command": "python3", "args": ["scripts/seed_mcp.py", "--root", "."]}}}
