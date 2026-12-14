@@ -1,0 +1,216 @@
+# seed-server and Docker
+
+Source: `server/seed-server/src/theseed_server/` (`app.py`, `settings.py`, `token.py`), `server/Dockerfile`,
+`server/compose.yaml`, `server/run_linux.sh`, `server/run_mac.sh`, `server/run_windows.ps1`, `server/check_server.py`.
+The longer reference, in Chinese, is [`server/README.md`](../../../server/README.md).
+
+`seed-server` is a skeleton: it serves the MCP tools of [mcp.md](mcp.md) over HTTP (Streamable HTTP, JSON responses)
+for one trusted pack root, and reserves `/play` and `/assets` for APIs that are still open RFCs. It has no third-party
+dependencies (the standard library's HTTP server); each MCP session runs the same JSON-RPC code as `seed-mcp`, so the
+answers are byte for byte the same. The SDK never imports the server.
+
+## Running it without Docker
+
+```bash
+sdk/python/dev-install.sh
+python -m pip install -e server/seed-server
+seed-server --root kernel/runtime/examples/mistweir --data /path/to/seed-data
+```
+
+A real start (stderr), then the requests it logged and a SIGTERM:
+
+```text
+seed-server: made a new token in <data>/secrets/token (fingerprint e847ce03)
+seed-server: serving MCP at http://127.0.0.1:8765/mcp for the pack root kernel/runtime/examples/mistweir
+seed-server: 127.0.0.1 "GET /health HTTP/1.1" 200 -
+seed-server: 127.0.0.1 "POST /mcp HTTP/1.1" 401 -
+seed-server: stopped by signal 15
+```
+
+It exited 143. Started again on the same data directory: `seed-server: using the token in <data>/secrets/token
+(fingerprint e847ce03)`. A start that cannot happen is one line and exit 2, for example
+`seed-server: cannot start: --root 'no-such-pack' cannot be used: not found`.
+
+| Option | Meaning |
+| :--- | :--- |
+| `--root DIR` | required: the trusted pack root, read only, opened once and held |
+| `--data DIR` | required: the one writable directory; the token is `DATA/secrets/token` |
+| `--checkout DIR` | the checkout whose templates and specs are served (default: the one the SDK runs from) |
+| `--config FILE` / `--config-dir DIR` | JSON settings (`DIR/server.json` when there is one) |
+| `--host`, `--port` | default `127.0.0.1` and `8765`; `--port 0` picks a free port |
+| `--max-body-bytes`, `--max-concurrency`, `--request-timeout-seconds` | limits (below) |
+| `--allow-origin ORIGIN` | an `Origin` a browser page may call from (repeatable; none by default) |
+
+The configuration file takes only `host`, `port`, `max_body_bytes`, `max_concurrency`, `max_connections`,
+`request_timeout_seconds`, `read_timeout_seconds`, `max_sessions`, `session_idle_seconds`, `health_cache_seconds` and
+`allowed_origins`; options win over the file. Another key: `seed-server: cannot start: unknown configuration key
+'colour' (known: allowed_origins, health_cache_seconds, host, max_body_bytes, max_concurrency, max_connections,
+max_sessions, port, read_timeout_seconds, request_timeout_seconds, session_idle_seconds)`.
+
+## Routes
+
+| Route | Token | Behaviour (real answers) |
+| :--- | :--- | :--- |
+| `GET /health` | no | `200` `ok` when the pack root audits cleanly (strict), else `503` `fail`: a root with no zone is `fail` on purpose (nothing to serve); computed at most every `health_cache_seconds` (10) |
+| `POST /mcp` | yes | JSON-RPC; `initialize` returns an `Mcp-Session-Id` header that every later request must send (400 without, 404 unknown or ended); a sent `MCP-Protocol-Version` must be the session's (400); only notifications or responses: `202` |
+| `DELETE /mcp` | yes | ends the session named by `Mcp-Session-Id` |
+| `GET /mcp` | yes | `405 method not allowed: POST JSON-RPC here (this server opens no event stream)` |
+| `/play`, `/play/...` | yes | `501 not implemented: the play API (sessions, turns, cancelling) is an open RFC; see rfcs/` |
+| `/assets`, `/assets/...` | yes | `501 not implemented: the asset catalogue and its sources are an open RFC; see rfcs/` |
+| anything else | yes | `404 not found` |
+| any route but `/health`, without the token | - | `401 a bearer token is required` with `WWW-Authenticate: Bearer realm="seed-server"` |
+| a request with an `Origin` not allowed | - | `403 requests from this origin are not allowed` |
+
+Other refusals of `POST /mcp`: no `Content-Length` 411, over `max_body_bytes` 413 (the body is never read), not
+`application/json` 415, an `Accept` that excludes JSON 406, too many requests at once 503 with `Retry-After`.
+
+## The token
+
+- Made on the first start (`secrets.token_urlsafe(32)`, 43 characters), written to `DATA/secrets/token` through
+  `SaveRoot` (directory 0700, file 0600; on Windows an owner-only DACL), reused on every later start.
+- The file holds the token alone, without a line end, so its SHA-256 is the fingerprint; the log and the run scripts
+  show its first 8 hex digits and never the token.
+- Send it as `Authorization: Bearer <token>`; it is compared in constant time.
+- To rotate it, delete the file and restart. A file that holds no usable token stops the start with:
+  `secrets/token below the data directory holds no usable token: remove it and a new one is made on the next start`.
+
+## Checking a running server
+
+```bash
+python server/check_server.py --token-file /path/to/seed-data/secrets/token
+```
+
+```text
+ok   /health: 200 ok
+ok   a request without the token is refused: 401
+ok   initialize: 200, session issued
+ok   notifications/initialized: 202
+ok   tools/list: list_templates, get_template, get_spec, validate_zone, validate_zone_files, audit_pack, nexus_convert, scaffold_zone
+ok   validate_zone zones/zone-001: ok=True zone=zone-001
+ok   the session ends: 200
+```
+
+Exit 0 only when every step answered as it should. `--port` (default 8765), `--host` and `--zone` (default
+`zones/zone-001`) adjust it. It uses the standard library only.
+
+## Limits and known limits
+
+| Setting | Default |
+| :--- | ---: |
+| `max_body_bytes` | 1 MiB |
+| `max_concurrency` (requests worked on at once) | 4 |
+| `max_connections` | 64 |
+| `request_timeout_seconds` (then `504` and a JSON-RPC error with the request's id) | 30 |
+| `read_timeout_seconds` (for the client to send its request) | 15 |
+| `max_sessions` / `session_idle_seconds` | 64 / 3600 |
+
+A request that times out is answered at once, but its work runs to its end (a Python thread cannot be stopped) and
+holds its concurrency slot until then; many timeouts at once make new requests get `503`. SIGTERM, SIGINT, SIGHUP
+(Windows: Ctrl+Break) stop it: no new request is taken, running ones finish, exit 128 + the signal (143 for SIGTERM).
+
+## Docker
+
+The image (`server/Dockerfile`, built from the repository root) holds the server, the SDK packages it uses
+(`theseed-core`, `-fs`, `-pack`, `-nexus`, `-mcp`) and the templates and specs the tools serve, at
+`/opt/the-seed/checkout`:
+
+- base `python:3.11-slim`, pinned by the digest of its multi-platform index; a multi-stage build that installs wheels
+  only;
+- runs as `10001:10001` (the Linux and macOS scripts run it as your own uid and gid, so the token is yours);
+- read-only root file system, `/tmp` a tmpfs, every capability dropped, `no-new-privileges`, the port published on the
+  host's `127.0.0.1` only;
+- `HEALTHCHECK` asks `/health` every 30 seconds: healthy means the mounted pack root audits cleanly.
+
+`server/compose.yaml` mounts three host directories, each a long-form bind of an existing absolute path
+(`create_host_path: false`: Docker never creates one for you):
+
+| In the container | Host directory (variable) | Mode |
+| :--- | :--- | :--- |
+| `/packs` | `SEED_PACKS`: the pack root | read only |
+| `/config` | `SEED_CONFIG`: may hold `server.json` | read only |
+| `/data` | `SEED_DATA`: the token (`secrets/token`) | the only writable mount |
+
+### The run scripts
+
+```bash
+server/run_linux.sh /path/to/packs /path/to/config /path/to/data
+server/run_mac.sh /path/to/packs /path/to/config /path/to/data
+server/run_linux.sh --protect-data /path/to/packs /path/to/config /path/to/data
+server/run_linux.sh down
+```
+
+```powershell
+powershell -ExecutionPolicy Bypass -File server\run_windows.ps1 -Packs C:\path\to\packs -Config C:\path\to\config -Data C:\path\to\data
+powershell -ExecutionPolicy Bypass -File server\run_windows.ps1 -Packs C:\path\to\packs -Config C:\path\to\config -Data C:\path\to\data -ProtectData
+powershell -ExecutionPolicy Bypass -File server\run_windows.ps1 -Down
+```
+
+The directories can also come from `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` (arguments win). Each script, in order:
+
+1. **Checks the three mount sources** and lists every missing one before stopping (exit 2, nothing started):
+
+   ```text
+   run_linux.sh: these mount sources are missing; nothing was started:
+     packs: /path/to/no-packs is not an existing directory
+     data: /path/to/no-data is not an existing directory
+   ```
+
+2. **Checks that the data directory is yours alone**, because the token lives there. Linux and macOS refuse a
+   directory its group or others may enter or read (`mode & 077`) and print the one command that fixes it:
+
+   ```text
+   run_linux.sh: /path/to/data can be entered or read by its group or by others (drwxr-xr-x), and the token is kept there; nothing was started.
+   Make it yours alone with this one command, or run again with --protect-data:
+     chmod 700 '/path/to/data'
+   ```
+
+   With `--protect-data` the script runs that command first: `run_linux.sh: made /path/to/data yours alone: chmod 700
+   '/path/to/data'`. On Windows (Docker Desktop, where a file the container writes takes the folder's access list),
+   `run_windows.ps1` refuses a Data folder whose access list lets anyone but you, SYSTEM and Administrators read it,
+   names who, and prints one `icacls` command that fixes it, written with SIDs so it works in any language:
+   `icacls "<data>" /inheritance:r /grant:r "*<your SID>:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"`
+   (with `/remove:g` for readers that have entries of the folder's own). `-ProtectData` runs it, checks again, then
+   starts.
+3. Builds the image from this checkout when `SEED_IMAGE` (default `the-seed/seed-server:0.1.0`) is not there yet.
+4. Runs `docker compose -f server/compose.yaml up -d` (port `SEED_PORT`, default 8765; on Windows the paths become the
+   `/c/...` form Docker Desktop shares), waits for the health check, then prints the token's fingerprint and where to
+   read it.
+
+The script's own lines from a full run, with the test suite's stand-in `docker` (no Docker daemon was available
+here; docker's own progress lines, on stderr, came in between and are left out):
+
+```text
+seed-server: healthy, MCP at http://127.0.0.1:8765/mcp
+token fingerprint: 2a152803 (the server's log shows the same)
+the token itself is in /path/to/data/secrets/token: read it there and send it as the header 'Authorization: Bearer <token>'
+```
+
+It exits 0 only when the container became healthy. **To stop:** `run_linux.sh down`, `run_mac.sh down` or
+`run_windows.ps1 -Down` runs `docker compose -f server/compose.yaml down --remove-orphans` and prints
+`seed-server: stopped and removed (docker compose down)`. The compose file's three mount variables are required, so a
+bare `docker compose down` fails without them; the stop mode sets placeholders, and works even after the directories
+were deleted. `--protect-data` (or `-ProtectData`) does not go with the stop mode. A wrong option:
+
+```text
+run_linux.sh: unknown option
+usage: run_linux.sh [--protect-data] PACKS CONFIG DATA | run_linux.sh down
+```
+
+### Windows PowerShell 5.1
+
+When its output is redirected, Windows PowerShell 5.1 turns every stderr line of a native command into an error
+record, and under `$ErrorActionPreference = "Stop"` the first one ends the script; docker writes its progress and
+"No such image" to stderr. `run_windows.ps1` therefore runs every native command (docker, icacls) through
+`Invoke-Native` or `Get-NativeOutput`, with `Continue` for that call only, and judges success by exit codes alone. What
+they pass on is plain text: a record's line is its exception's message, and blank lines are dropped (an error record
+made from an empty stderr line would otherwise print as its type name, `System.Management.Automation.RemoteException`).
+`server/tests/test_run_scripts.py` runs the three scripts against a stand-in `docker` that writes progress and blank
+lines to stderr, and fails if any output contains `RemoteException`; on Windows it runs under `powershell.exe` (5.1),
+and under `pwsh` when installed.
+
+### What CI checks
+
+The `docker` job of `.github/workflows/validate.yml` builds the image, checks that a missing mount source and a data
+directory others can read both start nothing, starts it with `--protect-data` (the data directory ends up `700`), runs
+`python3 server/check_server.py --port "$SEED_PORT" --token-file ...`, prints the compose logs, and stops it with
+`server/run_linux.sh down` after deleting the three directories.

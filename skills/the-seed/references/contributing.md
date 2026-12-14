@@ -1,0 +1,142 @@
+# Contributing code to the SDK
+
+What a change must keep true, and how to show that it does. The general contribution guide (roles, the PR checklist,
+AI disclosure) is [`CONTRIBUTING.md`](../../../CONTRIBUTING.md) with [`AI_COLLABORATION.md`](../../../AI_COLLABORATION.md);
+this page is the SDK's part.
+
+## Where things are
+
+```text
+sdk/python/<distribution>/src/theseed/<package>/   the eleven SDK packages (see sdk-api.md)
+sdk/python/tests/test_*.py                         the SDK tests, one file per concern, each run on its own
+sdk/python/dev-install.sh, dev-install.ps1         editable install of every package, in dependency order
+sdk/python/check_install.sh                        the install check (two fresh virtual environments)
+kernel/runtime/seed_runtime.py, boundary_probe.py  the compatibility entry points (no install needed)
+kernel/runtime/test_seed_runtime.py, test_boundary_probe.py   the runtime and probe suites
+kernel/runtime/examples/mistweir/                  the example pack every suite and the golden turns use
+scripts/seed_mcp.py, scripts/test_seed_mcp.py      the MCP entry point and its suite
+scripts/validate_world.py, nexus_convert.py, generate_nexus_card.py   repository checks and tools
+server/                                            seed-server, its image, compose file, run scripts and tests
+tests/golden/                                      golden turns: run_golden.py, scenarios.py, adapter.py, mistweir/*.json
+templates/                                         the templates packs are written from
+skills/the-seed/                                   this skill (tested by sdk/python/tests/test_skill_docs.py)
+.github/workflows/validate.yml                     CI
+```
+
+The entry points in `kernel/runtime/` and `scripts/` add `sdk/python/*/src` to `sys.path` themselves, keep their old
+options and output, and re-export the names older callers import; `seed <subcommand>` runs the same code and prints the
+same bytes.
+
+## The rules a change must keep
+
+1. **Dependency direction.** The graph in [sdk-api.md](sdk-api.md) is one-way. `core` does no IO. `theseed.fs` is
+   the only package that opens files and the only one that uses descriptor-relative calls or `ctypes`, `msvcrt`,
+   `_winapi`, `winreg`, `fcntl`. Signals are named only in `theseed.cli.signals` and `theseed.mcp.stdio`. Each
+   `pyproject.toml` declares the siblings its package imports, at `==0.1.0`. No SDK module imports the server.
+   `sdk/python/tests/test_import_direction.py` checks all of it from the source.
+2. **Dependencies.** The SDK uses the standard library and PyYAML; nothing else. The server has no third-party
+   dependency either. All packages carry one version, and `the-seed` pins each with `==` (tested).
+3. **One HTTP client.** Every request to a model service goes through `theseed.llm.client.Endpoint`: the configured
+   endpoint only, no redirects, no environment proxies, keys from `SEED_*` variables only, `User-Agent: the-seed/<version>`,
+   reserved headers refused, a bounded read, and failures reported by category and HTTP status only. A new adapter
+   builds on `Endpoint` (or `EndpointAdapter`); it never opens its own connection, logs a header value, or puts an
+   exception's message or a URL in a report. `sdk/python/tests/test_llm_http.py` has a test per rule against a
+   127.0.0.1 stub.
+4. **The engine decides, the model proposes.** Anything a model chooses is an enum the engine listed; gate refusals of
+   a flag or the cast discard the turn and are never retried; only format, prose and transport problems are retried.
+   No branch on a pack's, an NPC's or a model's name: put the behaviour in data or in a shared mechanism.
+5. **Unconfigured runs, auxiliaries degrade.** A capability that is not configured is off, not an error; memory,
+   decisions and embeddings failing never block a turn (catch at the boundary, add a note).
+6. **Untrusted input stays data.** Pack text reaches a request as a one-line JSON value (or a persona body checked line
+   by line); what is printed goes through `safe_line` or `display_text`; reports go through `code_span` or
+   `report_text`; error messages quote bounded values (`_show`), never a credential.
+
+## Tests
+
+Every test file runs on its own, on Python 3.11 and on the newest Python, and must pass on both before a commit. The
+CI `tests` job runs exactly these on Ubuntu, macOS and Windows, each with Python 3.11 and the latest 3.x:
+
+```bash
+python -m pip install "pyyaml==6.0.4"
+python kernel/runtime/test_seed_runtime.py
+python kernel/runtime/test_boundary_probe.py
+python scripts/test_seed_mcp.py
+python kernel/runtime/seed_runtime.py --audit kernel/runtime/examples/mistweir --strict
+for test in sdk/python/tests/test_*.py; do python "$test"; done
+python server/seed-server/tests/test_server.py
+python server/tests/test_run_scripts.py
+python tests/golden/run_golden.py
+```
+
+The CI `specs` job runs `python scripts/generate_nexus_card.py`, `python scripts/validate_world.py`,
+`python scripts/nexus_convert.py --test` and `node --check` on the four `engine/web3d/*.js` files; the `docker` job is
+described in [server-and-docker.md](server-and-docker.md). Run a single test with `python <file> <Class>.<test_name>`.
+
+- **No network.** Models are `Fake*` objects, scripted replies, or an `http.server` stub on 127.0.0.1. The MCP and
+  server suites start their own processes and ports.
+- **Tests are named by behaviour** (`test_a_refused_redirect_leaves_nothing_open`), not by ticket or round.
+- **Platform cases skip, they do not fail:** the Windows backend's tests skip on POSIX and the shell scripts' on
+  Windows; run both kinds where they apply.
+- `PYTHONDONTWRITEBYTECODE=1` (as CI sets it) keeps `__pycache__` out of the tree; never commit one.
+
+## Golden turns
+
+```bash
+python tests/golden/run_golden.py
+python tests/golden/run_golden.py --update
+python tests/golden/run_golden.py normal_run illegal_flag
+```
+
+The first compares every scenario with its fixture and prints `golden: 10 of 10 scenarios identical` when nothing
+changed (a difference prints the first 12 differing fields and exits 1). `--update` rewrites the fixtures: use it only
+for an intended change of engine behaviour, commit the fixtures in the same commit, and say in the message why they
+changed. The scenarios without memory (`normal_run`, `illegal_flag`, `writer_left_out`, `writer_format_retry`,
+`service_unavailable`, `no_plan`, `probe_ferry_girl`, `preview`) are the engine with memory off: a change that
+alters them changes what every existing pack sends, so treat that as a design change, not a refactor. The engine is
+reached only through `tests/golden/adapter.py`: when code moves, only that file changes, never a fixture.
+
+## The install check
+
+```bash
+sdk/python/check_install.sh python3
+sdk/python/check_install.sh python3.11
+```
+
+It builds two fresh virtual environments: every package installed editable one by one in dependency order, then the
+meta package installed normally from wheels built from the local paths. In each it runs `seed --help`,
+`python -m theseed.cli --help`, `seed-mcp --help`, `seed audit kernel/runtime/examples/mistweir --strict` and
+`seed nexus --test`, checks where the packages were imported from, and that `seed-mcp` outside a checkout refuses to
+start without `--checkout`. It ends with `install check passed`. `SEED_WHEELHOUSE=/path/to/wheels` makes it offline.
+
+## Hygiene
+
+- **No raw invisible characters** in any source, doc or commit message: zero-width characters, bidi controls,
+  fillers, variation selectors, other format characters, line and paragraph separators, stray control characters.
+  Write them as escapes (`"\u200b"`) or `chr(0x200B)`. `SourcePortabilityTests` in `kernel/runtime/test_seed_runtime.py`
+  checks every `.py` file of the repository; `test_skill_docs.py` checks this skill. Editors and copy-paste insert
+  them silently: scan before every commit.
+- **Python 3.11 grammar.** Newer interpreters accept f-strings with backslashes, comments or reused quotes inside
+  (PEP 701), `type` statements and generic syntax; 3.11 does not. The same test class checks every file on any
+  interpreter.
+- **No trademarked names** in core paths: `scripts/validate_world.py` scans `kernel/`, `nexus/`, `systems/`,
+  `engine/`, `templates/`, `rfcs/`, `sdk/`, `tests/`, `server/`, `skills/` and the governance documents.
+- **Commit messages** are conventional and say what the change does: `fix(server): ...`, `feat(llm): ...`,
+  `test(mcp): ...`, `docs(skill): ...`.
+- **Keep this skill true.** A change to a command, an option, a message or a behaviour it describes updates it in the
+  same commit; `sdk/python/tests/test_skill_docs.py` catches unknown subcommands and options, broken links, invented
+  validation messages and invisible characters, but not a changed explanation.
+
+## Platform notes
+
+| Platform | File access (`backend_name()`) | Notes |
+| :--- | :--- | :--- |
+| Linux, macOS | `posix`: the root is a descriptor; every component opened with `openat`-style calls and `O_NOFOLLOW`; `fstat` before a byte is read | SIGTERM, SIGHUP end a command (exit 128 + signal) after its `finally` blocks run; Ctrl+C is 130 |
+| Windows | `windows`: the root is a handle; every component opened relative to the handle before it, reparse points opened as themselves and refused; owner-only DACLs on what is created | Ctrl+Break ends a command like SIGTERM; output is UTF-8 on every code page; reserved names (`CON`, `NUL.md`, `COM1`, ...), `:` streams and trailing dots or spaces are refused |
+| anything else | `fallback`: checked, then opened by name (a race no path-based reader can close) | the MCP server refuses to start there |
+
+The Windows backend's documented residuals (`sdk/python/theseed-fs/src/theseed/fs/_windows.py`): the root is resolved
+by name once; `SaveRoot.sqlite_path` hands SQLite a path after an identity check, so a swap in between is not caught; a
+hard link to a file elsewhere reads like any file; an elevated process opening the root with backup semantics skips
+one access check; every reparse point is refused, so OneDrive placeholders and deduplicated files cannot be read (copy
+the pack to a plain directory); names match case-insensitively and short 8.3 names reach the same entry. The POSIX
+residuals are of the same kind: the root resolved once, the SQLite path window, hard links.

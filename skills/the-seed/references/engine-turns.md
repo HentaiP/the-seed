@@ -1,0 +1,266 @@
+# The turn engine: planner, gatekeeper, writer, commit
+
+Source: `theseed.session` (`engine.py`, `gate.py`, `prompts.py`, `memory.py`) on top of `theseed.world` (`state.py`).
+The engine owns the state; the models only propose. Run `seed preview` to see every request a turn would send.
+
+## One turn
+
+```text
+player's line
+  -> planner      TextGeneration, schema "turn_plan", temperature 0.3
+  -> gatekeeper 1 the proposed flag and cast, before the writer sees anything
+  -> writer       TextGeneration, schema "turn", --temperature (default 0.8), the validated plan appended
+  -> gatekeeper 2 flags first, then shape, cast, choices, magic, repetition, the cast a flag needs
+  -> commit       at most one flag, both histories, the clock (+ --minutes-per-turn, default 5), memory, end of day
+```
+
+1. **Planner.** Its request is the planner prompt plus the world's magic rule, then the engine's sections (below) and
+   the player's line. Its schema (copied from `seed preview` of the example pack):
+   `player_intent` and `beat` (strings), `progress` (one of `推進劇情`, `揭露資訊`, `引入阻礙或代價`, `日常互動`),
+   `on_stage` (names of the NPCs who may appear now, at most the zone's cast size), `set_flags` (the flags that can be
+   set right now, at most one). Every field is required.
+2. **Gatekeeper 1.** The plan's `set_flags` and `on_stage` are judged first. A rejected flag, more than one flag, or a
+   name on stage who may not appear **discards the turn**: the writer is never called. A plan that only breaks the
+   format is retried with the note `【引擎】規劃格式不正確，請照 schema 重新輸出。`.
+3. **Writer.** Its request: the system rules (with the persona rule when the zone has personas, and the memory rule
+   when the session keeps memory), the last 6 turns of history, then the engine's sections, the persona blocks and
+   memory blocks of the NPCs on stage, `【玩家行動】` and `【本回合規劃（已由引擎驗證，照此撰寫）】` with the plan as JSON.
+   Its schema: `narration`; `present` (only names from the validated cast); `dialogue` (`speaker` from the cast,
+   `line`); `choices` (2 or 3). With `--no-plan` it also has `set_flags`.
+4. **Gatekeeper 2.** Flag problems are judged first and discard the turn. Then the shape (every field, nothing else,
+   speakers listed in `present`, no name twice, a non-empty narration, at least two usable choices), then the prose:
+   no magic in a world with `magic_system: none`, not a near copy of the last turn (75% similar or more), and every NPC
+   the turn's flag needs (`npc_present`) shown in `present`. A prose or shape problem is sent back with a note and
+   retried.
+5. **Commit.** The flag is checked once more with the validated cast, then set; the writer's text becomes the last
+   reply (its last 600 characters are kept for the place lookup), both histories grow, the turn counter goes up, the
+   NPCs on stage that keep memory record the turn, the clock moves on, and if the main cycle completed a loop every
+   NPC that keeps memory is consolidated.
+
+`attempts=2` is the budget of tries **for each of the two calls** (plan, then write). The cast with a planner is the
+validated `on_stage`: the writer's `present` can only narrow who speaks, and never decides a flag.
+
+## What voids a turn and what is retried
+
+| Problem | What happens | Note the player sees |
+| :--- | :--- | :--- |
+| the planner proposes a flag that cannot be set now | void, no retry | `⛔ 守門拒絕規劃（mw_beast_slain（條件不符）），本回合作廢` |
+| the planner proposes an undeclared flag | void, no retry | `⛔ 守門拒絕規劃（dragon_slain（未宣告）），本回合作廢` |
+| the planner proposes two flags | void, no retry | `⛔ 守門拒絕規劃（set_flags（每回合最多一個）），本回合作廢` |
+| the planner puts someone on stage who may not appear | void, no retry | `⛔ 守門拒絕規劃（安排了不得登場的人物），本回合作廢` |
+| the writer proposes a flag in plan mode | void, no retry | `⛔ 守門拒絕（set_flags（計畫模式下敘事者不得提案旗標）），本回合作廢` |
+| a reply object repeats a JSON key | void, no retry | `（敘事輸出損壞：JSON 物件含重複的鍵）` (planner: `（規劃輸出損壞：JSON 物件含重複的鍵）`) |
+| the plan breaks the schema | retried | `（規劃格式不符 schema，要求重寫）` |
+| the writer's reply is not one JSON object | retried | `（引擎退回：上一段輸出格式不正確，請照 schema 重新輸出）` |
+| the writer's reply breaks the schema | retried | `（引擎退回：上一段輸出不符合 schema（必填欄位、未知欄位、人物名單或選項數），請重新輸出）` |
+| the flag needs an NPC the writer left out of `present` | retried | `（引擎退回：上一段沒有把本回合旗標需要在場的人物寫進場景）` |
+| the endpoint fails (HTTP error status, timeout, refused connection) | retried | `（模型服務錯誤：HTTPError, HTTP 503）`, `（模型服務錯誤：TimeoutError）`, `（模型服務錯誤：URLError (ConnectionRefusedError)）` |
+
+Two more prose checks retry the same way; their notes are built by `Session._violation` and begin
+`（引擎退回：上一段出現了魔法描寫（` (magic in a world without it) and `（引擎退回：這段和上一回合幾乎相同` (a near
+repeat). A reply wrapped in an array, followed by other text, too deeply nested or holding invalid Unicode is a format
+failure, but the object found inside it is judged for flags and cast first: a wrapper cannot hide a rejected proposal.
+
+A discarded turn changes nothing (no flag, no history, no time, no memory) and says why. `TurnResult.cause` is
+`"refused"` (the gatekeeper) or `"service"` (the last attempt could not reach the model), and the first line differs:
+
+```text
+（引擎：本回合不符合世界規則，已作廢，世界狀態沒有改變。請換一個行動。）
+⛔ 守門拒絕規劃（mw_beast_slain（條件不符）），本回合作廢
+```
+
+```text
+（引擎：模型服務暫時無法使用，本回合沒有進行，世界狀態沒有改變。）
+（模型服務錯誤：HTTPError, HTTP 401）
+（模型服務錯誤：HTTPError, HTTP 401）
+```
+
+A refused turn needs a different action; a service failure needs the endpoint fixed (try again later, or see the
+troubleshooting table in [SKILL.md](../SKILL.md)).
+
+## Flags: how a proposal is judged
+
+Each proposal goes through these checks in order (`World.check_flags_detail`); the first that fails names the reason:
+
+| Reason | Shown as | When |
+| :--- | :--- | :--- |
+| `established` | `已成立` | the flag is already set |
+| `one_per_turn` | `每回合限一個` | another flag was already accepted this turn |
+| `undeclared` | `未宣告` | no quest of the zone declares it |
+| `conditions` | `條件不符` | excluded by a set flag, a required flag missing, or none of its `phases` active |
+| `cast` | `需要的人物不在場` | an `npc_present` NPC is not in the validated cast |
+
+The planner only ever sees the flags that could be set now: they are the `set_flags` enum of its schema, and the
+request lists them with their trigger and the NPCs they need, as single-line JSON:
+
+```text
+【目前可成立的旗標（名稱：條件）】
+mw_shallows_relit："玩家帶燈油到蘆葦淺灘，重新點亮熄掉的燈籠"
+```
+
+When nothing can be set the section reads `（無）` and the enum is empty (`"maxItems": 0`). A flag that is not in the
+list was still judged by the code above if a model proposed it, which is how the refusals in the table arise.
+
+**`appears_when`** gates the NPC itself: until its flags are set, it is not in `【可登場 NPC】`, not in the `on_stage`
+enum and not a valid speaker, and `/npcs` marks it `（未登場）`. In the example pack 小芮 appears only after
+`mw_shallows_relit`.
+
+**`npc_present`** needs the NPC to be able to appear now and to be in the turn's validated cast; and the writer must
+show that NPC in `present`, or the scene is sent back.
+
+**Phases and cycles.** The clock is the world minute. The main cycle's phase decides `phases` of flag rules (any
+active phase of any cycle counts), the NPCs' current routine entries, the temperature (linear within the phase) and
+`第 N 輪` of the clock; `--start-minute` sets where play begins. Weather is drawn per 30-minute slot from the world seed
+(`--seed`): the seed is never sent to a model.
+
+## The sections of a request
+
+The engine writes the section markers; everything an author wrote reaches a request as a JSON value (one line, line
+breaks escaped) or, for persona bodies, as a block checked line by line. In order:
+
+| Section | What it holds |
+| :--- | :--- |
+| `【引擎狀態】` | world, zone, level, clock, phase note, other cycles, temperature, humidity, wind, weather, smells, touch, sounds, sight, set flags |
+| `【可登場 NPC】` | the NPCs who may appear: name, role, current routine, speech style, knows, does not know, boundaries |
+| `【任務】` | each quest: title, prerequisites, body (first 900 characters) |
+| `【目前可成立的旗標（名稱：條件）】` | the flags that can be set now (above) |
+| `【開場（區域作者撰寫）】` | the README's opening line, first turn only |
+| `【本區地點】`, `【相關地點（區域作者原文，描寫不得與此矛盾）】` | place names; the bullets of places the player's line or the last reply names |
+| `【人格檔案（敘事資料；NPC 卡永遠優先）】` | plan-mode writer: the persona blocks of the NPCs on stage |
+| `【引擎召回的記憶（敘事資料；NPC 卡永遠優先）】` | plan-mode writer with memory: one block per NPC on stage that keeps memory |
+| `【上一回合結果（引擎確認）】` | planner of a zone with personas (or a session with memory): the flags set and who was really on stage |
+| `【玩家行動】` | the player's line |
+| `【本回合規劃（已由引擎驗證，照此撰寫）】` | writer only: the validated plan |
+
+A persona block is delimited by its NPC's validated id and opens with a JSON line:
+
+```text
+===== persona: npc-mw-ferry-girl =====
+{"npc_id": "npc-mw-ferry-girl", "name": "小芮"}
+# 人格檔案：擺渡人 小芮
+...
+===== /persona: npc-mw-ferry-girl =====
+```
+
+## Who sees what
+
+- **The planner never sees persona text or memory.** In a zone with personas, or a session with memory, the planner
+  keeps its own history (the player's actions, the plans the engine validated, the outcome the engine confirmed) and
+  never reads the writer's prose, which could echo persona text or memory. Without personas and memory it reads the
+  writer's history, as it always did.
+- **The gatekeeper never reads persona text.** Flags and appearance are decided the same with or without
+  `personas/`.
+- **With `--no-plan`** there is no planner: the writer proposes `set_flags` itself (its system rules gain the line
+  starting `- set_flags：對照【目前可成立的旗標】的條件`), its own `present` is the cast that flag rules are checked
+  against, and it never receives persona text or memory: its request is byte for byte the request of a zone without
+  personas. `seed preview --no-plan` shows it.
+
+## `seed preview`
+
+`seed preview` prints exactly what a first turn would send, and calls no model. The writer's request ends with a
+placeholder plan, and in a zone with personas every persona is shown (in play only the cast's):
+
+```text
+===== planner/system =====
+===== planner/user =====
+===== planner response_format =====
+（預覽：人格檔案區塊對所有有人格檔案的 NPC 都印出；實際遊玩時只附本回合登場的 NPC。）
+
+===== writer/system =====
+===== writer/user =====
+===== writer response_format（cast = 全部可登場 NPC；實際遊玩時為驗證後的登場名單）=====
+```
+
+(Those are the section headings of a real `seed preview` of the example pack; each is followed by the request text.)
+The writer's request ends:
+
+```text
+【玩家行動】
+我剛抵達這裡，先看看四周。
+【本回合規劃（已由引擎驗證，照此撰寫）】
+{"player_intent": "<planner output>", "beat": "<planner output>", "progress": "推進劇情", "on_stage": [], "set_flags": []}
+（以上為預覽用的佔位規劃）
+```
+
+What it prints is escaped for the terminal (control and invisible characters become `\x1b`, `\u202e`, ...); the
+request itself is not changed. `seed preview --save DIR` or `--memory DIR` previews the next turn of a save instead
+(see [memory-and-saves.md](memory-and-saves.md)).
+
+## Playing: `seed play`
+
+```bash
+seed play pack/zones/zone-001 --pack-root pack --script actions.txt --base-url http://127.0.0.1:8000/v1 --model your-model --start-minute 25 --memory saves/one
+```
+
+That command, against a local stand-in endpoint that answered from a script, printed (a session on the example pack):
+
+```text
+⚡ 霧堰（Seed 執行層範例世界） — 霧堰村與燈守塔
+指令：/look（不耗時） /wait 分鐘 /time /flags /npcs /quests /quit；其他輸入都是行動，每回合推進 5 分鐘。
+
+
+> 我剛抵達這裡，先看看四周。
+
+白晝的霧退到了下游，濕石板在你腳下發涼，燈油味混著河泥的氣味。塔下，一個瘦高的男人正把燈芯一截一截剪齊。
+
+艾德溫：「燈芯短了，油就白燒。你是來幫忙的？」
+
+你可以：問他淺灘的燈／四處看看
+
+> /time
+第 1 輪・白晝（clear_day）第 15 分／共 35 分｜天氣 river_fog｜16.7°C
+
+> 我帶著燈油走到蘆葦淺灘，把熄掉的燈籠一盞一盞重新點亮。
+
+你提著油壺踩進蘆葦淺灘，泥水漫過腳踝，冷得刺骨。一盞、兩盞……熄掉的燈籠重新亮起，火光在水面上連成一條線。
+
+你可以：回燈守塔回報／沿著燈籠線走走
+
+✅ 旗標成立：mw_shallows_relit
+
+> /flags
+已成立：mw_shallows_relit
+目前可成立：（無）
+
+> 小芮，燈籠線是哪裡被撞熄的？
+
+淺灘邊，一個褲管捲到小腿的女孩撐著竹篙靠岸，篙尾的刻痕在燈光下一道一道清清楚楚。
+
+小芮：「你看那三根斷掉的燈桿——水面上還有撞痕，對吧？就是那一段。」
+
+你可以：謝謝她／問她水獸的事
+
+> 我拔出刀，趁白天在淺灘把水獸砍了。
+
+（引擎：本回合不符合世界規則，已作廢，世界狀態沒有改變。請換一個行動。）
+⛔ 守門拒絕規劃（mw_beast_slain（條件不符）），本回合作廢
+
+> /quit
+```
+
+(One scripted turn is left out of the middle.) The first action, `我剛抵達這裡，先看看四周。`, is played
+automatically on a new game; a resumed save starts where it stopped. Commands, which take no model call except `/look`:
+
+| Command | Effect |
+| :--- | :--- |
+| `/look` | a turn on `我停下來，仔細觀察周圍的環境。` that does not move the clock |
+| `/wait N` | moves the clock N minutes (default 30); a day that ends is consolidated |
+| `/time` | the clock, weather and temperature |
+| `/flags` | the flags set, and those that could be set now |
+| `/npcs` | every NPC, role, current routine, and `（未登場）` for one who may not appear yet |
+| `/quests` | quest titles |
+| `/help` | the help line |
+| `/quit`, `/exit` | stop |
+
+Any other line, including an unknown `/word`, is played as an action. `--script FILE` reads actions line by line
+(blank lines skipped) and stops at its end. `--no-plan` skips the planner; `--minutes-per-turn`, `--start-minute` and
+`--seed` set the clock and weather. `seed play` without a model cannot play: see the troubleshooting table in
+[SKILL.md](../SKILL.md).
+
+## Golden turns
+
+`tests/golden/run_golden.py` replays scripted sessions of the example pack and compares every request, decision and
+state with `tests/golden/mistweir/*.json`: `normal_run`, `illegal_flag`, `writer_left_out`, `writer_format_retry`,
+`service_unavailable`, `no_plan`, `probe_ferry_girl`, `preview`, `memory_vendor`, `memory_companion`. They are the
+most precise description of the engine's behaviour there is; read them when this page is not enough. Changing engine
+behaviour means changing them on purpose (see [contributing.md](contributing.md)).
