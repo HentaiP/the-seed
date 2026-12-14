@@ -28,7 +28,7 @@ for _src in sorted(HERE.parent.glob("*/src"), reverse=True):      # run from a c
 from theseed.llm import FakeDecision, FakeEmbedding, UnconfiguredDecision  # noqa: E402
 from theseed.memory import (FACT_IMPORTANCE, TIERS, InMemoryStore, MemoryEvent, MemoryRuleError, MemoryStore,  # noqa: E402
                             RecallQuery, SqliteStore, TierPolicy, accept_model_core, bm25, build_core, cited, is_echo,
-                            plan_consolidation, tokens)
+                            keyword_scores, plan_consolidation, tokens, unigrams)
 from theseed.memory import policy as POLICY  # noqa: E402
 from theseed.memory import stores as STORES  # noqa: E402
 from theseed.pack import load_zone  # noqa: E402
@@ -169,13 +169,30 @@ class RecallTests(Stores):
         if not SqliteStore.fts5_available():
             self.skipTest("this SQLite has no FTS5")
         (_, memory), (_, store) = self.filled()
-        wanted = ["燈籠", "籠線", "霧"]
-        events = memory._recallable(FERRY)
-        expected = bm25(wanted, {k: tokens(e.text) for k, e in events.items()})
-        got = store._keyword(FERRY, wanted, store._recallable(FERRY))
-        self.assertEqual(sorted(expected), sorted(got))
-        for key in expected:
-            self.assertAlmostEqual(expected[key], got[key], places=9)
+        texts = {k: e.text for k, e in memory._recallable(FERRY).items()}
+        for wanted in (["燈籠", "籠線", "霧"], ["燈籠", "籠線"], ["霧", "船"]):
+            with self.subTest(wanted):
+                expected = keyword_scores(wanted, texts)
+                got = store._keyword(FERRY, wanted, store._recallable(FERRY))
+                self.assertEqual(sorted(expected), sorted(got))
+                for key in expected:
+                    self.assertAlmostEqual(expected[key], got[key], places=9)
+        pairs = ["燈籠", "籠線"]                # no one-character token: the pairs alone, exactly as before
+        self.assertEqual(keyword_scores(pairs, texts), bm25(pairs, {k: tokens(t) for k, t in texts.items()}))
+
+    def test_a_one_character_query_token_matches_as_a_unigram(self):
+        results = {}
+        for label, store in self.filled():
+            with self.subTest(label):
+                found = store.recall(FERRY, RecallQuery("霧", now_minute=80, half_life=90))
+                self.assertEqual([r.text for r in found], ["小芮撐著船靠岸，看著霧慢慢漫過堰堤。"])
+                found = store.recall(FERRY, RecallQuery("燈 船", now_minute=80, half_life=90))
+                results[label] = [(r.event.id, round(r.score, 12)) for r in found]
+                self.assertEqual(len(found), 4)                                     # 燈 three times, 船 once
+                self.assertEqual(store.recall(FERRY, RecallQuery("鹽", now_minute=80)), [])   # in no memory
+        self.assertEqual(results["memory"], results["sqlite"])
+        self.assertEqual(unigrams("燈籠 lamp 霧。ㄅ한あ"), ["燈", "籠", "霧", "ㄅ", "한", "あ"])
+        self.assertEqual(tokens("燈籠線 霧"), ["燈籠", "籠線", "霧"])                  # the pairs are kept
 
     def test_a_recall_is_bounded_by_count_and_characters(self):
         for label, store in self.filled():
@@ -456,6 +473,20 @@ class SqliteIndexTests(Stores):
         with self.assertRaises(FileNotFoundError):                             # a missing save is not made
             SqliteStore(self.save.parent / "missing", read_only=True)
         self.assertFalse((self.save.parent / "missing").exists())
+
+    def test_an_index_of_an_older_schema_is_rebuilt(self):
+        store = self.filled()
+        before = self.ids(store, "霧 船")
+        store.close()
+        index = self.save / "memory" / FERRY / "index.sqlite"
+        connection = sqlite3.connect(index)
+        connection.execute("UPDATE meta SET value = '1' WHERE key = 'schema'")
+        connection.commit()
+        connection.close()
+        store = SqliteStore(self.save)
+        self.addCleanup(store.close)
+        self.assertEqual(self.ids(store, "霧 船"), before)
+        self.assertEqual(store._meta(store._connections[FERRY])["schema"], STORES.INDEX_SCHEMA)
 
     def test_without_fts5_the_like_search_ranks_the_same_and_warns_once(self):
         expected = self.ids(self.filled())

@@ -44,7 +44,7 @@ from .consolidation import NOT_USED, log_entry, model_core, plan_consolidation, 
 from .events import (ConsolidationReport, MemoryEvent, MemoryRuleError, RecallQuery, Recalled, Recollection,
                      event_id, event_number)
 from .policy import TierPolicy, rule_for
-from .ranking import bm25, cosine, decay, query_tokens, tokens, weight
+from .ranking import bm25, combine, cosine, decay, keyword_scores, query_tokens, split_query, tokens, unigrams, weight
 
 LEDGER = "events.jsonl"
 CORE = "core.md"
@@ -58,7 +58,7 @@ MAX_LOG_BYTES = 1024 * 1024
 LOG_TRIMMED = "（更早的整理紀錄已截去）\n\n"
 EMBED_BATCH = 64
 MAX_QUERY_TOKENS = 200
-INDEX_SCHEMA = "1"
+INDEX_SCHEMA = "2"          # 2: the characters of every memory beside its pairs (one-character query tokens)
 LOG_ENTRY_RE = re.compile(r"(?m)^(?=## (?:整理：|忘記|區域重置：))")
 WINDOWS_DEVICE_STEMS = frozenset({"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)}
                                  | {f"LPT{i}" for i in range(1, 10)})
@@ -353,7 +353,7 @@ class InMemoryStore(_StoreLogic):
         return self._logs.get(npc_id, "")
 
     def _keyword(self, npc_id: str, wanted: list[str], events: dict[str, MemoryEvent]) -> dict[str, float]:
-        return bm25(wanted, {key: tokens(e.text) for key, e in events.items()})
+        return keyword_scores(wanted, {key: e.text for key, e in events.items()})
 
     def _vectors(self, npc_id: str, version: tuple, events: dict[str, MemoryEvent], model) -> dict[str, list[float]]:
         held_version, held = self._vector_store.get(npc_id, (None, {}))
@@ -553,24 +553,26 @@ class SqliteStore(_StoreLogic):
 
     def _create(self, connection: sqlite3.Connection, drop: bool) -> None:
         if drop:
-            for table in ("meta", "events", "events_fts", "vectors"):
+            for table in ("meta", "events", "events_fts", "events_chars", "vectors"):
                 connection.execute(f"DROP TABLE IF EXISTS {table}")
         connection.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         connection.execute("CREATE TABLE events (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, world_minute INTEGER "
-                           "NOT NULL, tokens TEXT NOT NULL, line TEXT NOT NULL)")
+                           "NOT NULL, tokens TEXT NOT NULL, chars TEXT NOT NULL, line TEXT NOT NULL)")
         connection.execute("CREATE TABLE vectors (seq INTEGER PRIMARY KEY, vector BLOB NOT NULL)")
         if self.fts5_available():
             connection.execute("CREATE VIRTUAL TABLE events_fts USING fts5(tokens, tokenize = 'unicode61 remove_diacritics 0')")
+            connection.execute("CREATE VIRTUAL TABLE events_chars USING fts5(chars, tokenize = 'unicode61 remove_diacritics 0')")
 
     @staticmethod
     def _insert(connection: sqlite3.Connection, event: MemoryEvent, backend: str) -> None:
         if not event.recallable:
             return
-        seq, text = event_number(event.id), " ".join(tokens(event.text))
-        connection.execute("INSERT INTO events (seq, id, world_minute, tokens, line) VALUES (?, ?, ?, ?, ?)",
-                           (seq, event.id, event.world_minute, text, event.line()))
+        seq, text, chars = event_number(event.id), " ".join(tokens(event.text)), " ".join(unigrams(event.text))
+        connection.execute("INSERT INTO events (seq, id, world_minute, tokens, chars, line) VALUES (?, ?, ?, ?, ?, ?)",
+                           (seq, event.id, event.world_minute, text, chars, event.line()))
         if backend == "fts5":
             connection.execute("INSERT INTO events_fts (rowid, tokens) VALUES (?, ?)", (seq, text))
+            connection.execute("INSERT INTO events_chars (rowid, chars) VALUES (?, ?)", (seq, chars))
 
     # ------------------------------------------------------------------ what _StoreLogic asks for
 
@@ -618,17 +620,30 @@ class SqliteStore(_StoreLogic):
         return self._read(rel, LOG, MAX_LOG_BYTES * 2).decode("utf-8", "replace") if rel is not None else ""
 
     def _keyword(self, npc_id: str, wanted: list[str], events: dict[str, MemoryEvent]) -> dict[str, float]:
+        """The keyword scores of `wanted`: the pairs table for most tokens, the characters table for the tokens that are
+        one CJK character (`theseed.memory.ranking.keyword_scores`), summed."""
         rel = self._dir(npc_id, create=False)
         connection = self._index(npc_id, rel)
-        if self._backend() == "fts5":
-            match = " OR ".join(f'"{t}"' for t in wanted)
-            rows = connection.execute("SELECT e.id, -bm25(events_fts) FROM events_fts JOIN events e ON e.seq = "
-                                      "events_fts.rowid WHERE events_fts MATCH ?", (match,)).fetchall()
-            return {key: score for key, score in rows if score > 0}
-        clauses = " OR ".join("(' ' || tokens || ' ') LIKE ?" for _ in wanted)
+        words, singles = split_query(wanted)
+        fts5 = self._backend() == "fts5"
+        parts = [self._fts5_scores(connection, table, column, part) if fts5
+                 else self._like_scores(connection, column, part)
+                 for table, column, part in (("events_fts", "tokens", words), ("events_chars", "chars", singles)) if part]
+        return combine(*parts)
+
+    @staticmethod
+    def _fts5_scores(connection: sqlite3.Connection, table: str, column: str, wanted: list[str]) -> dict[str, float]:
+        match = " OR ".join(f'"{t}"' for t in wanted)
+        rows = connection.execute(f"SELECT e.id, -bm25({table}) FROM {table} JOIN events e ON e.seq = {table}.rowid "
+                                  f"WHERE {table} MATCH ?", (match,)).fetchall()
+        return {key: score for key, score in rows if score > 0}
+
+    @staticmethod
+    def _like_scores(connection: sqlite3.Connection, column: str, wanted: list[str]) -> dict[str, float]:
+        clauses = " OR ".join(f"(' ' || {column} || ' ') LIKE ?" for _ in wanted)
         hits = {key for (key,) in connection.execute(f"SELECT id FROM events WHERE {clauses}",
                                                      [f"% {t} %" for t in wanted]).fetchall()}
-        rows = connection.execute("SELECT id, tokens FROM events").fetchall()
+        rows = connection.execute(f"SELECT id, {column} FROM events").fetchall()
         scores = bm25(wanted, {key: text.split() for key, text in rows})
         return {key: score for key, score in scores.items() if key in hits}
 
