@@ -7,7 +7,9 @@ subprocess against a local stub server (127.0.0.1 only; nothing else is contacte
 
 from __future__ import annotations
 
+import contextlib
 import http.server
+import io
 import json
 import os
 import re
@@ -25,7 +27,8 @@ for _src in reversed(SOURCES):
     if _src not in sys.path:
         sys.path.insert(0, _src)
 
-from theseed.llm import USER_AGENT  # noqa: E402
+from theseed.cli import commands, runtime  # noqa: E402
+from theseed.llm import USER_AGENT, DecisionHTTP, ModelSet, TextBackedDecision, TypedQuestionsHTTP  # noqa: E402
 
 EXAMPLE = REPO / "kernel" / "runtime" / "examples" / "mistweir"
 ZONE = EXAMPLE / "zones" / "zone-001"
@@ -186,6 +189,43 @@ class CommandLineTests(unittest.TestCase):
                 self.assertIn("--header:", err)
                 self.assertNotIn("s3cret", out + err)
         self.assertEqual(stub.requests, [])
+
+
+class CapabilityOptionTests(unittest.TestCase):
+    """How `seed play`'s capability options become a ModelSet (in process: its parser and `capability_config`)."""
+
+    def configure(self, *argv: str, models: dict | None = None) -> ModelSet:
+        ap = commands.build_parser()
+        with tempfile.TemporaryDirectory() as tmp:
+            if models is not None:
+                path = Path(tmp) / "models.json"
+                path.write_text(json.dumps(models), encoding="utf-8")
+                argv = (*argv, "--models", str(path))
+            args = ap.parse_args(["play", str(ZONE), "--base-url", "http://127.0.0.1:9/v1", "--model", "m", *argv])
+            config = runtime.capability_config(args, args.parser, {}, ())
+        return ModelSet.from_config(config, environ={})
+
+    def refused(self, *argv: str, models: dict | None = None) -> str:
+        err = io.StringIO()
+        with self.assertRaises(SystemExit) as caught, contextlib.redirect_stderr(err):
+            self.configure(*argv, models=models)
+        self.assertEqual(caught.exception.code, 2)
+        return err.getvalue()
+
+    def test_a_decision_endpoint_is_a_typed_questions_service_at_that_url(self):
+        url = "http://127.0.0.1:9/inference/v1/typed?region=2"
+        models = self.configure("--decision-endpoint", url, "--decision-model", "judge-7")
+        self.assertIsInstance(models.decision, TypedQuestionsHTTP)
+        self.assertEqual((models.decision.endpoint.url(None), models.decision.model), (url, "judge-7"))
+        over_file = self.configure("--decision-endpoint", url, models={"decision": {"model": "d", "base_url": "http://h/v1"}})
+        self.assertIsInstance(over_file.decision, TypedQuestionsHTTP)                   # the option over the file's base_url
+        self.assertIsInstance(self.configure("--decision-model", "d").decision, DecisionHTTP)
+        self.assertIsInstance(self.configure("--decision-via-text").decision, TextBackedDecision)
+        self.assertIn("do not go together", self.refused("--decision-endpoint", url, "--decision-base-url", url))
+        self.assertIn("do not go together", self.refused("--decision-endpoint", url, "--decision-via-text"))
+        with self.assertRaises(ValueError) as caught:                                    # run() reports it as a usage error
+            self.configure("--decision-endpoint", url)
+        self.assertIn("needs a model", str(caught.exception))
 
 
 if __name__ == "__main__":

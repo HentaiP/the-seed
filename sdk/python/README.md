@@ -8,7 +8,7 @@
 | `theseed-fs` | `theseed.fs` | 唯一會開檔的地方：`PackRoot`（根目錄只開一次，之後的讀檔、列目錄與檢查都從那個描述符逐層以 `O_NOFOLLOW` 往下走；`record_reads()` 記下讀過的每個檔案的 SHA-256）、`SaveRoot`（唯一可寫的根目錄：存檔，同樣釘住描述符，目錄 0700、檔案 0600，原子替換與附加寫入，拒符號連結與特殊檔）、`Scratch`（私有暫存目錄）、報告的原子替換寫入、`backend_name()`（`posix`；`windows`：根目錄以 handle 開啟一次，其下每一層都相對於上一層的 handle 開啟，任何 reparse point 一律拒收，名稱照 Windows 的規則檢查，建立的目錄與檔案只給目前使用者權限，`theseed/fs/_windows.py` 開頭寫明它留下的缺口；兩者都沒有的平台是 `fallback`） |
 | `theseed-pack` | `theseed.pack` | 世界包：受限的 YAML 載入器、各格式的解析、跨檔案分析、`load_zone`／`validate_zone`／`audit` |
 | `theseed-world` | `theseed.world` | 世界狀態：時鐘與週期、氣溫、天氣（同一個 seed 得到同樣的天氣）、旗標規則、登場、作息、地點；`snapshot()`／`restore()`（存檔與黃金測試用，只存引擎決定的東西，其餘都由它推得） |
-| `theseed-llm` | `theseed.llm` | 模型能力契約，五種：`TextGeneration`、`Decision`（引擎列出候選的題目，答案不在候選內就是 error，狀態與題目合計 24 KB 上限；`score` 的候選是依序由低到高的等級，寫成 `[鍵, 說明]` 的有序清單，或依插入順序的物件）、`Embedding`、`Speech`／`CloneSpeech`、`Transcription`；每種都有 `Unconfigured*`（沒接就關掉該功能）與 `Fake*`（腳本化、可重現）；OpenAI 相容的 adapter（`OpenAICompatible`、`OpenAIEmbedding`、`OpenAISpeech`、`OpenAITranscription`）、`TextBackedDecision`、`DecisionHTTP`（`POST <base>/decide` 的介面）全部走同一個 HTTP client（`Endpoint`）；`ModelSet` 一次帶齊五種，可由設定檔建立 |
+| `theseed-llm` | `theseed.llm` | 模型能力契約，五種：`TextGeneration`、`Decision`（引擎列出候選的題目，答案不在候選內就是 error，狀態與題目合計 24 KB 上限；`score` 的候選是依序由低到高的等級，寫成 `[鍵, 說明]` 的有序清單，或依插入順序的物件）、`Embedding`、`Speech`／`CloneSpeech`、`Transcription`；每種都有 `Unconfigured*`（沒接就關掉該功能）與 `Fake*`（腳本化、可重現）；OpenAI 相容的 adapter（`OpenAICompatible`、`OpenAIEmbedding`、`OpenAISpeech`、`OpenAITranscription`）、`TextBackedDecision`、`DecisionHTTP`（`POST <base>/decide` 的介面）、`TypedQuestionsHTTP`（型別化問題的決策服務，送到設定的完整 URL）全部走同一個 HTTP client（`Endpoint`）；`ModelSet` 一次帶齊五種，可由設定檔建立 |
 | `theseed-memory` | `theseed.memory` | NPC 記憶：事件（來源封閉集合：親眼所見、有人說過、推論、作者設定）、召回（關鍵字 BM25 × 世界時間衰減 × 重要度；選填的向量與決策篩選）、日終整理（規則版；模型版只有介面）、Tier 政策；`InMemoryStore` 與 `SqliteStore`（存檔裡每位 NPC 一個目錄，`events.jsonl` 為準、`index.sqlite` 可重建） |
 | `theseed-session` | `theseed.session` | 回合引擎：規劃者 → 守門 → 敘事者 → 守門 → 提交；`Session.act()` 回傳 `TurnResult`（含 `world_snapshot`），`Session.preview()` 回傳一回合會送出的請求；給了記憶庫就記錄、召回、日終整理（規劃者從不看記憶，記憶出錯不擋回合）；`theseed.session.save` 是存檔格式 v1（`world.json`） |
 | `theseed-probe` | `theseed.probe` | 知識邊界抽樣檢查 |
@@ -80,6 +80,7 @@ seed play <zone> ... --header 'X-Example-Session={session}'   # 額外的請求�
 seed play <zone> ... --save saves/one                  # 每個動作後寫 world.json；目錄裡已有存檔就接著玩
 seed play <zone> ... --memory saves/one                # 同上，另外記 NPC 記憶（--memory 就是同一個存檔目錄）
 seed play <zone> ... --memory saves/one --decision-via-text   # 記憶召回用文字模型代答篩選；--models FILE 一次設定全部能力
+seed play <zone> ... --memory saves/one --decision-endpoint <完整 URL> --decision-model <name>   # 篩選交給型別化問題的決策服務
 seed play <zone> ... --save saves/one --accept-pack-change    # 世界包在存檔後改過：列出改了哪些檔，確認後才接著玩
 seed preview <zone> ... --memory saves/one             # 這個存檔下一回合實際會送出的請求，含 NPC 召回的記憶區塊；只讀：不建目錄、不寫檔、不記錄、不整理
 seed probe <zone> --pack-root <pack> --dry-run
@@ -92,6 +93,8 @@ seed-mcp --root <pack> --checkout <the-seed 的 clone>          # 不是從 chec
 模型請求一律帶 `User-Agent: the-seed/<版號>`（現在是 `the-seed/0.1.0`），不用 HTTP 函式庫的預設值：有些服務會直接拒絕函式庫的預設值。`seed play`／`seed preview`／`seed probe` 的 `--user-agent`，或 models 設定檔的 `user_agent`（最上層是全部能力的預設，各能力區段可以各自設定），可以換掉它：只能是可印的 ASCII（不含控制字元，頭尾不能是空白），最多 256 個字元；`--user-agent` 會蓋過設定檔裡的每一個。
 
 有些相容端點需要額外的請求標頭，例如每段對話固定的 session id：`--header 'X-Example-Session={session}'`（`seed play`、`seed preview`、`seed probe` 都有，可以重複給）。值裡的 `{session}` 會換成一個隨機 id（uuid4）：每個 `Session` 建立時產生一個、整段遊玩都用它，`seed probe` 則是整輪試探共用一個；它只來自亂數，不從金鑰、使用者或世界包推得。models 設定檔的每個能力區段可以有自己的 `headers`（例如只有文字模型要帶，決策與向量不帶）；`--header` 給的是文字模型，同名（不分大小寫）的會蓋過設定檔裡的。規則：最多 16 個；名稱必須是 HTTP 的 token，同一個名稱只能出現一次；值只能是可印的 ASCII，不能是空的、頭尾不能是空白；每個標頭的名稱加上實際送出的值最多 1 KiB。`Authorization`、`Proxy-Authorization`、`Host`、`Content-Length`、`Content-Type`、`Transfer-Encoding`、`Connection`、`Cookie`、`User-Agent`（請用 `--user-agent`），以及其他控制連線的標頭（`Keep-Alive`、`Proxy-Connection`、`TE`、`Trailer`、`Upgrade`、`Expect`）一律拒絕，不分大小寫。標頭的值可能帶著 token，所以錯誤訊息、`repr()`、日誌與報告都不會出現它，錯誤只說是第幾個標頭。
+
+決策也可以交給型別化問題的決策服務（`TypedQuestionsHTTP`）：`--decision-endpoint <URL> --decision-model <name>`，或 models 設定檔 `decision` 區段的 `endpoint` 加 `model`（`endpoint` 與 `base_url`、`via: text` 不能同時給）。請求原樣送到這個完整的 URL，不另外接任何路徑：`{"model", "state", "questions"}`，其中 `state` 是狀態的精簡 JSON 文字（鍵排序，送出前同樣受 24 KB 上限），`yes_no` 以 `noul` 型別送出，`choice` 送出它的候選物件，`score` 送出各等級的說明（依序，即服務回答時用的標籤）。回覆裡每一題都要有答案且型別相符：`noul` 是 0 到 1 的機率（≥ 0.5 算是）；`choice` 必須是列出的候選，機率表只能列候選；`score` 的 `legend` 必須依序就是送出的等級說明，答案取機率最高的等級（同分取較低的）。任何一題不合，整個結果就是 `error`（不引用回覆內容）；多出來的答案不理會。
 
 每個 `seed` 子指令跑的都是它所取代的舊入口的同一段程式，輸出相同（`tests/test_cli.py` 逐位元組比對）。不安裝也能用：舊的入口（`kernel/runtime/seed_runtime.py`、`kernel/runtime/boundary_probe.py`、`scripts/seed_mcp.py`、`scripts/nexus_convert.py`）會自己把 `sdk/python/*/src` 加進 `sys.path`，參數與輸出照舊，也照舊提供原本的名稱給 import 它們的程式。
 

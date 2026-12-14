@@ -31,7 +31,8 @@ for _src in sorted(HERE.parent.glob("*/src"), reverse=True):      # run from a c
 from theseed.core.errors import UnusableResponse  # noqa: E402
 from theseed.llm import (MAX_HEADER_BYTES, MAX_HEADERS, MAX_RESPONSE_BYTES, RESERVED_HEADERS,  # noqa: E402
                          USER_AGENT, DecisionHTTP, Endpoint, ModelSet, OpenAICompatible, OpenAIEmbedding, OpenAISpeech,
-                         OpenAITranscription, TextBackedDecision, bind_session, check_headers, check_user_agent,
+                         OpenAITranscription, TextBackedDecision, TypedQuestionsHTTP, bind_session, check_headers,
+                         check_user_agent,
                          encode_multipart, error_category, new_session_id, parse_header_options, resolve_api_key,
                          silent_wav)
 
@@ -466,6 +467,142 @@ class HeaderTests(unittest.TestCase):
         self.assertNotIn(secret, text)
         self.assertIn("HTTPError, HTTP 500", text)
         self.assertEqual(adapters[0].endpoint.header_names, ("X-Example-Session", "X-Token"))
+
+
+TYPED = {"m1": {"type": "yes_no", "instructions": "這段記憶和此刻相關嗎？", "criteria": {}},
+         "who": {"type": "choice", "instructions": "誰先開口？", "criteria": {"warden": "燈守", "ferry": "擺渡人"}},
+         "fog": {"type": "score", "instructions": "霧有多濃？",
+                 "criteria": [["thin", "薄霧"], ["thick", "濃霧"], ["blind", "伸手不見五指"]]}}
+LEGEND = {"0": "薄霧", "1": "濃霧", "2": "伸手不見五指"}
+
+
+def typed_answers(**changes) -> dict:
+    """A typed-questions service's reply to TYPED; `changes` replace whole answers (None: leave one out)."""
+    answers = {"m1": {"type": "noul", "noul": 0.83},
+               "who": {"type": "choice", "choice": "ferry", "confidence": 0.9, "probabilities": {"warden": 0.1, "ferry": 0.9}},
+               "fog": {"type": "score", "score": 0.6, "confidence": 0.7, "legend": dict(LEGEND),
+                       "probabilities": {"0": 0.2, "1": 0.7, "2": 0.1}}}
+    for name, answer in changes.items():
+        if answer is None:
+            answers.pop(name)
+        else:
+            answers[name] = answer
+    return {"answers": answers}
+
+
+class TypedQuestionsTests(unittest.TestCase):
+    """The typed-questions decision service: what goes out, and every rule its reply is read by."""
+
+    def evaluate(self, reply, state=None, questions=TYPED):
+        """`questions` asked of a stub that answers `reply` (one stub per test, its reply replaced each time)."""
+        if getattr(self, "stub", None) is None:
+            self.stub = Stub(self, {"/inference/v1/typed": lambda handler: json_answer(self.reply)(handler)})
+        self.reply = reply
+        self.stub.requests.clear()
+        model = TypedQuestionsHTTP(self.stub.base + "/inference/v1/typed?region=2", "judge-7", api_key=KEY)
+        return model.evaluate({"此刻": "霧起了", "記憶": {"e-1": "燈亮了"}} if state is None else state, questions), self.stub
+
+    def test_the_three_types_go_out_as_the_service_asks_them_and_come_back_checked(self):
+        result, stub = self.evaluate(typed_answers())
+        self.assertEqual(result, {"status": "selected", "answers": {
+            "m1": {"choice": None, "yes": True, "probability": 0.83},
+            "who": {"choice": "ferry", "yes": None, "probability": 0.9},
+            "fog": {"choice": "thick", "yes": None, "probability": 0.7}}})
+        (request,) = stub.requests
+        self.assertEqual((request["method"], request["path"]), ("POST", "/inference/v1/typed?region=2"))  # nothing appended
+        self.assertEqual(sent(request, "Authorization"), [f"Bearer {KEY}"])
+        body = json.loads(request["body"])
+        self.assertEqual(list(body), ["model", "state", "questions"])
+        self.assertEqual(body["model"], "judge-7")
+        self.assertEqual(body["state"], '{"此刻":"霧起了","記憶":{"e-1":"燈亮了"}}')                  # compact, sorted text
+        self.assertEqual(body["questions"], {
+            "m1": {"type": "noul", "instructions": "這段記憶和此刻相關嗎？"},
+            "who": {"type": "choice", "instructions": "誰先開口？", "criteria": {"warden": "燈守", "ferry": "擺渡人"}},
+            "fog": {"type": "score", "instructions": "霧有多濃？", "criteria": ["薄霧", "濃霧", "伸手不見五指"]}})
+        self.assertEqual(json.loads(json.dumps(body["state"], sort_keys=True)), body["state"])
+
+    def test_how_a_probability_becomes_an_answer(self):
+        for p, yes in ((0.5, True), (0.4999, False), (1, True), (0, False)):
+            result, _ = self.evaluate(typed_answers(m1={"type": "noul", "noul": p}))
+            self.assertEqual(result["answers"]["m1"], {"choice": None, "yes": yes, "probability": float(p)})
+        tie = {"type": "score", "score": 0.5, "confidence": 0.5, "legend": dict(LEGEND),
+               "probabilities": {"0": 0.1, "1": 0.45, "2": 0.45}}
+        self.assertEqual(self.evaluate(typed_answers(fog=tie))[0]["answers"]["fog"],
+                         {"choice": "thick", "yes": None, "probability": 0.45})                   # a tie: the lower level
+        some = {**tie, "probabilities": {"2": 0.3}}
+        self.assertEqual(self.evaluate(typed_answers(fog=some))[0]["answers"]["fog"]["choice"], "blind")
+        extra = typed_answers()
+        extra["answers"]["unasked"] = {"type": "noul", "noul": 2}
+        self.assertEqual(self.evaluate(extra)[0]["status"], "selected")                      # an answer not asked for is ignored
+
+    def test_a_reply_that_breaks_a_rule_is_an_error_and_quotes_nothing(self):
+        choice, score = typed_answers()["answers"]["who"], typed_answers()["answers"]["fog"]
+        bad = {"off-list choice": typed_answers(who={**choice, "choice": "dragon"}),
+               "probabilities of an unlisted key": typed_answers(who={**choice, "probabilities": {"dragon": 0.9, "ferry": 0.1}}),
+               "the chosen key without a probability": typed_answers(who={**choice, "probabilities": {"warden": 0.1}}),
+               "legend in another order": typed_answers(fog={**score, "legend": {"0": "濃霧", "1": "薄霧", "2": "伸手不見五指"}}),
+               "legend with another label": typed_answers(fog={**score, "legend": {**LEGEND, "2": "sk-dragon"}}),
+               "legend short of a level": typed_answers(fog={**score, "legend": {"0": "薄霧", "1": "濃霧"}}),
+               "a level that was not sent": typed_answers(fog={**score, "probabilities": {"0": 0.2, "3": 0.8}}),
+               "noul above 1": typed_answers(m1={"type": "noul", "noul": 1.2}),
+               "noul as text": typed_answers(m1={"type": "noul", "noul": "0.8"}),
+               "noul as a boolean": typed_answers(m1={"type": "noul", "noul": True}),
+               "a negative confidence": typed_answers(who={**choice, "confidence": -0.1}),
+               "no confidence": typed_answers(fog={k: v for k, v in score.items() if k != "confidence"}),
+               "a level probability above 1": typed_answers(fog={**score, "probabilities": {"0": 1.5}}),
+               "a score above 1": typed_answers(fog={**score, "score": 2}),
+               "no score": typed_answers(fog={k: v for k, v in score.items() if k != "score"}),
+               "a missing answer": typed_answers(fog=None),
+               "the wrong type": typed_answers(m1={"type": "choice", "noul": 0.8}),
+               "no type": typed_answers(m1={"noul": 0.8}),
+               "an answer that is not an object": typed_answers(who=["ferry"]),
+               "no answers": {"result": "ok"}, "answers that are a list": {"answers": []}, "a list": [1]}
+        for label, reply in bad.items():
+            with self.subTest(label):
+                result, _ = self.evaluate(reply)
+                self.assertEqual((result["status"], result["answers"]), ("error", {}))
+                self.assertNotIn("dragon", result["error"])
+
+    def test_a_request_that_breaks_a_rule_is_never_sent(self):
+        stub = Stub(self, {"/typed": json_answer(typed_answers())})
+        model = TypedQuestionsHTTP(stub.base + "/typed", "judge-7")
+        too_big = model.evaluate({"x": "霧" * 9000}, TYPED)
+        self.assertEqual((too_big["status"], too_big["answers"]), ("error", {}))
+        self.assertIn("24576", too_big["error"])
+        unlabelled = {"fog": {"type": "score", "instructions": "x", "criteria": [["thin", "薄霧"], ["thick", " "]]}}
+        self.assertEqual(model.evaluate({}, unlabelled)["status"], "error")                  # a level's text is its label
+        self.assertEqual(model.evaluate({}, {"q": {"type": "pick", "instructions": "x", "criteria": {}}})["status"], "error")
+        self.assertEqual(stub.requests, [])                                                   # nothing was sent
+        for name in ("", " ", "two\nlines", None):
+            with self.subTest(model=name), self.assertRaises(ValueError):
+                TypedQuestionsHTTP(stub.base + "/typed", name)
+
+    def test_a_failed_call_is_an_error_result(self):
+        stub = Stub(self, {"/typed": lambda h: (503, {}, b"busy"), "/text": lambda h: (200, {}, b"<html>busy</html>")})
+        self.assertEqual(TypedQuestionsHTTP(stub.base + "/typed", "m").evaluate({}, TYPED),
+                         {"status": "error", "answers": {}, "error": "HTTPError, HTTP 503"})
+        self.assertEqual(TypedQuestionsHTTP(stub.base + "/text", "m").evaluate({}, TYPED)["status"], "error")
+        self.assertEqual(TypedQuestionsHTTP("http://127.0.0.1:9/typed", "m").evaluate({}, TYPED)["error"],
+                         "URLError (ConnectionRefusedError)")
+
+    def test_a_models_file_names_the_service_by_its_whole_url(self):
+        stub = Stub(self, {"/inference/v1/typed": json_answer(typed_answers())})
+        url = stub.base + "/inference/v1/typed"
+        models = ModelSet.from_config({"base_url": "http://127.0.0.1:9/v1", "text": {"model": "t"},
+                                       "decision": {"model": "judge-7", "endpoint": url,
+                                                    "headers": {"X-Example-Session": "{session}"}}}, environ={})
+        self.assertIsInstance(models.decision, TypedQuestionsHTTP)
+        self.assertEqual(models.decision.endpoint.url(None), url)
+        self.assertEqual(models.decision.evaluate({}, TYPED)["status"], "selected")
+        self.assertRegex(sent(stub.requests[0], "X-Example-Session")[0], UUID4)
+        for decision, why in (({"model": "d", "endpoint": url, "base_url": url}, "not both"),
+                              ({"endpoint": url}, "needs a model"), ({"via": "text", "endpoint": url}, "do not go together"),
+                              ({"model": "d", "endpoint": "ftp://h/x"}, "base URL must be"),
+                              ({"model": "d", "endpoint": 7}, "endpoint must be text")):
+            with self.subTest(decision=decision), self.assertRaises(ValueError) as caught:
+                ModelSet.from_config({"base_url": "http://127.0.0.1:9/v1", "text": {"model": "t"}, "decision": decision},
+                                     environ={})
+            self.assertIn(why, str(caught.exception))
 
 
 class AdapterShapeTests(unittest.TestCase):

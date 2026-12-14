@@ -104,6 +104,7 @@ def add_model_options(ap: argparse.ArgumentParser) -> None:
 
 
 SIDE_CAPABILITIES = ("decision", "embedding", "speech", "transcription")
+ENDPOINT_CAPABILITIES = ("decision",)       # those that can be given as one whole URL (--<capability>-endpoint)
 
 
 def add_capability_options(ap: argparse.ArgumentParser) -> None:
@@ -116,6 +117,8 @@ def add_capability_options(ap: argparse.ArgumentParser) -> None:
         group.add_argument(f"--{capability}-model", metavar="NAME", help=f"the {capability} model{unused}")
         group.add_argument(f"--{capability}-base-url", metavar="URL",
                            help=f"the {capability} endpoint (default: --base-url)")
+    group.add_argument("--decision-endpoint", metavar="URL",
+                       help="a typed-questions decision service at exactly this URL (with --decision-model)")
     group.add_argument("--decision-via-text", action="store_true",
                        help="answer decisions with the text model (memory recall filtering)")
     group.add_argument("--embedding-dimensions", type=int, metavar="N", help="the vector size to ask for")
@@ -196,7 +199,8 @@ def capability_config(args: argparse.Namespace, ap: argparse.ArgumentParser, ext
     """The configuration object `--models` and the per-capability options describe (None when none of them is given):
     the file first, every option over it, and the text model from --base-url and --model when they are set; `headers`
     (from --header) go to the text model, replacing the file's headers of the same names."""
-    given = [c for c in SIDE_CAPABILITIES if getattr(args, f"{c}_model", None) or getattr(args, f"{c}_base_url", None)]
+    given = [c for c in SIDE_CAPABILITIES if getattr(args, f"{c}_model", None) or getattr(args, f"{c}_base_url", None)
+             or getattr(args, f"{c}_endpoint", None)]
     if not (getattr(args, "models", None) or given or getattr(args, "decision_via_text", False)
             or getattr(args, "embedding_dimensions", None) is not None):
         return None
@@ -223,7 +227,16 @@ def capability_config(args: argparse.Namespace, ap: argparse.ArgumentParser, ext
                 section["model"] = model
             if url:
                 section["base_url"] = url
+    for capability in ENDPOINT_CAPABILITIES:     # a service configured by its whole URL, instead of a base URL
+        endpoint = getattr(args, f"{capability}_endpoint", None)
+        if endpoint:
+            if getattr(args, f"{capability}_base_url", None):
+                ap.error(f"--{capability}-endpoint and --{capability}-base-url do not go together")
+            section = {k: v for k, v in (config.get(capability) or {}).items() if k not in ("base_url", "via")}
+            config[capability] = {**section, "endpoint": endpoint}
     if args.decision_via_text:
+        if args.decision_endpoint:
+            ap.error("--decision-via-text and --decision-endpoint do not go together")
         config["decision"] = {"via": "text"}
     if args.embedding_dimensions is not None:
         config["embedding"] = {**(config.get("embedding") or {}), "dimensions": args.embedding_dimensions}

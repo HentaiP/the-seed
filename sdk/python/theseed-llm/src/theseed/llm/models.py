@@ -11,6 +11,7 @@ A configuration object (strict: unknown keys are refused, numbers are finite):
      "text":          {"model": "...", "temperature": 0.8, "max_tokens": 1200, "extra_body": {...},
                        "headers": {"X-Example-Session": "{session}"}},
      "decision":      {"via": "text"}  or  {"model": "..."}           (a dedicated service: POST <base>/decide)
+                      or  {"model": "...", "endpoint": "https://host/path"}   (a typed-questions service at that URL)
      "embedding":     {"model": "...", "dimensions": 256},
      "speech":        {"model": "...", "voice": "..."},
      "transcription": {"model": "..."}}
@@ -38,7 +39,7 @@ from .client import (BAD_KEY_VARIABLE, DEFAULT_MAX_TOKENS, KEY_VARIABLE, KEY_VAR
                      check_extra_body, check_headers, check_user_agent)
 from .contracts import (UnconfiguredDecision, UnconfiguredEmbedding, UnconfiguredSpeech, UnconfiguredText,
                         UnconfiguredTranscription, is_configured)
-from .decision import DecisionHTTP, TextBackedDecision
+from .decision import DecisionHTTP, TextBackedDecision, TypedQuestionsHTTP
 from .replies import _pairs_hook, check_decoded_json
 
 CAPABILITIES = ("text", "decision", "embedding", "speech", "transcription")
@@ -46,7 +47,7 @@ _STAND_INS = {"text": UnconfiguredText, "decision": UnconfiguredDecision, "embed
               "speech": UnconfiguredSpeech, "transcription": UnconfiguredTranscription}
 _COMMON = {"model", "base_url", "api_key_env", "timeout", "user_agent", "headers"}       # headers: never at the top
 _SECTION_KEYS = {"text": _COMMON | {"temperature", "max_tokens", "extra_body"},
-                 "decision": _COMMON | {"via", "temperature"},
+                 "decision": _COMMON | {"via", "temperature", "endpoint"},
                  "embedding": _COMMON | {"dimensions"},
                  "speech": _COMMON | {"voice"},
                  "transcription": set(_COMMON)}
@@ -157,10 +158,21 @@ def _build(config: Mapping, environ: Mapping) -> ModelSet:
                 raise ValueError("decision: via text needs a configured text model")
             if "headers" in config["decision"]:
                 raise ValueError("decision: via text sends what the text model sends; give headers in the text section")
+            if "endpoint" in config["decision"]:
+                raise ValueError("decision: via text and an endpoint do not go together")
             temperature = _number(decision.get("temperature", 0.0), "decision: temperature", 0, 2)
             built["decision"] = TextBackedDecision(built["text"], temperature)
         elif via != "http":
             raise ValueError("decision: via is text or http")
+        elif "endpoint" in decision:
+            if "base_url" in config["decision"]:
+                raise ValueError("decision: give the endpoint (the whole URL) or a base_url, not both")
+            if "model" not in decision:
+                raise ValueError("decision: a typed-questions endpoint needs a model")
+            try:
+                built["decision"] = _make("decision", decision, environ)
+            except ValueError as problem:
+                raise ValueError(f"decision: {problem}") from None
         elif "model" in decision:
             try:
                 built["decision"] = _make("decision", decision, environ)
@@ -178,11 +190,12 @@ def _key(section: Mapping, environ: Mapping) -> str | None:
 
 def _make(name: str, section: Mapping, environ: Mapping):
     model = _text(section["model"], "model")
-    if "base_url" not in section:
+    where = "endpoint" if "endpoint" in section else "base_url"       # an endpoint is the whole URL of the service
+    if where not in section:
         raise ValueError("base_url is needed (in the section or at the top of the configuration)")
-    base_url = section["base_url"]
+    base_url = section[where]
     if not isinstance(base_url, str):
-        raise ValueError("base_url must be text")
+        raise ValueError(f"{where} must be text")
     key = _key(section, environ)
     timeout = _number(section.get("timeout", 600 if name == "text" else 120), "timeout", 1, 3600)
     agent = {"user_agent": check_user_agent(section["user_agent"])} if "user_agent" in section else {}
@@ -201,6 +214,8 @@ def _make(name: str, section: Mapping, environ: Mapping):
                                 _number(section.get("max_tokens", DEFAULT_MAX_TOKENS), "max_tokens", 1, 1_000_000, True),
                                 extra=extra, timeout=timeout, **agent)
     if name == "decision":
+        if where == "endpoint":
+            return TypedQuestionsHTTP(base_url, model, api_key=key, timeout=timeout, **agent)
         return DecisionHTTP(base_url, model, api_key=key, timeout=timeout, **agent)
     if name == "embedding":
         dimensions = section.get("dimensions")

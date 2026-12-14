@@ -22,8 +22,10 @@ The rules hold for every adapter (`check_request` before a call, `check_result` 
 * "not_configured" means no model serves decisions, and the caller goes on without one.
 
 Adapters: `UnconfiguredDecision` (in `contracts`), `FakeDecision` (scripted), `TextBackedDecision` (a text model under an
-enum-constrained JSON schema, its answer checked again here) and `DecisionHTTP` (a dedicated service: `POST <base>/decide`
-with `{"model"?, "state", "questions"}`, answered by a DecisionResult; the SDK ships no such service).
+enum-constrained JSON schema, its answer checked again here), `DecisionHTTP` (a dedicated service: `POST <base>/decide`
+with `{"model"?, "state", "questions"}`, answered by a DecisionResult; the SDK ships no such service) and
+`TypedQuestionsHTTP` (a typed-questions service at the URL it is given: the state as JSON text, yes_no asked as "noul",
+the answers read by `read_typed_answers`).
 """
 
 from __future__ import annotations
@@ -279,6 +281,142 @@ class DecisionHTTP(EndpointAdapter):
         return check_result(questions, raw)
 
 
+# --------------------------------------------------------------------------- a typed-questions service
+
+#: How each question type is asked of a typed-questions service.
+TYPED_TYPES = {"yes_no": "noul", "choice": "choice", "score": "score"}
+
+
+def state_text(state: dict) -> str:
+    """The state as a typed-questions service takes it: one compact JSON text, keys sorted."""
+    return json.dumps(state, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def typed_questions(questions: dict) -> dict:
+    """Checked questions as a typed-questions service is asked them: yes_no as {"type": "noul", "instructions"}, choice
+    as {"type": "choice", "instructions", "criteria": {key: text}}, score as {"type": "score", "instructions",
+    "criteria": [text, ...]} (its level texts, in order: the labels the service answers with)."""
+    out = {}
+    for name, question in questions.items():
+        asked = {"type": TYPED_TYPES[question["type"]], "instructions": question["instructions"]}
+        if question["type"] == "choice":
+            asked["criteria"] = dict(criteria_pairs(question))
+        elif question["type"] == "score":
+            asked["criteria"] = [text for _, text in criteria_pairs(question)]
+        out[name] = asked
+    return out
+
+
+def _probabilities(value, allowed: list[str]) -> dict[str, float] | None:
+    """A {key: probability} object over some of `allowed`, every value a probability (None when it is not one)."""
+    if not isinstance(value, dict) or not value:
+        return None
+    out = {}
+    for key, given in value.items():
+        probability = _probability(given)
+        if key not in allowed or probability is None or probability is False:
+            return None
+        out[key] = probability
+    return out
+
+
+def read_typed_answers(questions: dict, raw) -> DecisionResult:
+    """What a typed-questions service answered (`{"answers": {name: ...}}`) as a DecisionResult. Every asked question
+    needs its answer, of the type it was asked as (other answers are ignored), and a probability is a number from 0 to 1
+    wherever one is given:
+
+    * noul: `{"noul": p}`, read as yes = p >= 0.5 with probability p;
+    * choice: `{"choice": key, "confidence", "probabilities": {key: p}}`: the key is a listed candidate, every key of
+      the probabilities is one, the chosen one among them; probability = its p;
+    * score: `{"score": s, "confidence", "legend": {"0": label, ...}, "probabilities": {"0": p, ...}}`: s is from 0 to 1,
+      the legend names every level by the text it was sent, in order, and the probabilities name levels only; the answer
+      is the level with the highest probability (a tie goes to the lower level), probability = that p.
+
+    Anything else makes the whole result "error" (nothing of the reply is quoted); the result is then checked like any
+    other (`check_result`)."""
+    answers = raw.get("answers") if isinstance(raw, dict) else None
+    if not isinstance(answers, dict):
+        return error_result("the reply has no answers object")
+    out: dict[str, dict] = {}
+    for name, question in questions.items():
+        answer, kind = answers.get(name), TYPED_TYPES[question["type"]]
+        if not isinstance(answer, dict):
+            return error_result(f"{name}: no answer")
+        if answer.get("type") != kind:
+            return error_result(f"{name}: the answer is not of the type asked ({kind})")
+        if kind == "noul":
+            p = _probability(answer.get("noul"))
+            if p is None or p is False:
+                return error_result(f"{name}: noul is a probability from 0 to 1")
+            out[name] = {"choice": None, "yes": p >= 0.5, "probability": p}
+            continue
+        confidence = _probability(answer.get("confidence"))
+        if confidence is None or confidence is False:
+            return error_result(f"{name}: the confidence is a number from 0 to 1")
+        pairs = criteria_pairs(question)
+        if kind == "choice":
+            choice, keys = answer.get("choice"), [key for key, _ in pairs]
+            if not isinstance(choice, str) or choice not in keys:
+                return error_result(f"{name}: the answer is not one of the listed candidates")
+            probabilities = _probabilities(answer.get("probabilities"), keys)
+            if probabilities is None or choice not in probabilities:
+                return error_result(f"{name}: the probabilities are numbers from 0 to 1 for listed candidates, the "
+                                    "chosen one included")
+            out[name] = {"choice": choice, "yes": None, "probability": probabilities[choice]}
+            continue
+        score = _probability(answer.get("score"))
+        if score is None or score is False:
+            return error_result(f"{name}: the score is a number from 0 to 1")
+        levels = [str(index) for index in range(len(pairs))]
+        if answer.get("legend") != {level: text for level, (_, text) in zip(levels, pairs)}:
+            return error_result(f"{name}: the legend does not name the levels that were sent, in order")
+        probabilities = _probabilities(answer.get("probabilities"), levels)
+        if probabilities is None:
+            return error_result(f"{name}: the probabilities are numbers from 0 to 1 for the levels sent")
+        best = max((index for index, level in enumerate(levels) if level in probabilities),
+                   key=lambda index: (probabilities[levels[index]], -index))
+        out[name] = {"choice": pairs[best][0], "yes": None, "probability": probabilities[levels[best]]}
+    return check_result(questions, {"status": "selected", "answers": out})
+
+
+class TypedQuestionsHTTP(EndpointAdapter):
+    """A typed-questions decision service on the one HTTP client (`Endpoint`): `POST <base_url>`, the whole endpoint URL
+    as configured (nothing is appended to it), with `{"model", "state": <the state as compact JSON text, keys sorted>,
+    "questions": ...}` (`typed_questions`: yes_no asked as "noul", a score's levels as their texts in order), answered
+    by `{"answers": {...}}` and read by `read_typed_answers`, whose rules hold. The request is checked first like any
+    other (`check_request`: the same 24 KB cap on the state and the questions), and every level of a score needs a text:
+    it is the label the service answers with. A refused request or a failed call is an "error" result; nothing raises."""
+
+    def __init__(self, base_url: str, model: str, *, api_key: str | None = None, timeout: float = 60,
+                 user_agent: str | None = None, headers=None, session_id: str | None = None):
+        if not isinstance(model, str) or not model.strip() or not model.isprintable():
+            raise ValueError("a typed-questions service is asked by a model name (one line of printable text)")
+        self.endpoint = Endpoint(base_url, api_key=api_key, timeout=timeout, user_agent=user_agent, headers=headers,
+                                 session_id=session_id)
+        self.model = model
+
+    def capabilities(self) -> Capability:
+        return Capability(configured=True)
+
+    def __repr__(self) -> str:
+        return f"TypedQuestionsHTTP({self.endpoint.shown()!r}, model={self.model!r})"
+
+    def evaluate(self, state: dict, questions: dict) -> DecisionResult:
+        try:
+            check_request(state, questions)
+        except DecisionInputError as refused:
+            return error_result(str(refused))
+        for name, question in questions.items():
+            if question["type"] == "score" and not all(text.strip() for _, text in criteria_pairs(question)):
+                return error_result(f"{name}: every level of a score needs a text (the label the service answers with)")
+        payload = {"model": self.model, "state": state_text(state), "questions": typed_questions(questions)}
+        try:
+            raw = self.endpoint.post_json(None, payload)
+        except TRANSPORT_ERRORS + DECODE_ERRORS as failure:
+            return error_result(error_category(failure))
+        return read_typed_answers(questions, raw)
+
+
 # --------------------------------------------------------------------------- scripted
 
 class FakeDecision:
@@ -330,5 +468,5 @@ class FakeDecision:
 
 __all__ = ["Answer", "DECISION_PROMPT", "DecisionHTTP", "DecisionInputError", "DecisionResult", "FakeDecision",
            "MAX_CRITERIA", "MAX_DECISION_BYTES", "MAX_QUESTIONS", "NOT_CONFIGURED", "Question", "TextBackedDecision",
-           "UnconfiguredDecision", "check_request", "check_result", "criteria_keys", "criteria_pairs", "decision_schema",
-           "error_result"]
+           "TYPED_TYPES", "TypedQuestionsHTTP", "UnconfiguredDecision", "check_request", "check_result", "criteria_keys",
+           "criteria_pairs", "decision_schema", "error_result", "read_typed_answers", "state_text", "typed_questions"]

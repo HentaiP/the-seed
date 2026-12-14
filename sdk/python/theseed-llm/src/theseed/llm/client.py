@@ -334,7 +334,8 @@ class Endpoint:
     `Endpoint(base_url, api_key=None, timeout=600, user_agent=None)` checks the URL once (http or https, a host, no
     userinfo, no fragment: ValueError otherwise, whose message never quotes the value) and keeps its parsed parts;
     `url(route)` is the URL of one route below it, built from those parts (`/v1?api-version=1` and `chat/completions` give
-    `/v1/chat/completions?api-version=1`). `post` sends one request there and reads at most `limit` bytes of the answer
+    `/v1/chat/completions?api-version=1`), and `url(None)` the configured URL itself, its path exactly as given (for a
+    service configured by its whole URL). `post` sends one request there and reads at most `limit` bytes of the answer
     (UnusableResponse when there are more); `post_json`, `post_multipart` and `post_for_bytes` build on it. Every request
     says `User-Agent: <user_agent>` (`USER_AGENT` when None; `check_user_agent` decides what may be sent) and carries the
     extra `headers` (`check_headers`), each `{session}` in a value replaced by `session_id` (a new random one when None;
@@ -350,6 +351,7 @@ class Endpoint:
         if "@" in parsed.netloc or "#" in base_url:      # userinfo never reaches a request, and a fragment would swallow the path
             raise ValueError(BAD_BASE_PARTS) from None
         self._base = f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}"
+        self._exact = f"{parsed.scheme}://{parsed.netloc}{parsed.path or '/'}"
         self._query = parsed.query
         self.api_key, self.timeout = api_key, timeout
         self.user_agent = USER_AGENT if user_agent is None else check_user_agent(user_agent)
@@ -359,9 +361,11 @@ class Endpoint:
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, _QuietErrors)
         self.opener.addheaders = []         # the library's own User-Agent is never added; every request sets ours
 
-    def url(self, route: str) -> str:
-        """The URL of `route` (a fixed path such as `embeddings`) below the endpoint; a query stays a query."""
-        return f"{self._base}/{route}" + ("?" + self._query if self._query else "")
+    def url(self, route: str | None) -> str:
+        """The URL of `route` (a fixed path such as `embeddings`) below the endpoint, or of the endpoint itself when
+        `route` is None (nothing appended, the path as configured); a query stays a query."""
+        base = self._exact if route is None else f"{self._base}/{route}"
+        return base + ("?" + self._query if self._query else "")
 
     @property
     def header_names(self) -> tuple[str, ...]:
@@ -382,8 +386,10 @@ class Endpoint:
         clone._session_id = session_id
         return clone
 
-    def post(self, route: str, body: bytes, content_type: str, *, limit: int = MAX_RESPONSE_BYTES) -> tuple[bytes, str]:
-        """POST `body` to `route`: (the response bytes, at most `limit` of them, and the response's content type)."""
+    def post(self, route: str | None, body: bytes, content_type: str, *,
+             limit: int = MAX_RESPONSE_BYTES) -> tuple[bytes, str]:
+        """POST `body` to `route` (None: the endpoint itself, `url`): (the response bytes, at most `limit` of them, and the
+        response's content type)."""
         headers = {"Content-Type": content_type, "User-Agent": self.user_agent}
         for name, value in self._headers:          # no extra header can be one of the above (RESERVED_HEADERS)
             headers[name] = value.replace(SESSION_PLACEHOLDER, self._session_id)
@@ -398,21 +404,21 @@ class Endpoint:
             raise UnusableResponse(f"the response is larger than {limit} bytes")
         return data, kind
 
-    def post_json(self, route: str, payload: dict, *, limit: int = MAX_RESPONSE_BYTES, check: bool = True):
+    def post_json(self, route: str | None, payload: dict, *, limit: int = MAX_RESPONSE_BYTES, check: bool = True):
         """POST `payload` as JSON (NaN and Infinity refused before anything is sent) and decode the JSON answer
         (`decode_json_response`)."""
         body = json.dumps(payload, allow_nan=False).encode("utf-8")
         data, _ = self.post(route, body, "application/json", limit=limit)
         return decode_json_response(data, check=check)
 
-    def post_multipart(self, route: str, fields: dict[str, str], files: dict[str, tuple[str, str, bytes]], *,
+    def post_multipart(self, route: str | None, fields: dict[str, str], files: dict[str, tuple[str, str, bytes]], *,
                        limit: int = MAX_RESPONSE_BYTES):
         """POST a multipart/form-data body (`encode_multipart`) and decode the JSON answer."""
         body, content_type = encode_multipart(fields, files)
         data, _ = self.post(route, body, content_type, limit=limit)
         return decode_json_response(data)
 
-    def post_for_bytes(self, route: str, payload: dict, *, limit: int = MAX_AUDIO_BYTES) -> tuple[bytes, str]:
+    def post_for_bytes(self, route: str | None, payload: dict, *, limit: int = MAX_AUDIO_BYTES) -> tuple[bytes, str]:
         """POST `payload` as JSON and return the raw answer (at most `limit` bytes) and its content type."""
         body = json.dumps(payload, allow_nan=False).encode("utf-8")
         return self.post(route, body, "application/json", limit=limit)
