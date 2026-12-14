@@ -64,8 +64,8 @@ REQUIRED_FILES = [
     "templates/audio.md",
 ]
 
-# Strictly clean core paths that must never contain external third-party trademarks
-IP_CLEAN_DIRS = ("kernel", "nexus", "systems", "engine", "templates", "rfcs")
+# Strictly clean core paths that must never contain external third-party trademarks (the SDK and the tests included)
+IP_CLEAN_DIRS = ("kernel", "nexus", "systems", "engine", "templates", "rfcs", "sdk", "tests")
 IP_CLEAN_FILES = (
     "ARCHITECTURE.md",
     "ROADMAP.md",
