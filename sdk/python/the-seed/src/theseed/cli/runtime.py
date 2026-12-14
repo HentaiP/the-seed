@@ -493,6 +493,8 @@ def save_now(game: SaveGame | None, session: Session, lock: dict | None) -> None
         return
     try:
         game.write(session, lock)
+    except SaveError as e:          # a save that could not be read back: its own words, which quote no content
+        print(f"（存檔失敗：{safe_line(e)}）", file=sys.stderr)
     except OSError as e:
         print(f"（存檔失敗：{error_category(e)}）", file=sys.stderr)
 

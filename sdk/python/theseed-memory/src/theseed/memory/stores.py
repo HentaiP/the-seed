@@ -632,7 +632,11 @@ class SqliteStore(_StoreLogic):
             index = self._index(event.npc_id, rel)           # the ledger as it is now, read under the lock
             number = max(index.top, index.mentioned) + 1
             stored = replace(event, id=event_id(number))
-            self.root.append(f"{rel}/{LEDGER}", stored.line().encode("utf-8"))
+            line = stored.line().encode("utf-8")
+            if index.size + len(line) > MAX_LEDGER_BYTES:    # it is read back up to that: refused before appending
+                raise MemoryRuleError(f"the ledger of {event.npc_id} is full ({MAX_LEDGER_BYTES} bytes): consolidate or "
+                                      "forget before more is recorded")
+            self.root.append(f"{rel}/{LEDGER}", line)
         return stored
 
     def _ledger(self, npc_id: str) -> list[MemoryEvent]:

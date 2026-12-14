@@ -129,6 +129,40 @@ class SaveGameTests(TempPack):
         self.assertEqual(game.resume(fresh, now), [])
         self.assertEqual((fresh.world.snapshot(), fresh.turn), (session.world.snapshot(), 2))
 
+    def test_a_save_that_could_not_be_read_back_is_never_written(self):
+        """A save is at most MAX_SAVE_BYTES: one exactly that big is written and read back; one byte more is refused
+        before anything is replaced, and the last save stays."""
+        from unittest import mock
+        from theseed.session import save as SAVE
+        session, lock = self.played()
+        game = SaveGame(self.open_save())
+        game.write(session, lock)
+        size = (self.base / "save" / "world.json").stat().st_size
+        with mock.patch.object(SAVE, "MAX_SAVE_BYTES", size):
+            game.write(session, lock)                                        # exactly at the limit: written
+            self.assertEqual(game.read()["turn"], 2)                         # and read back
+        before = (self.base / "save" / "world.json").read_bytes()
+        session.turn = 1000                                                 # one byte longer ("1000" for "2": three)
+        with mock.patch.object(SAVE, "MAX_SAVE_BYTES", size + 2):
+            with self.assertRaises(SaveError) as caught:
+                game.write(session, lock)
+        self.assertIn(str(size + 3), str(caught.exception))
+        self.assertEqual((self.base / "save" / "world.json").read_bytes(), before)   # the last save stays whole
+        self.assertEqual([p.name for p in (self.base / "save").iterdir()], ["world.json"])   # no temporary left
+
+    def test_play_says_a_save_that_cannot_be_written_and_goes_on(self):
+        import contextlib
+        import io
+        from theseed.cli import runtime
+
+        class Refusing:
+            def write(self, session, lock):
+                raise SaveError("the save would be 1048577 bytes")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            runtime.save_now(Refusing(), None, None)
+        self.assertIn("（存檔失敗：the save would be 1048577 bytes）", err.getvalue())
+
     def test_a_changed_pack_is_refused_unless_the_change_is_accepted(self):
         session, lock = self.played()
         game = SaveGame(self.open_save())

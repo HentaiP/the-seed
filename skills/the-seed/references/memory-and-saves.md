@@ -279,4 +279,8 @@ A save that cannot be resumed stops with `the save cannot be resumed: <reason>` 
 | `world.json: turn must be an integer that is not negative` | a bad turn count |
 | `the save does not fit this zone: <rule>` | the snapshot fails a restore rule, for example `the snapshot is of another world or zone` |
 
-A write that fails during play is reported as `（存檔失敗：<category>）` and play goes on; the last save stays whole.
+A write that fails during play is reported as `（存檔失敗：<category>）` and play goes on; the last save stays whole. A
+save is read back up to 1 MiB, so one that would be larger is never written: `（存檔失敗：the save would be <n> bytes,
+and one is read back up to 1048576: it was not written (the last one stays)）`. An NPC's ledger is read back up to
+16 MiB in the same way: an event that would take it past that is refused before a byte is appended (`the ledger of
+<npc> is full (16777216 bytes): consolidate or forget before more is recorded`, a memory note of the turn).

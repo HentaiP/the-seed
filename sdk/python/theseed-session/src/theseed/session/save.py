@@ -12,8 +12,9 @@ locks compared: any difference is listed file by file and the save is not resume
 (each one named) and restores the rest as usual.
 
 `world.json` is written through `theseed.fs.SaveRoot` only, by an atomic replace: it holds the old state or the new one,
-never half of either. It is read strictly (no repeated keys, no NaN, the shapes above) and a save that does not fit is a
-SaveError, never a partial resume.
+never half of either. A save is at most MAX_SAVE_BYTES, the size it is read back to: one that would be larger is
+refused before anything is replaced (SaveError), so the last save stays readable. It is read strictly (no repeated keys,
+no NaN, the shapes above) and a save that does not fit is a SaveError, never a partial resume.
 """
 
 from __future__ import annotations
@@ -106,10 +107,14 @@ class SaveGame:
         return save
 
     def write(self, session, lock: dict) -> None:
-        """Write the session's state (its world's snapshot and its turn count) with `lock`, atomically."""
+        """Write the session's state (its world's snapshot and its turn count) with `lock`, atomically. A save that would
+        be larger than `read` reads back (MAX_SAVE_BYTES) raises SaveError, and the last save stays as it was."""
         save = {"schema": SAVE_SCHEMA, "pack": lock, "world": session.world.snapshot(), "turn": session.turn}
-        text = json.dumps(save, ensure_ascii=False, indent=1, allow_nan=False) + "\n"
-        self.root.write_atomic(WORLD_FILE, text.encode("utf-8"))
+        data = (json.dumps(save, ensure_ascii=False, indent=1, allow_nan=False) + "\n").encode("utf-8")
+        if len(data) > MAX_SAVE_BYTES:
+            raise SaveError(f"the save would be {len(data)} bytes, and one is read back up to {MAX_SAVE_BYTES}: it was "
+                            "not written (the last one stays)")
+        self.root.write_atomic(WORLD_FILE, data)
 
     def resume(self, session, lock: dict, *, accept_pack_change: bool = False) -> list[str]:
         """Set `session` to the saved state (`Session.resume`); the warnings of an accepted pack change. A changed pack

@@ -294,6 +294,22 @@ class RecallTests(Stores):
         self.assertEqual(sorted(p.name for p in (self.save / "memory" / FERRY).iterdir()),
                          [".lock", "consolidation.md", "core.md", "events.jsonl", "intents.jsonl"])
 
+    def test_a_ledger_never_grows_past_what_can_be_read_back(self):
+        """The ledger is read back up to MAX_LEDGER_BYTES: an event that would take it past that is refused before a
+        byte is appended (MemoryRuleError), one that fills it exactly is kept, and the ledger stays readable."""
+        _, store = self.stores()[1]
+        store.record(ev("燈亮了。"))
+        ledger = self.save / "memory" / FERRY / "events.jsonl"
+        size = ledger.stat().st_size
+        line = len(replace(ev("霧起了。"), id="e-000002").line().encode("utf-8"))
+        with mock.patch.object(STORES, "MAX_LEDGER_BYTES", size + line - 1):
+            with self.assertRaises(MemoryRuleError):
+                store.record(ev("霧起了。"))
+            self.assertEqual(ledger.stat().st_size, size)                       # nothing was appended
+        with mock.patch.object(STORES, "MAX_LEDGER_BYTES", size + line):
+            self.assertEqual(store.record(ev("霧起了。")).id, "e-000002")       # exactly full: kept
+            self.assertEqual([e.text for e in store.events(FERRY)], ["燈亮了。", "霧起了。"])
+
     def test_two_ids_that_differ_only_in_case_are_refused(self):
         _, store = self.stores()[1]
         store.record(ev("燈亮了。", npc="npc-A"))
