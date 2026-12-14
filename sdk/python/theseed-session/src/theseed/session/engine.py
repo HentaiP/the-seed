@@ -338,7 +338,9 @@ class Session:
 
     def resume(self, snapshot: dict, turn: int) -> None:
         """Set the session to a saved state: the world restored from `snapshot` (ValueError when it does not fit) and
-        `turn` turns played. The histories start empty; the day the world is in counts as already looked at."""
+        `turn` turns played. What the session held of the turns it played before (both histories, the planner's last
+        text, the last plan and outcome, what was recalled) belongs to a timeline that is gone and is dropped; the day
+        the world is in counts as already looked at."""
         if isinstance(turn, bool) or not isinstance(turn, int) or turn < 0:
             raise ValueError("turn must be an integer that is not negative")
         self.world.restore(snapshot)
