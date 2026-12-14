@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Check a running seed-server from the host: /health, then one MCP session over HTTP with the token.
+
+    python server/check_server.py --token-file DATA/secrets/token [--port 8765]
+
+It asks /health (no token), refuses to go on unless a request without the token is refused (401), then opens a session
+(initialize, notifications/initialized), lists the tools and validates the first zone it is told about (--zone, default
+zones/zone-001). Every step is printed; the exit status is 0 only when all of them answered as they should. Standard
+library only, so it runs wherever Python 3.11+ does.
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.client
+import json
+import sys
+
+PROTOCOL = "2025-11-25"
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--token-file", required=True, help="<data>/secrets/token of the server")
+    ap.add_argument("--zone", default="zones/zone-001", help="a zone below the server's pack root to validate")
+    args = ap.parse_args(argv)
+    with open(args.token_file, encoding="ascii") as f:
+        token = f.read().strip()
+
+    def send(method: str, path: str, message=None, *, sid=None, auth=True):
+        connection = http.client.HTTPConnection(args.host, args.port, timeout=60)
+        headers = {"Accept": "application/json, text/event-stream"}
+        body = None
+        if message is not None:
+            body = json.dumps(message).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        if auth:
+            headers["Authorization"] = f"Bearer {token}"
+        if sid:
+            headers["Mcp-Session-Id"] = sid
+            headers["MCP-Protocol-Version"] = PROTOCOL
+        try:
+            connection.request(method, path, body=body, headers=headers)
+            answer = connection.getresponse()
+            return answer.status, answer.getheader("Mcp-Session-Id"), answer.read()
+        finally:
+            connection.close()
+
+    failures = 0
+
+    def step(label: str, ok: bool, detail: str = "") -> None:
+        nonlocal failures
+        failures += not ok
+        print(f"{'ok  ' if ok else 'FAIL'} {label}{(': ' + detail) if detail else ''}")
+
+    status, _, body = send("GET", "/health", auth=False)
+    step("/health", status == 200 and body == b"ok\n", f"{status} {body.decode('utf-8', 'replace').strip()}")
+    status, _, _ = send("POST", "/mcp", {"jsonrpc": "2.0", "id": 0, "method": "ping"}, auth=False)
+    step("a request without the token is refused", status == 401, str(status))
+    status, sid, body = send("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "check_server", "version": "1"}}})
+    step("initialize", status == 200 and bool(sid), f"{status}, session {'issued' if sid else 'missing'}")
+    if not sid:
+        return 1
+    status, _, _ = send("POST", "/mcp", {"jsonrpc": "2.0", "method": "notifications/initialized"}, sid=sid)
+    step("notifications/initialized", status == 202, str(status))
+    status, _, body = send("POST", "/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, sid=sid)
+    names = [tool["name"] for tool in json.loads(body).get("result", {}).get("tools", [])] if status == 200 else []
+    step("tools/list", status == 200 and "validate_zone" in names, ", ".join(names))
+    status, _, body = send("POST", "/mcp", {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+        "name": "validate_zone", "arguments": {"path": args.zone}}}, sid=sid)
+    result = json.loads(body).get("result", {}) if status == 200 else {}
+    found = result.get("structuredContent", {})
+    step(f"validate_zone {args.zone}", status == 200 and found.get("ok") is True,
+         f"ok={found.get('ok')} zone={found.get('zone_id')}")
+    status, _, _ = send("DELETE", "/mcp", sid=sid)
+    step("the session ends", status == 200, str(status))
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
