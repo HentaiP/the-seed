@@ -48,7 +48,7 @@ python kernel/runtime/test_seed_runtime.py
 
 ## 資料格式
 
-所有 YAML 都拒絕重複的鍵；檔案以 UTF-8 讀取（可含 BOM），無法解碼會回報為該檔案的錯誤。日期樣式的值一律當作字串。下面列出的每個欄位都會檢查型別；未列出的鍵一律視為錯誤。命令列的驗證沒有其他上限；`scripts/seed_mcp.py` 會額外傳入 `ValidationLimits`（每個檔案 50,000 個節點、嵌套 64 層、拒絕 anchor／alias、拒絕未成對代理對的 Unicode 純量、每區 2,000 個旗標與 20,000 條旗標規則邊），把一份刻意放大的輸入變成該檔案的錯誤而不是無界的工作。上限只由呼叫端傳入，CLI 的行為不變。
+所有 YAML 都拒絕重複的鍵；檔案以 UTF-8 讀取（可含 BOM），無法解碼會回報為該檔案的錯誤。日期樣式的值一律當作字串。下面列出的每個欄位都會檢查型別；未列出的鍵一律視為錯誤。命令列的驗證沒有其他上限；`scripts/seed_mcp.py` 會額外傳入 `ValidationLimits`，把一份刻意放大的輸入變成該檔案（或該區域）的一則有界錯誤，而不是無界的工作：每個檔案 50,000 個節點、嵌套 64 層；拒絕 anchor／alias；明確標籤只收 `!!str`、`!!int`、`!!float`、`!!bool`、`!!null`、`!!seq`、`!!map`（`!!timestamp`、`!!binary`、`!!set` 與自訂標籤都拒絕）；拒絕未成對代理對的 Unicode 純量；每區 2,000 個旗標、20,000 條邊（旗標規則加上 NPC `appears_when` 的條目）、`npc_present` 展開成各 NPC 自己的 `appears_when` 之後最多 20,000 條依賴邊、前置與互斥分析最多 1,000,000 步，以及跨檔案分析最多列出 200 則問題（超過就在那裡停下並多一則說明）。這些上限只由呼叫端傳入，CLI 不套用。有兩件事對兩條路徑一樣：值與標籤不符（`!!int ''`、`!!bool hi`）是該檔案的 `does not parse` 錯誤，不是例外；旗標前置條件的分析是迭代的（一條幾千個旗標的長鏈不再受遞迴深度限制），NPC 卡片內文的圍籬掃描是線性時間（整份檔案都是空行也一樣）——輸出與之前相同。
 
 ```text
 <pack root>/world-pack.yaml          ruleset.magic_system 必須是 none / elemental / tactical_tech / custom

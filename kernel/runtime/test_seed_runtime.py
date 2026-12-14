@@ -4,9 +4,13 @@
 import io
 import json
 import os
+import random
+import re
 import sys
 import tempfile
 import textwrap
+import time
+import tracemalloc
 import unittest
 import urllib.error
 import urllib.request
@@ -1103,6 +1107,409 @@ class ValidationLimitsTests(unittest.TestCase):
         errs = errors({"z/README.md": "---\n" + "y" * 900 + ": 1\n---\n\n# z\n"})
         self.assertTrue(any("unknown key" in e for e in errs), errs)
         self.assertTrue(all(len(e) < 1000 for e in errs), errs)
+
+
+def zone_of(files, limits=None):
+    """The loaded Zone (not just its errors), optionally with validation budgets."""
+    with TempPack(files) as root:
+        return S.load_zone(root / "z", root, limits=limits)
+
+
+def frames_here() -> int:
+    depth, frame = 0, sys._getframe()
+    while frame is not None:
+        depth, frame = depth + 1, frame.f_back
+    return depth
+
+
+class LowRecursionLimit:
+    """Run a block with only `headroom` more Python frames than the caller already uses."""
+
+    def __init__(self, headroom: int = 150):
+        self.headroom = headroom
+
+    def __enter__(self):
+        self.saved = sys.getrecursionlimit()
+        sys.setrecursionlimit(frames_here() + self.headroom)
+
+    def __exit__(self, *exc):
+        sys.setrecursionlimit(self.saved)
+
+
+def chain_rules(length: int, loop_back: bool = False, prefix: str = "c") -> str:
+    """c0000 requires c0001 requires ... : the head sorts first, so a recursive walk goes `length` deep."""
+    rows = [f"  {prefix}{i:04d}: {{requires_flags: [{prefix}{i + 1:04d}]}}\n" for i in range(length - 1)]
+    last = f"{prefix}{length - 1:04d}"
+    rows.append(f"  {last}: {{requires_flags: [{prefix}0000]}}\n" if loop_back else f"  {last}: {{}}\n")
+    return "".join(rows)
+
+
+class FenceScanTests(unittest.TestCase):
+    """A file of blank lines must cost time proportional to its size (it used to be quadratic)."""
+
+    CARD = npc()
+
+    def timed(self, text):
+        started = time.perf_counter()
+        errs = errors({"z/npcs/a.md": text})
+        return errs, time.perf_counter() - started
+
+    def test_a_fence_is_indented_by_spaces_and_tabs_only(self):
+        self.assertEqual([m.start() for m in S.FENCE_LINE_RE.finditer("\n\n```")], [2])
+        self.assertEqual([m.group(1) for m in S.FENCE_LINE_RE.finditer("a\n  ```\n\t~~~\n")], ["```", "~~~"])
+        self.assertEqual(S.FENCE_LINE_RE.findall("x```\n"), [])          # not at the start of a line
+        self.assertEqual(S.FENCE_LINE_RE.findall("\n \n \n"), [])
+
+    def test_long_runs_of_blank_lines_are_scanned_in_linear_time(self):
+        for filler in ("\n", " \n", "\t\n", " \t \n"):
+            errs, took = self.timed(self.CARD + filler * 200_000)
+            self.assertEqual(errs, [], filler)
+            self.assertLess(took, 1.0, f"{filler!r}: {took:.2f}s")
+            errs, took = self.timed(filler * 200_000)
+            self.assertTrue(any("exactly one" in e for e in errs), errs)
+            self.assertLess(took, 1.0, f"{filler!r}: {took:.2f}s")
+
+    def test_blank_lines_between_the_fences_and_before_them_are_fine(self):
+        text = "\n" * 50_000 + self.CARD + "\n" * 50_000
+        errs, took = self.timed(text)
+        self.assertEqual(errs, [])
+        self.assertLess(took, 1.0)
+
+    def test_a_flood_of_fence_lines_is_refused_without_running_the_block_pattern(self):
+        for flood in ("```yaml\n" * 100_000, "~~~\n" * 100_000, ("```yaml\na: 1\n") * 50_000):
+            errs, took = self.timed(flood)
+            self.assertTrue(any("exactly one" in e for e in errs), errs)
+            self.assertLess(took, 1.0, f"{took:.2f}s")
+
+    def test_the_error_for_a_wrong_fence_count_is_unchanged(self):
+        for text in (self.CARD + "```\n", self.CARD + "~~~\n", self.CARD.replace("```", "~~~"), "no fence at all\n"):
+            errs, _ = self.timed(text)
+            self.assertEqual(sum("exactly one" in e for e in errs), 1, errs)
+
+
+class MalformedYamlTagTests(unittest.TestCase):
+    """PyYAML's scalar constructors trust their input; a bad value must be this file's error."""
+
+    BAD_SCALARS = ("a: !!int ''", "a: !!bool hi", "a: !!timestamp abc", "a: !!float ''", "a: !!int zz")
+    LIMITS = S.ValidationLimits()
+
+    def test_malformed_scalars_are_yaml_errors_with_and_without_limits(self):
+        for document in self.BAD_SCALARS:
+            for limits in (None, self.LIMITS):
+                with self.assertRaises(S.yaml.YAMLError, msg=(document, limits)):
+                    S.load_yaml(document, limits)
+
+    def test_the_errors_name_the_problem_not_a_traceback(self):
+        for document, needle in (("a: !!int ''", "IndexError"), ("a: !!bool hi", "KeyError")):
+            with self.assertRaises(S.yaml.YAMLError) as caught:
+                S.load_yaml(document)
+            self.assertIn(needle, str(caught.exception))
+            self.assertIn("tag", str(caught.exception))
+
+    def test_unsupported_explicit_tags_are_refused_by_the_guarded_loader(self):
+        for document in ("a: !!timestamp 2020-01-01", "a: !!timestamp abc", "a: !!binary aGk=",
+                         "a: !!set {x}", "a: !!omap [x: 1]", "a: !!pairs [x: 1]", "a: !local 1",
+                         "- !!timestamp 2020-01-01", "a: {b: !!set {c}}", "%TAG !e! tag:yaml.org,2002:\n---\na: !e!timestamp abc"):
+            with self.assertRaises(S.yaml.YAMLError, msg=document) as caught:
+                S.load_yaml(document, self.LIMITS)
+            self.assertIn("not accepted", str(caught.exception), document)
+
+    def test_the_supported_explicit_tags_still_work(self):
+        doc = ("a: !!str 123\nb: !!int '12'\nc: !!float '1.5'\nd: !!bool true\ne: !!null ''\n"
+               "f: !!seq [1, 2]\ng: !!map {h: 1}\ni: ! 12\n")
+        expected = {"a": "123", "b": 12, "c": 1.5, "d": True, "e": None, "f": [1, 2], "g": {"h": 1}, "i": 12}
+        self.assertEqual(S.load_yaml(doc, self.LIMITS), expected)
+        self.assertEqual(S.load_yaml(doc), expected)
+
+    def test_the_command_line_loader_keeps_accepting_unsupported_but_well_formed_tags(self):
+        self.assertEqual(S.load_yaml("a: !!set {x}"), {"a": {"x"}})
+
+    def test_every_file_kind_reports_it_as_a_file_error(self):
+        sites = {
+            "world-pack.yaml": {"world-pack.yaml": "display_name: !!int ''\nruleset:\n  magic_system: none\n"},
+            "environment.yaml": {"z/environment.yaml": ENV.replace("temperature_c: 17", "temperature_c: !!bool hi")},
+            "README.md": {"z/README.md": "---\nzone_id: !!int ''\nname: z\n---\n\n# z\n"},
+            "npcs/a.md": {"z/npcs/a.md": npc(extra="role: !!timestamp abc\n")},
+            "quests/q.md": {"z/quests/q.md": "---\nquest_id: !!bool hi\n---\n\n# q\n"},
+        }
+        for site, files in sites.items():
+            for limits in (None, self.LIMITS):
+                if site == "world-pack.yaml":
+                    with TempPack(files, base=False) as root:
+                        (root / "z").mkdir()
+                        (root / "z" / "environment.yaml").write_text(ENV, encoding="utf-8")
+                        errs = S.load_zone(root / "z", root, limits=limits).errors
+                else:
+                    errs = zone_of(files, limits).errors
+                self.assertTrue(any(site in e and ("does not parse" in e or "yaml" in e) for e in errs),
+                                (site, limits, errs))
+                self.assertFalse(any("Traceback" in e for e in errs), errs)
+
+    def test_audit_reports_the_zone_instead_of_raising(self):
+        with TempPack({"z/environment.yaml": ENV.replace("temperature_c: 17", "temperature_c: !!int ''")}) as root:
+            for limits in (None, self.LIMITS):
+                report, code = S.run_audit(root, strict=True, limits=limits)
+                self.assertEqual(code, 1)
+                self.assertIn("environment.yaml: does not parse", report)
+
+
+class FlagAnalysisBudgetTests(unittest.TestCase):
+    """B2: the prerequisite analysis is iterative, sized before it is built, and bounded as it runs."""
+
+    LIMITS = S.ValidationLimits()
+
+    def chain_zone(self, length, limits, **kw):
+        return zone_of({"z/quests/q.md": quest("flag_rules:\n" + chain_rules(length, **kw))}, limits)
+
+    def test_a_long_acyclic_chain_is_not_a_recursion_depth(self):
+        for limits in (None, self.LIMITS):
+            with LowRecursionLimit(150):
+                zone = self.chain_zone(1100, limits)
+            self.assertEqual(zone.errors, [], limits)
+
+    def test_the_largest_allowed_chain_validates_quickly(self):
+        started = time.perf_counter()
+        zone = self.chain_zone(self.LIMITS.max_flags, self.LIMITS)
+        self.assertEqual(zone.errors, [])
+        self.assertLess(time.perf_counter() - started, 5.0)
+
+    def test_a_cycle_at_the_end_of_a_long_chain_is_still_found_once_with_a_bounded_message(self):
+        with LowRecursionLimit(150):
+            zone = self.chain_zone(1100, self.LIMITS, loop_back=True)
+        loops = [e for e in zone.errors if "circular" in e]
+        self.assertEqual(len(loops), 1, zone.errors)
+        self.assertLess(len(loops[0]), 400)
+        self.assertIn("more", loops[0])
+        self.assertTrue(loops[0].endswith("c0000"))
+        full = [e for e in self.chain_zone(40, None, loop_back=True).errors if "circular" in e]
+        self.assertEqual(full[0].count("→"), 40)            # the command line still prints the whole loop
+
+    def test_many_back_edges_cannot_print_many_huge_loops(self):
+        n = 600
+        rows = "".join(f"  k{i:04d}: {{requires_flags: [k{(i + 1) % n:04d}, k{(i + 7) % n:04d}, k{(i + 31) % n:04d}]}}\n"
+                       for i in range(n))
+        zone = zone_of({"z/quests/q.md": quest("flag_rules:\n" + rows)}, self.LIMITS)
+        self.assertLessEqual(len(zone.errors), self.LIMITS.max_diagnostics + 1)
+        self.assertLess(max(len(e) for e in zone.errors), 400)
+
+    def dense_conflicts(self, n=300, fanout=40):
+        rows = ["  d000: {}\n"]
+        for i in range(1, n):
+            excluded = ", ".join(f"d{j:03d}" for j in range(0, i - 1)[:fanout])
+            rows.append(f"  d{i:03d}: {{requires_flags: [d{i - 1:03d}], excludes_flags: [{excluded}]}}\n")
+        return {"z/quests/q.md": quest("flag_rules:\n" + "".join(rows))}
+
+    def test_dense_exclusion_conflicts_list_at_most_the_diagnostic_budget(self):
+        files = self.dense_conflicts()
+        started = time.perf_counter()
+        zone = zone_of(files, self.LIMITS)
+        took = time.perf_counter() - started
+        self.assertLess(took, 5.0, f"{took:.2f}s")
+        self.assertEqual(len(zone.errors), self.LIMITS.max_diagnostics + 1, zone.errors[-2:])
+        self.assertIn("not listed", zone.errors[-1])
+        self.assertEqual(sum("mutually exclusive" in e for e in zone.errors), self.LIMITS.max_diagnostics)
+        self.assertLess(sum(len(e) for e in zone.errors), 64 * 1024)
+        tiny = zone_of(files, S.ValidationLimits(max_diagnostics=3))
+        self.assertEqual(len(tiny.errors), 4)
+        self.assertIn("more than 3 cross-file problems", tiny.errors[-1])
+
+    def test_dense_exclusion_conflicts_stay_within_a_memory_bound(self):
+        files = self.dense_conflicts()
+        with TempPack(files) as root:
+            tracemalloc.start()
+            try:
+                S.load_zone(root / "z", root, limits=self.LIMITS)
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+        self.assertLess(peak, 48 * 1024 * 1024, f"peak {peak / 1e6:.1f} MB")
+
+    def test_the_command_line_still_lists_every_conflict(self):
+        zone = zone_of(self.dense_conflicts(n=60, fanout=10), None)
+        clashes = [e for e in zone.errors if "mutually exclusive" in e]
+        self.assertGreater(len(clashes), self.LIMITS.max_diagnostics)
+        self.assertFalse(any("not listed" in e for e in zone.errors))
+
+    def test_conflicts_are_listed_in_name_order_once_each(self):
+        q = quest("flag_rules:\n  a: {excludes_flags: [c, b]}\n  b: {}\n  c: {}\n  e: {requires_flags: [a, b, c]}\n")
+        errs = [e for e in errors({"z/quests/q.md": q}) if "mutually exclusive" in e]
+        self.assertEqual(errs, [
+            "flag_rules.e: prerequisites include mutually exclusive flags 'a' and 'b' (it can never unlock)",
+            "flag_rules.e: prerequisites include mutually exclusive flags 'a' and 'c' (it can never unlock)"])
+
+    def test_npc_appears_when_entries_count_against_the_edge_budget(self):
+        flags = [f"n{i:02d}" for i in range(30)]
+        files = {"z/quests/q.md": quest("flag_rules:\n" + "".join(f"  {f}: {{}}\n" for f in flags)),
+                 "z/npcs/a.md": npc(extra="appears_when: {requires_flags: [" + ", ".join(flags) + "]}\n")}
+        self.assertEqual(zone_of(files, S.ValidationLimits(max_edges=30)).errors, [])
+        errs = zone_of(files, S.ValidationLimits(max_edges=29)).errors
+        self.assertEqual(len(errs), 1, errs)
+        self.assertIn("appears_when edges", errs[0])
+
+    def test_npc_present_is_charged_for_the_requirements_it_expands_to(self):
+        flags = [f"e{i:02d}" for i in range(12)]
+        npcs = {f"z/npcs/n{i}.md": npc(f"npc-{i}", f"N{i}", extra="appears_when: {requires_flags: [" + ", ".join(flags) + "]}\n")
+                for i in range(5)}
+        rules = ("flag_rules:\n  go: {npc_present: [" + ", ".join(f"npc-{i}" for i in range(5)) + "]}\n"
+                 + "".join(f"  {f}: {{}}\n" for f in flags))
+        files = {"z/quests/q.md": quest(rules), **npcs}
+        explicit = 5 + 5 * 12                                   # the npc_present list and the appears_when lists
+        self.assertLess(explicit, 100)
+        expanded = 5 * 12
+        self.assertEqual(zone_of(files, S.ValidationLimits(max_dependency_edges=expanded)).errors, [])
+        errs = zone_of(files, S.ValidationLimits(max_dependency_edges=expanded - 1)).errors
+        self.assertEqual(len(errs), 1, errs)
+        self.assertIn(f"expand to {expanded} dependency edges", errs[0])
+
+    def test_expansion_that_multiplies_is_refused_before_anything_is_built(self):
+        flags = [f"m{i:03d}" for i in range(100)]
+        npcs = {f"z/npcs/n{i:02d}.md": npc(f"npc-{i:02d}", f"N{i:02d}", extra="appears_when: {requires_flags: [" + ", ".join(flags) + "]}\n")
+                for i in range(40)}
+        every_npc = ", ".join(f"npc-{i:02d}" for i in range(40))
+        rules = "flag_rules:\n" + "".join(f"  {f}: {{npc_present: [{every_npc}]}}\n" for f in flags[:50])
+        rules += "".join(f"  {f}: {{}}\n" for f in flags[50:])
+        files = {"z/quests/q.md": quest(rules), **npcs}
+        started = time.perf_counter()
+        zone = zone_of(files, self.LIMITS)
+        self.assertLess(time.perf_counter() - started, 5.0)
+        self.assertTrue(any("dependency edges" in e for e in zone.errors), zone.errors)
+        self.assertLessEqual(len(zone.errors), 3)
+
+    def test_the_work_budget_is_one_bounded_error(self):
+        rows = [f"  w{i:03d}: {{requires_flags: [w{i + 1:03d}], excludes_flags: [zz]}}\n" for i in range(199)]
+        rows += ["  w199: {excludes_flags: [zz]}\n", "  zz: {}\n"]
+        files = {"z/quests/q.md": quest("flag_rules:\n" + "".join(rows))}
+        self.assertEqual(zone_of(files, self.LIMITS).errors, [])
+        errs = zone_of(files, S.ValidationLimits(max_graph_steps=5_000)).errors
+        self.assertEqual(len(errs), 1, errs)
+        self.assertIn("5000 steps", errs[0])
+        self.assertLess(len(errs[0]), 300)
+
+    def test_a_budget_stop_does_not_hide_the_problems_found_before_it(self):
+        q = quest("flag_rules:\n  a: {excludes_flags: [b]}\n  b: {}\n  e: {requires_flags: [a, b]}\n  f: {requires_flags: [e]}\n")
+        errs = zone_of({"z/quests/q.md": q}, S.ValidationLimits(max_diagnostics=1)).errors
+        self.assertEqual(len(errs), 2, errs)
+        self.assertIn("mutually exclusive", errs[0])
+        self.assertIn("more than 1 cross-file problems", errs[1])
+
+    def test_every_diagnostic_family_is_bounded_not_just_conflicts(self):
+        aliases = ", ".join(f"x{i}" for i in range(5000))
+        files = {"z/npcs/a.md": npc("npc-a", "A", extra=f"aliases: [{aliases}]\n"),
+                 "z/npcs/b.md": npc("npc-b", "B", extra=f"aliases: [{aliases}]\n"),
+                 "z/quests/q.md": quest("flag_rules:\n  go: {}\n")}
+        self.assertGreater(sum("identity" in e for e in zone_of(files).errors), 4000)
+        errs = zone_of(files, self.LIMITS).errors
+        self.assertLessEqual(len(errs), self.LIMITS.max_diagnostics + 1)
+        self.assertIn("not listed", errs[-1])
+        undeclared = ", ".join(f"u{i}" for i in range(3000))
+        files = {"z/npcs/a.md": npc(extra=f"appears_when: {{requires_flags: [{undeclared}]}}\n"),
+                 "z/quests/q.md": quest("flag_rules:\n  go: {}\n")}
+        errs = zone_of(files, S.ValidationLimits(max_edges=10_000)).errors
+        self.assertLessEqual(len(errs), self.LIMITS.max_diagnostics + 1)
+
+    def test_names_that_merely_contain_the_word_circular_do_not_switch_the_analysis_off(self):
+        q = quest("flag_rules:\n  a: {excludes_flags: [b], requires_flags: [circular_x]}\n  b: {}\n"
+                  "  e: {requires_flags: [a, b]}\n")
+        errs = errors({"z/quests/q.md": q})
+        self.assertTrue(any("circular_x" in e and "not declared" in e for e in errs), errs)
+        self.assertTrue(any("mutually exclusive" in e for e in errs), errs)
+
+    def test_the_defaults_are_the_documented_ones(self):
+        limits = S.ValidationLimits()
+        self.assertEqual((limits.max_flags, limits.max_edges, limits.max_dependency_edges),
+                         (2_000, 20_000, 20_000))
+        self.assertEqual((limits.max_graph_steps, limits.max_diagnostics), (1_000_000, 200))
+
+
+class FlagAnalysisOracleTests(unittest.TestCase):
+    """The bit-set analysis against a plain, obviously correct one, on many small random zones."""
+
+    @staticmethod
+    def build(spec):
+        npcs = [S.Npc(Path(f"{nid}.md"), nid, nid.upper(), "", [], requires,
+                      {"daily_routine": {"morning": "x"}, "knowledge_scope": {"knows": ["a"], "does_not_know": ["b"]}})
+                for nid, requires in spec["npcs"]]
+        quests = []
+        for index, (rules, extra) in enumerate(spec["quests"]):
+            quests.append(S.Quest(Path(f"q{index}.md"), {}, "", list(dict.fromkeys(list(rules) + extra)), rules))
+        zone = S.Zone(Path("z"), Path("."), {}, {}, "", {}, npcs, quests, [])
+        zone._primary, zone._extra = [S.Phase("morning", "m", 60, (1.0, 2.0))], []
+        return zone
+
+    @staticmethod
+    def generate(rng):
+        flags = list(dict.fromkeys(f"f{rng.randint(0, 40):02d}" for _ in range(rng.randint(1, 14))))
+        npc_ids = [f"npc{i}" for i in range(rng.randint(0, 4))]
+        pool = flags + [f"u{rng.randint(0, 3)}" for _ in range(2)]               # a few undeclared names
+        npcs = [(nid, rng.sample(pool, rng.randint(0, min(3, len(pool)))) if rng.random() < 0.7 else None)
+                for nid in npc_ids]
+        quests, owned = [], set()
+        for _ in range(rng.randint(1, 3)):
+            rules = {}
+            for f in flags:
+                if f in owned or rng.random() < 0.35:
+                    continue
+                owned.add(f)
+                rule = {}
+                if rng.random() < 0.6:
+                    rule["requires_flags"] = rng.sample(pool, rng.randint(0, min(3, len(pool))))
+                if rng.random() < 0.5:
+                    rule["excludes_flags"] = rng.sample(pool, rng.randint(0, min(3, len(pool))))
+                if npc_ids and rng.random() < 0.4:
+                    rule["npc_present"] = rng.sample(npc_ids, rng.randint(0, len(npc_ids)))
+                rules[f] = rule
+            quests.append((rules, [f for f in flags if rng.random() < 0.3]))
+        return {"npcs": npcs, "quests": quests}
+
+    @staticmethod
+    def expected(spec):
+        rules = {}
+        for quest_rules, _ in spec["quests"]:
+            for f, r in quest_rules.items():
+                rules.setdefault(f, r)
+        npc_req = {nid: requires or [] for nid, requires in spec["npcs"]}
+        deps = {f: set(r.get("requires_flags", [])) | {x for i in r.get("npc_present", []) for x in npc_req.get(i, [])}
+                for f, r in rules.items()}
+
+        def reach(f):
+            seen, stack = set(), list(deps.get(f, ()))
+            while stack:
+                d = stack.pop()
+                if d not in seen:
+                    seen.add(d)
+                    stack.extend(deps.get(d, ()))
+            return seen
+
+        if any(f in reach(f) for f in deps):
+            return True, set()
+        pairs = {frozenset((a, b)) for a, r in rules.items() for b in r.get("excludes_flags", []) if a != b}
+        found = {(f, *sorted(p)) for f in rules for p in pairs if p <= reach(f) | {f}}
+        for nid, requires in spec["npcs"]:
+            need = set()
+            for f in requires or []:
+                need |= {f} | reach(f)
+            found |= {(f"{nid}.md", *sorted(p)) for p in pairs if p <= need}
+        return False, found
+
+    def test_the_analysis_agrees_with_the_plain_one(self):
+        rng = random.Random(7)
+        rule_re = re.compile(r"flag_rules\.(\S+): prerequisites include mutually exclusive flags '(\S+)' and '(\S+)'")
+        npc_re = re.compile(r"npcs/(\S+): appears_when needs mutually exclusive flags '(\S+)' and '(\S+)'")
+        saw_cycle = saw_clash = 0
+        for _ in range(1500):
+            spec = self.generate(rng)
+            cyclic, clashes = self.expected(spec)
+            for limits in (None, S.ValidationLimits()):
+                zone = self.build(spec)
+                S.cross_validate(zone, limits)
+                got_cycle = any("circular" in e for e in zone.errors)
+                got = {m.groups() for e in zone.errors for m in (rule_re.match(e), npc_re.match(e)) if m}
+                self.assertEqual(got_cycle, cyclic, (spec, zone.errors))
+                self.assertEqual(got, clashes, (spec, zone.errors))
+            saw_cycle += cyclic
+            saw_clash += bool(clashes)
+        self.assertGreater(saw_cycle, 100)
+        self.assertGreater(saw_clash, 100)
 
 
 if __name__ == "__main__":
