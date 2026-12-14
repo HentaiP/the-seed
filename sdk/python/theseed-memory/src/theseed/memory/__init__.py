@@ -1,9 +1,34 @@
-"""The Seed SDK NPC memory: reserved, not implemented yet.
+"""The Seed SDK NPC memory: what an NPC lived through, kept in the save, recalled into the writer's request.
 
-The design: each NPC has its own memory in the save directory (never in the world pack): an event log that only the
-engine writes, with a closed set of origins (witnessed, told, inferred, authored), recall that fails soft (a turn runs
-without memory rather than not at all), and consolidation at the end of a world day. The planner never reads memory.
-This package holds the namespace and its dependencies (`theseed.core`, `theseed.fs`) until then.
+    store = SqliteStore("saves/one", policy=TierPolicy.from_zone(zone))      # or InMemoryStore()
+    store.record(MemoryEvent(npc_id, world_minute, turn, "witnessed", "scene", "玩家點亮了淺灘的燈籠。", importance=8))
+    store.recall(npc_id, RecallQuery("燈籠", now_minute=world.minute))      # [Recalled(event, score, lanes), ...]
+    store.consolidate(npc_id, now_minute=world.minute)                      # at the end of the NPC's day
+
+The principles: there is no hidden state (memory is files in the save, readable and editable); only the engine writes
+events (`theseed.session` decides what is recorded, with what origin and importance; a model never writes memory); an
+event's `origin` is a closed set (witnessed, told, inferred, authored) and what someone *told* an NPC never becomes a fact
+it holds; rules wrap the optional models (candidates are listed by the engine, answers outside them are refused);
+consolidation happens when the NPC's day ends; and a memory failure never blocks a turn (the session goes on without
+memory and says so in a note).
+
+Modules: `events` (MemoryEvent, RecallQuery, Recalled, ConsolidationReport), `policy` (tiers: who remembers and how
+much), `ranking` (tokens, BM25, decay, cosine, the echo guard), `consolidation` (the rules version; the model version is an
+interface that answers "not used"), `stores` (the MemoryStore contract, InMemoryStore, SqliteStore). This package uses
+`theseed.core` and `theseed.fs` only: the optional models of the second recall lane (an Embedding, a Decision) come in
+with the query and are used through their protocols.
 """
 
-__all__: list[str] = []
+from .consolidation import (FACT_IMPORTANCE, IMPRESSION_IMPORTANCE, NOT_USED, accept_model_core, build_core, model_core,
+                            plan_consolidation)
+from .events import (MAX_TEXT_CHARS, ORIGIN_LABELS, ORIGINS, ConsolidationReport, MemoryEvent, MemoryRuleError,
+                     RecallQuery, Recalled, Recollection)
+from .policy import TIER_RULES, TIERS, TierPolicy, TierRule, zone_id_of
+from .ranking import bm25, compact, cosine, decay, is_echo, query_tokens, tokens
+from .stores import InMemoryStore, MemoryStore, SqliteStore, check_npc_id, parse_ledger
+
+__all__ = ["ConsolidationReport", "FACT_IMPORTANCE", "IMPRESSION_IMPORTANCE", "InMemoryStore", "MAX_TEXT_CHARS",
+           "MemoryEvent", "MemoryRuleError", "MemoryStore", "NOT_USED", "ORIGINS", "ORIGIN_LABELS", "RecallQuery",
+           "Recalled", "Recollection", "SqliteStore", "TIERS", "TIER_RULES", "TierPolicy", "TierRule",
+           "accept_model_core", "bm25", "build_core", "check_npc_id", "compact", "cosine", "decay", "is_echo",
+           "model_core", "parse_ledger", "plan_consolidation", "query_tokens", "tokens", "zone_id_of"]

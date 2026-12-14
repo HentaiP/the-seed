@@ -1,0 +1,216 @@
+"""Consolidation: what an NPC's memory becomes when its day ends (the world's main cycle completes a loop).
+
+The rules version (`plan_consolidation`), in order:
+
+1. echoes go: an event marked `recalled` came back from a recall and is not a memory of its own;
+2. `supersedes`: an event that a later one supersedes goes;
+3. duplicates go: of the events with the same origin, kind and text (as a reader sees it) the newest stays, with the
+   highest importance of them and their flags;
+4. the ledger is trimmed to its tier's cap, keeping the highest importance x decay (newer first on a tie);
+5. for a tier that keeps them, the core impressions (core.md) are rebuilt from what is left: a `witnessed` event of
+   importance FACT_IMPORTANCE or more becomes a line under 親眼所見, a `told` one of IMPRESSION_IMPORTANCE or more a line
+   under the impressions of people (what they said, never a fact), `authored` and `inferred` ones lines of their own
+   sections. Every such line ends with the ids of the events it rests on; a line without them was written by hand and
+   is kept as it is, first. The rebuilt core stays within the tier's character cap.
+
+The model version has its interface only: `model_core` answers NOT_USED, so the rules' core is the one kept. A model's
+core would have to pass `accept_model_core` (the structure above, the cap, at most half of the rules' lines deleted,
+every line citing events of the ledger, no told event under the facts) or the rules' core would be kept instead.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, replace
+
+from .events import MAX_FLAGS, ConsolidationReport, MemoryEvent, event_number
+from .policy import TierRule
+from .ranking import compact, decay
+
+NOT_USED = "not used"
+FACT_IMPORTANCE = 6
+IMPRESSION_IMPORTANCE = 3
+CORE_TITLE = "# 核心印象"
+SECTION_HAND = "## 手寫"
+SECTION_FACTS = "## 親眼所見（引擎確認）"
+SECTION_SAID = "## 對人物的印象（他們說過的話，不是事實）"
+SECTION_AUTHORED = "## 作者設定"
+SECTION_INFERRED = "## 推論（附證據）"
+CORE_HEADINGS = (CORE_TITLE, SECTION_HAND, SECTION_FACTS, SECTION_SAID, SECTION_AUTHORED, SECTION_INFERRED)
+SOURCE_RE = re.compile(r"（(e-\d{6,9}(?:、e-\d{6,9})*)）\s*$")
+MAX_DELETED_RATIO = 0.5
+
+
+@dataclass
+class Plan:
+    """What a consolidation would write: the ledger after it (chronological), what left it, the new core (None for a
+    tier that keeps none) and the report."""
+
+    events: list[MemoryEvent]
+    removed: list[MemoryEvent]
+    core: str | None
+    report: ConsolidationReport
+
+
+def _sources(line: str) -> list[str] | None:
+    match = SOURCE_RE.search(line)
+    return match.group(1).split("、") if match else None
+
+
+def hand_lines(core: str) -> list[str]:
+    """The lines of `core` written by hand: not a heading this module writes and not ending in event ids."""
+    out = []
+    for line in core.splitlines():
+        stripped = line.strip()
+        if stripped and stripped not in CORE_HEADINGS and _sources(stripped) is None:
+            out.append(line.rstrip())
+    return out
+
+
+def _item(event: MemoryEvent) -> tuple[str, str]:
+    """(section, line) of one event in the core."""
+    if event.origin == "witnessed":
+        return SECTION_FACTS, f"- {event.text}（{event.id}）"
+    if event.origin == "told":
+        return SECTION_SAID, f"- {event.text}（{event.id}）"
+    if event.origin == "authored":
+        return SECTION_AUTHORED, f"- {event.text}（{event.id}）"
+    return SECTION_INFERRED, f"- {event.text}（{'、'.join(event.evidence)}）"
+
+
+def _qualifies(event: MemoryEvent) -> bool:
+    if event.origin == "witnessed":
+        return event.importance >= FACT_IMPORTANCE
+    if event.origin == "told":
+        return event.importance >= IMPRESSION_IMPORTANCE
+    return True                                   # authored and inferred events are kept in the core whatever they weigh
+
+
+def build_core(events: list[MemoryEvent], old_core: str, cap: int) -> str:
+    """The rules' core impressions (see the module docstring); "" when there is nothing to keep."""
+    kept_hand = hand_lines(old_core)
+    room = cap - sum(len(line) + 1 for line in kept_hand)
+    chosen: list[MemoryEvent] = []
+    for event in sorted((e for e in events if _qualifies(e)),
+                        key=lambda e: (e.importance, e.world_minute, event_number(e.id)), reverse=True):
+        size = len(_item(event)[1]) + 1
+        if size <= room:
+            chosen.append(event)
+            room -= size
+    sections: dict[str, list[str]] = {}
+    for event in sorted(chosen, key=lambda e: event_number(e.id)):
+        section, line = _item(event)
+        sections.setdefault(section, []).append(line)
+    if not kept_hand and not sections:
+        return ""
+    out = [CORE_TITLE]
+    if kept_hand:
+        out += ["", SECTION_HAND, *kept_hand]
+    for section in (SECTION_FACTS, SECTION_SAID, SECTION_AUTHORED, SECTION_INFERRED):
+        if section in sections:
+            out += ["", section, *sections[section]]
+    return "\n".join(out) + "\n"
+
+
+def plan_consolidation(npc_id: str, events: list[MemoryEvent], old_core: str, rule: TierRule, *, now_minute: int,
+                       half_life: int) -> Plan:
+    """The rules version (see the module docstring) over `events` (the whole ledger, chronological)."""
+    echoes = [e for e in events if e.recalled]
+    live = [e for e in events if not e.recalled]
+    replaced = {e.supersedes for e in live if e.supersedes}
+    superseded = [e for e in live if e.id in replaced]
+    live = [e for e in live if e.id not in replaced]
+    groups: dict[tuple, list[MemoryEvent]] = {}
+    for event in live:
+        groups.setdefault((event.origin, event.kind, compact(event.text)), []).append(event)
+    kept, duplicates = [], []
+    for group in groups.values():
+        newest = max(group, key=lambda e: (e.world_minute, event_number(e.id)))
+        flags = tuple(dict.fromkeys(f for e in group for f in e.flags))[:MAX_FLAGS]
+        kept.append(replace(newest, importance=max(e.importance for e in group), flags=flags))
+        duplicates += [e for e in group if e is not newest]
+    trimmed: list[MemoryEvent] = []
+    if len(kept) > rule.max_events:
+        ranked = sorted(kept, key=lambda e: (e.importance * decay(now_minute, e.world_minute, half_life), e.world_minute,
+                                             event_number(e.id)), reverse=True)
+        keep = {e.id for e in ranked[:rule.max_events]}
+        trimmed = [e for e in kept if e.id not in keep]
+        kept = [e for e in kept if e.id in keep]
+    kept.sort(key=lambda e: event_number(e.id))
+    core = build_core(kept, old_core, rule.max_core_chars) if rule.core else None
+    core_changed = core is not None and core != old_core
+    ledger_changed = [e.line() for e in kept] != [e.line() for e in events]
+    report = ConsolidationReport(npc_id, "consolidated" if (ledger_changed or core_changed) else "unchanged",
+                                 before=len(events), kept=len(kept), duplicates=len(duplicates),
+                                 superseded=len(superseded), trimmed=len(trimmed), echoes=len(echoes),
+                                 core_changed=core_changed)
+    removed = sorted(echoes + superseded + duplicates + trimmed, key=lambda e: event_number(e.id))
+    return Plan(kept, removed, core, report)
+
+
+# --------------------------------------------------------------------------- the model version: its interface
+
+def model_core(models, core: str, events: list[MemoryEvent], rule: TierRule) -> str:
+    """The model version of consolidation: the current core and the ledger in, a new core out. Not used in this
+    version of the engine: it answers NOT_USED and the rules' core is kept. A version that uses a model hands its core to
+    `accept_model_core` and keeps the rules' core when it is refused."""
+    return NOT_USED
+
+
+def accept_model_core(proposed: str, rules_core: str, events: list[MemoryEvent], rule: TierRule) -> bool:
+    """Whether a model's core may replace the rules' one: within the tier's cap, only the headings of this module and
+    "- " lines, every line citing events of the ledger (no told event under the facts), and at most MAX_DELETED_RATIO of
+    the rules' lines gone."""
+    if not isinstance(proposed, str) or len(proposed) > rule.max_core_chars:
+        return False
+    known = {e.id: e for e in events}
+    section = None
+    for line in proposed.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped in CORE_HEADINGS:
+            section = stripped
+            continue
+        sources = _sources(stripped)
+        if not stripped.startswith("- ") or not sources or any(s not in known for s in sources):
+            return False
+        if section == SECTION_FACTS and any(known[s].origin != "witnessed" for s in sources):
+            return False
+    wanted = [line for line in rules_core.splitlines() if line.startswith("- ")]
+    gone = [line for line in wanted if line not in proposed.splitlines()]
+    return not wanted or len(gone) / len(wanted) <= MAX_DELETED_RATIO
+
+
+# --------------------------------------------------------------------------- the record for people
+
+def _fence(text: str, info: str = "") -> str:
+    """`text` in a code fence longer than any run of backticks inside it."""
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    marks = "`" * max(3, longest + 1)
+    return f"{marks}{info}\n{text}{'' if text.endswith(chr(10)) else chr(10)}{marks}"
+
+
+def log_entry(plan: Plan, old_core: str, *, now_minute: int) -> str:
+    """The consolidation.md entry of a consolidation that changed something: what it did, and a backup of what it
+    changed (the core before it, the events it removed)."""
+    r = plan.report
+    lines = [f"## 整理：世界時間第 {now_minute} 分", "",
+             f"- 事件：{r.before} 筆 → {r.kept} 筆（重複 {r.duplicates}、被取代 {r.superseded}、截去 {r.trimmed}、回音 {r.echoes}）",
+             f"- 核心印象：{'已更新' if r.core_changed else '未變'}",
+             f"- 方式：規則（模型版：{NOT_USED}）"]
+    if r.core_changed:
+        lines += ["", "### 改前備份：core.md", _fence(old_core, "markdown")]
+    if plan.removed:
+        lines += ["", "### 改前備份：移除的事件", _fence("".join(e.line() for e in plan.removed), "jsonl")]
+    return "\n".join(lines) + "\n\n"
+
+
+def reset_entry(what: str, *, removed: list[MemoryEvent], old_core: str) -> str:
+    """The consolidation.md entry of a reset or a forget: what was cleared, and a backup of it."""
+    lines = [f"## {what}", "", f"- 移除事件：{len(removed)} 筆"]
+    if old_core:
+        lines += ["", "### 改前備份：core.md", _fence(old_core, "markdown")]
+    if removed:
+        lines += ["", "### 改前備份：移除的事件", _fence("".join(e.line() for e in removed), "jsonl")]
+    return "\n".join(lines) + "\n\n"

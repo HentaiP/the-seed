@@ -37,6 +37,7 @@ jobs:
           python sdk/python/tests/test_world.py
           python sdk/python/tests/test_llm.py
           python sdk/python/tests/test_llm_http.py
+          python sdk/python/tests/test_memory.py
           python sdk/python/tests/test_nexus.py
           python sdk/python/tests/test_session.py
           python sdk/python/tests/test_cli.py
