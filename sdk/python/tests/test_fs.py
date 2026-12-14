@@ -223,10 +223,64 @@ class PackRootTests(TempTree):
         pack.close()                                                                  # a second close does nothing
         self.assertEqual(len(os.listdir("/proc/self/fd")), before)
 
+    def test_a_closed_root_refuses_everything_and_never_reads_its_path_again(self):
+        pack = PackRoot.open(self.root)
+        pack.close()
+        pack.close()                                                                  # closing again does nothing
+        self.assertTrue(pack.closed)
+        self.assertIn("closed", repr(pack))
+        for label, act in (("read_bytes", lambda: pack.read_bytes("a.txt", limit=100)),
+                           ("listdir", lambda: pack.listdir()), ("listdir below", lambda: pack.listdir("d")),
+                           ("exists", lambda: pack.exists("a.txt")), ("kind", lambda: pack.kind("a.txt")),
+                           ("is_dir", lambda: pack.is_dir("d")), ("sub", lambda: pack.sub("d")),
+                           ("kind_beneath", lambda: fs.kind_beneath(pack, ("a.txt",))),
+                           ("scan_beneath", lambda: fs.scan_beneath(pack, ())),
+                           ("read_limited", lambda: fs.read_limited(pack.path / "a.txt", 100, pack)),
+                           ("safe_file", lambda: fs.safe_file(pack.path / "a.txt", pack)),
+                           ("is_dir_beneath", lambda: fs.is_dir_beneath(pack, ("d",))),
+                           ("lexists_beneath", lambda: fs.lexists_beneath(pack, ("a.txt",)))):
+            with self.subTest(label), self.assertRaises(ValueError):
+                act()
+
     def test_a_root_that_cannot_be_opened_is_an_error(self):
         for bad in (self.base / "missing", self.root / "a.txt"):
             with self.subTest(bad.name), self.assertRaises(OSError):
                 PackRoot.open(bad)
+
+
+@unittest.skipUnless(SYMLINKS, NO_SYMLINKS)
+class FallbackTests(TempTree):
+    """Without descriptor-relative calls or handles the operations go by path, but every component is looked at first:
+    a link on the way is refused, never followed (the race between a look and its act remains, and is documented)."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.tree(self.base / "pack", {"d/b.txt": "B", "d/e/c.txt": "C"})
+        self.outside = self.tree(self.base / "outside", {"b.txt": "OUTSIDE", "e/c.txt": "OUTSIDE"})
+        os.symlink(self.outside, self.root / "out", target_is_directory=True)          # a link to a directory outside
+        os.symlink(self.root / "d", self.root / "in", target_is_directory=True)        # and one to a directory inside
+        patches = (mock.patch.object(_posix, "HAVE_DIR_FD", False), mock.patch.object(_windows, "available", lambda: False))
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.assertEqual(backend_name(), "fallback")
+
+    def test_a_link_on_the_way_is_refused_by_every_operation(self):
+        pack = self.opened(self.root)
+        self.assertEqual((pack.backend, pack.fd), ("fallback", None))
+        self.assertEqual(pack.read_bytes("d/e/c.txt", limit=10), b"C")                 # a plain path still reads
+        for link in ("out", "in"):
+            with self.subTest(link):
+                for act in (lambda: pack.read_bytes(f"{link}/b.txt", limit=100), lambda: pack.listdir(link),
+                            lambda: pack.listdir(f"{link}/e"), lambda: pack.read_bytes(f"{link}/e/c.txt", limit=100),
+                            lambda: pack.sub(link), lambda: fs.scan_beneath(pack, (link, "e"))):
+                    with self.assertRaises(OSError):
+                        act()
+                self.assertIsNone(pack.kind(f"{link}/b.txt"))                          # cannot be looked at: no entry
+                self.assertFalse(pack.exists(f"{link}/b.txt"))
+                self.assertFalse(pack.is_dir(f"{link}/e"))
+                self.assertFalse(fs.safe_file(pack.path / link / "b.txt", pack))
+                self.assertEqual(pack.kind(link), "link")
 
 
 @unittest.skipUnless(PINNED and SYMLINKS, "needs a backend that pins the root (posix or windows), and symbolic links")

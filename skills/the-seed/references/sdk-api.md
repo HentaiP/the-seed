@@ -96,11 +96,12 @@ PackError 10 | world-pack.yaml: unknown key 'theme' (and 9 more errors)
 (`broken-pack` is the deliberately broken pack of [validation-errors.md](validation-errors.md).)
 
 - `PackRoot.open(path)` resolves the root once and keeps a descriptor (posix) or a handle (windows); every read,
-  listing and look below it walks down from there without following links. Use it as a context manager. Also:
-  `read_bytes(rel, *, limit)`, `listdir(rel=".")`, `exists(rel)`, `kind(rel)`, `is_dir(rel)`, `sub(rel)`,
-  `record_reads()` (keeps the SHA-256 of every file read: a save's pack lock).
-- `backend_name()` is `posix`, `windows` or `fallback` (a platform with neither: paths checked, then opened by name,
-  with the race that implies).
+  listing and look below it walks down from there without following links (`is_dir(rel)` is false for a link, whatever
+  it points to: a link is never resolved). Use it as a context manager; once closed, every operation raises
+  `ValueError`. Also: `read_bytes(rel, *, limit)`, `listdir(rel=".")`, `exists(rel)`, `kind(rel)`, `is_dir(rel)`,
+  `sub(rel)`, `record_reads()` (keeps the SHA-256 of every file read: a save's pack lock).
+- `backend_name()` is `posix`, `windows` or `fallback` (a platform with neither: every component is looked at with
+  lstat, a link on the way refused, then the entry is opened by name, with the race that implies).
 - `load_zone(root, zone_rel, *, limits=ValidationLimits(), session=None)` returns a `Zone` or raises `PackError`
   (`errors`: the kept messages, `total`: all that were found). `validate_zone` is the same without raising
   (`ValidationResult`: `ok`, `errors`, `error_total`, `stopped`, `zone`). `root` may be a `PackRoot` or a path.

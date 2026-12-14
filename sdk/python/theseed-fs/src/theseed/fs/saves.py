@@ -22,7 +22,8 @@ replaced by a temporary one renamed over it through its own handle, and `sqlite_
 number and file ID) where the posix backend compares device and inode.
 
 Where the platform has neither (the `fallback` backend) the same operations are made by path after an lstat of every
-component, with the race between the look and the act that no path-based writer can close.
+component, with the race between the look and the act that no path-based writer can close. A closed SaveRoot refuses
+every operation (ValueError), as a closed PackRoot does.
 """
 
 from __future__ import annotations
@@ -110,6 +111,7 @@ class SaveRoot(PackRoot):
     def sub(self, rel, *, create: bool = False) -> "SaveRoot":
         """The directory `rel` below this root as a SaveRoot of its own, reached from this one (made, 0700, when `create`
         is set and it is missing) and pinned from then on. Raises OSError."""
+        self._live()
         parts = _plain_parts(rel)
         if self.fd is not None:
             fd = open_beneath(self, parts, directory=True, create=create, dir_mode=DIR_MODE)
@@ -158,6 +160,7 @@ class SaveRoot(PackRoot):
 
     def makedirs(self, rel) -> None:
         """Make the directory `rel` and every missing one on the way (0700); a link or a file on the way is refused."""
+        self._live()
         parts = _plain_parts(rel)
         if self.handle is not None:
             self._handle(parts, True).close()
@@ -171,6 +174,7 @@ class SaveRoot(PackRoot):
         """Replace the file `rel` (its directories made as needed) with `data`, atomically: a new file is created
         exclusively next to it (0600), written, fsynced and renamed over it, so a reader sees the old bytes or the new
         ones and a failure leaves the old file and no temporary one. A link or a special file at `rel` is refused."""
+        self._live()
         parts = _plain_parts(rel)
         if not parts:
             raise OSError(errno.EINVAL, "a file name is needed")
@@ -281,6 +285,7 @@ class SaveRoot(PackRoot):
     def append(self, rel, data: bytes) -> None:
         """Append `data` to the file `rel` (made, 0600, with its directories, when missing) and fsync it. The file is
         opened with O_NOFOLLOW and checked with fstat before a byte is written: a link or a special file is refused."""
+        self._live()
         parts = _plain_parts(rel)
         if not parts:
             raise OSError(errno.EINVAL, "a file name is needed")
@@ -324,6 +329,7 @@ class SaveRoot(PackRoot):
     def remove(self, rel) -> bool:
         """Remove the entry `rel` when it is a file or a link (the link itself, never what it points to); True when
         something was removed. A directory is refused."""
+        self._live()
         parts = _plain_parts(rel)
         if not parts:
             raise OSError(errno.EINVAL, "a file name is needed")
@@ -362,6 +368,7 @@ class SaveRoot(PackRoot):
 
     def listdir(self, rel=".", *, limit: int | None = None, meter=None) -> list[Entry]:
         """The entries of the directory `rel`, sorted by name (see PackRoot.listdir); none when it is not there."""
+        self._live()
         parts = _plain_parts(rel)
         if not self.exists(rel) and parts:
             return []
@@ -373,6 +380,7 @@ class SaveRoot(PackRoot):
         """The path of the database file `rel` for SQLite, which opens by path (see the module docstring): its
         directories are walked from the descriptor (made when missing), the file is checked to be a regular file (made,
         empty and 0600, when missing) and the path's directory must still be the one walked to. Raises OSError."""
+        self._live()
         parts = _plain_parts(rel)
         if not parts:
             raise OSError(errno.EINVAL, "a file name is needed")
@@ -442,5 +450,5 @@ class SaveRoot(PackRoot):
             raise _refused(kind, name)
 
     def __repr__(self) -> str:
-        pinned = self.fd is not None or self.handle is not None
-        return f"SaveRoot({str(self.path)!r}, backend={self.backend!r}, {'open' if pinned else 'no descriptor'})"
+        state = "closed" if self.closed else "open" if self.fd is not None or self.handle is not None else "no descriptor"
+        return f"SaveRoot({str(self.path)!r}, backend={self.backend!r}, {state})"

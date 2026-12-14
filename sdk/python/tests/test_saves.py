@@ -143,6 +143,23 @@ class SaveRootTests(TempSave):
         self.assertIsInstance(sub, SaveRoot)
 
 
+class ClosedSaveTests(TempSave):
+    def test_a_closed_save_refuses_every_write_and_read(self):
+        save = SaveRoot.open(self.base / "save", create=True)
+        save.write_atomic("world.json", b"kept")
+        save.close()
+        for label, act in (("write_atomic", lambda: save.write_atomic("world.json", b"new")),
+                           ("append", lambda: save.append("memory/npc/events.jsonl", b"x\n")),
+                           ("makedirs", lambda: save.makedirs("memory/npc")), ("remove", lambda: save.remove("world.json")),
+                           ("sub", lambda: save.sub("memory", create=True)), ("listdir", lambda: save.listdir()),
+                           ("read_bytes", lambda: save.read_bytes("world.json", limit=10)),
+                           ("read_text", lambda: save.read_text("world.json", limit=10))):
+            with self.subTest(label), self.assertRaises(ValueError):
+                act()
+        self.assertEqual(sorted(p.name for p in (self.base / "save").iterdir()), ["world.json"])
+        self.assertEqual((self.base / "save" / "world.json").read_bytes(), b"kept")
+
+
 @unittest.skipUnless(SYMLINKS, NO_SYMLINKS)
 class LinksAndSpecialFilesTests(TempSave):
     def setUp(self):

@@ -132,7 +132,7 @@ start without `--checkout`. It ends with `install check passed`. `SEED_WHEELHOUS
 | :--- | :--- | :--- |
 | Linux, macOS | `posix`: the root is a descriptor; every component opened with `openat`-style calls and `O_NOFOLLOW`; `fstat` before a byte is read | SIGTERM, SIGHUP end a command (exit 128 + signal) after its `finally` blocks run; Ctrl+C is 130 |
 | Windows | `windows`: the root is a handle; every component opened relative to the handle before it, reparse points opened as themselves and refused; owner-only DACLs on what is created | Ctrl+Break ends a command like SIGTERM; output is UTF-8 on every code page; reserved names (`CON`, `NUL.md`, `COM1`, ...), `:` streams and trailing dots or spaces are refused |
-| anything else | `fallback`: checked, then opened by name (a race no path-based reader can close) | the MCP server refuses to start there |
+| anything else | `fallback`: every component looked at with lstat (a link on the way refused), then opened by name (a race no path-based reader can close) | the MCP server refuses to start there |
 
 The Windows backend's documented residuals (`sdk/python/theseed-fs/src/theseed/fs/_windows.py`): the root is resolved
 by name once; `SaveRoot.sqlite_path` hands SQLite a path after an identity check, so a swap in between is not caught; a
