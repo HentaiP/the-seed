@@ -29,11 +29,14 @@ for _src in sorted(HERE.parent.glob("*/src"), reverse=True):      # run from a c
         sys.path.insert(0, str(_src))
 
 from theseed.core.errors import UnusableResponse  # noqa: E402
-from theseed.llm import (MAX_RESPONSE_BYTES, USER_AGENT, DecisionHTTP, Endpoint, ModelSet,  # noqa: E402
-                         OpenAICompatible, OpenAIEmbedding, OpenAISpeech, OpenAITranscription, check_user_agent,
-                         encode_multipart, error_category, resolve_api_key, silent_wav)
+from theseed.llm import (MAX_HEADER_BYTES, MAX_HEADERS, MAX_RESPONSE_BYTES, RESERVED_HEADERS,  # noqa: E402
+                         USER_AGENT, DecisionHTTP, Endpoint, ModelSet, OpenAICompatible, OpenAIEmbedding, OpenAISpeech,
+                         OpenAITranscription, TextBackedDecision, bind_session, check_headers, check_user_agent,
+                         encode_multipart, error_category, new_session_id, parse_header_options, resolve_api_key,
+                         silent_wav)
 
 KEY = "seed-test-key-7f3a9c"
+UUID4 = re.compile(r"\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z")
 QUESTIONS = {"pick": {"type": "choice", "instructions": "x", "criteria": {"a": "A", "b": "B"}}}
 
 
@@ -322,6 +325,147 @@ class UserAgentTests(unittest.TestCase):
         self.assertEqual(check_user_agent("a" * 256), "a" * 256)
         with self.assertRaises(ValueError):
             check_user_agent("a" * 257)
+
+
+class HeaderTests(unittest.TestCase):
+    """Extra request headers: sent as configured, `{session}` one random id per session, never shown, and refused when
+    they would carry credentials, frame the request or break the header line."""
+
+    def test_extra_headers_go_with_every_request_of_every_adapter(self):
+        stub = Stub(self, every_route())
+        for call in every_adapter(stub.base, headers={"X-Example-Session": "{session}", "X-Tenant": "lamps"}):
+            call()
+        self.assertEqual(len(stub.requests), 5)
+        ids = set()
+        for request in stub.requests:
+            with self.subTest(request["path"]):
+                self.assertEqual(sent(request, "X-Tenant"), ["lamps"])
+                (session,) = sent(request, "X-Example-Session")
+                self.assertRegex(session, UUID4)
+                ids.add(session)
+                self.assertEqual(sent(request, "User-Agent"), [USER_AGENT])
+        self.assertEqual(len(ids), 5)                    # an adapter made alone has its own id
+
+    def test_session_is_one_random_id_for_each_session(self):
+        stub = Stub(self, every_route())
+        model = OpenAICompatible(stub.base + "/v1", "m", headers={"X-Example-Session": "conv-{session}"})
+        model.chat_json([], {}, "t")
+        model.chat_json([], {}, "t")
+        first, second = new_session_id(), new_session_id()
+        self.assertNotEqual(first, second)
+        self.assertRegex(first, UUID4)
+        bound = bind_session(model, first)
+        self.assertIsNot(bound, model)
+        self.assertIs(bound.opener, model.opener)
+        bound.chat_json([], {}, "t")
+        bind_session(model, first).chat_json([], {}, "t")
+        bind_session(model, second).chat_json([], {}, "t")
+        said = [sent(r, "X-Example-Session")[0] for r in stub.requests]
+        self.assertEqual(said[0], said[1])               # one adapter, one id
+        self.assertEqual(said[2:], [f"conv-{first}", f"conv-{first}", f"conv-{second}"])
+        self.assertNotEqual(said[0], said[2])
+        plain = OpenAICompatible(stub.base + "/v1", "m", headers={"X-Tenant": "lamps"})
+        self.assertIs(bind_session(plain, first), plain)              # nothing to bind
+        stand_in = mock.MagicMock()
+        self.assertIs(bind_session(stand_in, first), stand_in)        # only a class's own for_session binds
+        self.assertIs(bind_session(None, first), None)
+        with self.assertRaises(ValueError):
+            bind_session(model, "not-an-id")
+        models = ModelSet.from_config({"base_url": stub.base + "/v1", "embedding": {"model": "e"},
+                                       "text": {"model": "t", "headers": {"X-Example-Session": "{session}"}},
+                                       "decision": {"via": "text"}}, environ={})
+        session_set = models.for_session(first)
+        self.assertIsNot(session_set.text, models.text)
+        self.assertIs(session_set.embedding, models.embedding)       # no {session} there
+        self.assertIsInstance(session_set.decision, TextBackedDecision)
+        stub.requests.clear()
+        session_set.text.chat_json([], {}, "t")
+        session_set.decision.evaluate({}, QUESTIONS)
+        self.assertEqual([sent(r, "X-Example-Session") for r in stub.requests], [[first], [first]])
+        quiet = ModelSet.from_config({"base_url": stub.base + "/v1", "text": {"model": "t"}}, environ={})
+        self.assertIs(quiet.for_session(first), quiet)
+
+    def test_a_header_breaking_a_rule_is_refused_without_quoting_it(self):
+        secret = "s3cret"
+        bad = [{name: secret} for name in RESERVED_HEADERS]
+        bad += [{"authorization": secret}, {"PROXY-AUTHORIZATION": secret}, {"uSeR-aGeNt": secret},
+                {f"X-{secret} bad": "1"}, {f"{secret}:x": "1"}, {"": secret}, {f"X-A\r\n{secret}": "1"},
+                {f"X-{secret}\u71c8": "1"}, {"X-A": f"{secret}\r\nX-Injected: 1"}, {"X-A": f"{secret}\n"},
+                {"X-A": f"{secret}\x00"}, {"X-A": f"{secret}\x7f"}, {"X-A": f"{secret}\t"}, {"X-A": f"{secret}\u71c8"},
+                {"X-A": ""}, {"X-A": f" {secret}"}, {"X-A": f"{secret} "}, {"X-A": 7}, {"X-A": None}, {"X-A": [secret]},
+                {"X-A": secret, "x-a": secret}, {f"X-{i}-{secret}": "1" for i in range(MAX_HEADERS + 1)},
+                {"X-A": secret * 200}, {"X-A": secret + "{session}" * 30}]
+        for headers in bad:
+            builds = (lambda h: check_headers(h), lambda h: Endpoint("http://127.0.0.1:9/v1", headers=h),
+                      lambda h: OpenAICompatible("http://127.0.0.1:9/v1", "m", headers=h),
+                      lambda h: OpenAIEmbedding("http://127.0.0.1:9/v1", "e", headers=h),
+                      lambda h: ModelSet.from_config({"base_url": "http://127.0.0.1:9/v1",
+                                                      "text": {"model": "t", "headers": h}}, environ={}))
+            for build in builds:
+                with self.subTest(headers=repr(headers)[:50]), self.assertRaises(ValueError) as caught:
+                    build(headers)
+                self.assertNotIn(secret, str(caught.exception))
+        for shape in ("X-A: 1", ["X-A"], [("X-A", "1", "2")], 5):
+            with self.subTest(shape=shape), self.assertRaises(ValueError):
+                check_headers(shape)
+        for options in ([secret], [f"{secret}:1"], ["=1"], [f"Cookie={secret}"], [f"X-A={secret}", f"x-A={secret}"]):
+            with self.subTest(options=options), self.assertRaises(ValueError) as caught:
+                parse_header_options(options)
+            self.assertNotIn(secret, str(caught.exception))
+        self.assertEqual(parse_header_options(["X-A=1=2", "X-B={session}"]), (("X-A", "1=2"), ("X-B", "{session}")))
+        self.assertEqual(len(check_headers({f"X-{i}": "1" for i in range(MAX_HEADERS)})), MAX_HEADERS)
+        self.assertEqual(check_headers({"X-A": "v" * (MAX_HEADER_BYTES - 3)}), (("X-A", "v" * (MAX_HEADER_BYTES - 3)),))
+        with self.assertRaises(ValueError):
+            check_headers({"X-A": "v" * (MAX_HEADER_BYTES - 2)})
+        for config, why in (({"headers": {"X-A": "1"}}, "unknown keys"),
+                            ({"text": {"model": "t"}, "decision": {"via": "text", "headers": {"X-A": "1"}}}, "via text"),
+                            ({"text": {"model": "t", "headers": "X-A: 1"}}, "object")):
+            with self.subTest(config=config), self.assertRaises(ValueError) as caught:
+                ModelSet.from_config({"base_url": "http://127.0.0.1:9/v1", **config}, environ={})
+            self.assertIn(why, str(caught.exception))
+
+    def test_header_values_never_appear_in_errors_reprs_or_logs(self):
+        secret = "hdr-s3cret-91c2"
+        headers = {"X-Example-Session": f"{secret}-{{session}}", "X-Token": secret}
+
+        def leaky(handler):
+            seen = " ".join(f"{k}={v}" for k, v in handler.headers.items())
+            return 500, {"_reason": f"Broken {seen}", "X-Echo": seen}, f"echo {seen}".encode()
+        stub = Stub(self, {path: leaky for path in every_route()})
+        adapters = [OpenAICompatible(stub.base + "/v1", "m", headers=headers),
+                    OpenAIEmbedding(stub.base + "/v1", "e", headers=headers),
+                    OpenAISpeech(stub.base + "/v1", "s", voice="v", headers=headers),
+                    OpenAITranscription(stub.base + "/v1", "r", headers=headers),
+                    DecisionHTTP(stub.base + "/v1", headers=headers),
+                    OpenAICompatible("http://127.0.0.1:9/v1", "m", headers=headers)]          # nothing listens there
+        log = io.StringIO()
+        handler = logging.StreamHandler(log)
+        root = logging.getLogger()
+        root.addHandler(handler)
+        old_level = root.level
+        root.setLevel(logging.DEBUG)
+        shown = [repr(a) for a in adapters] + [repr(a.endpoint) for a in adapters]
+        try:
+            for call in (lambda: adapters[0].chat_json([], {}, "t"), lambda: adapters[1].embed(["a"]),
+                         lambda: adapters[2].synthesize(None, "x"), lambda: adapters[3].transcribe(b"RIFF"),
+                         lambda: adapters[5].chat_json([], {}, "t")):
+                try:
+                    call()
+                except Exception as failure:          # whatever it is, what it says is checked
+                    shown += [str(failure), repr(failure), error_category(failure)]
+                    if isinstance(failure, urllib.error.HTTPError):
+                        shown += [str(failure.reason), str(dict(failure.headers or {})), str(failure.url)]
+                        self.assertTrue(failure.fp.closed)               # nothing the server sent is kept
+            shown.append(json.dumps(adapters[4].evaluate({}, QUESTIONS)))
+        finally:
+            root.removeHandler(handler)
+            root.setLevel(old_level)
+        self.assertEqual(len(stub.requests), 5)
+        self.assertTrue(all(sent(r, "X-Token") == [secret] for r in stub.requests))    # it was sent
+        text = "\n".join(shown) + log.getvalue()
+        self.assertNotIn(secret, text)
+        self.assertIn("HTTPError, HTTP 500", text)
+        self.assertEqual(adapters[0].endpoint.header_names, ("X-Example-Session", "X-Token"))
 
 
 class AdapterShapeTests(unittest.TestCase):

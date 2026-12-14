@@ -73,6 +73,7 @@ seed audit kernel/runtime/examples/mistweir --strict
 seed preview kernel/runtime/examples/mistweir/zones/zone-001 --pack-root kernel/runtime/examples/mistweir
 seed play <zone> --pack-root <pack> --base-url <url> --model <name>      # 金鑰只從 SEED_LLM_API_KEY 讀
 seed play <zone> ... --user-agent my-game/1.0          # 換掉預設的 User-Agent（the-seed/<版號>）
+seed play <zone> ... --header 'X-Example-Session={session}'   # 額外的請求標頭（可重複）；{session} 是這個 session 專用的 id
 seed play <zone> ... --save saves/one                  # 每個動作後寫 world.json；目錄裡已有存檔就接著玩
 seed play <zone> ... --memory saves/one                # 同上，另外記 NPC 記憶（--memory 就是同一個存檔目錄）
 seed play <zone> ... --memory saves/one --decision-via-text   # 記憶召回用文字模型代答篩選；--models FILE 一次設定全部能力
@@ -86,6 +87,8 @@ seed-mcp --root <pack> --checkout <the-seed 的 clone>          # 不是從 chec
 ```
 
 模型請求一律帶 `User-Agent: the-seed/<版號>`（現在是 `the-seed/0.1.0`），不用 HTTP 函式庫的預設值：有些服務會直接拒絕函式庫的預設值。`seed play`／`seed preview`／`seed probe` 的 `--user-agent`，或 models 設定檔的 `user_agent`（最上層是全部能力的預設，各能力區段可以各自設定），可以換掉它：只能是可印的 ASCII（不含控制字元，頭尾不能是空白），最多 256 個字元；`--user-agent` 會蓋過設定檔裡的每一個。
+
+有些相容端點需要額外的請求標頭，例如每段對話固定的 session id：`--header 'X-Example-Session={session}'`（`seed play`、`seed preview`、`seed probe` 都有，可以重複給）。值裡的 `{session}` 會換成一個隨機 id（uuid4）：每個 `Session` 建立時產生一個、整段遊玩都用它，`seed probe` 則是整輪試探共用一個；它只來自亂數，不從金鑰、使用者或世界包推得。models 設定檔的每個能力區段可以有自己的 `headers`（例如只有文字模型要帶，決策與向量不帶）；`--header` 給的是文字模型，同名（不分大小寫）的會蓋過設定檔裡的。規則：最多 16 個；名稱必須是 HTTP 的 token，同一個名稱只能出現一次；值只能是可印的 ASCII，不能是空的、頭尾不能是空白；每個標頭的名稱加上實際送出的值最多 1 KiB。`Authorization`、`Proxy-Authorization`、`Host`、`Content-Length`、`Content-Type`、`Transfer-Encoding`、`Connection`、`Cookie`、`User-Agent`（請用 `--user-agent`），以及其他控制連線的標頭（`Keep-Alive`、`Proxy-Connection`、`TE`、`Trailer`、`Upgrade`、`Expect`）一律拒絕，不分大小寫。標頭的值可能帶著 token，所以錯誤訊息、`repr()`、日誌與報告都不會出現它，錯誤只說是第幾個標頭。
 
 每個 `seed` 子指令跑的都是它所取代的舊入口的同一段程式，輸出相同（`tests/test_cli.py` 逐位元組比對）。不安裝也能用：舊的入口（`kernel/runtime/seed_runtime.py`、`kernel/runtime/boundary_probe.py`、`scripts/seed_mcp.py`、`scripts/nexus_convert.py`）會自己把 `sdk/python/*/src` 加進 `sys.path`，參數與輸出照舊，也照舊提供原本的名稱給 import 它們的程式。
 

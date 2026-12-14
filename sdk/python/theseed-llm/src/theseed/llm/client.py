@@ -6,12 +6,15 @@ configured endpoint only, built from its parsed parts (scheme, authority, path a
 refused when the endpoint is configured); redirects are refused; proxies from the environment are ignored; the key comes
 from SEED_LLM_API_KEY or another variable named SEED_<NAME> (`resolve_api_key`), and is sent as a bearer token and never
 shown; every request says `User-Agent: the-seed/<version>` (`USER_AGENT`) unless a `user_agent` replaces it, never the
-library's own; a response is read up to a byte limit and no further; JSON is checked for nesting depth and Unicode before
-anyone walks it; and a failure says its category and HTTP status, never its message, its URL or its body.
+library's own; extra headers (`check_headers`) are sent as configured, never shown, and `{session}` in one of their
+values is an id made once per Session (`new_session_id`, `bind_session`); a response is read up to a byte limit and no
+further; JSON is checked for nesting depth and Unicode before anyone walks it; and a failure says its category and HTTP
+status, never its message, its URL or its body.
 """
 
 from __future__ import annotations
 
+import copy
 import email.message
 import http.client
 import io
@@ -24,6 +27,7 @@ import secrets
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 from theseed.core.errors import UnusableResponse
 from theseed.core.text import _short, decoded_nodes
@@ -94,6 +98,86 @@ def check_user_agent(value) -> str:
             or value != value.strip()):
         raise ValueError(BAD_USER_AGENT)
     return value
+
+
+MAX_HEADERS = 16                # extra headers of one endpoint
+MAX_HEADER_BYTES = 1024         # one extra header: its name and its value as sent
+#: In an extra header's value, replaced by the id of the Session (or probe run) the request belongs to.
+SESSION_PLACEHOLDER = "{session}"
+#: What an extra header may not set, in any case: what the client sets itself, credentials, and what frames the
+#: connection or the body. The User-Agent has an option of its own.
+RESERVED_HEADERS = ("Authorization", "Proxy-Authorization", "Host", "Content-Length", "Content-Type", "Transfer-Encoding",
+                    "Connection", "Cookie", "User-Agent", "Keep-Alive", "Proxy-Connection", "TE", "Trailer", "Upgrade",
+                    "Expect")
+_RESERVED = {name.lower(): name for name in RESERVED_HEADERS}
+_TOKEN_RE = re.compile(r"\A[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")        # an HTTP field name (RFC 9110 token)
+_SESSION_ID_RE = re.compile(r"\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z")
+_SESSION_ID_CHARS = 36
+
+
+def new_session_id() -> str:
+    """A fresh id for `{session}`: a random uuid4, made from randomness alone (never from a key, a user or a pack)."""
+    return str(uuid.uuid4())
+
+
+def _check_session_id(session_id) -> str:
+    if not isinstance(session_id, str) or not _SESSION_ID_RE.match(session_id):
+        raise ValueError("a session id is a random uuid4 (new_session_id())")
+    return session_id
+
+
+def check_headers(headers) -> tuple[tuple[str, str], ...]:
+    """Extra request headers (a mapping, or (name, value) pairs, in order) as (name, value) pairs, when they may be sent:
+    at most MAX_HEADERS; a name is an HTTP token (RFC 9110) that is none of RESERVED_HEADERS and appears once (any case);
+    a value is printable ASCII, not empty, with no space at either end; a header, name and value as sent (every
+    `{session}` replaced by an id), is at most MAX_HEADER_BYTES. ValueError otherwise, naming a header by its position
+    only: a value can carry a token, and a name that is not one can be a pasted secret, so neither is ever echoed."""
+    if headers is None:
+        return ()
+    if isinstance(headers, dict):
+        pairs = list(headers.items())
+    elif isinstance(headers, (list, tuple)) and all(isinstance(p, (list, tuple)) and len(p) == 2 for p in headers):
+        pairs = [tuple(p) for p in headers]
+    else:
+        raise ValueError("headers are an object of names and values")
+    if len(pairs) > MAX_HEADERS:
+        raise ValueError(f"at most {MAX_HEADERS} extra headers")
+    seen = set()
+    for number, (name, value) in enumerate(pairs, 1):
+        if not isinstance(name, str) or not _TOKEN_RE.match(name):
+            raise ValueError(f"header {number}: a name is an HTTP token (letters, digits and !#$%&'*+-.^_`|~)")
+        if name.lower() in _RESERVED:
+            raise ValueError(f"header {number}: may not set {_RESERVED[name.lower()]}"
+                             + (" (use the User-Agent option)" if name.lower() == "user-agent" else
+                                " (the client sets it, or it carries credentials or frames the request)"))
+        if name.lower() in seen:
+            raise ValueError(f"header {number}: the same name is given twice")
+        seen.add(name.lower())
+        if not isinstance(value, str) or not value or not _printable_ascii(value) or value != value.strip():
+            raise ValueError(f"header {number}: a value is printable ASCII (no control characters), not empty, "
+                             "with no space at either end (the value is not echoed)")
+        sent = len(name) + len(value) + value.count(SESSION_PLACEHOLDER) * (_SESSION_ID_CHARS - len(SESSION_PLACEHOLDER))
+        if sent > MAX_HEADER_BYTES:
+            raise ValueError(f"header {number}: a header, name and value as sent, is at most {MAX_HEADER_BYTES} bytes")
+    return tuple((name, value) for name, value in pairs)
+
+
+def parse_header_options(options) -> tuple[tuple[str, str], ...]:
+    """Repeated `--header NAME=VALUE` options as checked headers (`check_headers`); ValueError without echoing either."""
+    pairs = []
+    for number, option in enumerate(options or [], 1):
+        name, separator, value = option.partition("=") if isinstance(option, str) else ("", "", "")
+        if not separator:
+            raise ValueError(f"header {number}: give NAME=VALUE (the option is not echoed)")
+        pairs.append((name, value))
+    return check_headers(pairs)
+
+
+def bind_session(model, session_id: str):
+    """`model` for one Session: a copy whose `{session}` headers say `session_id`, from its class's `for_session`, or
+    `model` itself when it has no such method or nothing to bind (a stand-in, a fake, an adapter without `{session}`)."""
+    bind = getattr(type(model), "for_session", None)
+    return bind(model, session_id) if callable(bind) else model
 
 
 UNPARSEABLE_ENDPOINT = "（無法解析的端點）"
@@ -252,11 +336,14 @@ class Endpoint:
     `url(route)` is the URL of one route below it, built from those parts (`/v1?api-version=1` and `chat/completions` give
     `/v1/chat/completions?api-version=1`). `post` sends one request there and reads at most `limit` bytes of the answer
     (UnusableResponse when there are more); `post_json`, `post_multipart` and `post_for_bytes` build on it. Every request
-    says `User-Agent: <user_agent>` (`USER_AGENT` when None; `check_user_agent` decides what may be sent). Redirects are
-    refused, environment proxies ignored, and an error status is an HTTPError holding the status alone (`error_category`
-    is what a report may say about any failure). `repr()` shows the sanitised endpoint, never the key."""
+    says `User-Agent: <user_agent>` (`USER_AGENT` when None; `check_user_agent` decides what may be sent) and carries the
+    extra `headers` (`check_headers`), each `{session}` in a value replaced by `session_id` (a new random one when None;
+    `for_session` makes a copy that says another). Redirects are refused, environment proxies ignored, and an error status
+    is an HTTPError holding the status alone (`error_category` is what a report may say about any failure). `repr()`
+    shows the sanitised endpoint, never the key, never a header."""
 
-    def __init__(self, base_url: str, *, api_key: str | None = None, timeout: float = 600, user_agent: str | None = None):
+    def __init__(self, base_url: str, *, api_key: str | None = None, timeout: float = 600, user_agent: str | None = None,
+                 headers=None, session_id: str | None = None):
         parsed, host, _ = _split_endpoint(base_url)     # the port is checked here too, not at the first request
         if parsed.scheme not in ("http", "https") or not host:
             raise ValueError(BAD_BASE_URL) from None
@@ -266,6 +353,8 @@ class Endpoint:
         self._query = parsed.query
         self.api_key, self.timeout = api_key, timeout
         self.user_agent = USER_AGENT if user_agent is None else check_user_agent(user_agent)
+        self._headers = check_headers(headers)
+        self._session_id = new_session_id() if session_id is None else _check_session_id(session_id)
         # credentials never follow a redirect, ambient proxy variables are ignored, and an error keeps its status only
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, _QuietErrors)
         self.opener.addheaders = []         # the library's own User-Agent is never added; every request sets ours
@@ -274,9 +363,30 @@ class Endpoint:
         """The URL of `route` (a fixed path such as `embeddings`) below the endpoint; a query stays a query."""
         return f"{self._base}/{route}" + ("?" + self._query if self._query else "")
 
+    @property
+    def header_names(self) -> tuple[str, ...]:
+        """The names of the extra headers, in order (their values are never shown)."""
+        return tuple(name for name, _ in self._headers)
+
+    @property
+    def uses_session(self) -> bool:
+        """Whether an extra header's value holds `{session}`."""
+        return any(SESSION_PLACEHOLDER in value for _, value in self._headers)
+
+    def for_session(self, session_id: str) -> "Endpoint":
+        """This endpoint with `{session}` saying `session_id`: a copy, or this endpoint when no header holds `{session}`."""
+        _check_session_id(session_id)
+        if not self.uses_session or session_id == self._session_id:
+            return self
+        clone = copy.copy(self)
+        clone._session_id = session_id
+        return clone
+
     def post(self, route: str, body: bytes, content_type: str, *, limit: int = MAX_RESPONSE_BYTES) -> tuple[bytes, str]:
         """POST `body` to `route`: (the response bytes, at most `limit` of them, and the response's content type)."""
         headers = {"Content-Type": content_type, "User-Agent": self.user_agent}
+        for name, value in self._headers:          # no extra header can be one of the above (RESERVED_HEADERS)
+            headers[name] = value.replace(SESSION_PLACEHOLDER, self._session_id)
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         req = urllib.request.Request(self.url(route), data=body, headers=headers, method="POST")
@@ -315,7 +425,22 @@ class Endpoint:
         return f"Endpoint({self.shown()!r})"
 
 
-class OpenAICompatible:
+class EndpointAdapter:
+    """What every adapter on an `Endpoint` (its `endpoint`) shares: `for_session(session_id)` is the adapter for one
+    Session, a copy whose `{session}` headers say that id, or the adapter itself when none of its headers holds `{session}`."""
+
+    endpoint: Endpoint
+
+    def for_session(self, session_id: str):
+        endpoint = self.endpoint.for_session(session_id)
+        if endpoint is self.endpoint:
+            return self
+        clone = copy.copy(self)
+        clone.endpoint = endpoint
+        return clone
+
+
+class OpenAICompatible(EndpointAdapter):
     """Any endpoint that serves an OpenAI-compatible `/chat/completions` API with `response_format: json_schema`: the
     `TextGeneration` the engine uses over the network. It talks through the one `Endpoint` client, whose rules hold: the
     configured endpoint only, no redirects, no environment proxies, the key from SEED_LLM_API_KEY (or the variable a
@@ -324,8 +449,9 @@ class OpenAICompatible:
 
     def __init__(self, base_url: str, model: str, api_key: str | None = None, temperature: float = 0.8,
                  max_tokens: int = DEFAULT_MAX_TOKENS, extra: dict | None = None, timeout: int = 600, *,
-                 user_agent: str | None = None):
-        self.endpoint = Endpoint(base_url, api_key=api_key, timeout=timeout, user_agent=user_agent)
+                 user_agent: str | None = None, headers=None, session_id: str | None = None):
+        self.endpoint = Endpoint(base_url, api_key=api_key, timeout=timeout, user_agent=user_agent, headers=headers,
+                                 session_id=session_id)
         self.url = self.endpoint.url("chat/completions")
         self.model, self.temperature = model, temperature
         try:

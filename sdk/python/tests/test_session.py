@@ -7,6 +7,7 @@ covered by kernel/runtime's suites and the golden turns).
 
 from __future__ import annotations
 
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -18,7 +19,7 @@ for _src in sorted(HERE.parent.glob("*/src"), reverse=True):      # run from a c
     if str(_src) not in sys.path:
         sys.path.insert(0, str(_src))
 
-from theseed.llm import UnconfiguredText  # noqa: E402
+from theseed.llm import ModelSet, OpenAICompatible, UnconfiguredText  # noqa: E402
 from theseed.pack import load_zone  # noqa: E402
 from theseed.session import DISCARDED_TURN, Session, TurnResult  # noqa: E402
 from theseed.world import World  # noqa: E402
@@ -74,6 +75,19 @@ class SessionTests(unittest.TestCase):
             Session(world(), None, 10)                     # minutes_per_turn is a keyword
         with self.assertRaises(TypeError):
             session.act("我四處看看。", False)               # and so is advance
+
+    def test_each_session_has_its_own_id_for_the_session_header(self):
+        uuid4 = re.compile(r"\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z")
+        model = OpenAICompatible("http://127.0.0.1:9/v1", "m", headers={"X-Example-Session": "{session}"})
+        one, two = Session(world(), model), Session(world(), ModelSet(text=model))
+        self.assertRegex(one.session_id, uuid4)
+        self.assertNotEqual(one.session_id, two.session_id)
+        for session in (one, two):
+            self.assertIsNot(session.llm, model)                         # the session's own copy of the model
+            self.assertIs(session.llm.endpoint.for_session(session.session_id), session.llm.endpoint)
+        self.assertIs(two.models.text, two.llm)
+        plain = OpenAICompatible("http://127.0.0.1:9/v1", "m", headers={"X-Tenant": "lamps"})
+        self.assertIs(Session(world(), plain).llm, plain)                  # nothing to bind: the model itself
 
     def test_without_a_configured_model_a_turn_can_be_previewed_but_not_played(self):
         for model in (None, UnconfiguredText()):

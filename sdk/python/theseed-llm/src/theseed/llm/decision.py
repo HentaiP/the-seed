@@ -31,7 +31,7 @@ from typing import Literal, NotRequired, TypedDict
 
 from theseed.core.text import dump_json
 
-from .client import DECODE_ERRORS, TRANSPORT_ERRORS, Endpoint, error_category
+from .client import DECODE_ERRORS, TRANSPORT_ERRORS, Endpoint, EndpointAdapter, bind_session, error_category
 from .contracts import Capability, NotConfigured, UnconfiguredDecision, is_configured
 
 MAX_DECISION_BYTES = 24 * 1024        # state and questions, serialised together
@@ -192,6 +192,11 @@ class TextBackedDecision:
     def capabilities(self) -> Capability:
         return Capability(configured=is_configured(self.text))
 
+    def for_session(self, session_id: str):
+        """These decisions for one Session: over its text model's copy for that Session (`bind_session`)."""
+        text = bind_session(self.text, session_id)
+        return self if text is self.text else TextBackedDecision(text, self.temperature)
+
     def evaluate(self, state: dict, questions: dict) -> DecisionResult:
         if not is_configured(self.text):
             return dict(NOT_CONFIGURED, answers={})
@@ -212,15 +217,16 @@ class TextBackedDecision:
 
 # --------------------------------------------------------------------------- a dedicated service
 
-class DecisionHTTP:
+class DecisionHTTP(EndpointAdapter):
     """A dedicated decision service on the one HTTP client (`Endpoint`): `POST <base>/decide` with
     `{"model": <name, when one is given>, "state": ..., "questions": ...}`, answered by a DecisionResult
     (`{"status": ..., "answers": {...}}`), which is checked here like any other. Interface and wire shape only: the SDK
     ships no such service. A failed call is an "error" result whose `error` is the failure's category."""
 
     def __init__(self, base_url: str, model: str | None = None, *, api_key: str | None = None, timeout: float = 60,
-                 user_agent: str | None = None):
-        self.endpoint = Endpoint(base_url, api_key=api_key, timeout=timeout, user_agent=user_agent)
+                 user_agent: str | None = None, headers=None, session_id: str | None = None):
+        self.endpoint = Endpoint(base_url, api_key=api_key, timeout=timeout, user_agent=user_agent, headers=headers,
+                                 session_id=session_id)
         self.model = model
 
     def capabilities(self) -> Capability:

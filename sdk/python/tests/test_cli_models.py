@@ -10,6 +10,7 @@ from __future__ import annotations
 import http.server
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -30,6 +31,7 @@ EXAMPLE = REPO / "kernel" / "runtime" / "examples" / "mistweir"
 ZONE = EXAMPLE / "zones" / "zone-001"
 SEED = "import sys; from theseed.cli import main; sys.exit(main(sys.argv[1:]))"
 WARDEN = "艾德溫"
+UUID4 = re.compile(r"\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z")
 
 #: What the stub answers, by the name of the schema a request carries.
 ANSWERS = {
@@ -139,6 +141,51 @@ class CommandLineTests(unittest.TestCase):
                 self.assertIn("--user-agent:", err)
                 self.assertNotIn("s3cret", out + err)
         self.assertEqual(stub.requests, [])                                   # refused before anything was sent
+
+    def test_extra_headers_and_one_session_id_per_session(self):
+        stub = Stub(self)
+        options = ("--header", "X-Example-Session={session}", "--header", "X-Tenant=lamps-7")
+        runs = [self.play(stub, *options), self.play(stub, *options)]
+        plays = [stub.requests[:2], stub.requests[2:]]
+        runs.append(self.probe(stub, *options))
+        probe = stub.requests[4:]
+        for code, out, err in runs:
+            self.assertEqual(code, 0, err)
+        self.assertEqual([len(p) for p in plays], [2, 2])
+        self.assertEqual({r["body"]["model"] for r in probe}, {"m", "judge"})      # writer and judge alike
+        self.assertTrue(all(sent(r, "X-Tenant") == ["lamps-7"] for r in stub.requests))
+        ids = [{sent(r, "X-Example-Session")[0] for r in requests} for requests in (*plays, probe)]
+        self.assertEqual([len(found) for found in ids], [1, 1, 1])              # one id per session, one per probe run
+        ids = [found.pop() for found in ids]
+        self.assertEqual(len(set(ids)), 3)                                     # and a new one each time
+        for session in ids:
+            self.assertRegex(session, UUID4)
+        shown = "".join(out + err for _, out, err in runs)
+        self.assertIn("NPC 知識邊界試探報告", shown)
+        for value in ("lamps-7", *ids):
+            self.assertNotIn(value, shown)                                      # never printed, never in a report
+
+    def test_header_options_go_over_the_models_file_and_stay_with_the_text_model(self):
+        stub = Stub(self)
+        models = self.script.parent / "models.json"
+        models.write_text(json.dumps({"text": {"model": "m", "headers": {"X-Tenant": "from-file", "X-Kept": "kept"}},
+                                      "decision": {"via": "text"}}), encoding="utf-8")
+        code, _, err = self.play(stub, "--models", str(models), "--header", "x-tenant=from-option")
+        self.assertEqual(code, 0, err)
+        for request in stub.requests:
+            self.assertEqual(sent(request, "X-Tenant"), ["from-option"])
+            self.assertEqual(sent(request, "X-Kept"), ["kept"])
+
+    def test_a_header_that_cannot_be_sent_is_a_usage_error_that_does_not_echo_it(self):
+        stub = Stub(self)
+        for bad in ("Authorization=Bearer s3cret", "s3cret", "X-A=s3cret/燈", "X-A= s3cret", "User-Agent=s3cret"):
+            for command in (lambda *a: self.play(stub, *a), lambda *a: self.probe(stub, *a),
+                            lambda *a: seed("preview", str(ZONE), "--pack-root", str(EXAMPLE), *a)):
+                code, out, err = command("--header", bad)
+                self.assertEqual(code, 2, bad)
+                self.assertIn("--header:", err)
+                self.assertNotIn("s3cret", out + err)
+        self.assertEqual(stub.requests, [])
 
 
 if __name__ == "__main__":

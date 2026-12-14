@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from theseed.core.errors import DuplicateKeyError, MalformedResponse, UnusableResponse
 from theseed.core.sections import SEC_NOTE, SEC_PLAN
 from theseed.core.text import _jsonable, dump_json, has_visible_text
-from theseed.llm.client import DECODE_ERRORS, TRANSPORT_ERRORS, error_category
+from theseed.llm.client import DECODE_ERRORS, TRANSPORT_ERRORS, bind_session, error_category, new_session_id
 from theseed.llm.contracts import is_configured
 from theseed.llm.replies import unwrap
 from theseed.memory import RecallQuery, TierPolicy, cited
@@ -69,10 +69,14 @@ class Session:
     request is what it was without one); a store without a tier policy takes this zone's. `act()` plays a turn and
     returns a TurnResult; `preview()` returns the requests a turn would send, without sending anything; `advance()`
     moves the clock outside a turn (and consolidates when a day ends); `resume()` sets the session to a saved state.
+    `session_id` is a random id made for this session alone: a model whose extra headers hold `{session}` sends it in
+    every request of this session (`theseed.llm.bind_session`; the session uses that model's copy for it).
     """
 
     def __init__(self, world: World, models, *, memory=None, plan: bool = True, attempts: int = 2,
                  history_turns: int = 6, minutes_per_turn: int = 5):
+        self.session_id = new_session_id()
+        models = bind_session(models, self.session_id)
         llm = models if models is None or hasattr(models, "chat_json") else getattr(models, "text", None)
         self.models, self.memory = models, memory
         self.memory_policy: TierPolicy | None = None

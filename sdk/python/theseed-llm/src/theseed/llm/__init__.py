@@ -19,10 +19,12 @@ model's name.
 """
 
 from .adapters import OpenAIEmbedding, OpenAISpeech, OpenAITranscription
-from .client import (DECODE_ERRORS, DEFAULT_MAX_TOKENS, KEY_VARIABLE, MAX_AUDIO_BYTES, MAX_RESPONSE_BYTES,
-                     RESERVED_BODY_KEYS, TRANSPORT_ERRORS, USER_AGENT, VERSION, Endpoint, OpenAICompatible,
-                     check_extra_body, check_user_agent, decode_json_response, encode_multipart, error_category,
-                     parse_extra_body, request_parameters, resolve_api_key, sanitize_endpoint)
+from .client import (DECODE_ERRORS, DEFAULT_MAX_TOKENS, KEY_VARIABLE, MAX_AUDIO_BYTES, MAX_HEADER_BYTES, MAX_HEADERS,
+                     MAX_RESPONSE_BYTES, RESERVED_BODY_KEYS, RESERVED_HEADERS, SESSION_PLACEHOLDER, TRANSPORT_ERRORS,
+                     USER_AGENT, VERSION, Endpoint, EndpointAdapter, OpenAICompatible, bind_session, check_extra_body,
+                     check_headers, check_user_agent, decode_json_response, encode_multipart, error_category,
+                     new_session_id, parse_extra_body, parse_header_options, request_parameters, resolve_api_key,
+                     sanitize_endpoint)
 from .contracts import (Capability, CloneSpeech, Decision, Embedding, EmbeddingCapability, NotConfigured, Speech,
                         TextGeneration, Transcription, UnconfiguredDecision, UnconfiguredEmbedding, UnconfiguredSpeech,
                         UnconfiguredText, UnconfiguredTranscription, is_configured)
@@ -34,12 +36,15 @@ from .replies import MAX_RESPONSE_DEPTH, check_decoded_json, parse_model_json, u
 
 __all__ = ["Answer", "CAPABILITIES", "Capability", "CloneSpeech", "DECODE_ERRORS", "DEFAULT_MAX_TOKENS", "Decision",
            "DecisionHTTP", "DecisionInputError", "DecisionResult", "Embedding", "EmbeddingCapability", "Endpoint",
-           "FakeDecision", "FakeEmbedding", "FakeSpeech", "FakeText", "FakeTranscription", "KEY_VARIABLE",
-           "MAX_AUDIO_BYTES", "MAX_CRITERIA", "MAX_DECISION_BYTES", "MAX_RESPONSE_BYTES", "MAX_RESPONSE_DEPTH",
-           "ModelSet", "NotConfigured", "OpenAICompatible", "OpenAIEmbedding", "OpenAISpeech", "OpenAITranscription",
-           "Question", "RESERVED_BODY_KEYS", "ScriptError", "Speech", "TRANSPORT_ERRORS", "TextBackedDecision",
+           "EndpointAdapter", "FakeDecision", "FakeEmbedding", "FakeSpeech", "FakeText", "FakeTranscription",
+           "KEY_VARIABLE", "MAX_AUDIO_BYTES", "MAX_CRITERIA", "MAX_DECISION_BYTES", "MAX_HEADERS", "MAX_HEADER_BYTES",
+           "MAX_RESPONSE_BYTES", "MAX_RESPONSE_DEPTH", "ModelSet", "NotConfigured", "OpenAICompatible",
+           "OpenAIEmbedding", "OpenAISpeech", "OpenAITranscription", "Question", "RESERVED_BODY_KEYS",
+           "RESERVED_HEADERS", "SESSION_PLACEHOLDER", "ScriptError", "Speech", "TRANSPORT_ERRORS", "TextBackedDecision",
            "TextGeneration", "Transcription", "USER_AGENT", "UnconfiguredDecision", "UnconfiguredEmbedding",
-           "UnconfiguredSpeech", "UnconfiguredText", "UnconfiguredTranscription", "VERSION", "check_decoded_json",
-           "check_extra_body", "check_request", "check_result", "check_user_agent", "decision_schema", "decode_json_response", "encode_multipart", "error_category",
-           "is_configured", "parse_config", "parse_extra_body", "parse_model_json", "parse_script", "request_parameters",
-           "resolve_api_key", "sanitize_endpoint", "silent_wav", "unwrap"]
+           "UnconfiguredSpeech", "UnconfiguredText", "UnconfiguredTranscription", "VERSION", "bind_session",
+           "check_decoded_json", "check_extra_body", "check_headers", "check_request", "check_result",
+           "check_user_agent", "decision_schema", "decode_json_response", "encode_multipart", "error_category",
+           "is_configured", "new_session_id", "parse_config", "parse_extra_body", "parse_header_options",
+           "parse_model_json", "parse_script", "request_parameters", "resolve_api_key", "sanitize_endpoint",
+           "silent_wav", "unwrap"]

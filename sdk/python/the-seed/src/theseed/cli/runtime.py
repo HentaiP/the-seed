@@ -23,8 +23,8 @@ from theseed.core.limits import ValidationLimits
 from theseed.core.text import display_text, safe_line
 from theseed.fs.access import PackRoot
 from theseed.fs.saves import SaveRoot
-from theseed.llm.client import (RESERVED_BODY_KEYS, USER_AGENT, OpenAICompatible, check_user_agent, error_category,
-                                parse_extra_body, resolve_api_key)
+from theseed.llm.client import (MAX_HEADERS, RESERVED_BODY_KEYS, USER_AGENT, OpenAICompatible, check_user_agent,
+                                error_category, parse_extra_body, parse_header_options, resolve_api_key)
 from theseed.llm.models import MAX_CONFIG_BYTES, ModelSet, parse_config
 from theseed.memory import InMemoryStore, SqliteStore
 from theseed.pack.auditing import run_audit
@@ -98,6 +98,9 @@ def add_model_options(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--temperature", type=finite_number, default=0.8)
     ap.add_argument("--user-agent", metavar="TEXT", default=None,
                     help=f"the User-Agent every model request sends (default: {USER_AGENT}; printable ASCII, at most 256)")
+    ap.add_argument("--header", action="append", metavar="NAME=VALUE", default=None,
+                    help=f"an extra header of the text model's requests (repeatable, at most {MAX_HEADERS}); {{session}} "
+                         "in VALUE becomes an id made once per session; values are never printed")
 
 
 SIDE_CAPABILITIES = ("decision", "embedding", "speech", "transcription")
@@ -188,9 +191,11 @@ def print_preview(preview: dict) -> None:
           + display_text(json.dumps(preview["writer"]["schema"], ensure_ascii=False, indent=1)))
 
 
-def capability_config(args: argparse.Namespace, ap: argparse.ArgumentParser, extra: dict) -> dict | None:
+def capability_config(args: argparse.Namespace, ap: argparse.ArgumentParser, extra: dict,
+                      headers: tuple = ()) -> dict | None:
     """The configuration object `--models` and the per-capability options describe (None when none of them is given):
-    the file first, every option over it, and the text model from --base-url and --model when they are set."""
+    the file first, every option over it, and the text model from --base-url and --model when they are set; `headers`
+    (from --header) go to the text model, replacing the file's headers of the same names."""
     given = [c for c in SIDE_CAPABILITIES if getattr(args, f"{c}_model", None) or getattr(args, f"{c}_base_url", None)]
     if not (getattr(args, "models", None) or given or getattr(args, "decision_via_text", False)
             or getattr(args, "embedding_dimensions", None) is not None):
@@ -227,6 +232,11 @@ def capability_config(args: argparse.Namespace, ap: argparse.ArgumentParser, ext
         for name in ("text", *SIDE_CAPABILITIES):
             if isinstance(config.get(name), dict):
                 config[name] = {k: v for k, v in config[name].items() if k != "user_agent"}
+    filed = config.get("text").get("headers", {}) if isinstance(config.get("text"), dict) else None
+    if headers and isinstance(filed, dict):     # --header: the text model's, over the file's of the same name
+        given = {name.lower() for name, _ in headers}
+        kept = {k: v for k, v in filed.items() if k.lower() not in given}
+        config["text"] = {**config["text"], "headers": {**kept, **dict(headers)}}
     return config
 
 
@@ -270,12 +280,16 @@ def run(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
             check_user_agent(args.user_agent)
         except ValueError as e:     # the message never quotes the value
             ap.error(f"--user-agent: {e}")
+    try:
+        headers = parse_header_options(args.header)
+    except ValueError as e:         # nor does this one quote a name or a value
+        ap.error(f"--header: {e}")
     world = World(zone, seed=args.seed, start_minute=args.start_minute)
-    config = capability_config(args, ap, extra)
+    config = capability_config(args, ap, extra, headers)
     try:
         if config is None:
             models = OpenAICompatible(args.base_url, args.model, resolve_api_key(), args.temperature, extra=extra,
-                                      user_agent=args.user_agent) if args.base_url and args.model else None
+                                      user_agent=args.user_agent, headers=headers) if args.base_url and args.model else None
         else:
             models = ModelSet.from_config(config)
     except ValueError as e:     # the messages of these constructors never quote the value that was wrong

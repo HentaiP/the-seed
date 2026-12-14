@@ -7,6 +7,7 @@
 * `OpenAITranscription(base_url, model)`: `POST <base>/audio/transcriptions`, multipart `file`, `model` and (when given)
   `language`, answered by `{"text"}`.
 
+Every adapter takes the client's options (`api_key`, `timeout`, `user_agent`, `headers`, `session_id`: see `Endpoint`).
 Every answer is untrusted: it is read up to a byte limit, its JSON checked for depth and Unicode (`Endpoint`), and its
 shape checked here (one finite vector per text, all of one length; WAV bytes; one bounded string). A model name is an
 opaque string sent to the endpoint; an embedding's is also its index version key (`capabilities().model_id`).
@@ -17,7 +18,7 @@ from __future__ import annotations
 import math
 import re
 
-from .client import MAX_AUDIO_BYTES, Endpoint
+from .client import MAX_AUDIO_BYTES, Endpoint, EndpointAdapter
 from .contracts import Capability, EmbeddingCapability
 
 MAX_EMBEDDING_TEXTS = 256          # texts in one request
@@ -36,17 +37,18 @@ def _language(lang: str | None) -> str | None:
     return lang
 
 
-class OpenAIEmbedding:
+class OpenAIEmbedding(EndpointAdapter):
     """Vectors from an OpenAI-compatible `/embeddings` endpoint. `dimensions`, when given, is sent and every vector must
     have it; otherwise the first answer fixes it and every later one must agree. `capabilities()` states `model_id` (the
     model's name) and `dimensions` (0 until known): the key an index of these vectors is versioned by."""
 
     def __init__(self, base_url: str, model: str, *, api_key: str | None = None, dimensions: int | None = None,
-                 timeout: float = 60, user_agent: str | None = None):
+                 timeout: float = 60, user_agent: str | None = None, headers=None, session_id: str | None = None):
         if dimensions is not None and (isinstance(dimensions, bool) or not isinstance(dimensions, int)
                                        or not 1 <= dimensions <= MAX_DIMENSIONS):
             raise ValueError(f"dimensions is a number from 1 to {MAX_DIMENSIONS}")
-        self.endpoint = Endpoint(base_url, api_key=api_key, timeout=timeout, user_agent=user_agent)
+        self.endpoint = Endpoint(base_url, api_key=api_key, timeout=timeout, user_agent=user_agent, headers=headers,
+                                 session_id=session_id)
         self.model, self.asked, self.dimensions = model, dimensions, dimensions or 0
 
     def capabilities(self) -> EmbeddingCapability:
@@ -87,15 +89,16 @@ class OpenAIEmbedding:
         return vectors
 
 
-class OpenAISpeech:
+class OpenAISpeech(EndpointAdapter):
     """Speech from an OpenAI-compatible `/audio/speech` endpoint, as WAV. `voice_ref` is the name of one of the
     endpoint's voices (the adapter's `voice` when None)."""
 
     def __init__(self, base_url: str, model: str, *, voice: str | None = None, api_key: str | None = None,
-                 timeout: float = 120, user_agent: str | None = None):
+                 timeout: float = 120, user_agent: str | None = None, headers=None, session_id: str | None = None):
         if voice is not None and (not isinstance(voice, str) or not VOICE_RE.match(voice)):
             raise ValueError("a voice is a name of 1-64 letters, digits or _.:-")
-        self.endpoint = Endpoint(base_url, api_key=api_key, timeout=timeout, user_agent=user_agent)
+        self.endpoint = Endpoint(base_url, api_key=api_key, timeout=timeout, user_agent=user_agent, headers=headers,
+                                 session_id=session_id)
         self.model, self.voice = model, voice
 
     def capabilities(self) -> Capability:
@@ -118,13 +121,14 @@ class OpenAISpeech:
         return audio, {"format": "wav", "bytes": len(audio), "voice": voice}
 
 
-class OpenAITranscription:
+class OpenAITranscription(EndpointAdapter):
     """Text from an OpenAI-compatible `/audio/transcriptions` endpoint: the clip goes out as the multipart `file`
     (`audio.wav`, audio/wav) with `model`, `response_format=json` and, when given, `language`."""
 
     def __init__(self, base_url: str, model: str, *, api_key: str | None = None, timeout: float = 120,
-                 user_agent: str | None = None):
-        self.endpoint = Endpoint(base_url, api_key=api_key, timeout=timeout, user_agent=user_agent)
+                 user_agent: str | None = None, headers=None, session_id: str | None = None):
+        self.endpoint = Endpoint(base_url, api_key=api_key, timeout=timeout, user_agent=user_agent, headers=headers,
+                                 session_id=session_id)
         self.model = model
 
     def capabilities(self) -> Capability:

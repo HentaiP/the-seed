@@ -8,13 +8,16 @@ A configuration object (strict: unknown keys are refused, numbers are finite):
     {"base_url": "http://127.0.0.1:8080/v1",          default endpoint of every capability
      "api_key_env": "SEED_LLM_API_KEY",               default key variable (SEED_<NAME>)
      "user_agent": "my-game/1.0",                     default User-Agent (otherwise the-seed/<version>)
-     "text":          {"model": "...", "temperature": 0.8, "max_tokens": 1200, "extra_body": {...}},
+     "text":          {"model": "...", "temperature": 0.8, "max_tokens": 1200, "extra_body": {...},
+                       "headers": {"X-Example-Session": "{session}"}},
      "decision":      {"via": "text"}  or  {"model": "..."}           (a dedicated service: POST <base>/decide)
      "embedding":     {"model": "...", "dimensions": 256},
      "speech":        {"model": "...", "voice": "..."},
      "transcription": {"model": "..."}}
 
-Every capability section may also set its own `base_url`, `api_key_env`, `timeout` and `user_agent`. A section without a `model` (and
+Every capability section may also set its own `base_url`, `api_key_env`, `timeout` and `user_agent`, and `headers`: extra
+request headers of that capability only (`check_headers`: no credentials or framing headers, values never shown; every
+`{session}` in a value becomes an id made once per Session, `bind_session`). A section without a `model` (and
 a decision without `via: text`) leaves that capability unconfigured. Keys are never written in a configuration: it names
 the environment variable that holds one, and only a SEED_<NAME> variable may be named. Model names are opaque strings:
 nothing here, or anywhere in the engine, branches on one.
@@ -31,8 +34,8 @@ from dataclasses import dataclass
 from theseed.core.text import decoded_nodes
 
 from .adapters import OpenAIEmbedding, OpenAISpeech, OpenAITranscription
-from .client import (BAD_KEY_VARIABLE, DEFAULT_MAX_TOKENS, KEY_VARIABLE, KEY_VARIABLE_RE, OpenAICompatible, check_extra_body,
-                     check_user_agent)
+from .client import (BAD_KEY_VARIABLE, DEFAULT_MAX_TOKENS, KEY_VARIABLE, KEY_VARIABLE_RE, OpenAICompatible, bind_session,
+                     check_extra_body, check_headers, check_user_agent)
 from .contracts import (UnconfiguredDecision, UnconfiguredEmbedding, UnconfiguredSpeech, UnconfiguredText,
                         UnconfiguredTranscription, is_configured)
 from .decision import DecisionHTTP, TextBackedDecision
@@ -41,7 +44,7 @@ from .replies import _pairs_hook, check_decoded_json
 CAPABILITIES = ("text", "decision", "embedding", "speech", "transcription")
 _STAND_INS = {"text": UnconfiguredText, "decision": UnconfiguredDecision, "embedding": UnconfiguredEmbedding,
               "speech": UnconfiguredSpeech, "transcription": UnconfiguredTranscription}
-_COMMON = {"model", "base_url", "api_key_env", "timeout", "user_agent"}
+_COMMON = {"model", "base_url", "api_key_env", "timeout", "user_agent", "headers"}       # headers: never at the top
 _SECTION_KEYS = {"text": _COMMON | {"temperature", "max_tokens", "extra_body"},
                  "decision": _COMMON | {"via", "temperature"},
                  "embedding": _COMMON | {"dimensions"},
@@ -70,6 +73,11 @@ class ModelSet:
     def configured(self) -> dict[str, bool]:
         """Which capabilities a model serves."""
         return {name: is_configured(getattr(self, name)) for name in CAPABILITIES}
+
+    def for_session(self, session_id: str) -> "ModelSet":
+        """The set for one Session: every capability bound to `session_id` (`bind_session`); this set when none changes."""
+        bound = {name: bind_session(getattr(self, name), session_id) for name in CAPABILITIES}
+        return self if all(bound[name] is getattr(self, name) for name in CAPABILITIES) else ModelSet(**bound)
 
     @classmethod
     def from_config(cls, config: Mapping | None, *, environ: Mapping | None = None) -> "ModelSet":
@@ -147,6 +155,8 @@ def _build(config: Mapping, environ: Mapping) -> ModelSet:
         if via == "text":
             if "text" not in built:
                 raise ValueError("decision: via text needs a configured text model")
+            if "headers" in config["decision"]:
+                raise ValueError("decision: via text sends what the text model sends; give headers in the text section")
             temperature = _number(decision.get("temperature", 0.0), "decision: temperature", 0, 2)
             built["decision"] = TextBackedDecision(built["text"], temperature)
         elif via != "http":
@@ -176,6 +186,10 @@ def _make(name: str, section: Mapping, environ: Mapping):
     key = _key(section, environ)
     timeout = _number(section.get("timeout", 600 if name == "text" else 120), "timeout", 1, 3600)
     agent = {"user_agent": check_user_agent(section["user_agent"])} if "user_agent" in section else {}
+    if "headers" in section:
+        if not isinstance(section["headers"], Mapping):
+            raise ValueError("headers must be an object of names and values")
+        agent["headers"] = check_headers(dict(section["headers"]))
     if name == "text":
         extra = section.get("extra_body", {})
         if not isinstance(extra, dict):

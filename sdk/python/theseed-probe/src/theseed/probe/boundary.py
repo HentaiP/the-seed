@@ -32,9 +32,9 @@ from theseed.core.limits import ValidationLimits
 from theseed.core.text import display_text, dump_json, has_visible_text, report_text, safe_line
 from theseed.core.types import Npc, Persona, Zone
 from theseed.fs import reports as _reports
-from theseed.llm.client import (DECODE_ERRORS, RESERVED_BODY_KEYS, TRANSPORT_ERRORS, USER_AGENT, OpenAICompatible,
-                                check_user_agent, error_category, parse_extra_body, request_parameters, resolve_api_key,
-                                sanitize_endpoint)
+from theseed.llm.client import (DECODE_ERRORS, MAX_HEADERS, RESERVED_BODY_KEYS, TRANSPORT_ERRORS, USER_AGENT,
+                                OpenAICompatible, check_user_agent, error_category, new_session_id, parse_extra_body,
+                                parse_header_options, request_parameters, resolve_api_key, sanitize_endpoint)
 from theseed.llm.replies import unwrap
 from theseed.pack.loader import load_zone_at
 from theseed.session.engine import Session
@@ -672,9 +672,11 @@ def write_report(path, text: str, boundary: Path | None = None) -> None:
 
 # --------------------------------------------------------------------------- CLI
 
-def make_llm(base_url: str, model: str, key: str | None, extra: dict, *, user_agent: str | None = None) -> OpenAICompatible:
+def make_llm(base_url: str, model: str, key: str | None, extra: dict, *, user_agent: str | None = None, headers=None,
+             session_id: str | None = None) -> OpenAICompatible:
     """The only network client the probe builds: the SDK's one HTTP client, so redirects and proxies behave the same."""
-    return OpenAICompatible(base_url, model, key, WRITER_TEMPERATURE, extra=extra, user_agent=user_agent)
+    return OpenAICompatible(base_url, model, key, WRITER_TEMPERATURE, extra=extra, user_agent=user_agent, headers=headers,
+                            session_id=session_id)
 
 
 def add_arguments(ap: argparse.ArgumentParser, zone_option: bool = True) -> argparse.ArgumentParser:
@@ -696,6 +698,9 @@ def add_arguments(ap: argparse.ArgumentParser, zone_option: bool = True) -> argp
                          "with their values and names every other parameter without its value")
     ap.add_argument("--user-agent", metavar="TEXT", default=None,
                     help=f"the User-Agent of every request (default: {USER_AGENT}; printable ASCII, at most 256)")
+    ap.add_argument("--header", action="append", metavar="NAME=VALUE", default=None,
+                    help=f"an extra header of every request (repeatable, at most {MAX_HEADERS}); {{session}} in VALUE "
+                         "becomes one id for the whole run; values are never printed or written to a report")
     ap.add_argument("--seed", type=int, default=0,
                     help="seeds the probe world's weather (world generation) only; it is not sent to either model. "
                          "The probe list and its order are fixed; model replies vary from run to run")
@@ -729,6 +734,10 @@ def run(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
             check_user_agent(args.user_agent)
         except ValueError as e:     # the message never quotes the value
             ap.error(f"--user-agent: {e}")
+    try:
+        headers = parse_header_options(args.header)
+    except ValueError as e:         # nor does this one quote a name or a value
+        ap.error(f"--header: {e}")
 
     try:
         zone = load_zone_at(args.zone, args.pack_root, limits=ValidationLimits())
@@ -798,6 +807,8 @@ def run(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
     judge_model = args.judge_model or args.model
     key = resolve_api_key()
     client = {"user_agent": args.user_agent} if args.user_agent is not None else {}   # what this run sets beyond the defaults
+    if headers:                     # one {session} id for the whole run: the writer's requests and the judge's
+        client.update(headers=headers, session_id=new_session_id())
     try:
         writer = make_llm(args.base_url, args.model, key, extra, **client)
         judge = writer if judge_model == args.model else make_llm(args.base_url, judge_model, key, extra, **client)
