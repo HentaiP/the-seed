@@ -55,10 +55,11 @@ without them, refuses to start (exit status 2, one line on stderr) instead of de
 Writes
 ------
 Everything is written into a private temporary directory that is removed when the call ends,
-including when the call fails or the process is asked to stop with SIGTERM. SIGTERM is held back
-only while that directory is created and removed (so the two steps cannot be cut in half); the
-guarantee does not cover SIGKILL, a power loss, or a filesystem that refuses the removal (that
-is reported on stderr and the directory stays). `validate_zone_files` writes the caller's file
+including when the call fails or the process is asked to stop with SIGTERM or SIGHUP (exit status
+143 or 129; SIGINT unwinds as well, but is never held back). SIGTERM and SIGHUP are held back only
+while that directory is created and removed (so the two steps cannot be cut in half); the guarantee
+does not cover SIGKILL, a power loss, or a filesystem that refuses the removal (that is reported on
+stderr and the directory stays). `validate_zone_files` writes the caller's file
 contents there; `validate_zone` and `audit_pack` write the snapshot they validate there.
 
 The scratch directory is anchored the same way the source tree is. Its parent is chosen
@@ -154,9 +155,12 @@ RESULT_TOO_LARGE = ("the result would exceed the 256 KiB response budget; "
 #: passes none of these, so `seed_runtime.py --audit` behaves exactly as before.
 LIMITS = runtime.ValidationLimits()
 
-#: relpaths accepted by validate_zone_files: the files a zone may contain.
-ZONE_FILE_RE = re.compile(r"\A(?:README\.md|environment\.yaml|(?:npcs|quests)/[a-z0-9][a-z0-9-]{0,63}\.md)\Z")
-ZONE_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9-]{0,31}\Z")
+#: relpaths accepted by validate_zone_files: the files a zone may contain (the patterns also go into the
+#: input schemas, so they are written in the dialect both Python and JSON Schema read).
+ZONE_FILE_PATTERN = r"(?:README\.md|environment\.yaml|(?:npcs|quests)/[a-z0-9][a-z0-9-]{0,63}\.md)"
+ZONE_ID_PATTERN = r"[a-z0-9][a-z0-9-]{0,31}"
+ZONE_FILE_RE = re.compile(r"\A" + ZONE_FILE_PATTERN + r"\Z")
+ZONE_ID_RE = re.compile(r"\A" + ZONE_ID_PATTERN + r"\Z")
 NAME_PART_RE = re.compile(r"[^a-z0-9_]")
 
 #: Windows reads these stems as devices, with any extension: they must never name a written file.
@@ -252,67 +256,26 @@ def _reject_constant(name: str):
     raise _NonFiniteNumber(f"{name} is not a JSON number")
 
 
-def _repair_text(text: str) -> str | None:
-    """Combine escaped surrogate pairs into one character; None when a surrogate is unpaired."""
-    if not _SURROGATE_RE.search(text):
-        return text
-    try:
-        return text.encode("utf-16", "surrogatepass").decode("utf-16")
-    except UnicodeDecodeError:
-        return None
+def unwritable_reason(value: Any) -> str | None:
+    """Why `value` (parsed from one request line) cannot be written back as UTF-8 JSON; None when it can.
 
-
-def repair_surrogates(value) -> str | None:
-    """Rewrite escaped surrogate pairs in place (they are valid JSON for any non-BMP character).
-
-    Returns the reason when a surrogate is left unpaired — that text cannot be written back as
-    UTF-8, so it must not reach a response. Iterative: a deeply nested request must not recurse.
+    That is a lone surrogate escape (json.loads has already joined the escaped pairs, so one that is left
+    is unpaired) in a string or a key, or a number that is not finite (`1e999`). Iterative: a deeply
+    nested request must not recurse.
     """
-    if isinstance(value, str):          # a bare string is never echoed, but it must still be sound
-        return None if _repair_text(value) is not None else "an unpaired surrogate escape"
     stack = [value]
     while stack:
         item = stack.pop()
-        if isinstance(item, dict):
-            for key in list(item.keys()):
-                val = item[key]
-                if isinstance(key, str) and _SURROGATE_RE.search(key):
-                    fixed_key = _repair_text(key)
-                    if fixed_key is None:
-                        return "an unpaired surrogate escape"
-                    del item[key]
-                    key = fixed_key
-                if isinstance(val, str):
-                    fixed = _repair_text(val)
-                    if fixed is None:
-                        return "an unpaired surrogate escape"
-                    item[key] = fixed
-                else:
-                    stack.append(val)
-        elif isinstance(item, list):
-            for index, val in enumerate(item):
-                if isinstance(val, str):
-                    fixed = _repair_text(val)
-                    if fixed is None:
-                        return "an unpaired surrogate escape"
-                    item[index] = fixed
-                else:
-                    stack.append(val)
-    return None
-
-
-def non_finite_reason(value: Any) -> str | None:
-    """Why `value` holds a number JSON cannot represent (None when every number is finite)."""
-    stack = [value]
-    while stack:
-        item = stack.pop()
-        if isinstance(item, float):
+        if isinstance(item, str):
+            if _SURROGATE_RE.search(item):
+                return "an unpaired surrogate escape"
+        elif isinstance(item, float):
             if not math.isfinite(item):
                 return "a number that is not finite (NaN or Infinity)"
         elif isinstance(item, dict):
-            stack.extend(item.keys())
+            stack.extend(item)
             stack.extend(item.values())
-        elif isinstance(item, (list, tuple)):
+        elif isinstance(item, list):
             stack.extend(item)
     return None
 
@@ -1024,18 +987,8 @@ def open_file_beneath(root_fd: int, parts: list[str], label: str) -> tuple[int, 
         raise
 
 
-def entry_mode(dir_fd: int, name: str, label: str) -> int:
-    """The lstat() mode of one entry below an open directory (never follows a symlink)."""
-    try:
-        return os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode
-    except NotImplementedError:
-        raise ToolError(_NO_FD_OPS) from None
-    except OSError as exc:
-        raise _open_error(exc, f"{label}/{name}") from None
-
-
 def entry_mode_or_none(dir_fd: int, name: str, label: str) -> int | None:
-    """Like `entry_mode`, but a missing entry is None rather than an error."""
+    """The lstat() mode of one entry below an open directory (never follows a symlink); None when it is not there."""
     try:
         return os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode
     except FileNotFoundError:
@@ -1318,7 +1271,7 @@ def snapshot_zone(root_fd: int, parts: list[str], rel: str, zone_fd: int, dest_f
         kind = probe_kind(zone_fd, name, label)
         if kind is not None:
             mirror_file(root_fd, parts + [name], kind, dest_fd, name, f"{label}: {name}", budget)
-    for name in ("npcs", "quests"):
+    for name in CARD_DIRS:
         kind = probe_kind(zone_fd, name, label)
         if kind is not None:
             mirror_folder(root_fd, parts + [name], kind, dest_fd, name, label, budget)
@@ -1356,8 +1309,11 @@ def snapshot_zone_tree(root_fd: int, parts: list[str], rel: str, scratch: "Scrat
     return scratch.path / "zone"
 
 
-#: Names the runtime looks up by exactly this spelling, in any directory it reads.
-RUNTIME_NAMES = ("README.md", "environment.yaml", "npcs", "quests", "world-pack.yaml")
+#: What the runtime opens: these three files, and the `*.md` files directly inside `npcs` and `quests`. It
+#: looks all of them up by exactly this spelling, in any directory it reads.
+RUNTIME_FILES = ("README.md", "environment.yaml", "world-pack.yaml")
+CARD_DIRS = ("npcs", "quests")
+RUNTIME_NAMES = RUNTIME_FILES + CARD_DIRS
 _RUNTIME_FOLDED = {name.casefold(): name for name in RUNTIME_NAMES}
 
 
@@ -1381,14 +1337,17 @@ def runtime_spelling(dir_fd: int, name: str, siblings: set[str]) -> str:
 
 
 class _Walk:
-    """One open directory of the iterative tree walk, and the snapshot directory its files are copied into."""
+    """One open directory of the iterative tree walk, and the snapshot directory its files are copied into.
 
-    __slots__ = ("fd", "parts", "dest_fd", "owns_dest", "rel", "entries", "siblings", "next")
+    `cards` is set for `npcs` and `quests`, the directories whose `*.md` files the runtime reads.
+    """
+
+    __slots__ = ("fd", "parts", "dest_fd", "owns_dest", "rel", "entries", "siblings", "next", "cards")
 
     def __init__(self, fd: int, parts: list[str], dest_fd: int, owns_dest: bool, rel: str,
-                 entries: list[tuple[str, str]]):
+                 entries: list[tuple[str, str]], cards: bool = False):
         self.fd, self.parts, self.dest_fd, self.owns_dest = fd, parts, dest_fd, owns_dest
-        self.rel, self.entries, self.next = rel, entries, 0
+        self.rel, self.entries, self.next, self.cards = rel, entries, 0, cards
         self.siblings = {name for name, _ in entries}
 
     def close(self) -> None:
@@ -1401,14 +1360,18 @@ class _Walk:
 
 def snapshot_tree(root_fd: int, parts: list[str], rel: str, dest_fd: int,
                   skip: tuple[int, int] | None = None) -> None:
-    """Copy a whole subtree into the private directory `dest_fd`, for auditing.
+    """Copy what the runtime reads of a whole subtree into the private directory `dest_fd`, for auditing.
 
     An iterative walk (the number of open descriptors is the depth, never the width), at most
     MAX_SNAPSHOT_DEPTH directory levels deep, every entry visited charged to the budget. Every file and
-    directory is opened by its complete relative path from the root descriptor (open_beneath). Symlinks
-    and special files (FIFO, socket, device node) are refused: the audit must see exactly what the
-    runtime's own walk would, and it cannot represent either. `skip` is the (st_dev, st_ino) of a
-    directory that is not part of the pack, namely the scratch directory the snapshot is being
+    directory is opened by its complete relative path from the root descriptor (open_beneath). Every
+    directory is recreated (discovery looks for zones anywhere), but a file is copied only when the
+    runtime would open it (RUNTIME_FILES, and `*.md` directly inside `npcs` and `quests`): a model, a
+    texture or a recording is charged as an entry and otherwise ignored, as the runtime ignores it. A file
+    named `npcs` or `quests` is recreated empty, since only its type is ever looked at. Symlinks and
+    special files (FIFO, socket, device node) are refused wherever they are: the audit must see exactly
+    what the runtime's own walk would, and it cannot represent either. `skip` is the (st_dev, st_ino)
+    of a directory that is not part of the pack, namely the scratch directory the snapshot is being
     built in, which lives inside the audited tree whenever TMPDIR points there.
     """
     label = f"audit target {rel!r}"
@@ -1441,7 +1404,10 @@ def snapshot_tree(root_fd: int, parts: list[str], rel: str, dest_fd: int,
                                 "a pack that holds one cannot be audited")
             dest_name = runtime_spelling(walk.fd, name, walk.siblings)
             if kind == FILE:
-                copy_file(root_fd, walk.parts + [name], walk.dest_fd, dest_name, where, budget)
+                if dest_name in RUNTIME_FILES or (walk.cards and Path(dest_name).suffix == ".md"):
+                    copy_file(root_fd, walk.parts + [name], walk.dest_fd, dest_name, where, budget)
+                elif dest_name in CARD_DIRS:
+                    write_file_at(walk.dest_fd, dest_name, b"")
                 continue
             if len(stack) > MAX_SNAPSHOT_DEPTH:
                 raise ToolError(f"{where}: directories are nested more than "
@@ -1462,7 +1428,8 @@ def snapshot_tree(root_fd: int, parts: list[str], rel: str, dest_fd: int,
                 os.close(child)
                 os.close(dest_child)
                 raise
-            stack.append(_Walk(child, walk.parts + [name], dest_child, True, relname, entries))
+            stack.append(_Walk(child, walk.parts + [name], dest_child, True, relname, entries,
+                               dest_name in CARD_DIRS))
     finally:
         for walk in stack:
             walk.close()
@@ -1493,10 +1460,12 @@ def _exit_on_signal(signum, _frame) -> None:
     raise TerminationSignal(signum)
 
 
-def _hold() -> None:
-    """Enter a section in which a termination signal is deferred."""
-    global _critical
+def _hold(received: int | None = None) -> None:
+    """Enter a section in which a termination signal is deferred; `received` is one that has already landed."""
+    global _critical, _pending
     _critical += 1
+    if received is not None:
+        _pending = received
 
 
 def _release() -> None:
@@ -1780,25 +1749,30 @@ def private_scratch():
     A termination signal is deferred while the directory is created and while it is removed, so
     neither step can be cut in half. On the way in it is delivered inside the protected region, so
     the directory that now exists is removed on the way out; on the way out it is delivered after the
-    removal. Nothing here covers SIGKILL or a filesystem that refuses the removal: that is
-    reported on stderr and the directory stays.
+    removal. One that lands in the instant before the removal's section begins is raised by the
+    handler there, so that is caught and the section is entered anyway. Nothing here covers SIGKILL or
+    a filesystem that refuses the removal: that is reported on stderr and the directory stays.
     """
     _hold()
-    held = True
     try:
         scratch = create_scratch()
-        try:
-            held = False
-            _release()
-            yield scratch
-        finally:
-            _hold()
-            try:
-                scratch.remove()
-            finally:
-                _release()
+    except BaseException:
+        _release()
+        raise
+    try:
+        _release()
+        yield scratch
     finally:
-        if held:
+        received = None
+        while True:
+            try:
+                _hold(received)
+                break
+            except TerminationSignal as exc:
+                received = exc.signum
+        try:
+            scratch.remove()
+        finally:
             _release()
 
 
@@ -1806,14 +1780,14 @@ def private_scratch():
 
 
 def template_names(repo_fd: int) -> list[str]:
-    """The regular files in templates/ of the checkout the descriptor names, sorted."""
+    """The regular files in templates/ of the checkout the descriptor names, sorted (dotfiles are not templates)."""
     try:
         fd = open_below(repo_fd, ["templates"], "templates/")
     except ToolError as exc:
         raise ToolError(f"templates/ is missing from the repository checkout ({exc})") from None
     try:
         budget = SnapshotBudget("templates/", MAX_TEMPLATE_ENTRIES, 0)
-        return [name for name, kind in scan_dir(fd, "templates/", budget) if kind == FILE]
+        return [name for name, kind in scan_dir(fd, "templates/", budget) if kind == FILE and not name.startswith(".")]
     finally:
         os.close(fd)
 
@@ -1892,6 +1866,11 @@ def _string_array() -> dict:
     return {"type": "array", "items": {"type": "string"}}
 
 
+def _text(description: str, **constraints) -> dict:
+    """A string property of an input schema: its constraints, and what an agent needs to know to fill it in."""
+    return {"type": "string", **constraints, "description": description}
+
+
 ZONE_OUTPUT = {
     "errors": _string_array(),
     "zone_id": {"type": ["string", "null"]},
@@ -1938,6 +1917,26 @@ AVATAR_REQUIRED = ("avatar_id", "display_name", "origin_world")
 TEXT_FIELD_MAX = 200
 MAX_SKILLS = 256
 MAX_SKILL_NAME = 64
+
+_SKILLS = {"type": "object", "maxProperties": MAX_SKILLS,
+           "propertyNames": {"minLength": 1, "maxLength": MAX_SKILL_NAME},
+           "additionalProperties": {"type": "integer", "minimum": SKILL_RANGE[0], "maximum": SKILL_RANGE[1]}}
+AVATAR_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": list(AVATAR_REQUIRED),
+    "description": "來源世界的角色（欄位與 nexus/character-conversion.schema.json 一致）",
+    "properties": {
+        "avatar_id": _text("角色 id，[a-z0-9_-]{3,40}", pattern="^[a-z0-9_-]{3,40}$", minLength=3, maxLength=40),
+        "display_name": _text(f"顯示名稱（最多 {DISPLAY_NAME_MAX} 字元）", minLength=1, maxLength=DISPLAY_NAME_MAX),
+        "origin_world": _text(f"來源世界名稱（最多 {TEXT_FIELD_MAX} 字元）", minLength=1, maxLength=TEXT_FIELD_MAX),
+        "skills": {**_SKILLS, "description": "技能名稱 → 熟練度（0–1000 的整數）"},
+        "suspended_skills": {**_SKILLS, "description": "先前被擱置的技能（形狀同 skills）；轉入有魔法的世界時會恢復"},
+        "height_m": {"type": "number", "minimum": HEIGHT_RANGE[0], "maximum": HEIGHT_RANGE[1], "description": "身高（公尺）"},
+        "combat_level_normalized": {"type": "integer", "minimum": COMBAT_LEVEL_RANGE[0],
+                                    "maximum": COMBAT_LEVEL_RANGE[1], "description": "標準化戰鬥等級"},
+        "titles": {"type": "array", "maxItems": MAX_TITLES, "description": "榮譽稱號",
+                   "items": {"type": "string", "minLength": 1, "maxLength": MAX_TITLE_CHARS}},
+        "exclusive_items_count": {"type": "integer", "minimum": 0, "description": "來源世界專屬物品的數量（轉換時封存）"},
+    }}
 
 
 def _skill_map(value: Any, field: str) -> dict:
@@ -2176,7 +2175,8 @@ class SeedServer:
             Tool(
                 name="get_template",
                 description="取得 templates/ 中指定範本的全文（name 必須是 list_templates 列出的檔名，不是路徑）。",
-                input_schema=input_schema({"name": {"type": "string", "minLength": 1, "maxLength": 128}},
+                input_schema=input_schema({"name": _text("list_templates 列出的檔名（例：quest.md），不是路徑",
+                                                         minLength=1, maxLength=MAX_TEMPLATE_NAME_LENGTH)},
                                           ["name"]),
                 output_schema=output_schema({
                     "name": {"type": ["string", "null"]},
@@ -2190,7 +2190,7 @@ class SeedServer:
             Tool(
                 name="get_spec",
                 description=("取得一份規格全文。name 只接受白名單：" + "、".join(SPECS) + "。唯讀。"),
-                input_schema=input_schema({"name": {"type": "string", "enum": sorted(SPECS)}}, ["name"]),
+                input_schema=input_schema({"name": _text("規格名稱（白名單）", enum=sorted(SPECS))}, ["name"]),
                 output_schema=output_schema({
                     "name": {"type": ["string", "null"]},
                     "path": {"type": ["string", "null"]},
@@ -2206,7 +2206,8 @@ class SeedServer:
                 name="validate_zone",
                 description=("用 kernel runtime 的嚴格載入器驗證 --root 底下的一個區域目錄"
                              "（README.md／environment.yaml／npcs／quests），回傳所有錯誤。唯讀。"),
-                input_schema=input_schema({"path": {"type": "string", "minLength": 1, "maxLength": 512}},
+                input_schema=input_schema({"path": _text("區域目錄，相對於 --root（例：zones/zone-001）；不可是絕對路徑，不可含 ..",
+                                                         minLength=1, maxLength=MAX_PATH_LENGTH)},
                                           ["path"]),
                 output_schema=output_schema(ZONE_OUTPUT, ZONE_OUTPUT_REQUIRED),
                 empty=dict(ZONE_EMPTY),
@@ -2218,8 +2219,13 @@ class SeedServer:
                              "寫進私有暫存目錄後用同一套嚴格載入器驗證，結束即刪除。"),
                 input_schema=input_schema({
                     "files": {"type": "object", "minProperties": 1, "maxProperties": MAX_FILES,
-                              "additionalProperties": {"type": "string"}},
-                    "world_pack": {"type": "string"},
+                              "propertyNames": {"pattern": "^" + ZONE_FILE_PATTERN + "$"},
+                              "additionalProperties": {"type": "string", "maxLength": MAX_FILE_BYTES},
+                              "description": "relpath → 檔案內容。relpath 只能是 README.md、environment.yaml、npcs/<slug>.md、"
+                                             "quests/<slug>.md（slug 為 [a-z0-9][a-z0-9-]{0,63}）；最多 64 個檔案，"
+                                             "單檔最多 256 KiB（UTF-8 位元組），合計最多 2 MiB"},
+                    "world_pack": _text("world-pack.yaml 的內容；不給就沒有世界設定檔，驗證會回報找不到它",
+                                        maxLength=MAX_FILE_BYTES),
                 }, ["files"]),
                 output_schema=output_schema(ZONE_OUTPUT, ZONE_OUTPUT_REQUIRED),
                 empty=dict(ZONE_EMPTY),
@@ -2228,7 +2234,8 @@ class SeedServer:
             Tool(
                 name="audit_pack",
                 description="對 --root 底下的世界包執行 runtime 的 --audit（strict），回傳報告與結束碼。唯讀。",
-                input_schema=input_schema({"path": {"type": "string", "minLength": 1, "maxLength": 512}},
+                input_schema=input_schema({"path": _text("要稽核的目錄，相對於 --root（. 是整個世界包）；不可是絕對路徑，不可含 ..",
+                                                         minLength=1, maxLength=MAX_PATH_LENGTH)},
                                           ["path"]),
                 output_schema=output_schema({
                     "exit_status": {"type": "integer"},
@@ -2245,34 +2252,9 @@ class SeedServer:
                 description=("用 scripts/nexus_convert.py 的規則把角色轉換到另一個世界設定檔，"
                              "回傳含 integrity_hash 的 packet。target_profile 只接受 schema enum 列出的值。"),
                 input_schema=input_schema({
-                    "avatar": {
-                        "type": "object", "additionalProperties": False,
-                        "required": list(AVATAR_REQUIRED),
-                        "properties": {
-                            "avatar_id": {"type": "string", "pattern": "^[a-z0-9_-]{3,40}$",
-                                          "minLength": 3, "maxLength": 40},
-                            "display_name": {"type": "string", "minLength": 1,
-                                             "maxLength": DISPLAY_NAME_MAX},
-                            "origin_world": {"type": "string", "minLength": 1, "maxLength": TEXT_FIELD_MAX},
-                            "skills": {"type": "object", "maxProperties": MAX_SKILLS,
-                                       "propertyNames": {"minLength": 1, "maxLength": MAX_SKILL_NAME},
-                                       "additionalProperties":
-                                       {"type": "integer", "minimum": 0, "maximum": 1000}},
-                            "suspended_skills": {"type": "object", "maxProperties": MAX_SKILLS,
-                                                 "propertyNames": {"minLength": 1, "maxLength": MAX_SKILL_NAME},
-                                                 "additionalProperties":
-                                                 {"type": "integer", "minimum": 0, "maximum": 1000}},
-                            "height_m": {"type": "number", "minimum": HEIGHT_RANGE[0],
-                                         "maximum": HEIGHT_RANGE[1]},
-                            "combat_level_normalized": {"type": "integer",
-                                                        "minimum": COMBAT_LEVEL_RANGE[0],
-                                                        "maximum": COMBAT_LEVEL_RANGE[1]},
-                            "titles": {"type": "array", "maxItems": MAX_TITLES,
-                                       "items": {"type": "string", "minLength": 1,
-                                                 "maxLength": MAX_TITLE_CHARS}},
-                            "exclusive_items_count": {"type": "integer", "minimum": 0},
-                        }},
-                    "target_profile": {"type": "string", "enum": self.nexus_profiles()},
+                    "avatar": AVATAR_SCHEMA,
+                    "target_profile": _text("目標世界設定檔（scripts/nexus_convert.py 的 WORLD_PROFILES）",
+                                            enum=self.nexus_profiles()),
                 }, ["avatar", "target_profile"]),
                 output_schema=output_schema({"packet": {"type": ["object", "null"]}}, ["packet"]),
                 empty={"ok": False, "packet": None},
@@ -2283,9 +2265,10 @@ class SeedServer:
                 description=("依 templates/ 產生一個最小合規區域（回傳內容、不寫檔）："
                              "files 加上 world_pack，直接交給 validate_zone_files 就會通過。"),
                 input_schema=input_schema({
-                    "zone_id": {"type": "string", "minLength": 1, "maxLength": 32},
-                    "name": {"type": "string", "minLength": 1, "maxLength": 80},
-                    "en_name": {"type": "string", "maxLength": 120},
+                    "zone_id": _text("區域 id，[a-z0-9][a-z0-9-]{0,31}；NPC、任務與旗標的 id 都由它衍生",
+                                     pattern="^" + ZONE_ID_PATTERN + "$", minLength=1, maxLength=32),
+                    "name": _text("區域名稱（最多 80 字元；不可含 =）", minLength=1, maxLength=80),
+                    "en_name": _text("英文名稱（選填，最多 120 字元；省略時同 name；不可含 =）", maxLength=120),
                 }, ["zone_id", "name"]),
                 output_schema=output_schema({
                     "files": {"type": "object", "additionalProperties": {"type": "string"}},
@@ -2320,12 +2303,15 @@ class SeedServer:
             raise ToolError(f"cannot read the zone: {exc.strerror or exc}") from None
 
     # ---------------------------------------------------------------- tools
-    # ---------------------------------------------------------------- tools
 
     def tool_list_templates(self, args: dict) -> tuple[dict, str]:
         entries = []
         for name in self.templates:
-            text = self.template(name)
+            try:
+                text = self.template(name)
+            except ToolError as exc:            # one file that cannot be read must not hide the others
+                entries.append({"name": name, "description": f"(unreadable: {clip_chars(str(exc), 120)})", "bytes": 0})
+                continue
             entries.append({"name": name,
                             "description": template_description(name, text),
                             "bytes": utf8_len(text)})
@@ -2672,16 +2658,14 @@ class SeedServer:
                 return None
             echo = message.get("id")
             if isinstance(echo, str):
-                echo = _repair_text(echo)                # None when the id itself is the unpaired surrogate
+                echo = None if _SURROGATE_RE.search(echo) else echo     # the id itself may be the lone surrogate
             elif not _valid_id(echo):
                 echo = None
         return self.error(echo, -32700, f"parse error: request contains {problem}")
 
     def process_message(self, message, gate: "_BatchGate | None" = None) -> dict | None:
         """One JSON value that should be a request, notification or response object."""
-        problem = repair_surrogates(message)
-        if problem is None:
-            problem = non_finite_reason(message)
+        problem = unwritable_reason(message)
         if problem is not None:
             return self.unusable(message, problem)
         if not isinstance(message, dict):
@@ -2731,7 +2715,7 @@ class SeedServer:
         try:
             stdout.write(data)
             stdout.flush()
-        except (BrokenPipeError, ValueError):
+        except (OSError, ValueError):        # a closed pipe, EIO, ECONNRESET, a closed file: nobody is listening
             return False
         return True
 
@@ -2811,11 +2795,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--root", default=".",
                         help="trusted pack root for zone validation (default: current directory)")
     args = parser.parse_args(argv)
-    try:
-        # SIGTERM would otherwise kill the process with a temporary directory still on disk.
-        signal.signal(signal.SIGTERM, _exit_on_signal)
-    except ValueError:                    # not the main thread: nothing to install
-        pass
+    for name in ("SIGTERM", "SIGHUP"):    # either would otherwise kill the process with a temporary directory still on disk
+        try:
+            signal.signal(getattr(signal, name), _exit_on_signal)
+        except (AttributeError, ValueError):     # no such signal here, or not the main thread: nothing to install
+            pass
     out = sys.stdout.buffer
     sys.stdout = sys.stderr               # anything that is not a protocol message goes to stderr
     server = None

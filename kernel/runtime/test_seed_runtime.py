@@ -1108,6 +1108,17 @@ class ValidationLimitsTests(unittest.TestCase):
         self.assertTrue(any("unknown key" in e for e in errs), errs)
         self.assertTrue(all(len(e) < 1000 for e in errs), errs)
 
+    def test_a_value_that_fits_is_shown_the_way_the_command_line_always_showed_it(self):
+        for value in ([1, 2, {"a": "b"}], {"k": [1, 2]}, (1, 2), {1, 2}, [], {}, "text", 17, None):
+            self.assertEqual(S._short_repr(value), repr(value))
+        env = ENV.replace("temperature_c: 17", "temperature_c: [1, 2, {a: b}]")
+        self.assertIn("environment.yaml.atmosphere.temperature_c: invalid value [1, 2, {'a': 'b'}]",
+                      errors({"z/environment.yaml": env}))
+        self.assertEqual(S._short_repr(["x"] * 1000), "<list of 1000 items>")      # more items than characters fit
+        self.assertEqual(S._short_repr(b"x" * 1000), "<bytes of 1000 items>")
+        cut = S._short_repr(["x" * 50] * 20)                                       # few items, a long repr: cut
+        self.assertEqual((len(cut), cut[-1]), (S.MAX_DIAGNOSTIC_VALUE_CHARS + 1, "…"))
+
 
 def zone_of(files, limits=None):
     """The loaded Zone (not just its errors), optionally with validation budgets."""
@@ -1253,8 +1264,72 @@ class MalformedYamlTagTests(unittest.TestCase):
                 self.assertIn("environment.yaml: does not parse", report)
 
 
+class NumberLengthTests(unittest.TestCase):
+    """A number is one node however long it is, and building it can cost far more than reading it: a
+    sexagesimal integer (`1:1:1:...`) is quadratic. The guarded loader refuses one past `yaml_number_chars`."""
+
+    LIMITS = S.ValidationLimits()
+
+    def refused(self, document: str) -> None:
+        with self.assertRaises(S.yaml.YAMLError, msg=document[:40]) as caught:
+            S.load_yaml(document, self.LIMITS)
+        self.assertIn("a number is longer than 64 characters", str(caught.exception))
+
+    def test_the_length_is_counted_on_the_text_whatever_the_spelling(self):
+        self.assertEqual(self.LIMITS.yaml_number_chars, 64)
+        for literal in ("1:" * 40 + "1", "0x" + "f" * 64, "1" * 65, "-" + "1" * 64, "1_" * 64, "1." + "1" * 64,
+                        "1:" * 40 + "1.0", "!!int " + "7" * 65, "!!float " + "1" * 65):
+            with self.subTest(literal=literal[:24]):
+                self.refused(f"a: {literal}\n")
+                self.assertEqual(list(S.load_yaml(f"a: {literal}\n")), ["a"])      # the command line has no such limit
+
+    def test_a_number_at_the_cap_is_still_a_number(self):
+        for literal, value in (("1" * 64, int("1" * 64)), ("0x" + "f" * 62, int("f" * 62, 16)),
+                               ("1." + "1" * 62, float("1." + "1" * 62)),
+                               ("1:" * 31 + "1", sum(60 ** i for i in range(32)))):
+            with self.subTest(literal=literal[:24]):
+                self.assertEqual(S.load_yaml(f"a: {literal}\n", self.LIMITS), {"a": value})
+        self.assertEqual(S.load_yaml("a: 12345678\n", S.ValidationLimits(yaml_number_chars=8)), {"a": 12345678})
+        with self.assertRaises(S.yaml.YAMLError):
+            S.load_yaml("a: 123456789\n", S.ValidationLimits(yaml_number_chars=8))
+
+    def test_keys_and_nested_values_are_held_to_the_same_length(self):
+        long = "9" * 65
+        for document in (f"? {long}\n: 1", f"a: [1, {long}]", f"a: {{b: {long}}}", f"- {long}", f"a:\n  - b: [{long}]"):
+            self.refused(document + "\n")
+
+    def test_a_refused_number_is_never_constructed(self):
+        """Not 'it was quick enough here': the PyYAML constructor, where the quadratic work is, is not reached."""
+        def must_not_run(loader, node):
+            raise AssertionError("a number was constructed")
+        patched = {S._YAML_CORE + name: must_not_run for name in ("int", "float")}
+        with mock.patch.dict(S._UniqueKeyLoader.yaml_constructors, patched):
+            self.refused("a: " + ":".join(["1"] * 100_000) + "\n")          # one node of 200,000 characters
+            self.refused("a: " + ":".join(["1"] * 100_000) + ".0\n")
+            with self.assertRaises(AssertionError):                           # control: a short number does reach it
+                S.load_yaml("a: 12\n", self.LIMITS)
+
+    def test_it_is_that_files_error_wherever_the_number_is(self):
+        number = ":".join(["1"] * 80)
+        sites = {
+            "world-pack.yaml": {"world-pack.yaml": WP + f"x: {number}\n"},
+            "environment.yaml": {"z/environment.yaml": ENV.replace("temperature_c: 17", f"temperature_c: {number}")},
+            "README.md": {"z/README.md": f"---\nzone_id: z\nname: z\nx: {number}\n---\n\n# z\n"},
+            "npcs/a.md": {"z/npcs/a.md": npc(extra=f"height_m: {number}\n")},
+            "quests/q.md": {"z/quests/q.md": quest(f"quest_id: q\nrecommended_level: {number}\n")},
+        }
+        for site, files in sites.items():
+            errs = zone_of(files, self.LIMITS).errors
+            self.assertTrue(any(site in e and "does not parse" in e and "longer than 64" in e for e in errs), (site, errs))
+            self.assertFalse(any("Traceback" in e for e in errs), errs)
+            with TempPack(files) as root:
+                report = S.run_audit_report(root, strict=True, limits=self.LIMITS)
+            self.assertEqual((report.failed, report.code), (1, 1), site)
+            self.assertIn("longer than 64", report.text)
+
+
 class FlagAnalysisBudgetTests(unittest.TestCase):
-    """B2: the prerequisite analysis is iterative, sized before it is built, and bounded as it runs."""
+    """The prerequisite analysis is iterative, sized before it is built, and bounded as it runs."""
 
     LIMITS = S.ValidationLimits()
 
@@ -1528,7 +1603,7 @@ def zones_pack(count: int, manifest: str = WP, env: str = ENV, extra: dict | Non
 
 
 class BoundedDiagnosticsTests(unittest.TestCase):
-    """B1: diagnostics are bounded where they are produced (unknown keys, one file, one zone)."""
+    """Diagnostics are bounded where they are produced (unknown keys, one file, one zone)."""
 
     LIMITS = S.ValidationLimits()
 
@@ -1610,7 +1685,7 @@ class BoundedDiagnosticsTests(unittest.TestCase):
 
 
 class SharedManifestTests(unittest.TestCase):
-    """B1: a world-pack.yaml that many zones share is parsed once, and the audit report is built under a cap."""
+    """A world-pack.yaml that many zones share is parsed once, and the audit report is built under a cap."""
 
     LIMITS = S.ValidationLimits()
 
@@ -1660,7 +1735,7 @@ class SharedManifestTests(unittest.TestCase):
         self.assertTrue(report.text.startswith("# World-pack validation"))
 
     def test_an_invalid_shared_manifest_across_many_zones_stays_bounded(self):
-        """The review's reproduction: it used to cost memory and time proportional to zones x keys."""
+        """The reproduction: it used to cost memory and time proportional to zones x keys."""
         with TempPack(zones_pack(300, BAD_MANIFEST), base=False) as root:
             tracemalloc.start()
             started = time.perf_counter()
@@ -1701,7 +1776,7 @@ class SharedManifestTests(unittest.TestCase):
 
 
 class AggregateYamlBudgetTests(unittest.TestCase):
-    """B1: all the YAML one validation (or one audit) parses draws on one budget."""
+    """All the YAML one validation (or one audit) parses draws on one budget."""
 
     LIMITS = S.ValidationLimits()
 
@@ -1765,13 +1840,15 @@ class AggregateYamlBudgetTests(unittest.TestCase):
 
 
 class UnknownKeyRenderingTests(unittest.TestCase):
-    """M4: a YAML key is rendered with _short_repr and in bounded number, never with str()."""
+    """A YAML key is rendered with _short_repr and in bounded number, never with str().
 
-    LIMITS = S.ValidationLimits()
+    Only the command line's loader can hand such a key over: the guarded one refuses the number itself.
+    """
+
     HUGE = "0x" + "f" * 5000          # an integer of 20,000 bits: hexadecimal has no digit limit, str() does
 
     def test_the_premise_str_of_such_a_key_raises(self):
-        key = next(iter(S.load_yaml(f"? {self.HUGE}\n: 1\n", self.LIMITS)))
+        key = next(iter(S.load_yaml(f"? {self.HUGE}\n: 1\n")))
         with self.assertRaises(ValueError):
             str(key)
         self.assertEqual(S._short_repr(key), "<int>")
@@ -1779,29 +1856,25 @@ class UnknownKeyRenderingTests(unittest.TestCase):
     def test_a_huge_integer_key_in_a_phase_mapping_is_a_file_error(self):
         env = ENV + ("cycles:\n  - id: day\n    phases:\n      - id: dawn\n        duration_min: 10\n"
                      f"        temp_c_range: [1, 2]\n        ? {self.HUGE}\n        : 1\n")
-        for limits in (None, self.LIMITS):
-            with self.subTest(limits=bool(limits)):
-                zone = zone_of({"z/environment.yaml": env}, limits)
-                self.assertEqual(zone.errors, ["environment.yaml: cycles[0].phases[0]: unknown keys [<int>]"])
+        self.assertEqual(zone_of({"z/environment.yaml": env}).errors,
+                         ["environment.yaml: cycles[0].phases[0]: unknown keys [<int>]"])
 
     def test_a_huge_integer_key_in_a_quest_rule_mapping_is_a_file_error(self):
         front = f"quest_id: q\nflag_rules:\n  go:\n    ? {self.HUGE}\n    : 1\n"
-        for limits in (None, self.LIMITS):
-            with self.subTest(limits=bool(limits)):
-                zone = zone_of({"z/quests/q.md": quest(front)}, limits)
-                self.assertEqual(zone.errors, ["quests/q.md flag_rules.go: unknown keys [<int>]"])
+        self.assertEqual(zone_of({"z/quests/q.md": quest(front)}).errors,
+                         ["quests/q.md flag_rules.go: unknown keys [<int>]"])
 
     def test_a_huge_key_in_a_flag_rule_name_and_in_a_manifest_is_a_file_error_too(self):
-        zone = zone_of({"z/quests/q.md": quest(f"quest_id: q\nflag_rules:\n  ? {self.HUGE}\n  : {{}}\n")}, self.LIMITS)
+        zone = zone_of({"z/quests/q.md": quest(f"quest_id: q\nflag_rules:\n  ? {self.HUGE}\n  : {{}}\n")})
         self.assertEqual(zone.errors, ["quests/q.md flag_rules: invalid flag name <int>"])
-        zone = zone_of({"world-pack.yaml": WP + f"? {self.HUGE}\n: 1\n"}, self.LIMITS)
+        zone = zone_of({"world-pack.yaml": WP + f"? {self.HUGE}\n: 1\n"})
         self.assertEqual(zone.errors, ["world-pack.yaml: unknown key <int>"])
 
     def test_an_audit_reports_it_instead_of_raising(self):
         files = zones_pack(1, env=ENV + f"cycles:\n  - id: d\n    phases:\n      - id: a\n        duration_min: 1\n"
                                         f"        temp_c_range: [1, 2]\n        ? {self.HUGE}\n        : 1\n")
         with TempPack(files, base=False) as root:
-            report = S.run_audit_report(root, strict=True, limits=self.LIMITS)
+            report = S.run_audit_report(root, strict=True)
         self.assertEqual((report.failed, report.code), (1, 1))
         self.assertIn("unknown keys [<int>]", report.text)
 

@@ -87,11 +87,14 @@ MAX_DIAGNOSTIC_VALUE_CHARS = 200
 
 
 def _short_repr(value, limit: int = MAX_DIAGNOSTIC_VALUE_CHARS) -> str:
-    """repr() of a parsed value, capped: containers are described, long text is cut."""
-    if isinstance(value, (dict, list, tuple, set, frozenset)):
+    """repr() of a parsed value as the command line has always printed it, capped for the long ones.
+
+    Whatever fits is shown as it is, containers included (`invalid value [1, 2, {'a': 'b'}]`); a longer
+    repr is cut. A container with more items than `limit` cannot fit whatever they are, so it is
+    described by its size and its repr is never built.
+    """
+    if isinstance(value, (dict, list, tuple, set, frozenset, bytes)) and len(value) > limit:
         return f"<{type(value).__name__} of {len(value)} items>"
-    if isinstance(value, bytes):
-        return f"<bytes of {len(value)}>"
     if isinstance(value, str) and len(value) > limit:
         return repr(value[:limit])[:-1] + "…'"
     try:
@@ -298,7 +301,9 @@ class ValidationLimits:
     The MCP server passes these so one crafted world pack cannot turn a bounded request into
     unbounded work. `yaml_nodes` and `yaml_depth` bound a single document; `yaml_total_*` bound all the
     YAML one validation (or one whole audit) parses, so many small documents cannot add up to
-    unbounded work either. The cross-file analysis has its own budgets: `max_flags` and `max_edges`
+    unbounded work either. `yaml_number_chars` bounds one number literal: what a number costs to
+    construct is not covered by the node count (a sexagesimal `1:1:1:...` is one node, built by
+    quadratic big-integer arithmetic). The cross-file analysis has its own budgets: `max_flags` and `max_edges`
     (flag rules plus NPC `appears_when` entries) are checked before anything is built,
     `max_dependency_edges` counts the same graph after `npc_present` has been expanded into the
     NPCs' own requirements, `max_graph_steps` is the work the closure and the exclusion check may
@@ -314,6 +319,7 @@ class ValidationLimits:
 
     yaml_nodes: int = 50_000
     yaml_depth: int = 64
+    yaml_number_chars: int = 64
     yaml_total_nodes: int = 1_000_000
     yaml_total_bytes: int = 33_554_432
     yaml_total_docs: int = 20_000
@@ -403,6 +409,12 @@ def _file_scope(errors, label: str):
 #: local tags) is refused: timestamps stay strings on purpose, and the rest have no place in a zone.
 _YAML_CORE = "tag:yaml.org,2002:"
 _ALLOWED_EXPLICIT_TAGS = frozenset(_YAML_CORE + name for name in ("str", "int", "float", "bool", "null", "seq", "map"))
+#: Numbers are held to `ValidationLimits.yaml_number_chars`. An integer is the one scalar whose cost is not
+#: linear in its text: a sexagesimal one (`1:1:1:...`) is built by repeated big-integer multiplication, so
+#: a single node can cost minutes, and a decimal one is quadratic before Python 3.10.7 (no digit limit). A
+#: float is cut short by an overflow anyway but is held to the same length; no Seed field needs more than a
+#: few digits. The other constructors (`!!timestamp`, `!!binary`, `!!set`, `!!omap`) are linear, and refused by tag.
+_NUMBER_TAGS = frozenset(_YAML_CORE + name for name in ("int", "float"))
 
 
 class YamlBudgetSpent(Exception):
@@ -451,6 +463,13 @@ class _GuardedLoader(_UniqueKeyLoader):
         self._meter = meter
         self._depth = 0
         self._nodes = 0
+
+    def construct_object(self, node, deep=False):
+        if (node.tag in _NUMBER_TAGS and isinstance(node, yaml.ScalarNode)
+                and len(node.value) > self._limits.yaml_number_chars):
+            raise yaml.constructor.ConstructorError(
+                None, None, f"a number is longer than {self._limits.yaml_number_chars} characters", node.start_mark)
+        return super().construct_object(node, deep=deep)
 
     def compose_node(self, parent, index):
         if self.check_event(yaml.AliasEvent):

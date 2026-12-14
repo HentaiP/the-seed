@@ -6,7 +6,7 @@
 
 一個跑在 stdio 上的 JSON-RPC 2.0 伺服器（換行分隔，一行一個訊息），把 `kernel/runtime` 已經有的驗證能力與 `templates/` 的範本暴露成工具。
 
-**驗證邏輯不是另外寫一份。** `validate_zone` 直接呼叫 `kernel/runtime/seed_runtime.py` 的 `load_zone`，`audit_pack` 直接呼叫 `run_audit`，所以 MCP 給代理的錯誤訊息，跟 `python kernel/runtime/seed_runtime.py --audit ...` 印出來的是同一套程式產生的（`audit_pack` 的 `report` 就是那份報告原文，太長時截斷並在開頭註明完整報告的失敗數）。代理不必猜格式，也不必先寫檔才踩到錯誤。
+**驗證邏輯不是另外寫一份。** `validate_zone` 直接呼叫 `kernel/runtime/seed_runtime.py` 的 `load_zone`，`audit_pack` 對快照呼叫同一份檔案的 `run_audit_report`（`--audit` 的報告就是它組出來的），所以 MCP 給代理的錯誤訊息，跟 `python kernel/runtime/seed_runtime.py --audit ...` 印出來的是同一套程式產生的（`audit_pack` 的 `report` 就是那份報告原文，太長時截斷並在開頭註明完整報告的失敗數）。代理不必猜格式，也不必先寫檔才踩到錯誤。
 
 **兩個角色。** 大部分工具是唯讀的：讀規格、讀範本、驗證、稽核。唯一會把**你的內容**寫進磁碟的是 `validate_zone_files`：它把你給的檔案內容組進一個私有的暫存目錄，用同一套嚴格載入器驗證，呼叫結束就刪掉——代理可以「先在記憶體裡改到通過，再落地」。
 
@@ -14,7 +14,7 @@
 
 **快照不會靜默略過 runtime 會拒絕的東西。** runtime 讀取的路徑（`README.md`、`environment.yaml`、`npcs/`、`quests/`、其中的 `*.md`、最近的 `world-pack.yaml`）上若是型別不對的項目（目錄、FIFO、一般檔案冒充目錄……），`validate_zone` 會在快照裡放一個同樣錯誤型別的替身，讓 runtime 自己報出它對原件會報的那則錯誤：對同一份有問題的目錄，`validate_zone` 回傳的 `errors` 與直接跑 runtime 得到的是同一份（測試逐條比對）。尋找 `world-pack.yaml` 時，第一個存在的項目就是答案——就算它不是可用的檔案也一樣，不會往上找到更高層的那份。`audit_pack` 則拒絕含 FIFO、socket、裝置檔的目錄樹（見下），而不是把它們從快照裡悄悄拿掉。
 
-**快照取的是 runtime 會「查到」的東西，不是列舉出來「名字相同」的東西。** runtime 是用名稱去查（`README.md`、`environment.yaml`、`npcs`、`quests`、`world-pack.yaml`），在會忽略大小寫的檔案系統（macOS 預設）上，碟上寫成 `readme.md` 的檔案 runtime 一樣找得到。所以 `validate_zone` 對這五個名稱是直接用目錄描述符去查（`lstat`），用的就是檔案系統自己的規則；列舉目錄只用來計算項目預算與拒絕符號連結。`audit_pack` 是整棵樹照列舉複製，遇到「碟上拼法不同、但檔案系統把它當成 runtime 查的那個名稱」的項目（例如 `Environment.yaml`），快照裡改用 runtime 查找的拼法存放（區分大小寫的檔案系統上不會發生，名字原樣保留）。
+**快照取的是 runtime 會「查到」的東西，不是列舉出來「名字相同」的東西。** runtime 是用名稱去查（`README.md`、`environment.yaml`、`npcs`、`quests`、`world-pack.yaml`），在會忽略大小寫的檔案系統（macOS 預設）上，碟上寫成 `readme.md` 的檔案 runtime 一樣找得到。所以 `validate_zone` 對這五個名稱是直接用目錄描述符去查（`lstat`），用的就是檔案系統自己的規則；列舉目錄只用來計算項目預算與拒絕符號連結。`audit_pack` 走訪整棵樹、每個項目都計入預算，符號連結與特殊檔案一律拒絕，但**只複製 runtime 會打開的檔案**：`README.md`、`environment.yaml`、`world-pack.yaml`，以及直接放在 `npcs/`、`quests/` 裡的 `*.md`。模型、音訊、貼圖這類素材不複製，也不受單檔 1 MiB 與位元組預算限制——runtime 也不看它們（一個世界包的素材可以遠大於快照上限）。目錄一律照建（區域可以在任何一層）；名叫 `npcs` 或 `quests` 的一般檔案換成同名的空檔，因為 runtime 只看它的型別。遇到「碟上拼法不同、但檔案系統把它當成 runtime 查的那個名稱」的項目（例如 `Environment.yaml`），快照裡改用 runtime 查找的拼法存放（區分大小寫的檔案系統上不會發生，名字原樣保留）。
 
 ## 啟動
 
@@ -26,13 +26,13 @@ python3 scripts/seed_mcp.py --root .
 python3 scripts/test_seed_mcp.py
 ```
 
-需要 Python 3.10+ 與 PyYAML，以及 POSIX 的檔案描述符相對操作：`dir_fd=`（`open`、`stat`、`mkdir`、`unlink`、`rmdir`——讀來源樹與建立、清除私有暫存目錄都靠它）、不跟隨符號連結的 `stat`、對目錄描述符的 `os.scandir()`，與 `O_NOFOLLOW`、`O_NONBLOCK`、`O_DIRECTORY`、`O_NOCTTY`、`O_CLOEXEC` 這五個旗標（Linux 與 macOS 都有）。Linux 上若核心有 `openat2()`（5.6 以後）會優先用它解析路徑，沒有也不影響啟動（見「信任邊界與限制」）。**伺服器在碰任何檔案之前先檢查這些**：少了任何一項就不啟動——stderr 一行 `seed_mcp: unsupported platform: …`、結束碼 2、stdout 沒有任何輸出——不會退化成較弱的讀取，也不會啟動後才讓個別工具報錯。`--root` 不存在或不是目錄同樣是 stderr 一行加結束碼 2。stdout 只輸出協定訊息，其餘一律走 stderr；伺服器不寫 `.pyc`。
+需要 Python 3.10+ 與 PyYAML，以及 POSIX 的檔案描述符相對操作（**不支援 Windows**：那裡沒有這些操作，伺服器會以結束碼 2 退出；Linux 與 macOS 可用）：`dir_fd=`（`open`、`stat`、`mkdir`、`unlink`、`rmdir`——讀來源樹與建立、清除私有暫存目錄都靠它）、不跟隨符號連結的 `stat`、對目錄描述符的 `os.scandir()`，與 `O_NOFOLLOW`、`O_NONBLOCK`、`O_DIRECTORY`、`O_NOCTTY`、`O_CLOEXEC` 這五個旗標（Linux 與 macOS 都有）。Linux 上若核心有 `openat2()`（5.6 以後）會優先用它解析路徑，沒有也不影響啟動（見「信任邊界與限制」）。**伺服器在碰任何檔案之前先檢查這些**：少了任何一項就不啟動——stderr 一行 `seed_mcp: unsupported platform: …`、結束碼 2、stdout 沒有任何輸出——不會退化成較弱的讀取，也不會啟動後才讓個別工具報錯。`--root` 不存在或不是目錄同樣是 stderr 一行加結束碼 2。stdout 只輸出協定訊息，其餘一律走 stderr；伺服器不寫 `.pyc`。
 
 ## 工具一覽
 
 | 工具 | 用途 | 寫入 |
 | :--- | :--- | :--- |
-| `list_templates` | 列出 `templates/` 的每個範本（名稱、一行說明、大小） | 否 |
+| `list_templates` | 列出 `templates/` 的每個範本（名稱、一行說明、大小；`.` 開頭的檔案不算範本，讀不了的檔案列為 `(unreadable: …)`，不會讓整份清單失敗） | 否 |
 | `get_template {name}` | 取得範本全文；`name` 只能是清單裡的檔名（allowlist，不是路徑） | 否 |
 | `get_spec {name}` | 取得規格全文；白名單：`KERNEL_SPEC`、`CORE_MECHANICS_SPEC`、`NEXUS_PROTOCOL`、`RUNTIME_README`、`WORLD_PACK_SCHEMA`、`SENSORY_BUS_SCHEMA`、`COMBAT_PHYSICS_SCHEMA`、`AI_COLLABORATION` | 否 |
 | `validate_zone {path}` | 用 runtime 的嚴格載入器驗證 `--root/<path>` 這個區域目錄 | 只寫私有暫存目錄（快照） |
@@ -41,7 +41,7 @@ python3 scripts/test_seed_mcp.py
 | `nexus_convert {avatar, target_profile}` | 用 `scripts/nexus_convert.py` 的規則轉換角色，回傳含 `integrity_hash` 的 packet | 否 |
 | `scaffold_zone {zone_id, name, en_name?}` | 依 `templates/` 產生最小合規區域（回傳內容、不寫檔），本身可以通過 `validate_zone_files` | 否 |
 
-每個工具都有 `inputSchema`（JSON Schema，`additionalProperties: false`；沒有必填欄位時就不帶 `required`）與 `outputSchema`。**輸入的問題也是工具結果**：參數缺漏、多出不認得的參數、型別或範圍不對、路徑不合法，都是 `isError: true` 的一般結果，代理可以讀錯誤訊息自己修正。JSON-RPC 錯誤只留給「連工具都叫不出來」的情況：`tools/call` 少了 `name`、`arguments` 不是物件、工具名稱不存在（都是 `-32602`）。`structuredContent` 帶著同一份資料的機器可讀版本，`content` 是給人或代理直接讀的文字；兩者描述同一件事，也共同受單次回傳 256 KiB 的上限約束（見下）。
+每個工具都有 `inputSchema`（JSON Schema，`additionalProperties: false`；沒有必填欄位時就不帶 `required`）與 `outputSchema`。每個輸入欄位都附 `description`，伺服器實際檢查的規則也寫在 schema 裡（例如 `validate_zone_files.files` 的 `propertyNames` 是允許的 relpath 樣式、值有 `maxLength`），代理不必靠試錯。**輸入的問題也是工具結果**：參數缺漏、多出不認得的參數、型別或範圍不對、路徑不合法，都是 `isError: true` 的一般結果，代理可以讀錯誤訊息自己修正。JSON-RPC 錯誤只留給「連工具都叫不出來」的情況：`tools/call` 少了 `name`、`arguments` 不是物件、工具名稱不存在（都是 `-32602`）。`structuredContent` 帶著同一份資料的機器可讀版本，`content` 是給人或代理直接讀的文字；兩者描述同一件事，也共同受單次回傳 256 KiB 的上限約束（見下）。
 
 `ok: false` 一律對應 `isError: true`：可能是輸入不合法（路徑、檔名、大小、形狀），也可能是驗證真的沒過。`ok: true` 代表這個工具把它該做的事做完了；對 `validate_zone`／`validate_zone_files`／`audit_pack` 而言就是「沒有錯誤」。
 
@@ -68,7 +68,7 @@ python3 scripts/test_seed_mcp.py
 
 - `0`：通過。
 - `1`：有區域不合格，或根本找不到區域。
-- `2`：**稽核根本沒跑起來**。包括所有在稽核開始前就失敗的情況：缺少或不合法的 `path`（缺漏、絕對路徑、`..`、型別或長度不對、多出的參數）、目標不存在或不是目錄、目錄樹含符號連結或特殊檔案（FIFO、socket、裝置）、巢狀超過 32 層、快照超過預算。這些失敗的 `report`（與 `error`、`content` 的文字相同）就是失敗原因，不會是空字串。
+- `2`：**稽核根本沒跑起來**。包括所有在稽核開始前就失敗的情況：缺少或不合法的 `path`（缺漏、絕對路徑、`..`、型別或長度不對、多出的參數）、目標不存在或不是目錄、目錄樹含符號連結或特殊檔案（FIFO、socket、裝置）、巢狀超過 32 層、快照超過預算（項目數，以及 runtime 會讀的檔案的位元組）。這些失敗的 `report`（與 `error`、`content` 的文字相同）就是失敗原因，不會是空字串。
 
 `ok` 只在 `exit_status` 為 `0` 時是 true。每個失敗酬載的 `exit_status` 預設都是 `2`。
 
@@ -76,10 +76,10 @@ python3 scripts/test_seed_mcp.py
 
 ## 用戶端設定
 
-把這段放進支援 MCP 的用戶端設定（`command` 換成你環境裡的 Python，`--root` 指向世界包根目錄）：
+把這段放進支援 MCP 的用戶端設定（`command` 換成你環境裡的 Python 3.10+ 直譯器，`--root` 指向世界包根目錄）：
 
 ```json
-{"mcpServers": {"the-seed": {"command": "python", "args": ["scripts/seed_mcp.py", "--root", "."]}}}
+{"mcpServers": {"the-seed": {"command": "python3", "args": ["scripts/seed_mcp.py", "--root", "."]}}}
 ```
 
 `--root` 的相對路徑以啟動時的工作目錄為準。要驗證別的倉庫裡的世界包，把 `--root` 指到那個倉庫；`templates/` 與規格仍然讀本倉庫（`scripts/seed_mcp.py` 所在的 checkout），不受 `--root` 影響。
@@ -118,7 +118,7 @@ python3 scripts/test_seed_mcp.py
 
 - **不連網**：沒有任何 socket，不呼叫外部服務。
 - **不執行外部程式**：不 spawn 子行程，也不把使用者給的內容當程式執行。
-- **只有私有暫存目錄會被寫入**：`validate_zone_files` 用一個私有暫存目錄組出 `<tmp>/world-pack.yaml` 與 `<tmp>/zones/zone/...`；`validate_zone` 與 `audit_pack` 把快照寫進同一個機制開的目錄再驗證。成功、驗證失敗、丟錯、呼叫中途收到 `SIGTERM` 都會在呼叫結束時刪除。暫存目錄建不起來（`TMPDIR` 不存在、不可寫、不受信任，見下）是一般的工具錯誤，不是內部錯誤。**這項保證有範圍**：目錄的建立與刪除這兩段期間，`SIGTERM` 只被記下、等該段結束才生效（所以不會建到一半或刪到一半）；其餘時間收到 `SIGTERM` 會在下一個位元組碼邊界中斷呼叫，由 `finally` 清掉目錄。**不保證**：`SIGKILL`、斷電、作業系統層級的故障；以及檔案系統拒絕刪除的時候（會在 stderr 報告，目錄留在原地）。`SIGINT` 沒有延後機制。
+- **只有私有暫存目錄會被寫入**：`validate_zone_files` 用一個私有暫存目錄組出 `<tmp>/world-pack.yaml` 與 `<tmp>/zones/zone/...`；`validate_zone` 與 `audit_pack` 把快照寫進同一個機制開的目錄再驗證。成功、驗證失敗、丟錯、呼叫中途收到 `SIGTERM` 或 `SIGHUP`（終端機或父行程關閉時送的）都會在呼叫結束時刪除。暫存目錄建不起來（`TMPDIR` 不存在、不可寫、不受信任，見下）是一般的工具錯誤，不是內部錯誤。**這項保證有範圍**：目錄的建立與刪除這兩段期間，`SIGTERM` 與 `SIGHUP` 只被記下、等該段結束才生效（所以不會建到一半或刪到一半）；落在「刪除段開始前」那一瞬間的也一樣，伺服器接住後仍照常進入受保護段、刪完才把它再拋出；其餘時間收到會在下一個位元組碼邊界中斷呼叫，由 `finally` 清掉目錄。**不保證**：`SIGKILL`、斷電、作業系統層級的故障；以及檔案系統拒絕刪除的時候（會在 stderr 報告，目錄留在原地）。`SIGINT` 沒有延後機制。
   - **暫存目錄的位置是明確選出來、而且要受信任的。** `TMPDIR` 有設（非空字串）就**只**用它：必須是絕對路徑，沒有「退而求其次」——設錯了就是一則工具錯誤，訊息點名 `TMPDIR` 與原因，不會悄悄改用別處。沒設（或空字串）才依序試 `/tmp`、`/var/tmp`、`/usr/tmp`。**絕不會用目前工作目錄**（Python 的 `tempfile` 在所有候選都失敗時最後會退到那裡，所以本伺服器不用它）。選到的目錄只開啟一次（符號連結由核心一次解析）並釘住，而且必須是「別人改不了裡面的項目」的目錄：擁有者是伺服器的使用者或 root，並且群組與其他人都不可寫——有 sticky 位元的除外（`/tmp` 就是這樣）；伺服器自己的群組可寫也接受（使用者私有群組的常見情形）。不合格同樣是工具錯誤，說明是哪個目錄、為什麼不行。
   - **寫入與清除都相對於釘住的描述符，不經路徑。** 暫存目錄本身（隨機名稱、模式 0700）與其父目錄都只在建立時開啟一次；底下每個目錄用 `mkdir(dir_fd=)` 建立、每個檔案用 `O_CREAT|O_EXCL|O_NOFOLLOW` 相對於上層描述符建立（名稱已存在、或是符號連結，一律失敗，不會被沿用或跟隨），內容經由 `os.fdopen` 在**剛建立的那個描述符**上寫出。所以呼叫進行中有人把暫存目錄、或它的任何祖先目錄改名、換成符號連結，寫入仍然落在原本那個目錄裡，不會被導到別處。runtime 只收路徑，所以它讀的是路徑：驗證**前後**各檢查一次這個路徑是否仍然指向釘住的那個目錄，不是就整個呼叫失敗（`the private scratch directory was moved or replaced while the call was running`），不會拿別處的東西當結果。清除同樣走描述符：清空靠的是釘住的目錄本身（符號連結只刪連結、絕不跟隨），再依名稱移除它——名稱仍然指向它才移除；被改名搬走的，Linux 用 `/proc/self/fd`、macOS 用 `F_GETPATH` 找到它現在的位置後移除，找不到就留下一個已清空的空目錄並在 stderr 報告。
 - **路徑規則是靠檔案描述符落實的**，而且「信任的是哪個目錄」在啟動那一刻就定了：
@@ -129,16 +129,16 @@ python3 scripts/test_seed_mcp.py
     - 型別在**讀取任何位元組之前**先在描述符上確認。因此：任何一段是符號連結都會被拒、檢查與讀取之間被替換會被抓到；一個在列出之後才被換成 FIFO 的檔案會因為 `O_NONBLOCK` 而立刻開起來、立刻被型別檢查拒絕，不會讓單執行緒的伺服器卡在 `open()`；驗證器讀到的位元組是從這些描述符複製出來的快照，不會有「檢查的是 A、驗證的是 B」。`templates/` 與規格用同一套規則固定在這個 checkout 上；`scripts/nexus_convert.py` 也是經由保留的 checkout 描述符讀出來再載入。
     - 描述符只用來**列舉**目錄，絕不是下一個名稱的解析起點；列舉出來的名字再以完整路徑開啟，所以目錄在列舉之後被搬走，後續的開啟會失敗（或被上面的逐層比對抓到），不會讀到搬走之後的內容。
   - 目錄用對描述符的 `os.scandir()` 列舉：**每一個走訪到的項目，在被分類或過濾之前就先計入預算**，所以一個有幾百萬個項目的目錄只會讀到預算為止，不會先整個讀進記憶體；排序只作用在有界的結果上。稽核的目錄樹走訪是迭代的（開著的描述符數等於深度，不是寬度），最多 32 層，超過就是 `exit_status` 2 的錯誤，不會遞迴到 `RecursionError`。
-  - 稽核快照遇到符號連結或特殊檔案（FIFO、socket、裝置）一律拒絕、不悄悄略過。這比 runtime 自己的走訪嚴格（runtime 會忽略一個不叫任何它會讀的名字的 FIFO）；目的是「快照不會少掉東西」，不是「與 runtime 一樣寬鬆」。
+  - 稽核快照遇到符號連結或特殊檔案（FIFO、socket、裝置）一律拒絕、不悄悄略過。這比 runtime 自己的走訪嚴格（runtime 會忽略一個不叫任何它會讀的名字的 FIFO）；連 runtime 根本不會打開的素材資料夾裡也一樣。目的是「快照不會少掉東西」，不是「與 runtime 一樣寬鬆」。
   - 若暫存目錄（`TMPDIR`）本身落在被稽核的目錄樹裡，走訪時以 **inode 身分**（`st_dev`、`st_ino`）把它排除，所以快照不會複製到它自己；`TMPDIR` 是指向樹內的符號連結也一樣。
   - 這層需要 POSIX 的 descriptor 相對操作，缺少時伺服器不啟動（見「啟動」）。
 - **路徑字面規則**：所有路徑都相對於 `--root`。絕對路徑、`..`、NUL、反斜線、`~`、磁碟機代號、超過 512 字元一律拒絕；`templates/` 與規格永遠讀本倉庫。
 - **`--root` 就是你的信任宣告**：它底下的東西會被讀進驗證器。從網路下載的世界包，請自行判斷是否信任（與 `kernel/runtime/README.md` 的說明一致）。**runtime 自己的命令列**（`seed_runtime.py --audit`）仍然是「先檢查、後讀取」的兩步驟，`kernel/runtime/README.md`「檔案的檢查與讀取是兩個步驟」那條注意事項對 CLI 仍然成立；只有 MCP 這條路徑額外做了快照。
-- **YAML 有額外上限**（MCP 這條路徑才有，CLI 不變）：每個檔案最多 50,000 個節點、嵌套最深 64 層；**anchor 與 alias 一律拒絕**（範本不需要它們，卻最能放大記憶體）；**明確標籤只收 `!!str`、`!!int`、`!!float`、`!!bool`、`!!null`、`!!seq`、`!!map`**，其餘（`!!timestamp`、`!!binary`、`!!set`、`!!omap`、`!!pairs`、自訂標籤）是該檔案的錯誤；字串裡出現非法的 Unicode 純量（未成對的代理對）算該檔案的錯誤。值與標籤不符（`!!int ''`、`!!bool hi`）在 MCP 與 CLI 兩條路徑上都是該檔案的 `does not parse` 錯誤，不是例外。
+- **YAML 有額外上限**（MCP 這條路徑才有，CLI 不變）：每個檔案最多 50,000 個節點、嵌套最深 64 層，**每個數字（整數或浮點數）最多 64 個字元**（更長的是該檔案的 `does not parse` 錯誤：六十進位整數 `1:1:1:…` 只是一個節點，轉換成本卻隨長度平方成長，節點上限擋不住它；在 3.10.7 之前連十進位整數也是）；**anchor 與 alias 一律拒絕**（範本不需要它們，卻最能放大記憶體）；**明確標籤只收 `!!str`、`!!int`、`!!float`、`!!bool`、`!!null`、`!!seq`、`!!map`**，其餘（`!!timestamp`、`!!binary`、`!!set`、`!!omap`、`!!pairs`、自訂標籤）是該檔案的錯誤；字串裡出現非法的 Unicode 純量（未成對的代理對）算該檔案的錯誤。值與標籤不符（`!!int ''`、`!!bool hi`）在 MCP 與 CLI 兩條路徑上都是該檔案的 `does not parse` 錯誤，不是例外。
 - **整個驗證共用一份 YAML 工作預算**（一次 `audit_pack` 是一個驗證，所有區域加起來）：解析的文件數 20,000、YAML 位元組 32 MiB、節點 1,000,000——每個檔案各自的 50,000 個節點之外，這是所有檔案合計的上限（沒有它，幾千個各自合法的小檔案加起來仍是無界的工作）。用完是**一則有界的錯誤**，不是例外：進行中的區域在那裡停止（剩下的檔案不解析、跨檔案分析跳過），稽核則在那裡停下，其餘區域標為「未驗證」（報告裡的「audit stopped」區塊，算失敗）。同一個共用的 `world-pack.yaml` 在一次稽核裡**只解析一次**，之後每個區域拿到同一份資料與同一批錯誤（每個區域仍然各自列出它的問題，只是不再重算），所以一份有 1,000 個未知鍵的共用 manifest 不會被解析 500 次、也不會產生 500 × 1,000 則診斷。
-- **診斷在產生的當下就有界，不是事後才截**（MCP 這條路徑才有，CLI 不變）：一個映射最多逐一列出 10 個未知鍵，其餘併成一行並**照實計數**；一個檔案最多留 50 則錯誤、一個區域最多留 500 則，更多的只計數、不存字串；跨檔案分析另有自己的 200 則上限（見下）。YAML 的鍵可能是位數極多的整數（十六進位字面值沒有位數限制，轉成十進位字串會丟 `ValueError`），所以鍵一律以有長度上限的 `repr` 描述、而且只描述前 10 個，從不對全部的鍵呼叫 `str()`；這樣的鍵是該檔案的一則驗證錯誤（`unknown keys [<int>]`），不是內部錯誤。「這個檔案有沒有錯」靠的是錯誤的**計數**，不是留下來的條數，所以錯誤多到存不下的檔案不會因此被當成合格。
+- **診斷在產生的當下就有界，不是事後才截**（逐一列出的未知鍵數與每個檔案、每個區域的條數上限是 MCP 這條路徑才有，CLI 不變）：一個映射最多逐一列出 10 個未知鍵，其餘併成一行並**照實計數**；一個檔案最多留 50 則錯誤、一個區域最多留 500 則，更多的只計數、不存字串；跨檔案分析另有自己的 200 則上限（見下）。訊息本身的渲染兩條路徑一樣有界：值的 `repr` 在 200 字元以內逐字照 CLI 一直以來的樣子輸出（`invalid value [1, 2, {'a': 'b'}]`），更長的截短；一則訊息只描述前 10 個鍵或名稱，從不對全部的鍵呼叫 `str()`（位數極多的整數——十六進位字面值沒有位數限制，轉成十進位字串會丟 `ValueError`——在 CLI 的載入器上仍然可能出現，在這裡渲染成 `<int>`；MCP 這條路徑連這樣的數字本身都拒絕，見上）。「這個檔案有沒有錯」靠的是錯誤的**計數**，不是留下來的條數，所以錯誤多到存不下的檔案不會因此被當成合格。
 - **旗標分析有明確預算**（同樣只有 MCP 這條路徑）：每個區域最多 2,000 個世界旗標；20,000 條旗標規則邊（旗標規則加上 NPC `appears_when` 的條目）；`npc_present` 展開成各 NPC 自己的 `appears_when` 要求之後最多 20,000 條依賴邊；前置條件與互斥分析最多 1,000,000 步；跨檔案分析最多列出 200 則問題。分析本身是迭代的（一條幾千個旗標的長鏈不是遞迴深度），互斥對只排序一次、傳遞閉包用位元集合。超過任何一項預算，就是該區域**一則有界的驗證錯誤**，分析在那裡停止；不會是例外、也不會是無界的記憶體。NPC 卡片內文的程式碼圍籬以線性時間掃描（整份檔案都是空行也一樣）。
-- **一次只做一件事，而且不能中斷**：伺服器是單執行緒的，呼叫期間不讀 stdin、也不處理 `ping`。`audit_pack` 最多走訪 500 個區域（超過即列為 discovery 錯誤，`--strict` 下就是不通過），快照上限是 20,000 個走訪到的項目、64 MiB、32 層；`validate_zone` 的快照上限是 2,048 個走訪到的項目、8 MiB，單檔 1 MiB。要中斷長時間的驗證就送訊號：`SIGTERM` 會轉成一個不會被 `except` 吃掉的例外，暫存目錄收乾淨後以結束碼 143 離開，不會再多回一個訊息（保證的範圍見上面「只有私有暫存目錄會被寫入」）。訊號本身也**另外被記下**：就算那個例外在途中被別的例外取代（曾經發生過：同一個描述符被關了兩次，`EBADF` 取代了訊號的例外，伺服器就把它當成一般錯誤答覆、繼續服務），主迴圈在每則訊息之間也會先看這個記錄，所以「要求停止」不會因為某個錯誤處理而遺失。
+- **一次只做一件事，而且不能中斷**：伺服器是單執行緒的，呼叫期間不讀 stdin、也不處理 `ping`。`audit_pack` 最多走訪 500 個區域（超過即列為 discovery 錯誤，`--strict` 下就是不通過），快照上限是 20,000 個走訪到的項目（素材也計）、64 MiB（只算複製的檔案，單檔 1 MiB）、32 層；`validate_zone` 的快照上限是 2,048 個走訪到的項目、8 MiB，單檔 1 MiB。要中斷長時間的驗證就送訊號：`SIGTERM`（或 `SIGHUP`）會轉成一個不會被 `except` 吃掉的例外，暫存目錄收乾淨後以結束碼 143（`SIGHUP` 是 129）離開，不會再多回一個訊息（保證的範圍見上面「只有私有暫存目錄會被寫入」）。訊號本身也**另外被記下**：就算那個例外在途中被別的例外取代（曾經發生過：同一個描述符被關了兩次，`EBADF` 取代了訊號的例外，伺服器就把它當成一般錯誤答覆、繼續服務），主迴圈在每則訊息之間也會先看這個記錄，所以「要求停止」不會因為某個錯誤處理而遺失。
 - 已知限制：
   - `validate_zone_files` 上限是 64 個檔案、單檔 256 KiB、總量 2 MiB（含 `world_pack`）。總量 2 MiB 比單行上限 1 MiB 大，所以正常請求打不到它；那是 handler 層的保險，測試直接呼叫 handler 驗證。
   - 批次（僅 `2025-03-26`）每批最多**執行** 16 個請求（通知與回應不計入，第 17 個起各回一則 `-32600`）；每則的結果各自受 256 KiB 限制，所以一個批次回應最多約 4 MiB（超出上限的請求只回一則短短的錯誤，一行的上限約 1 MiB 也限制了它們的個數）。
