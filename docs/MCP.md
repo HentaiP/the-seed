@@ -6,7 +6,9 @@
 
 一個跑在 stdio 上的 JSON-RPC 2.0 伺服器（換行分隔，一行一個訊息），把 `kernel/runtime` 已經有的驗證能力與 `templates/` 的範本暴露成工具。
 
-**驗證邏輯不是另外寫一份。** `validate_zone` 直接呼叫 `kernel/runtime/seed_runtime.py` 的 `load_zone`，`audit_pack` 呼叫同一份檔案的 `run_audit_report`（`--audit` 的報告就是它組出來的），所以 MCP 給代理的錯誤訊息，跟 `python kernel/runtime/seed_runtime.py --audit ...` 印出來的是同一套程式產生的（`audit_pack` 的 `report` 就是那份報告原文，太長時截斷並在開頭註明完整報告的失敗數）。代理不必猜格式，也不必先寫檔才踩到錯誤。
+**程式碼在哪裡。** 伺服器是 SDK 的 `theseed.mcp`（`sdk/python/theseed-mcp`）：工具本身在 `theseed.mcp.tools`，不含傳輸層；JSON-RPC 與行程訊號在 `theseed.mcp.stdio`。`scripts/seed_mcp.py` 是它的命令列入口，從 checkout 直接執行、不必安裝；裝好 SDK 之後，`seed-mcp` 是同一個指令、回同樣的訊息。
+
+**驗證邏輯不是另外寫一份。** `validate_zone` 直接呼叫 `theseed.pack` 的 `load_zone_at`（`kernel/runtime/seed_runtime.py --zone` 用的就是它），`audit_pack` 呼叫同一個套件的 `run_audit_report`（`--audit` 的報告就是它組出來的），所以 MCP 給代理的錯誤訊息，跟 `python kernel/runtime/seed_runtime.py --audit ...` 印出來的是同一套程式產生的（`audit_pack` 的 `report` 就是那份報告原文，太長時截斷並在開頭註明完整報告的失敗數）。代理不必猜格式，也不必先寫檔才踩到錯誤。
 
 **兩個角色。** 大部分工具是唯讀的：讀規格、讀範本、驗證、稽核。唯一會把**你的內容**寫進磁碟的是 `validate_zone_files`：它把你給的檔案內容組進一個私有的暫存目錄，用同一套嚴格載入器驗證，呼叫結束就刪掉——代理可以「先在記憶體裡改到通過，再落地」。
 
@@ -21,6 +23,9 @@
 ```bash
 # --root 是受信任的世界包根目錄（預設：目前目錄）；區域路徑都相對於它
 python3 scripts/seed_mcp.py --root .
+
+# 裝好 SDK 之後（sdk/python/dev-install.sh）是同一個指令
+seed-mcp --root .
 
 # 測試（完全離線，會自己起伺服器子行程）
 python3 scripts/test_seed_mcp.py
@@ -38,7 +43,7 @@ python3 scripts/test_seed_mcp.py
 | `validate_zone {path}` | 用 runtime 的嚴格載入器驗證 `--root/<path>` 這個區域目錄 | 否 |
 | `validate_zone_files {files, world_pack?}` | 還沒寫檔就能驗證：`{relpath: 內容}` 加選填的 `world-pack.yaml` 內容，寫進暫存目錄後用同一套載入器驗證 | 只寫私有暫存目錄 |
 | `audit_pack {path}` | 對 `--root/<path>` 跑 `--audit --strict`，回傳報告與結束碼 | 否 |
-| `nexus_convert {avatar, target_profile}` | 用 `scripts/nexus_convert.py` 的規則轉換角色，回傳含 `integrity_hash` 的 packet | 否 |
+| `nexus_convert {avatar, target_profile}` | 用 Seed Nexus 的規則（`theseed.nexus`；`scripts/nexus_convert.py` 是它的命令列）轉換角色，回傳含 `integrity_hash` 的 packet | 否 |
 | `scaffold_zone {zone_id, name, en_name?}` | 依 `templates/` 產生最小合規區域（回傳內容、不寫檔），本身可以通過 `validate_zone_files` | 否 |
 
 每個工具都有 `inputSchema`（JSON Schema，`additionalProperties: false`；沒有必填欄位時就不帶 `required`）與 `outputSchema`。每個輸入欄位都附 `description`，伺服器實際檢查的規則也寫在 schema 裡（例如 `validate_zone_files.files` 的 `propertyNames` 是允許的 relpath 樣式、值有 `maxLength`），代理不必靠試錯。**輸入的問題也是工具結果**：參數缺漏、多出不認得的參數、型別或範圍不對、路徑不合法，都是 `isError: true` 的一般結果，代理可以讀錯誤訊息自己修正。JSON-RPC 錯誤只留給「連工具都叫不出來」的情況：`tools/call` 少了 `name`、`arguments` 不是物件、工具名稱不存在（都是 `-32602`）。`structuredContent` 帶著同一份資料的機器可讀版本，`content` 是給人或代理直接讀的文字；兩者描述同一件事，也共同受單次回傳 256 KiB 的上限約束（見下）。
@@ -82,7 +87,7 @@ python3 scripts/test_seed_mcp.py
 {"mcpServers": {"the-seed": {"command": "python3", "args": ["scripts/seed_mcp.py", "--root", "."]}}}
 ```
 
-`--root` 的相對路徑以啟動時的工作目錄為準。要驗證別的倉庫裡的世界包，把 `--root` 指到那個倉庫；`templates/` 與規格仍然讀本倉庫（`scripts/seed_mcp.py` 所在的 checkout），不受 `--root` 影響。
+`--root` 的相對路徑以啟動時的工作目錄為準。要驗證別的倉庫裡的世界包，把 `--root` 指到那個倉庫；`templates/` 與規格仍然讀本倉庫（`scripts/seed_mcp.py` 所在的 checkout），不受 `--root` 影響。安裝後的 `seed-mcp` 讀的是 SDK 所在的 checkout（以 `sdk/python/dev-install.sh` 的 editable 模式安裝時就是這個倉庫）；不是從 checkout 安裝的話找不到範本與規格，伺服器在 stderr 說明後以結束碼 2 退出。
 
 ## 寫入 → 驗證 → 修正
 
@@ -122,7 +127,7 @@ python3 scripts/test_seed_mcp.py
   - **暫存目錄的位置是明確選出來、而且要受信任的。** `TMPDIR` 有設（非空字串）就**只**用它：必須是絕對路徑，沒有「退而求其次」——設錯了就是一則工具錯誤，訊息點名 `TMPDIR` 與原因，不會悄悄改用別處。沒設（或空字串）才依序試 `/tmp`、`/var/tmp`、`/usr/tmp`。**絕不會用目前工作目錄**（Python 的 `tempfile` 在所有候選都失敗時最後會退到那裡，所以本伺服器不用它）。選到的目錄只開啟一次（符號連結由核心一次解析）並釘住，而且必須是「別人改不了裡面的項目」的目錄：擁有者是伺服器的使用者或 root，並且群組與其他人都不可寫——有 sticky 位元的除外（`/tmp` 就是這樣）；伺服器自己的群組可寫也接受（使用者私有群組的常見情形）。不合格同樣是工具錯誤，說明是哪個目錄、為什麼不行。
   - **寫入與清除都相對於釘住的描述符，不經路徑。** 暫存目錄本身（隨機名稱、模式 0700）與其父目錄都只在建立時開啟一次；底下每個目錄用 `mkdir(dir_fd=)` 建立、每個檔案用 `O_CREAT|O_EXCL|O_NOFOLLOW` 相對於上層描述符建立（名稱已存在、或是符號連結，一律失敗，不會被沿用或跟隨），內容經由 `os.fdopen` 在**剛建立的那個描述符**上寫出。所以呼叫進行中有人把暫存目錄、或它的任何祖先目錄改名、換成符號連結，寫入仍然落在原本那個目錄裡，不會被導到別處。runtime 只收路徑，所以它讀的是路徑：驗證**前後**各檢查一次這個路徑是否仍然指向釘住的那個目錄，不是就整個呼叫失敗（`the private scratch directory was moved or replaced while the call was running`），不會拿別處的東西當結果。清除同樣走描述符：清空靠的是釘住的目錄本身（符號連結只刪連結、絕不跟隨），再依名稱移除它——名稱仍然指向它才移除；被改名搬走的，Linux 用 `/proc/self/fd`、macOS 用 `F_GETPATH` 找到它現在的位置後移除，找不到就留下一個已清空的空目錄並在 stderr 報告。
 - **讀檔由 runtime 的載入器負責，伺服器沒有自己的一套**：
-  - 世界包裡的每個檔案，都是從 `--root`（或稽核目標）出發、逐段以 `O_NOFOLLOW` 往下開的（`open_beneath`）：任何一段是符號連結就失敗，開完用 `fstat()` 在**讀取任何位元組之前**確認是一般檔案；一個在列出之後才被換成 FIFO 的檔案會因為 `O_NONBLOCK` 而立刻開起來、立刻被型別檢查拒絕，不會讓單執行緒的伺服器卡在 `open()`。讀進來的位元組就是被驗證的位元組：沒有「檢查的是 A、驗證的是 B」，也沒有先複製一份再驗證。`templates/`、規格與 `scripts/nexus_convert.py` 用同一個讀檔函式、固定在本倉庫的 checkout 上，不是 `--root`。
+  - 世界包裡的每個檔案，都是從 `--root`（或稽核目標）出發、逐段以 `O_NOFOLLOW` 往下開的（`open_beneath`）：任何一段是符號連結就失敗，開完用 `fstat()` 在**讀取任何位元組之前**確認是一般檔案；一個在列出之後才被換成 FIFO 的檔案會因為 `O_NONBLOCK` 而立刻開起來、立刻被型別檢查拒絕，不會讓單執行緒的伺服器卡在 `open()`。讀進來的位元組就是被驗證的位元組：沒有「檢查的是 A、驗證的是 B」，也沒有先複製一份再驗證。`templates/` 與規格用同一個讀檔函式、固定在本倉庫的 checkout 上，不是 `--root`；跨世界轉換的規則是 SDK 的 `theseed.nexus`，不再從 checkout 讀檔載入。
   - `--root` 與本倉庫的 checkout 都只在啟動時開啟一次（路徑裡的符號連結由核心解析這一次），描述符一直握著：之後每個要求的列目錄、檢查與讀檔都從這兩個描述符往下走（`theseed.fs.PackRoot`），不再用名字找。啟動之後有人把 `--root`、checkout 或它們的祖先目錄改名、換成符號連結或另一個目錄，伺服器看到的仍然是原本那棵樹；`--root` 整個被刪除時，工具一律回報找不到（`audit_pack` 的 `exit_status` 是 2），不會改讀那個名字現在指向的地方。`--root` 是你的信任宣告，要防的是它**底下**的東西。
   - 目錄用對描述符的 `os.scandir()` 惰性列舉（`scan_beneath`）：**每一個走訪到的項目，在被分類或過濾之前就先計入預算**，所以一個有幾百萬個項目的目錄只會讀到預算為止，不會先整個讀進記憶體；排序只作用在有界的結果上。稽核找區域的走訪是迭代的（不是遞迴，不會 `RecursionError`），最多 32 層，項目預算 20,000，超過就是 `exit_status` 2 的錯誤（沒有跑起來）。
   - 這些預算（`ValidationLimits`）在 runtime 裡，命令列與 MCP 是同一套程式、傳入同一份預設值：項目 20,000（整個稽核的所有區域合計；找區域的走訪另有自己的 20,000）、讀取 64 MiB、深度 32 層。用完是一則有界的錯誤、進行中的區域在那裡停止、稽核標出未驗證的區域（見下），不是例外。
@@ -143,5 +148,5 @@ python3 scripts/test_seed_mcp.py
   - `validate_zone`／`validate_zone_files` 的 `errors` 最多 200 條（含最後一條「另有 N 個錯誤未列出（共 M 個）」），全部合計另有 32 KiB 上限；runtime 端另外把一個映射的未知鍵、一個檔案、一個區域的錯誤分別限在 10／50／500 條（見上）。
   - 回傳的 `zone_id`／`quest_id` 最長 512 字元（更長的值會被截斷，避免單一欄位吃掉整個回傳預算）。
   - YAML 的總工作量有彙總上限（見上，一個驗證 1,000,000 個節點）；一個真的很大的世界包（例如幾百個各有幾百個檔案的區域）可能因此在某個區域被停下，要驗證它得分成幾次 `audit_pack`（`path` 指到子目錄）。
-  - `nexus_convert` 的欄位限制與 `nexus/character-conversion.schema.json` 一致：`avatar_id` 符合 `^[a-z0-9_-]{3,40}$`、`display_name` 最多 48 字元、`height_m` 在 0.8–2.6、`combat_level_normalized` 在 1–200、`skills`／`suspended_skills` 為 0–1000 的整數（各自最多 256 項）、`titles` 最多 64 項且每項最多 200 字元。回傳前會再對一次 packet 的必填欄位與 `integrity_hash` 格式，不合格就當工具錯誤。`target_profile` 只接受 `scripts/nexus_convert.py` 目前的三個世界設定檔（schema 的 enum 就是那份清單）。
+  - `nexus_convert` 的欄位限制與 `nexus/character-conversion.schema.json` 一致：`avatar_id` 符合 `^[a-z0-9_-]{3,40}$`、`display_name` 最多 48 字元、`height_m` 在 0.8–2.6、`combat_level_normalized` 在 1–200、`skills`／`suspended_skills` 為 0–1000 的整數（各自最多 256 項）、`titles` 最多 64 項且每項最多 200 字元。回傳前會再對一次 packet 的必填欄位與 `integrity_hash` 格式，不合格就當工具錯誤。`target_profile` 只接受 `theseed.nexus`（`scripts/nexus_convert.py`）目前的三個世界設定檔（schema 的 enum 就是那份清單）。
   - 驗證結果只反映 runtime 目前支援的格式；`boss.md`、`item.md`、`skill.yaml`、`audio.md`、`guild.md` 這些範本還沒有 runtime 層級的驗證，`scaffold_zone` 也不會產生它們。

@@ -35,6 +35,8 @@
 
 需要 Python 3.11+ 與 PyYAML。模型端可以是任何提供 `/chat/completions` API、並支援 `response_format: json_schema` 的服務（本機或雲端皆可）。
 
+程式碼在 `sdk/python/`（The Seed SDK，見 [`sdk/python/README.md`](../../sdk/python/README.md)）：世界包的解析與驗證是 `theseed.pack`，世界狀態是 `theseed.world`，回合引擎是 `theseed.session`，模型客戶端是 `theseed.llm`，讀檔一律經過 `theseed.fs`。這個目錄的 `seed_runtime.py` 與 `boundary_probe.py` 是它們的命令列入口，從 checkout 直接執行、不必安裝，參數與輸出照舊；用 `sdk/python/dev-install.sh` 裝好之後，`seed audit`、`seed preview`、`seed play`、`seed probe` 是同樣的指令、印出同樣的內容。
+
 ```bash
 # 驗證：ROOT 底下每個含 environment.yaml 的區域（不需模型）
 # --strict：有任何區域不合格、或找不到區域時以非零結束，可放進 CI
@@ -52,6 +54,7 @@ python kernel/runtime/seed_runtime.py --zone kernel/runtime/examples/mistweir/zo
 # 測試
 python kernel/runtime/test_seed_runtime.py
 python kernel/runtime/test_boundary_probe.py
+python tests/golden/run_golden.py         # 黃金回合：mistweir 的腳本化回合逐欄比對
 ```
 
 遊戲內指令：`/look`（不耗時）、`/wait 30`、`/time`、`/flags`、`/npcs`、`/quests`、`/quit`。`--script 檔案` 可以逐行讀入行動。`--no-plan` 會略過規劃者，改由敘事者提案旗標；被拒絕的提案（含漏寫必填的 `set_flags`）同樣直接作廢本回合。因為提案旗標的就是同一個模型，這種模式的敘事者請求不附人格檔案內文——人格檔案只能在有規劃者把關時影響敘事。模型若會輸出思考過程，可以用 `--extra-body` 傳入該服務關閉思考的參數。`--extra-body` 必須是 JSON 物件、不得有重複的鍵，也不能設定 `model`、`messages`、`temperature`、`response_format`、`stream`、`n`、`tools`、`tool_choice`——這些由程式自己決定（模型與溫度請用 `--model`／`--temperature`），有就整個拒絕，不會悄悄蓋掉實際送出的請求；`--dry-run` 也一樣先檢查。`max_tokens`、`top_p` 這類不在上述清單的欄位可以照常傳入；數字必須是 JSON 放得下的有限值（`NaN`、`Infinity` 與溢位成無限大的 `1e999` 一律拒絕，`--temperature` 同樣），所以送出去的永遠是合法的 JSON。`--seed` 只決定引擎的天氣序列，不會送給模型；模型的回答不是由它決定的，同一個種子再玩一次也可能得到不同的敘事。
