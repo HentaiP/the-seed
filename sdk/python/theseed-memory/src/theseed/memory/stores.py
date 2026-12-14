@@ -127,10 +127,11 @@ def _configured(model) -> bool:
 
 
 def parse_ledger(npc_id: str, data: bytes) -> tuple[list[MemoryEvent], list[str]]:
-    """(events, lines that are not events of `npc_id`) of an events.jsonl."""
+    """(events, lines that are not events of `npc_id`) of an events.jsonl. A line ends at a line feed and nowhere else:
+    a text may hold U+2028, U+2029 or U+0085, which JSON leaves as they are."""
     events, bad = [], []
     seen: set[str] = set()
-    for raw in data.decode("utf-8", "replace").splitlines():
+    for raw in (line.decode("utf-8", "replace") for line in data.split(b"\n")):
         if not raw.strip():
             continue
         try:

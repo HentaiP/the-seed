@@ -28,7 +28,7 @@ from theseed.world.state import LAST_REPLY_CHARS, World, canonical_speaker, spea
 
 from .gate import (clean_line, magic_violations, normalize_names, plan_schema, render_turn, shape_schema, too_similar,
                    turn_schema, valid_plan, valid_turn)
-from .memory import memory_block, recall_text, turn_events
+from .memory import core_in_prompt, memory_block, recall_text, turn_events
 from .prompts import (MAGIC_RULES, MEMORY_RULE, PERSONA_RULE, PLANNER_PROMPT, SYSTEM_RULES, WRITER_FLAG_RULE,
                       build_turn_message, persona_prompt_block)
 
@@ -271,11 +271,12 @@ class Session:
                 found = self.memory.recall(npc.id, query)
                 if notes is not None:
                     notes.extend(getattr(found, "notes", []))
-                in_core = cited(core)
-                found = [item for item in found if item.event.id not in in_core]     # the core already says it
-                if core.strip() or found:
+                shown = core_in_prompt(core)                  # what the request carries of the core, and no more
+                in_core = cited(shown)
+                found = [item for item in found if item.event.id not in in_core]     # the request's core says it
+                if shown or found:
                     blocks.append(memory_block(self.world, npc, core, found))
-                    recalled += [item.text for item in found] + [line for line in core.splitlines() if line.strip()]
+                    recalled += [item.text for item in found] + [line for line in shown.split("\n") if line.strip()]
         except Exception as failure:              # memory is an aid: the turn goes on without it
             if notes is not None:
                 notes.append(f"（記憶：本回合不帶記憶（{error_category(failure)}））")

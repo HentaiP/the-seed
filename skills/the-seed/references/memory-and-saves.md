@@ -92,7 +92,7 @@ sees memory**, and `--no-plan` sends none.
   (`記憶 <id> 和此刻的場面有關嗎？`); only the "yes" ones are kept. Either failing leaves lane 1's answer and a note.
 - **Echoes:** what was recalled into a turn and then repeated in what the turn records is stored with
   `"recalled": true`: kept for the record, never recalled or consolidated again. A memory the core impressions already
-  cite is not recalled a second time.
+  cite, within the part of the core the request carries (its first 1,200 characters), is not recalled a second time.
 - **Failures never block a turn:** the turn goes on without memory and a note says so, built as
   `（記憶：本回合不帶記憶（<category>））`.
 
@@ -128,7 +128,7 @@ consolidated by the rules version:
    engine confirmed: in practice the turns that set a flag) becomes a line under `## 親眼所見（引擎確認）`, a `told`
    one of importance 3 or more a line under `## 對人物的印象（他們說過的話，不是事實）`; a `narrated` event never
    enters the core; every line ends with the ids it rests on; a line without ids was written by hand and is kept
-   first, under `## 手寫`.
+   first, under `## 手寫`. The whole text, headings included, stays within the tier's cap.
 
 The golden scenario `memory_companion` (小芮 as a `COMPANION`) produced this `core.md` and `consolidation.md` entry when
 its day ended: the player's claim that he killed the beast stays something he said, and the flag the engine confirmed

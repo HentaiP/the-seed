@@ -138,6 +138,12 @@ def time_label(world: World, minute: int) -> str:
     return f"第 {cycle + 1} 輪・{phase.name}"
 
 
+def core_in_prompt(core: str) -> str:
+    """What a writer request carries of an NPC's core impressions: its first CORE_PROMPT_CHARS characters. What the
+    recall leaves out because the core already says it is judged on this, never on the whole file."""
+    return core.strip()[:CORE_PROMPT_CHARS]
+
+
 def memory_block(world: World, npc, core: str, recalled: list) -> str:
     """One NPC's memory for the writer: delimiters with its validated ASCII id, then one-line JSON values only (its
     name, its core impressions, every recalled memory with where it came from and when), so no remembered text can start
@@ -145,9 +151,9 @@ def memory_block(world: World, npc, core: str, recalled: list) -> str:
     if not NAME_RE.fullmatch(npc.id):
         raise ValueError(f"NPC id {npc.id!r} is not a valid name")
     lines = [f"===== memory: {npc.id} =====", dump_json({"npc_id": npc.id, "name": npc.name})]
-    core = core.strip()
+    core = core_in_prompt(core)
     if core:
-        lines.append(dump_json({"核心印象": core[:CORE_PROMPT_CHARS]}))
+        lines.append(dump_json({"核心印象": core}))
     for item in recalled:
         lines.append(dump_json({"來源": item.layer, "時間": time_label(world, item.event.world_minute), "內容": item.text}))
     lines.append(f"===== /memory: {npc.id} =====")

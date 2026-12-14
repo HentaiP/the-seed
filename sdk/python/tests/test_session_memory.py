@@ -354,6 +354,22 @@ class SecondLaneTests(unittest.TestCase):
         self.assertEqual(len(recalled), 1)
         self.assertTrue(embedding.calls)
 
+    def test_a_memory_cited_only_where_the_core_is_cut_is_still_recalled(self):
+        """The writer gets the first CORE_PROMPT_CHARS characters of the core: a memory the core cites only past that
+        point is not in the request through the core, so the recall still brings it."""
+        store = InMemoryStore(policy=TierPolicy({FERRY: "COMPANION"}))
+        lantern = store.record(MemoryEvent(FERRY, 20, 1, "told", "utterance", "艾德溫說：「燈籠線熄了三天。」", importance=5))
+        filler = "".join(f"- 第 {i} 行手寫的話，和這一回合無關。\n" for i in range(80))
+        store._cores[FERRY] = (f"# 核心印象\n\n## 手寫\n{filler}\n## 對人物的印象（他們說過的話，不是事實）\n"
+                               f"- 艾德溫說：「燈籠線熄了三天。」（{lantern.id}）\n")
+        self.assertGreater(store.core(FERRY).index(lantern.id), 1200)
+        s, model = session(RELIGHT + ASK, memory=store)
+        s.act("點燈。")
+        s.act("燈籠線熄了幾天？")
+        block = model.calls[-1]["messages"][-1]["content"]
+        recalled = [json.loads(line)["內容"] for line in block.splitlines() if line.startswith('{"來源"')]
+        self.assertIn("艾德溫說：「燈籠線熄了三天。」", recalled)
+
     def test_a_tier_without_core_impressions_never_shows_one(self):
         store = InMemoryStore()                                          # the ferry girl is a VENDOR: no core
         store._cores[FERRY] = "# 核心印象\n\n## 手寫\n- 她其實會一種水下的秘術。\n"     # a core.md someone wrote anyway

@@ -12,8 +12,9 @@ The rules version (`plan_consolidation`), in order:
    `told` one of IMPRESSION_IMPORTANCE or more a line under the impressions of people (what they said, never a fact),
    `authored` and `inferred` ones lines of their own sections. A `narrated` event (prose a model wrote) never enters
    the core: it stays recallable as what was narrated. Every such line ends with the ids of the events it rests on; a
-   line without them was written by hand and is kept as it is, first. The rebuilt core stays within the tier's
-   character cap.
+   line without them was written by hand and is kept as it is, first. The rebuilt core, headings and all, stays
+   within the tier's character cap (hand-written lines are kept even past it). Lines are separated by line feeds
+   alone: a text may hold another line or paragraph separator, which stays inside its line.
 
 The model version has its interface only: `model_core` answers NOT_USED, so the rules' core is the one kept. A model's
 core would have to pass `accept_model_core` (the structure above, the cap, at most half of the rules' lines deleted,
@@ -59,15 +60,20 @@ def _sources(line: str) -> list[str] | None:
     return match.group(1).split("、") if match else None
 
 
+def _lines(core: str) -> list[str]:
+    """The lines of a core: split at line feeds only (a carriage return before one goes with it)."""
+    return [line[:-1] if line.endswith("\r") else line for line in core.split("\n")]
+
+
 def cited(core: str) -> set[str]:
     """The ids of the events the lines of `core` rest on."""
-    return {source for line in core.splitlines() for source in (_sources(line.strip()) or [])}
+    return {source for line in _lines(core) for source in (_sources(line.strip()) or [])}
 
 
 def hand_lines(core: str) -> list[str]:
     """The lines of `core` written by hand: not a heading this module writes and not ending in event ids."""
     out = []
-    for line in core.splitlines():
+    for line in _lines(core):
         stripped = line.strip()
         if stripped and stripped not in CORE_HEADINGS and _sources(stripped) is None:
             out.append(line.rstrip())
@@ -99,7 +105,7 @@ def without_events(core: str, gone: set[str]) -> str:
     """`core` without the lines that rest on an event of `gone` (their ids end the line), and without a section of this
     module that is left empty; "" when nothing but the title is left. Hand-written lines stay."""
     out: list[str] = []
-    for line in core.splitlines():
+    for line in _lines(core):
         if set(_sources(line.strip()) or ()) & gone:
             continue
         out.append(line)
@@ -129,16 +135,22 @@ def dependents(events: list[MemoryEvent], gone: set[str]) -> set[str]:
 
 
 def build_core(events: list[MemoryEvent], old_core: str, cap: int) -> str:
-    """The rules' core impressions (see the module docstring); "" when there is nothing to keep."""
+    """The rules' core impressions (see the module docstring); "" when there is nothing to keep. What is counted against
+    `cap` is the text as written: the title, the headings and the blank lines between sections included."""
     kept_hand = hand_lines(old_core)
-    room = cap - sum(len(line) + 1 for line in kept_hand)
+    size = len(CORE_TITLE) + 1                                        # every line counts with its line feed
+    if kept_hand:
+        size += 1 + len(SECTION_HAND) + 1 + sum(len(line) + 1 for line in kept_hand)
+    opened: set[str] = set()
     chosen: list[MemoryEvent] = []
     for event in sorted((e for e in events if _qualifies(e)),
                         key=lambda e: (e.importance, e.world_minute, event_number(e.id)), reverse=True):
-        size = len(_item(event)[1]) + 1
-        if size <= room:
+        section, line = _item(event)
+        extra = len(line) + 1 + (0 if section in opened else 1 + len(section) + 1)    # a new section: blank, heading
+        if size + extra <= cap:
             chosen.append(event)
-            room -= size
+            opened.add(section)
+            size += extra
     sections: dict[str, list[str]] = {}
     for event in sorted(chosen, key=lambda e: event_number(e.id)):
         section, line = _item(event)
@@ -207,7 +219,7 @@ def accept_model_core(proposed: str, rules_core: str, events: list[MemoryEvent],
         return False
     known = {e.id: e for e in events}
     section = None
-    for line in proposed.splitlines():
+    for line in _lines(proposed):
         stripped = line.strip()
         if not stripped:
             continue
@@ -219,8 +231,8 @@ def accept_model_core(proposed: str, rules_core: str, events: list[MemoryEvent],
             return False
         if section == SECTION_FACTS and any(known[s].origin != "witnessed" for s in sources):
             return False
-    wanted = [line for line in rules_core.splitlines() if line.startswith("- ")]
-    gone = [line for line in wanted if line not in proposed.splitlines()]
+    wanted = [line for line in _lines(rules_core) if line.startswith("- ")]
+    gone = [line for line in wanted if line not in _lines(proposed)]
     return not wanted or len(gone) / len(wanted) <= MAX_DELETED_RATIO
 
 

@@ -29,6 +29,7 @@ from theseed.llm import FakeDecision, FakeEmbedding, UnconfiguredDecision  # noq
 from theseed.memory import (FACT_IMPORTANCE, TIERS, InMemoryStore, MemoryEvent, MemoryRuleError, MemoryStore,  # noqa: E402
                             RecallQuery, SqliteStore, TierPolicy, accept_model_core, bm25, build_core, cited, is_echo,
                             keyword_scores, plan_consolidation, tokens, unigrams)
+from theseed.memory.consolidation import hand_lines  # noqa: E402
 from theseed.memory import policy as POLICY  # noqa: E402
 from theseed.memory import stores as STORES  # noqa: E402
 from theseed.pack import load_zone  # noqa: E402
@@ -88,6 +89,22 @@ class EventRuleTests(unittest.TestCase):
         for text in ("", "   ", "\u200b\u200b", "x" * 501, "a" + chr(0xD800)):
             with self.subTest(text=text[:10]), self.assertRaises(MemoryRuleError):
                 ev(text)
+
+    def test_a_line_or_paragraph_separator_inside_a_memory_round_trips(self):
+        """The ledger is JSON Lines: one line ends at a line feed and nowhere else, whatever other separators a text
+        holds (JSON leaves U+2028, U+2029 and U+0085 as they are)."""
+        texts = ["燈亮了\u2028霧也散了。", "燈亮了\u2029霧也散了。", "燈亮了\x85霧也散了。"]
+        for label, store in Stores.stores(self):
+            with self.subTest(label):
+                for text in texts:
+                    store.record(ev(text))
+                self.assertEqual([e.text for e in store.events(FERRY)], texts)
+                self.assertEqual(len(store.recall(FERRY, RecallQuery("燈亮", now_minute=20))), 3)
+        events = [replace(ev(text, importance=8), id=f"e-00000{n}") for n, text in enumerate(texts, 1)]
+        core = build_core(events, "", 1200)
+        self.assertEqual(cited(core), {"e-000001", "e-000002", "e-000003"})
+        self.assertEqual(hand_lines(core), [])                                 # no piece of a line passes for a hand one
+        self.assertEqual(build_core(events, core, 1200), core)
 
     def test_an_event_round_trips_through_its_line(self):
         event = replace(ev("玩家說：「燈呢？」", origin="told", kind="utterance", actors=("player", FERRY),
@@ -406,6 +423,20 @@ class ConsolidationTests(Stores):
         self.assertLessEqual(len(build_core(events * 1, "", 10)), 10 + len("# 核心印象\n"))
         self.assertEqual(cited(core), {"e-000001"})
         self.assertEqual(cited(hand), {"e-000009"})
+
+    def test_the_core_with_its_headings_stays_within_its_cap(self):
+        events = [replace(ev(f"第 {i} 件看見的事，寫得長一些，好讓上限真的被用到。", importance=8), id=f"e-{i:06d}")
+                  for i in range(1, 40)]
+        events += [replace(ev(f"玩家說：「第 {i} 句話。」", origin="told", kind="utterance", importance=5),
+                           id=f"e-{i + 100:06d}") for i in range(1, 40)]
+        hand = "# 核心印象\n\n## 手寫\n- 她怕霧。\n"
+        for cap in (20, 60, 61, 120, 300, 1200, 2400):
+            for old_core in ("", hand):
+                with self.subTest(cap=cap, hand=bool(old_core)):
+                    core = build_core(events, old_core, cap)
+                    if old_core and cap < len(hand):
+                        continue                                  # a person's own lines are kept, even past the cap
+                    self.assertLessEqual(len(core), cap)
 
     def test_the_ledger_is_trimmed_to_its_tier_by_importance_and_recency(self):
         rule = POLICY.TierRule(True, False, True, False, 3, 0)
