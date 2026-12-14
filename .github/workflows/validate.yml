@@ -27,6 +27,7 @@ jobs:
           python kernel/runtime/test_seed_runtime.py
           python kernel/runtime/test_boundary_probe.py
           python kernel/runtime/seed_runtime.py --audit kernel/runtime/examples/mistweir --strict
+          python scripts/test_seed_mcp.py
       - name: Syntax Check Web3D Engine Modules
         run: |
           node --check engine/web3d/glb-rig-loader.js

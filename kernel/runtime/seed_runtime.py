@@ -36,6 +36,7 @@ Requires PyYAML. MIT (see LICENSE).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
 import http.client
 import difflib
@@ -52,6 +53,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
 
 try:
@@ -124,7 +126,12 @@ DEFAULT_PHASES = [("morning", "上午", 360), ("afternoon", "下午", 300), ("ev
 # Typed field specs (Seed templates + the optional runtime fields documented in README).
 # A spec value is either a predicate or a nested spec dict.
 def _is_num(v) -> bool:
-    return not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    try:                       # a 310-digit integer is not a float, but it is still a number literal
+        return math.isfinite(v)
+    except (OverflowError, ValueError):
+        return False
 
 
 def _is_int(v, lo: int = 0) -> bool:
@@ -205,10 +212,21 @@ RULE_KEYS = {"requires_flags", "excludes_flags", "phases", "npc_present", "trigg
 
 def check_fields(d: dict, spec: dict, where: str, errors: list[str]) -> None:
     """Unknown keys and wrong value types are errors; nested specs recurse. A value is only ever quoted through
-    `_show`, so an error message stays short whatever the offending value is."""
+    `_show`, so an error message stays short whatever the offending value is.
+
+    With bounded diagnostics (`errors` is a Diagnostics) only the first few unknown keys of one mapping
+    get a message each: the rest are counted and summarised, so a mapping with thousands of unknown keys
+    never turns into thousands of strings.
+    """
+    cap = getattr(errors, "unknown_cap", None)
+    listed = hidden = 0
     for k, v in d.items():
         if k not in spec:
-            errors.append(f"{where}: unknown key {_show(k)}")
+            if cap is None or listed < cap:
+                errors.append(f"{where}: unknown key {_show(k)}")
+                listed += 1
+            else:
+                hidden += 1
         elif isinstance(spec[k], dict):
             if not isinstance(v, dict):
                 errors.append(f"{where}.{k}: must be a mapping")
@@ -216,6 +234,9 @@ def check_fields(d: dict, spec: dict, where: str, errors: list[str]) -> None:
                 check_fields(v, spec[k], f"{where}.{k}", errors)
         elif not spec[k](v):
             errors.append(f"{where}.{k}: invalid value {_show(v)}")
+    if hidden:
+        errors.skip(hidden)
+        errors.note(f"{where}: {hidden} more unknown keys are not listed")
 
 
 SYSTEM_RULES = """你是開源虛擬世界 {world} 的文字潛行 GM。
@@ -299,22 +320,234 @@ _UniqueKeyLoader.yaml_implicit_resolvers = {
     for k, v in yaml.SafeLoader.yaml_implicit_resolvers.items()}
 
 
-def load_yaml(text: str, refuse_escaped_format: bool = False):
+@dataclass(frozen=True)
+class ValidationLimits:
+    """Optional budgets for one validation run (the command line passes none).
+
+    The MCP server passes these so one crafted world pack cannot turn a bounded request into
+    unbounded work. `yaml_nodes` and `yaml_depth` bound a single document; `yaml_total_*` bound all the
+    YAML one validation (or one whole audit) parses, so many small documents cannot add up to
+    unbounded work either. `yaml_number_chars` bounds one number literal: what a number costs to
+    construct is not covered by the node count (a sexagesimal `1:1:1:...` is one node, built by
+    quadratic big-integer arithmetic). The cross-file analysis has its own budgets: `max_flags` and `max_edges`
+    (flag rules plus NPC `appears_when` entries) are checked before anything is built,
+    `max_dependency_edges` counts the same graph after `npc_present` has been expanded into the
+    NPCs' own requirements, `max_graph_steps` is the work the closure and the exclusion check may
+    spend, and `max_diagnostics` is how many problems the analysis lists before it stops.
+
+    Diagnostics are bounded while they are produced, not afterwards: a mapping lists `max_unknown_keys`
+    unknown keys one by one and summarises the rest, one file keeps `max_file_errors` messages, one zone
+    keeps `max_zone_errors`. Everything beyond that is still *counted* (see Diagnostics), so the verdict
+    and the totals never depend on how many messages were kept. `max_report_bytes` caps the text of an
+    audit report, which is built incrementally. Spending a budget is a bounded validation error, never
+    an exception.
+    """
+
+    yaml_nodes: int = 50_000
+    yaml_depth: int = 64
+    yaml_number_chars: int = 64
+    yaml_total_nodes: int = 1_000_000
+    yaml_total_bytes: int = 33_554_432
+    yaml_total_docs: int = 20_000
+    max_flags: int = 2_000
+    max_edges: int = 20_000
+    max_dependency_edges: int = 20_000
+    max_graph_steps: int = 1_000_000
+    max_diagnostics: int = 200
+    max_unknown_keys: int = 10
+    max_file_errors: int = 50
+    max_zone_errors: int = 500
+    max_report_bytes: int = 262_144
+
+
+class Diagnostics(list):
+    """The error list of one bounded validation.
+
+    The command line uses a plain list and nothing here applies to it. With limits this is still a list of
+    messages in order, but it stops *storing* them at `max_zone_errors` (and one file at
+    `max_file_errors`) while `total` keeps counting every error that was found. `total` is therefore what
+    to compare when asking "did this file add an error?" or "how many errors are there?"; `len()` is only
+    how many messages were kept. A line that stands in for errors that were counted but not listed
+    ("37 more unknown keys are not listed") is stored with `note()` and is not counted again.
+    """
+
+    def __init__(self, limits: ValidationLimits):
+        super().__init__()
+        self.total = 0
+        self.unknown_cap = limits.max_unknown_keys
+        self._room = limits.max_zone_errors
+        self._file_room = limits.max_file_errors
+        self._scope: list | None = None            # [label, errors reported in the file being read]
+
+    def append(self, message: str) -> None:
+        self.total += 1
+        scope = self._scope
+        if scope is not None:
+            scope[1] += 1
+            if scope[1] > self._file_room:
+                return
+        self._keep(message)
+
+    def skip(self, count: int = 1) -> None:
+        """Count errors that are deliberately not stored."""
+        self.total += count
+
+    def note(self, message: str) -> None:
+        """Store a line that stands in for errors already counted (or counted by `skip`)."""
+        self._keep(message)
+
+    def replay(self, messages: list[str], total: int) -> None:
+        """Add what an earlier, identical file reported (a manifest shared by many zones)."""
+        for message in messages:
+            self._keep(message)
+        self.total += total
+
+    def _keep(self, message: str) -> None:
+        if len(self) < self._room:
+            list.append(self, message)
+
+    @contextlib.contextmanager
+    def file(self, label: str):
+        """Errors reported inside the block belong to one file, which keeps at most `max_file_errors`."""
+        outer, scope = self._scope, [label, 0]
+        self._scope = scope
+        try:
+            yield
+        finally:
+            self._scope = outer
+            if scope[1] > self._file_room:
+                self.note(f"{label}: {scope[1] - self._file_room} more errors are not listed "
+                          f"(one file lists its first {self._file_room})")
+
+
+def _nerr(errors) -> int:
+    """How many errors have been reported so far (not how many were kept)."""
+    return errors.total if isinstance(errors, Diagnostics) else len(errors)
+
+
+def _file_scope(errors, label: str):
+    """`errors.file(label)` for bounded diagnostics; nothing for a plain list."""
+    return errors.file(label) if isinstance(errors, Diagnostics) else contextlib.nullcontext()
+
+
+#: Explicit YAML tags the guarded loader accepts: the ones whose Python value is exactly what the
+#: Seed formats can hold. Anything else (`!!timestamp`, `!!binary`, `!!set`, `!!omap`, `!!pairs`,
+#: local tags) is refused: timestamps stay strings on purpose, and the rest have no place in a zone.
+_YAML_CORE = "tag:yaml.org,2002:"
+_ALLOWED_EXPLICIT_TAGS = frozenset(_YAML_CORE + name for name in ("str", "int", "float", "bool", "null", "seq", "map"))
+#: Numbers are held to `ValidationLimits.yaml_number_chars`. An integer is the one scalar whose cost is not
+#: linear in its text: a sexagesimal one (`1:1:1:...`) is built by repeated big-integer multiplication, so
+#: a single node can cost minutes, and a decimal one is quadratic before Python 3.10.7 (no digit limit). A
+#: float is cut short by an overflow anyway but is held to the same length; no Seed field needs more than a
+#: few digits. The other constructors (`!!timestamp`, `!!binary`, `!!set`, `!!omap`) are linear, and refused by tag.
+_NUMBER_TAGS = frozenset(_YAML_CORE + name for name in ("int", "float"))
+
+
+class YamlBudgetSpent(Exception):
+    """The YAML work of one validation (or one whole audit) passed its aggregate budget.
+
+    Deliberately not a ValueError or a YAMLError: those are one file's problem, this one ends the
+    validation. `load_zone` turns it into one bounded error and `run_audit_report` stops there.
+    """
+
+
+class YamlMeter:
+    """The YAML one validation (or one audit) has parsed so far: documents, bytes and nodes.
+
+    One meter is shared by every file of the run, so a pack of thousands of small documents is bounded
+    by what it costs in all, not only by what each document costs.
+    """
+
+    def __init__(self, limits: ValidationLimits):
+        self.limits = limits
+        self.docs = self.bytes = self.nodes = 0
+
+    def begin(self, text: str) -> None:
+        """One more document is about to be parsed."""
+        self.docs += 1
+        self.bytes += len(text.encode("utf-8", "replace"))
+        if self.docs > self.limits.yaml_total_docs:
+            raise YamlBudgetSpent(f"the YAML work of this validation passed its budget: more than "
+                                  f"{self.limits.yaml_total_docs} documents are being parsed")
+        if self.bytes > self.limits.yaml_total_bytes:
+            raise YamlBudgetSpent(f"the YAML work of this validation passed its budget: more than "
+                                  f"{self.limits.yaml_total_bytes} bytes of YAML are being parsed")
+
+    def node(self) -> None:
+        self.nodes += 1
+        if self.nodes > self.limits.yaml_total_nodes:
+            raise YamlBudgetSpent(f"the YAML work of this validation passed its budget: more than "
+                                  f"{self.limits.yaml_total_nodes} nodes are being parsed")
+
+
+class _GuardedLoader(_UniqueKeyLoader):
+    """The Seed loader (duplicate keys, no anchors or aliases) plus the budgets of ValidationLimits: explicit tags,
+    nesting depth, node count and number length."""
+
+    def __init__(self, stream, limits, meter=None):
+        super().__init__(stream)
+        self._limits = limits
+        self._meter = meter
+        self._depth = 0
+        self._nodes = 0
+
+    def construct_object(self, node, deep=False):
+        if (node.tag in _NUMBER_TAGS and isinstance(node, yaml.ScalarNode)
+                and len(node.value) > self._limits.yaml_number_chars):
+            raise yaml.constructor.ConstructorError(
+                None, None, f"a number is longer than {self._limits.yaml_number_chars} characters", node.start_mark)
+        return super().construct_object(node, deep=deep)
+
+    def compose_node(self, parent, index):
+        event = self.peek_event()
+        tag = getattr(event, "tag", None)           # only an explicit tag is on the event; `!` is the non-specific one
+        if tag is not None and tag != "!" and tag not in _ALLOWED_EXPLICIT_TAGS:
+            raise yaml.composer.ComposerError(
+                None, None, f"YAML tag {_show(tag)} is not accepted here (explicit tags allowed: "
+                            "!!str !!int !!float !!bool !!null !!seq !!map)", event.start_mark)
+        self._depth += 1
+        try:
+            if self._depth > self._limits.yaml_depth:
+                raise yaml.composer.ComposerError(
+                    None, None, f"YAML nesting is deeper than {self._limits.yaml_depth} levels",
+                    event.start_mark)
+            node = super().compose_node(parent, index)
+        finally:
+            self._depth -= 1
+        self._nodes += 1
+        if self._nodes > self._limits.yaml_nodes:
+            raise yaml.composer.ComposerError(
+                None, None, f"YAML document has more than {self._limits.yaml_nodes} nodes",
+                getattr(node, "start_mark", None))
+        if self._meter is not None:
+            self._meter.node()
+        return node
+
+
+def load_yaml(text: str, limits: "ValidationLimits | None" = None, meter: "YamlMeter | None" = None,
+              refuse_escaped_format: bool = False):
     """Parse one Seed YAML document. Whatever is wrong with the text comes out as a `yaml.YAMLError`, which the caller
     turns into that file's validation error: no exception type of a tag constructor, and no nesting depth, escapes
-    to abort a whole validation run.
+    to abort a whole validation run. Duplicate keys, anchors and aliases are always refused.
+
+    With `limits` the document is also bounded before it can cost anything: explicit tags, nesting depth, node count
+    and the length of a number literal. With a `meter` the work is charged to the run it belongs to (YamlBudgetSpent
+    when that budget is spent, which ends the run and is not this file's error).
 
     The decoded strings are checked as well as the source, because a YAML escape can produce text the source never
     shows: an unpaired surrogate (a double-quoted `\\ud800`), which no UTF-8 report, request or terminal can carry, is
     always refused; with `refuse_escaped_format` a format character that the source only spells as an escape (a
     double-quoted `\\u200b`) is refused too, as the raw-file check refuses the character itself."""
+    if meter is not None:
+        meter.begin(text)
+    loader = _UniqueKeyLoader if limits is None else (lambda stream: _GuardedLoader(stream, limits, meter))
     try:
-        data = yaml.load(text, Loader=_UniqueKeyLoader)  # noqa: S506 - SafeLoader subclass
+        data = yaml.load(text, Loader=loader)  # noqa: S506 - SafeLoader subclass
     except yaml.YAMLError:
         raise
     except RecursionError as e:     # a document nested past the interpreter's limit is invalid input, not a crash
         raise yaml.YAMLError("nesting is too deep") from e
-    except MemoryError:
+    except (MemoryError, YamlBudgetSpent):
         raise
     except Exception as e:          # a constructor failed outside the per-node guard: still this file's error
         raise yaml.YAMLError(f"the document cannot be constructed ({type(e).__name__})") from None
@@ -384,6 +617,31 @@ def _show(v) -> str:
         text = repr(v[:SHOWN_CHARS])
         return text if len(v) <= SHOWN_CHARS else text[:-1] + "…" + text[-1]
     return f"(a {type(v).__name__})"
+
+
+# One message names at most this many keys or names; a mapping with thousands of them is described by a count.
+MAX_LISTED_ITEMS = 10
+
+
+def _bounded(text: str, limit: int = 400) -> str:
+    """One whole message, cut at `limit` characters."""
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _list_text(items, limit: int = MAX_LISTED_ITEMS) -> str:
+    """A bounded rendering of a collection of names: `['a', 'b']`, or `['a', 'b', … and 40 more]`.
+
+    Every item goes through `_show`, never through `str()`: a YAML key can be an integer with thousands of
+    digits (hexadecimal literals have no length limit in Python), and turning one into decimal text raises
+    ValueError. At most `limit` items are rendered, so the cost is bounded too.
+    """
+    shown, more = [], 0
+    for item in items:
+        if len(shown) < limit:
+            shown.append(_show(item))
+        else:
+            more += 1
+    return "[" + ", ".join(shown) + (f", … and {more} more" if more else "") + "]"
 
 
 def safe_line(value) -> str:
@@ -573,7 +831,10 @@ def read_text(path: Path, where: str, errors: list[str], limit: int | None = Non
 def _num(v) -> float | None:
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
-    return float(v) if math.isfinite(v) else None
+    try:
+        return float(v) if math.isfinite(v) else None
+    except (OverflowError, ValueError):     # an integer too large for a float is not a number
+        return None
 
 
 def _text(v) -> bool:
@@ -589,9 +850,23 @@ def _name_list(v) -> bool:
 
 
 def _unknown(d: dict, allowed: set[str], where: str, errors: list[str]) -> None:
-    extra = sorted(map(str, set(d) - allowed))
-    if extra:
-        errors.append(f"{where}: unknown keys {extra}")
+    """One error naming the unknown keys of a mapping (at most MAX_LISTED_ITEMS of them, then a count).
+
+    The keys are YAML data: they are rendered with `_show` and only up to the cap, never with
+    `str()` over all of them (an integer key with thousands of digits does not survive `str()`).
+    """
+    shown, more = [], 0
+    for k in d:
+        if k in allowed:
+            continue
+        if len(shown) < MAX_LISTED_ITEMS:
+            shown.append(_show(k))
+        else:
+            more += 1
+    if shown:
+        shown.sort()
+        tail = f", … and {more} more" if more else ""
+        errors.append(_bounded(f"{where}: unknown keys [{', '.join(shown)}{tail}]"))
 
 
 # --------------------------------------------------------------------------- data model
@@ -660,6 +935,13 @@ class Zone:
     quests: list[Quest]
     errors: list[str] = field(default_factory=list)
     personas: list[Persona] = field(default_factory=list)
+    #: validation ended early because the aggregate YAML budget was spent (see YamlBudgetSpent)
+    stopped: bool = False
+
+    @property
+    def error_total(self) -> int:
+        """How many errors were found; `errors` holds at most that many (bounded diagnostics keep fewer)."""
+        return _nerr(self.errors)
 
     @property
     def name(self) -> str:
@@ -699,8 +981,8 @@ def find_manifest(zone: Path, boundary: Path) -> Path | None:
 
 # --------------------------------------------------------------------------- parsers (strict)
 
-def parse_frontmatter(text: str, where: str, errors: list[str], max_bytes: int | None = None,
-                      refuse_escaped_format: bool = False) -> tuple[dict | None, str]:
+def parse_frontmatter(text: str, where: str, errors: list[str], session: "ValidationSession",
+                      max_bytes: int | None = None, refuse_escaped_format: bool = False) -> tuple[dict | None, str]:
     """(meta, body). meta is None when there is no frontmatter; errors are appended for bad ones. Frontmatter
     larger than `max_bytes` (UTF-8; default FRONTMATTER_MAX_BYTES) is an error and is not handed to the YAML parser.
     `refuse_escaped_format` is `load_yaml`'s: for files whose values name or prompt (personas)."""
@@ -716,7 +998,7 @@ def parse_frontmatter(text: str, where: str, errors: list[str], max_bytes: int |
         errors.append(f"{where}: frontmatter is larger than {max_bytes // 1024} KiB")
         return {}, text[m.end():]
     try:
-        meta = load_yaml(raw, refuse_escaped_format) if raw.strip() else {}
+        meta = session.yaml(raw, refuse_escaped_format) if raw.strip() else {}
     except yaml.YAMLError as e:
         errors.append(f"{where}: frontmatter does not parse ({_short(e)})")
         return {}, text[m.end():]
@@ -726,13 +1008,13 @@ def parse_frontmatter(text: str, where: str, errors: list[str], max_bytes: int |
     return meta, text[m.end():]
 
 
-def parse_manifest(path: Path, errors: list[str], root: Path | None = None) -> dict:
+def parse_manifest(path: Path, errors: list[str], root: Path | None, session: "ValidationSession") -> dict:
     where = "world-pack.yaml"
     text = read_text(path, where, errors, root=root)
     if text is None:
         return {}
     try:
-        data = load_yaml(text)
+        data = session.yaml(text)
     except yaml.YAMLError as e:
         errors.append(f"{where}: does not parse ({_short(e)})")
         return {}
@@ -774,13 +1056,14 @@ def parse_phases(items, where: str, errors: list[str]) -> list[Phase]:
     return out
 
 
-def parse_environment(path: Path, errors: list[str], root: Path | None = None) -> tuple[dict, list[Phase], list[tuple[str, list[Phase]]]]:
+def parse_environment(path: Path, errors: list[str], root: Path | None, session: "ValidationSession"
+                      ) -> tuple[dict, list[Phase], list[tuple[str, list[Phase]]]]:
     where = "environment.yaml"
     text = read_text(path, where, errors, root=root)
     if text is None:
         return {}, [], []
     try:
-        env = load_yaml(text)
+        env = session.yaml(text)
     except yaml.YAMLError as e:
         errors.append(f"{where}: does not parse ({_short(e)})")
         return {}, [], []
@@ -810,7 +1093,7 @@ def parse_environment(path: Path, errors: list[str], root: Path | None = None) -
                 ph = parse_phases(c.get("phases"), f"{w}.phases", errors)
                 dup = sorted({p.id for p in ph} & phase_ids)
                 if dup:
-                    errors.append(f"{w}: phase ids {dup} are already used by another cycle (ids are zone-wide)")
+                    errors.append(f"{w}: phase ids {_list_text(dup)} are already used by another cycle (ids are zone-wide)")
                 phase_ids |= {p.id for p in ph}
                 if primary:
                     extra.append((c["id"], ph))
@@ -823,27 +1106,24 @@ def parse_environment(path: Path, errors: list[str], root: Path | None = None) -
     return env, primary, extra
 
 
-def parse_npc(path: Path, errors: list[str], root: Path | None = None) -> Npc | None:
+def parse_npc(path: Path, errors: list[str], root: Path | None, session: "ValidationSession") -> Npc | None:
     where = f"npcs/{path.name}"
-    before = len(errors)
+    before = _nerr(errors)
     text = read_text(path, where, errors, root=root)
     if text is None:
         return None
     reject_format_characters(text, where, errors)    # names are identities: two that look alike must not differ
     if text.startswith("---"):
         errors.append(f"{where}: NPC cards take no frontmatter; put everything in the single ```yaml block")
-    # Fence lines are counted first (one linear pass): the block regex below rescans from every opener, so it
-    # only runs on a file that has exactly the two fence lines a single block needs.
-    one_block = f"{where}: must contain exactly one ```yaml block and no other code fences"
-    if len(FENCE_LINE_RE.findall(text)) != 2:
-        errors.append(one_block)
-        return None
-    blocks = YAML_BLOCK_RE.findall(text)
-    if len(blocks) != 1:
-        errors.append(one_block)
+    # Only "exactly two fence lines" is acceptable, so counting stops at three; the block pattern
+    # is only worth running once the fences can possibly add up (each of its starts is a fence).
+    fences = list(islice(FENCE_LINE_RE.finditer(text), 3))
+    blocks = YAML_BLOCK_RE.findall(text) if len(fences) == 2 else []
+    if len(blocks) != 1 or len(fences) != 2:
+        errors.append(f"{where}: must contain exactly one ```yaml block and no other code fences")
         return None
     try:
-        card = load_yaml(blocks[0], refuse_escaped_format=True)    # names are identities: an escape may not spell what the raw check refuses
+        card = session.yaml(blocks[0], refuse_escaped_format=True)    # names are identities: an escape may not spell what the raw check refuses
     except yaml.YAMLError as e:
         errors.append(f"{where}: yaml does not parse ({_short(e)})")
         return None
@@ -875,7 +1155,7 @@ def parse_npc(path: Path, errors: list[str], root: Path | None = None) -> Npc | 
     routine = persona.get("daily_routine")
     if not (isinstance(routine, dict) and routine and all(isinstance(k, str) and _text(v) for k, v in routine.items())):
         errors.append(f"{where}: persona.daily_routine must map phase ids to text")
-    if len(errors) > before:
+    if _nerr(errors) > before:
         return None
     return Npc(path, card["npc_id"], card["name"].strip(), card.get("role", "").strip(),
                [a.strip() for a in card.get("aliases", [])], requires, persona)
@@ -914,7 +1194,7 @@ def parse_anchor_table(section: str, where: str, errors: list[str]) -> list[tupl
     row (it has a `|` or `｜`) and is not part of the run — a data row missing its opening pipe, a row written
     with full-width bars, a second table — is an error, so a row can never vanish into "prose". The 試探
     must still say something once its 「」 are removed."""
-    before = len(errors)
+    before = _nerr(errors)
     label = PERSONA_ANCHOR_HEADING[3:]
     lines = section.splitlines()
     start = next((i for i, ln in enumerate(lines) if ln.strip().startswith("|")), None)
@@ -975,7 +1255,7 @@ def parse_anchor_table(section: str, where: str, errors: list[str]) -> list[tupl
                 errors.append(f"{where}: {label} row {i} has an empty 試探 (nothing is left once 「」 are removed)")
             else:
                 anchors.append((cells[0], prompt, cells[2]))
-    return anchors if len(errors) == before else []
+    return anchors if _nerr(errors) == before else []
 
 
 def split_anchor_section(body: str, where: str, errors: list[str]) -> tuple[str, str | None]:
@@ -1016,19 +1296,19 @@ def strip_html_comments(text: str) -> tuple[str, bool]:
         i = end + 3
 
 
-def parse_persona(path: Path, errors: list[str], root: Path | None = None) -> Persona | None:
+def parse_persona(path: Path, errors: list[str], root: Path | None, session: "ValidationSession") -> Persona | None:
     where = f"personas/{path.name}"
-    before = len(errors)
+    before = _nerr(errors)
     text = read_text(path, where, errors, root=root)      # bounded binary read: nothing larger than MAX_FILE_BYTES is decoded
     if text is None:
         return None
     reject_format_characters(text, where, errors)   # listed with the rest: the file is still read, its other errors show too
-    parsed = len(errors)
-    meta, body = parse_frontmatter(text, where, errors, PERSONA_MAX_FRONTMATTER_BYTES, refuse_escaped_format=True)
+    parsed = _nerr(errors)
+    meta, body = parse_frontmatter(text, where, errors, session, PERSONA_MAX_FRONTMATTER_BYTES, refuse_escaped_format=True)
     if meta is None:
         errors.append(f"{where}: personas need frontmatter (templates/persona.md)")
         return None
-    if len(errors) > parsed:    # unterminated, oversized, not YAML or not a mapping: nothing below can be judged
+    if _nerr(errors) > parsed:    # unterminated, oversized, not YAML or not a mapping: nothing below can be judged
         return None
     check_fields(meta, PERSONA_FM_SPEC, where, errors)
     for key in PERSONA_FM_SPEC:
@@ -1064,7 +1344,7 @@ def parse_persona(path: Path, errors: list[str], root: Path | None = None) -> Pe
     anchors = parse_anchor_table(section, where, errors) if section is not None else []
     if not has_visible_text(rest):    # checked after the anchor section is removed: a body may not be anchors only,
         errors.append(f"{where}: the body is empty")        # nor made of characters that render as nothing
-    if len(errors) > before:
+    if _nerr(errors) > before:
         return None
     return Persona(path, meta["persona_id"].strip(), meta["npc_id"], meta["tier"], meta["version"].strip(),
                    meta["source"], meta["license"].strip(), re.sub(r"\n{3,}", "\n\n", rest).strip(), anchors)
@@ -1077,23 +1357,23 @@ def validate_rule(name: str, rule, where: str, errors: list[str]) -> dict | None
     if not isinstance(rule, dict):
         errors.append(f"{where}.{name}: must be a mapping (write {{}} for an unconditional rule)")
         return None
-    before = len(errors)
+    before = _nerr(errors)
     _unknown(rule, RULE_KEYS, f"{where}.{name}", errors)
     for k in ("requires_flags", "excludes_flags", "phases", "npc_present"):
         if k in rule and not _name_list(rule[k]):
             errors.append(f"{where}.{name}.{k}: must be a list of names")
     if "trigger" in rule and not _text(rule["trigger"]):
         errors.append(f"{where}.{name}.trigger: must be text")
-    return rule if len(errors) == before else None
+    return rule if _nerr(errors) == before else None
 
 
-def parse_quest(path: Path, errors: list[str], root: Path | None = None) -> Quest | None:
+def parse_quest(path: Path, errors: list[str], root: Path | None, session: "ValidationSession") -> Quest | None:
     where = f"quests/{path.name}"
-    before = len(errors)
+    before = _nerr(errors)
     text = read_text(path, where, errors, root=root)
     if text is None:
         return None
-    meta, body = parse_frontmatter(text, where, errors)
+    meta, body = parse_frontmatter(text, where, errors, session)
     if meta is None:
         errors.append(f"{where}: quests need frontmatter (templates/quest.md)")
         return None
@@ -1108,7 +1388,7 @@ def parse_quest(path: Path, errors: list[str], root: Path | None = None) -> Ques
                 r = validate_rule(name, rule, f"{where} flag_rules", errors)
                 if r is not None:
                     rules[name] = r
-    if len(errors) > before:
+    if _nerr(errors) > before:
         return None
     flags = list(dict.fromkeys(list(rules) + FLAG_SET_RE.findall(body)))
     return Quest(path, meta, body, flags, rules)
@@ -1152,9 +1432,50 @@ def single_root(path: Path) -> Path:
     return Path(os.sep, *path.parts[1:]) if path.anchor == os.sep * 2 else path
 
 
-def load_zone(path: Path, boundary: Path | None = None) -> Zone:
+class ValidationSession:
+    """What the zones of one validation run share: the limits, the YAML meter (the YAML of every zone of an audit is
+    charged to one budget) and the manifests that are already parsed.
+
+    Every zone looks for its nearest world-pack.yaml, and in a pack that is usually the same file for
+    all of them. It is parsed once; each zone gets the same parsed data and a replay of the same errors
+    (so each zone still reports the manifest's problems, they are just not recomputed 500 times).
+    """
+
+    def __init__(self, limits: ValidationLimits | None = None):
+        self.limits = limits
+        self.meter = YamlMeter(limits) if limits is not None else None
+        self.parsed_manifests = 0
+        self._manifests: dict[str, tuple[dict, list[str], int]] = {}
+
+    def yaml(self, text: str, refuse_escaped_format: bool = False):
+        """`load_yaml` under this run's limits, charged to this run's meter."""
+        return load_yaml(text, self.limits, self.meter, refuse_escaped_format)
+
+    def manifest(self, path: Path, errors: list[str], root: Path | None) -> dict:
+        """The parsed manifest at `path`; its errors are added to `errors` exactly as parsing it would."""
+        key = str(path)
+        cached = self._manifests.get(key)
+        if cached is None:
+            own: list[str] = Diagnostics(self.limits) if self.limits is not None else []
+            with _file_scope(own, "world-pack.yaml"):
+                data = parse_manifest(path, own, root, self)
+            self.parsed_manifests += 1
+            cached = self._manifests[key] = (data, list(own), _nerr(own))
+        data, messages, total = cached
+        if isinstance(errors, Diagnostics):
+            errors.replay(messages, total)
+        else:
+            errors.extend(messages)
+        return data
+
+
+def load_zone(path: Path, boundary: Path | None = None,
+              limits: ValidationLimits | None = None,
+              session: ValidationSession | None = None) -> Zone:
     """Load and fully validate a zone. `boundary` is the trusted pack root (default: cwd).
-    Zone.errors is empty only if everything matches the Seed formats."""
+    Zone.errors is empty only if everything matches the Seed formats.
+    `limits` is optional (the command line passes none): see ValidationLimits. `session` is what an
+    audit shares between its zones (see ValidationSession); a single zone gets a session of its own."""
     raw_root = Path(boundary if boundary is not None else os.getcwd())
     given = single_root(raw_root if raw_root.is_absolute() else Path(os.getcwd()) / raw_root)   # no '..' collapsing yet
     boundary = Path(os.path.realpath(given))                                         # resolve in filesystem order
@@ -1171,55 +1492,118 @@ def load_zone(path: Path, boundary: Path | None = None) -> Zone:
     if not path.is_dir():
         raise SystemExit(f"zone directory not found: {safe_line(path)}")
     check_chain(path, boundary)
-    errors: list[str] = []
+    session = session if session is not None else ValidationSession(limits)
+    meter = session.meter
+    errors: list[str] = Diagnostics(limits) if limits is not None else []
     mdir = find_manifest(path, boundary)
     if mdir is not None and os.path.islink(mdir / "world-pack.yaml"):
         errors.append("world-pack.yaml: symlinks are refused")
     root = mdir or path
     world: dict = {}
-    if mdir is None:
-        errors.append("world-pack.yaml: not found between the zone and the pack root")
-    elif not safe_file(mdir / "world-pack.yaml", mdir):
-        errors.append("world-pack.yaml: must be a regular file")
-    else:
-        world = parse_manifest(mdir / "world-pack.yaml", errors, boundary)
     readme_meta, readme_body = {}, ""
-    if os.path.lexists(path / "README.md"):
-        if safe_file(path / "README.md", root):
-            text = read_text(path / "README.md", "README.md", errors, root=boundary)
-            if text is not None:
-                m, readme_body = parse_frontmatter(text, "README.md", errors)
-                readme_meta = m or {}
-                check_fields(readme_meta, ZONE_README_SPEC, "README.md", errors)
-        else:
-            errors.append("README.md: must be a regular file inside the pack root (symlinks are refused)")
     env, primary, extra = {}, [], []
-    if not safe_file(path / "environment.yaml", root):
-        errors.append("environment.yaml: missing, or not a regular file inside the pack root")
-    else:
-        env, primary, extra = parse_environment(path / "environment.yaml", errors, boundary)
-    npcs = [n for p in _files(path / "npcs", root, errors) if (n := parse_npc(p, errors, boundary))]
-    personas = [x for p in _files(path / "personas", root, errors) if (x := parse_persona(p, errors, boundary))]
-    quests = [q for p in _files(path / "quests", root, errors) if (q := parse_quest(p, errors, boundary))]
-    zone = Zone(path, root, world, readme_meta, readme_body, env, npcs, quests, errors, personas)
-    zone._primary, zone._extra = primary, extra  # type: ignore[attr-defined]
+    npcs: list[Npc] = []
+    personas: list[Persona] = []
+    quests: list[Quest] = []
+    stopped = False
     try:
-        cross_validate(zone)
-    except RecursionError:      # prerequisites chained deeper than the interpreter can follow: invalid input, not a crash
-        zone.errors.append("flag_rules: prerequisites are chained too deeply to validate")
-    cross_validate_personas(zone)
+        if mdir is None:
+            errors.append("world-pack.yaml: not found between the zone and the pack root")
+        elif not safe_file(mdir / "world-pack.yaml", mdir):
+            errors.append("world-pack.yaml: must be a regular file")
+        else:
+            world = session.manifest(mdir / "world-pack.yaml", errors, boundary)
+        if os.path.lexists(path / "README.md"):
+            if safe_file(path / "README.md", root):
+                with _file_scope(errors, "README.md"):
+                    text = read_text(path / "README.md", "README.md", errors, root=boundary)
+                    if text is not None:
+                        m, readme_body = parse_frontmatter(text, "README.md", errors, session)
+                        readme_meta = m or {}
+                        check_fields(readme_meta, ZONE_README_SPEC, "README.md", errors)
+            else:
+                errors.append("README.md: must be a regular file inside the pack root (symlinks are refused)")
+        if not safe_file(path / "environment.yaml", root):
+            errors.append("environment.yaml: missing, or not a regular file inside the pack root")
+        else:
+            with _file_scope(errors, "environment.yaml"):
+                env, primary, extra = parse_environment(path / "environment.yaml", errors, boundary, session)
+        for folder, parse, found in (("npcs", parse_npc, npcs), ("personas", parse_persona, personas),
+                                     ("quests", parse_quest, quests)):
+            with _file_scope(errors, f"{folder}/"):
+                files = _files(path / folder, root, errors)
+            for p in files:
+                with _file_scope(errors, f"{folder}/{p.name}"):
+                    if (item := parse(p, errors, boundary, session)):
+                        found.append(item)
+    except YamlBudgetSpent as spent:
+        # The YAML of this validation (or of the whole audit it belongs to) is more than the budget
+        # allows: what is left is not parsed and the cross-file analysis, which would be running on
+        # half a zone, is skipped. One bounded error says so.
+        stopped = True
+        errors.append(str(spent))
+    zone = Zone(path, root, world, readme_meta, readme_body, env, npcs, quests, errors, personas, stopped)
+    zone._primary, zone._extra = primary, extra  # type: ignore[attr-defined]
+    if not stopped:
+        cross_validate(zone, limits)
     return zone
 
 
-def cross_validate(zone: Zone) -> None:
-    """References between files: identities, flags, phases, NPC requirements, routines."""
+class _AnalysisStop(Exception):
+    """A budget of the cross-file analysis is spent; the message is the one error that says so."""
+
+
+def _diagnostic_sink(errors: list[str], limits: ValidationLimits | None):
+    """`errors.append`; with limits, the same call, but the analysis stops at `max_diagnostics`.
+
+    Diagnostics are bounded while they are generated: a zone that could produce millions of
+    "mutually exclusive" lines never gets to build them.
+    """
+    if limits is None:
+        return errors.append
+    room, used = limits.max_diagnostics, 0
+
+    def add(message: str) -> None:
+        nonlocal used
+        if used >= room:
+            raise _AnalysisStop(f"more than {room} cross-file problems were found: the rest are not listed "
+                                "(the analysis stops there so that one validation stays bounded)")
+        used += 1
+        errors.append(message)
+
+    return add
+
+
+def _loop_text(loop: list[str], limits: ValidationLimits | None) -> str:
+    """A prerequisite loop as text; with limits a long one keeps both ends so a message stays short."""
+    if limits is None or len(loop) <= 12:
+        return " → ".join(loop)
+    return " → ".join(loop[:6]) + f" → … ({len(loop) - 11} more) … → " + " → ".join(loop[-5:])
+
+
+def cross_validate(zone: Zone, limits: ValidationLimits | None = None) -> None:
+    """References between files: identities, flags, phases, NPC requirements, routines.
+
+    The prerequisite analysis is iterative (a long chain of flags is a loop, not a recursion depth)
+    and works on bit sets, so its cost follows the size of the dependency graph. With `limits` it
+    is also bounded: see ValidationLimits. Without them (the command line) nothing is capped.
+    """
     errors = zone.errors
+    add = _diagnostic_sink(errors, limits)
+    try:
+        _cross_validate(zone, limits, add)
+        _cross_validate_personas(zone, add)
+    except _AnalysisStop as stop:
+        errors.append(str(stop))
+
+
+def _cross_validate(zone: Zone, limits: ValidationLimits | None, add) -> None:
     keys: dict[str, str] = {}
     for n in zone.npcs:
         for k in {n.id, n.name, *n.aliases}:
             read = " ".join(visible_form(k).split())        # two identities that read the same are one identity: a filler or
             if read in keys and keys[read] != n.path.name:   # a different run of spaces does not make a second name
-                errors.append(f"identity {_show(k)} is used by both {keys[read]} and {n.path.name}")
+                add(f"identity {_show(k)} is used by both {keys[read]} and {n.path.name}")
             keys.setdefault(read, n.path.name)
     phases = {p.id for p in zone._primary} | {p.id for _, ph in zone._extra for p in ph}  # type: ignore[attr-defined]
     declared: set[str] = set()
@@ -1229,121 +1613,213 @@ def cross_validate(zone: Zone) -> None:
         declared.update(q.flags)
         for f, r in q.rules.items():
             if f in owner:
-                errors.append(f"flag_rules.{f}: defined in both {owner[f]} and {q.path.name}")
+                add(f"flag_rules.{f}: defined in both {owner[f]} and {q.path.name}")
             owner.setdefault(f, q.path.name)
             rules.setdefault(f, r)
+    npc_req = {n.id: list(n.requires_flags or []) for n in zone.npcs}
+    if limits is not None:
+        # Everything the analysis would build is sized first, from lengths alone: the flags, the
+        # edges (flag rules and NPC appears_when lists), and the dependency graph once `npc_present`
+        # is expanded into the NPCs' own requirements (a rule naming many NPCs multiplies).
+        edges = sum(len(r.get("requires_flags", [])) + len(r.get("excludes_flags", []))
+                    + len(r.get("npc_present", [])) + len(r.get("phases", []))
+                    for r in rules.values())
+        edges += sum(len(n.requires_flags or ()) for n in zone.npcs)
+        expanded = sum(len(r.get("requires_flags", []))
+                       + sum(len(npc_req.get(i, ())) for i in r.get("npc_present", []))
+                       for r in rules.values())
+        if len(declared) > limits.max_flags:
+            add(f"this zone declares {len(declared)} world flags; more than {limits.max_flags} "
+                "is refused for one validation (the reference analysis is bounded)")
+        if edges > limits.max_edges:
+            add(f"this zone declares {edges} flag-rule and appears_when edges; more than {limits.max_edges} "
+                "is refused for one validation (the reference analysis is bounded)")
+        if expanded > limits.max_dependency_edges:
+            add(f"this zone's flag rules expand to {expanded} dependency edges once npc_present is replaced "
+                f"by the NPCs' appears_when requirements; more than {limits.max_dependency_edges} "
+                "is refused for one validation (the reference analysis is bounded)")
+        if (len(declared) > limits.max_flags or edges > limits.max_edges
+                or expanded > limits.max_dependency_edges):
+            return
     npc_ids = {n.id for n in zone.npcs}
     for name, r in rules.items():
         for k in ("requires_flags", "excludes_flags"):
             for f in r.get(k, []):
                 if f not in declared:
-                    errors.append(f"flag_rules.{name}.{k}: {f!r} is not declared in this zone")
+                    add(f"flag_rules.{name}.{k}: {_show(f)} is not declared in this zone")
                 if f == name:
-                    errors.append(f"flag_rules.{name}.{k}: refers to itself")
+                    add(f"flag_rules.{name}.{k}: refers to itself")
         if set(r.get("requires_flags", [])) & set(r.get("excludes_flags", [])):
-            errors.append(f"flag_rules.{name}: a flag cannot be both required and excluded")
+            add(f"flag_rules.{name}: a flag cannot be both required and excluded")
         for p in r.get("phases", []):
             if p not in phases:
-                errors.append(f"flag_rules.{name}.phases: {p!r} is not a phase of this zone")
+                add(f"flag_rules.{name}.phases: {_show(p)} is not a phase of this zone")
         for i in r.get("npc_present", []):
             if i not in npc_ids:
-                errors.append(f"flag_rules.{name}.npc_present: {i!r} is not an NPC of this zone")
+                add(f"flag_rules.{name}.npc_present: {_show(i)} is not an NPC of this zone")
     env_zone = zone.env.get("zone_id") if isinstance(zone.env, dict) else None
     declared_elsewhere = "zone_id" in zone.readme_meta or any("zone_id" in q.meta for q in zone.quests)
     if declared_elsewhere and not isinstance(env_zone, str):
-        errors.append("environment.yaml: zone_id is required when README.md or a quest declares a zone_id")
+        add("environment.yaml: zone_id is required when README.md or a quest declares a zone_id")
     if isinstance(env_zone, str):
         if "zone_id" in zone.readme_meta and zone.readme_meta["zone_id"] != env_zone:
-            errors.append(f"README.md: zone_id {_show(zone.readme_meta['zone_id'])} does not match "
-                          f"environment.yaml {_show(env_zone)}")
+            add(f"README.md: zone_id {_show(zone.readme_meta['zone_id'])} does not match "
+                f"environment.yaml {_show(env_zone)}")
         for q in zone.quests:
             if "zone_id" in q.meta and q.meta["zone_id"] != env_zone:
-                errors.append(f"quests/{q.path.name}: zone_id {_show(q.meta['zone_id'])} does not match "
-                              f"environment.yaml {_show(env_zone)}")
-    npc_req = {n.id: list(n.requires_flags or []) for n in zone.npcs}
-    deps = {f: set(r.get("requires_flags", [])) | {x for i in r.get("npc_present", []) for x in npc_req.get(i, [])}
-            for f, r in rules.items()}
-    state: dict[str, int] = {}
-
-    def visit(f: str, chain: list[str]) -> None:
-        if state.get(f) == 2:
-            return
-        if state.get(f) == 1:
-            loop = chain[chain.index(f):] + [f]
-            errors.append("circular flag prerequisites (via requires_flags / appears_when of npc_present): "
-                          + " → ".join(loop))
-            return
-        state[f] = 1
-        for d in sorted(deps.get(f, ())):
-            visit(d, chain + [f])
-        state[f] = 2
-
-    for f in sorted(deps):
-        visit(f, [])
-    if not any("circular" in e for e in errors):
-        pairs = {frozenset((a, b)) for a, r in rules.items() for b in r.get("excludes_flags", []) if a != b}
-        closure: dict[str, set[str]] = {}
-
-        def close(f: str) -> set[str]:
-            if f not in closure:
-                closure[f] = set()
-                acc = set()
-                for d in deps.get(f, ()):
-                    acc |= {d} | close(d)
-                closure[f] = acc
-            return closure[f]
-
-        for f in sorted(rules):
-            need = close(f) | {f}
-            for pair in sorted(pairs, key=sorted):
-                if pair <= need:
-                    a, b = sorted(pair)
-                    errors.append(f"flag_rules.{f}: prerequisites include mutually exclusive flags {a!r} and {b!r} "
-                                  "(it can never unlock)")
-        for n in zone.npcs:
-            need = set()
-            for f in n.requires_flags or []:
-                need |= {f} | close(f)
-            for pair in sorted(pairs, key=sorted):
-                if pair <= need:
-                    a, b = sorted(pair)
-                    errors.append(f"npcs/{n.path.name}: appears_when needs mutually exclusive flags {a!r} and {b!r} "
-                                  "(the NPC can never appear)")
+                add(f"quests/{q.path.name}: zone_id {_show(q.meta['zone_id'])} does not match "
+                    f"environment.yaml {_show(env_zone)}")
+    _analyse_prerequisites(zone, rules, npc_req, limits, add)
     for n in zone.npcs:
         for f in n.requires_flags or []:
             if f not in declared:
-                errors.append(f"npcs/{n.path.name}: appears_when flag {f!r} is not declared in this zone")
+                add(f"npcs/{n.path.name}: appears_when flag {_show(f)} is not declared in this zone")
         unknown = sorted(set(n.persona["daily_routine"]) - phases)
         if unknown:
-            errors.append(f"npcs/{n.path.name}: daily_routine keys {unknown} are not phases of this zone")
+            add(f"npcs/{n.path.name}: daily_routine keys {_list_text(unknown)} are not phases of this zone")
     if not zone.quests:
         return
     for q in zone.quests:
         if not q.flags:
-            errors.append(f"quests/{q.path.name}: declares no world flags")
+            add(f"quests/{q.path.name}: declares no world flags")
 
 
-def cross_validate_personas(zone: Zone) -> None:
+def _cross_validate_personas(zone: Zone, add) -> None:
     """Persona files reference an NPC of this zone; persona_id and npc_id are both one-of-a-kind."""
-    errors = zone.errors
     npc_ids = {n.id for n in zone.npcs}
     by_persona_id: dict[str, str] = {}
     by_npc_id: dict[str, str] = {}
     for p in zone.personas:
         where = f"personas/{p.path.name}"
         if p.npc_id not in npc_ids:
-            errors.append(f"{where}: npc_id {_show(p.npc_id)} is not an NPC of this zone")
+            add(f"{where}: npc_id {_show(p.npc_id)} is not an NPC of this zone")
         if p.id in by_persona_id:
-            errors.append(f"persona_id {_show(p.id)} is used by both {by_persona_id[p.id]} and {p.path.name}")
+            add(f"persona_id {_show(p.id)} is used by both {by_persona_id[p.id]} and {p.path.name}")
         by_persona_id.setdefault(p.id, p.path.name)
         if p.npc_id in by_npc_id:
-            errors.append(f"{where}: npc_id {_show(p.npc_id)} already has a persona ({by_npc_id[p.npc_id]})")
+            add(f"{where}: npc_id {_show(p.npc_id)} already has a persona ({by_npc_id[p.npc_id]})")
         by_npc_id.setdefault(p.npc_id, p.path.name)
 
 
-def find_zone_dirs(root: Path, errors: list[str] | None = None) -> list[Path]:
+def _analyse_prerequisites(zone: Zone, rules: dict[str, dict], npc_req: dict[str, list[str]],
+                           limits: ValidationLimits | None, add) -> None:
+    """Circular prerequisites, then mutually exclusive prerequisites (flag rules and NPCs).
+
+    Every flag name gets a bit, in name order. A flag's transitive prerequisites are one integer
+    (`closure`), computed once per flag in post-order from its direct ones, so a zone of N flags
+    costs one big-integer union per edge instead of building N sets of up to N names. Exclusion pairs are
+    stored once per flag as a mask and are never sorted per rule: walking the set bits in
+    ascending order lists the pairs in name order, which is the order the old per-rule scan of
+    the sorted pairs produced.
+    """
+    deps = {f: set(r.get("requires_flags", [])) | {x for i in r.get("npc_present", []) for x in npc_req.get(i, [])}
+            for f, r in rules.items()}
+    exclusions = [(a, b) for a, r in rules.items() for b in r.get("excludes_flags", []) if a != b]
+    universe = set(deps)
+    for members in deps.values():
+        universe |= members
+    for a, b in exclusions:
+        universe.update((a, b))
+    for n in zone.npcs:
+        universe.update(n.requires_flags or ())
+    names = sorted(universe)
+    index = {name: i for i, name in enumerate(names)}
+    steps = 0
+
+    def charge(amount: int = 1) -> None:
+        nonlocal steps
+        steps += amount
+        if limits is not None and steps > limits.max_graph_steps:
+            raise _AnalysisStop(f"the flag-prerequisite analysis needs more than {limits.max_graph_steps} steps: "
+                                "this zone's flag graph is too large to analyse in one validation")
+
+    state: dict[str, int] = {}          # 1 = on the current path, 2 = finished
+    closure: dict[str, int] = {}        # flag -> bit set of everything it transitively requires
+    cycle_found = False
+    for root in sorted(deps):
+        if state.get(root) == 2:
+            continue
+        state[root] = 1
+        path = [root]
+        charge(len(deps[root]) + 1)
+        frames = [iter(sorted(deps[root]))]
+        while path:
+            advanced = False
+            for d in frames[-1]:
+                seen = state.get(d)
+                if seen == 2:
+                    continue
+                if seen == 1:
+                    cycle_found = True
+                    add("circular flag prerequisites (via requires_flags / appears_when of npc_present): "
+                        + _loop_text(path[path.index(d):] + [d], limits))
+                    continue
+                state[d] = 1
+                path.append(d)
+                below = deps.get(d, ())
+                charge(len(below) + 1)
+                frames.append(iter(sorted(below)))
+                advanced = True
+                break
+            if advanced:
+                continue
+            f = path.pop()               # every prerequisite of f is finished (when there is no cycle)
+            frames.pop()
+            mask = 0
+            for d in deps.get(f, ()):
+                mask |= (1 << index[d]) | closure.get(d, 0)
+            closure[f] = mask
+            state[f] = 2
+    if cycle_found:
+        return
+    partners: dict[int, int] = {}       # flag bit index -> bit set of the flags it excludes (and vice versa)
+    for a, b in exclusions:
+        ia, ib = index[a], index[b]
+        partners[ia] = partners.get(ia, 0) | (1 << ib)
+        partners[ib] = partners.get(ib, 0) | (1 << ia)
+    charge(len(exclusions) + 1)
+    if not partners:
+        return
+    with_partner = 0
+    for i in partners:
+        with_partner |= 1 << i
+
+    def clashes(need: int):
+        """(a, b) with a before b by name: mutually exclusive flags that are both in `need`."""
+        candidates = need & with_partner
+        while candidates:
+            low = candidates & -candidates
+            candidates ^= low
+            first = low.bit_length() - 1
+            charge(1)
+            hits = partners[first] & need & ~((low << 1) - 1)        # only the partners after `first`
+            while hits:
+                high = hits & -hits
+                hits ^= high
+                charge(1)
+                yield names[first], names[high.bit_length() - 1]
+
+    for f in sorted(rules):
+        charge(1)
+        need = closure.get(f, 0) | (1 << index[f])
+        for a, b in clashes(need):
+            add(f"flag_rules.{f}: prerequisites include mutually exclusive flags {a!r} and {b!r} "
+                "(it can never unlock)")
+    for n in zone.npcs:
+        required = n.requires_flags or []
+        charge(len(required) + 1)
+        need = 0
+        for f in required:
+            need |= (1 << index[f]) | closure.get(f, 0)
+        for a, b in clashes(need):
+            add(f"npcs/{n.path.name}: appears_when needs mutually exclusive flags {a!r} and {b!r} "
+                "(the NPC can never appear)")
+
+
+def find_zone_dirs(root: Path, errors: list[str] | None = None, max_zones: int | None = None) -> list[Path]:
     """Directories (below ROOT, excluding .git/ and templates/) that hold an environment.yaml.
-    Directories that cannot be read are reported in `errors` instead of being skipped silently."""
+    Directories that cannot be read are reported in `errors` instead of being skipped silently.
+    `max_zones` stops the walk at that many zones and reports the truncation in `errors`."""
     root = root if Path(root).is_absolute() else Path(os.getcwd()) / root
     out = []
 
@@ -1356,6 +1832,12 @@ def find_zone_dirs(root: Path, errors: list[str] | None = None) -> list[Path]:
         dirnames[:] = sorted(d for d in dirnames if not (not rel and d in (".git", "templates")) and d != ".git")
         if "environment.yaml" in filenames or os.path.lexists(Path(dirpath) / "environment.yaml"):
             out.append(Path(dirpath))
+            if max_zones is not None and len(out) > max_zones:
+                out = out[:max_zones]
+                if errors is not None:
+                    errors.append(f"more than {max_zones} zones below {Path(root).name or root}: "
+                                  "the walk stopped at the cap")
+                break
     return sorted(out)
 
 
@@ -2338,41 +2820,126 @@ class Session:
 
 # --------------------------------------------------------------------------- audit
 
-def run_audit(root: Path, strict: bool = False) -> tuple[str, int]:
+@dataclass
+class AuditReport:
+    """An audit's report text and the counters of the whole audit.
+
+    With limits the text is built under a byte cap and leaves lines out when it reaches it; the counters
+    are not affected: `failed` and `errors` are what the complete report would have held.
+    """
+
+    text: str
+    code: int
+    zones: int = 0          # zones found
+    failed: int = 0         # blocks that start with "## ✗" in the complete report
+    errors: int = 0         # errors found in all, listed or not
+    truncated: bool = False  # lines were left out to stay under `max_report_bytes`
+    stopped: bool = False   # the aggregate YAML budget ran out before every zone was validated
+
+
+class _ReportBuffer:
+    """The lines of a report, added one by one; once `cap` bytes are reached the rest is not kept."""
+
+    RESERVE = 512           # room kept back for the closing line that says lines were left out
+
+    def __init__(self, cap: int | None):
+        self.cap = cap
+        self.lines: list[str] = []
+        self.size = 0
+        self.truncated = False
+
+    def add(self, line: str) -> None:
+        if self.cap is not None:
+            cost = len(line.encode("utf-8", "replace")) + 1
+            if self.truncated or self.size + cost > self.cap - self.RESERVE:
+                self.truncated = True
+                return
+            self.size += cost
+        self.lines.append(line)
+
+    def text(self, closing: str) -> str:
+        if self.truncated:
+            self.lines.append(closing)
+        return "\n".join(self.lines).rstrip()
+
+
+def run_audit_report(root: Path, strict: bool = False, max_zones: int | None = None,
+                     limits: ValidationLimits | None = None) -> AuditReport:
+    """Validate every zone below `root`: the report and the counters (see AuditReport).
+
+    The zones of one audit share a ValidationSession, so a manifest is parsed once and the YAML of the
+    whole audit is bounded by one budget. With limits the report is accumulated under a byte cap while
+    the counters keep the full totals; without them (the command line) nothing is capped.
+    """
     if not root.is_dir():
-        return f"audit root not found: {safe_line(root)}", 2
+        return AuditReport(f"audit root not found: {safe_line(root)}", 2)
     discovery: list[str] = []
-    zone_dirs = find_zone_dirs(root, discovery)
-    lines = ["# World-pack validation", "",
-             "Every zone must match the Seed formats exactly (kernel/runtime/README.md). Zones with errors refuse to run.", ""]
-    failed = 0
-    for d in zone_dirs:
+    zone_dirs = find_zone_dirs(root, discovery, max_zones=max_zones)
+    session = ValidationSession(limits)
+    out = _ReportBuffer(limits.max_report_bytes if limits is not None else None)
+    for line in ("# World-pack validation", "",
+                 "Every zone must match the Seed formats exactly (kernel/runtime/README.md). Zones with errors refuse to run.", ""):
+        out.add(line)
+    failed = found = 0
+    stopped_after: int | None = None
+    for index, d in enumerate(zone_dirs):
+        zone = None
         try:
-            zone = load_zone(d, boundary=root)
-            errs = zone.errors
+            zone = load_zone(d, boundary=root, limits=limits, session=session)
+            errs, total = zone.errors, zone.error_total
         except SystemExit as e:
             errs = [str(e)]
+            total = 1
         except OSError as e:
             errs = [f"{e.filename or d}: cannot be read ({e.strerror or type(e).__name__})"]
+            total = 1
         except Exception as e:      # whatever else a hostile or broken zone provokes: that zone fails, the audit goes on
             errs = [f"internal error while validating this zone ({type(e).__name__})"]
+            total = 1
         rr = root if Path(root).is_absolute() else Path(os.getcwd()) / root
         label = Path(*Path(d).parts[len(Path(rr).parts):]).as_posix() or "."
-        if errs:
+        if total:
             failed += 1
-            lines.append(f"## ✗ {safe_line(label)}（{len(errs)} errors）")
-            lines += [f"- {safe_line(e)}" for e in errs]
+            found += total
+            out.add(f"## ✗ {safe_line(label)}（{total} errors）")
+            for e in errs:
+                out.add(f"- {safe_line(e)}")
+            if total > len(errs):
+                out.add(f"- … {total - len(errs)} more errors are not listed")
         else:
-            lines.append(f"## ✓ {safe_line(label)}")
-        lines.append("")
+            out.add(f"## ✓ {safe_line(label)}")
+        out.add("")
+        if zone is not None and zone.stopped:
+            stopped_after = index
+            break
+    if stopped_after is not None:
+        left = len(zone_dirs) - stopped_after - 1
+        failed += 1
+        found += 1
+        out.add("## ✗ audit stopped")
+        out.add(f"- the YAML work of this audit passed its budget; {left} more zones were not validated")
+        out.add("")
     if discovery:
         failed += 1
-        lines.append("## ✗ discovery")
-        lines += [f"- {safe_line(e)}" for e in discovery]
+        found += len(discovery)
+        out.add("## ✗ discovery")
+        for e in discovery:
+            out.add(f"- {safe_line(e)}")
     if not zone_dirs:
-        lines.append("no zones found (a zone is a directory with environment.yaml)")
+        out.add("no zones found (a zone is a directory with environment.yaml)")
     code = 1 if strict and (failed or not zone_dirs) else 0
-    return "\n".join(lines).rstrip(), code
+    closing = (f"… the report reached its {limits.max_report_bytes if limits else 0}-byte limit and the lines after "
+               f"this point are not listed; {failed} blocks with problems and {found} errors were found in all")
+    return AuditReport(out.text(closing), code, len(zone_dirs), failed, found, out.truncated,
+                       stopped_after is not None)
+
+
+def run_audit(root: Path, strict: bool = False, max_zones: int | None = None,
+              limits: ValidationLimits | None = None) -> tuple[str, int]:
+    """`run_audit_report` as (report text, exit status): 0 passed, 1 a zone failed (or none found, in
+    strict mode), 2 the audit could not start."""
+    report = run_audit_report(root, strict, max_zones, limits)
+    return report.text, report.code
 
 
 # --------------------------------------------------------------------------- CLI
