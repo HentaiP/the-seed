@@ -26,6 +26,7 @@ jobs:
           python -m pip install "pyyaml==6.0.4"
           python kernel/runtime/test_seed_runtime.py
           python kernel/runtime/seed_runtime.py --audit kernel/runtime/examples/mistweir --strict
+          python scripts/test_seed_mcp.py
       - name: Syntax Check Web3D Engine Modules
         run: |
           node --check engine/web3d/glb-rig-loader.js
