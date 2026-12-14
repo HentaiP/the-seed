@@ -47,7 +47,7 @@ seed-server --root kernel/runtime/examples/mistweir --data ./seed-data
 | `POST /mcp` | 要 | JSON-RPC。`initialize` 成功時回 `Mcp-Session-Id`；其餘請求都要帶它（沒帶 400、不認得或已結束 404），帶了 `MCP-Protocol-Version` 就必須是這個 session 協商出來的版本（否則 400）。只有通知或回應時是 `202`。 |
 | `DELETE /mcp` | 要 | 結束 `Mcp-Session-Id` 指名的 session。 |
 | `GET /mcp` | 要 | `405`：本伺服器不開事件串流。 |
-| `GET /health` | 不要 | 世界包根目錄以 strict 稽核通過才是 `200 ok`，否則 `503 fail`（沒有區域也算失敗）；本文就這兩個字，不透露其他任何東西。結果最多每 `health_cache_seconds` 秒算一次，同時只算一次。 |
+| `GET /health` | 不要 | 「這個伺服器能提供一個有效的世界包」：世界包根目錄以 strict 稽核通過才是 `200 ok`，否則 `503 fail`。根目錄裡一個區域都沒有也是 `fail`，這是刻意的：沒有任何東西可以提供。本文就這兩個字，不透露其他任何東西。結果最多每 `health_cache_seconds` 秒算一次，同時只算一次。 |
 | `/play`、`/assets` | 要 | `501`，一行說明：這兩組 API 還是開放中的 RFC。 |
 
 ## 認證與限制
@@ -58,6 +58,11 @@ seed-server --root kernel/runtime/examples/mistweir --data ./seed-data
 - **並行**：同時處理的請求最多 `max_concurrency`（預設 4），再多就 `503` 加 `Retry-After`。同一個 session 的請求一次只處理一個。
 - **逾時**：處理超過 `request_timeout_seconds`（預設 30 秒）的請求回 `504` 加一則帶原 `id` 的 JSON-RPC 錯誤；那份工作會跑到結束（Python 的執行緒停不下來，工具本身各有預算），在那之前一直佔著它的並行名額。用戶端送完請求的時間上限是 `read_timeout_seconds`（預設 15 秒）。
 - **連線與 session**：同時最多 `max_connections` 條連線（多的直接關閉）與 `max_sessions` 個 session（閒置超過 `session_idle_seconds` 的會被結束）。
+
+## 已知限制
+
+- **逾時的請求在工作結束前一直佔著名額。** 超過 `request_timeout_seconds` 的請求會立刻回 `504`，但 Python 的執行緒無法從外部停下，那份工作會在背景跑到結束（每個工具各有自己的大小與時間預算），在那之前一直佔著它的並行名額；同時逾時的請求一多，新請求就會拿到 `503`。這是骨架接受的限制；之後若要真正中止，得把工具改在可以終止的子行程裡跑。
+- 收到 `SIGTERM` 時結束碼是 143（128 + 15），這是預期的。
 
 ## Docker
 

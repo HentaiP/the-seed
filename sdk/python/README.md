@@ -16,6 +16,8 @@
 | `theseed-mcp` | `theseed.mcp` | MCP：`theseed.mcp.tools`（工具本身，不含傳輸層）與 `theseed.mcp.stdio`（JSON-RPC 與行程訊號） |
 | `the-seed` | `theseed.cli` | 總包：以 `==` 依賴以上全部，提供 `seed` 與 `seed-mcp` 指令 |
 
+**Windows 與 OneDrive：** `windows` 後端拒收一切 reparse point，沒有例外：符號連結、目錄連接點、OneDrive「隨選檔案」的佔位檔，以及重複資料刪除（Data Deduplication）留下的檔案都算在內。讀檔時無法確認這種項目的內容就在本機、而且就是看到的那一個，所以寧可拒收；錯誤會指出是哪個檔案（訊息寫的是 `symlinks are refused`，OneDrive 的佔位檔也是這一句）。因此世界包（以及 `--save`／`--memory` 的存檔目錄）請放在 OneDrive 管不到的地方，例如 `C:\seed\packs`，不要放在被 OneDrive 重新導向的「文件」「桌面」「圖片」底下。SDK 自己建立的目錄與檔案只給目前使用者權限（DACL），這一點維持不變。
+
 依賴只能單向，`tests/test_import_direction.py` 逐一檢查每個模組的 import、`core` 不做 IO、描述符相關呼叫只在 `theseed.fs`、各 `pyproject.toml` 宣告的依賴：
 
 ```
