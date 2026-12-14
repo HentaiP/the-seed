@@ -33,14 +33,14 @@ def _start(root, base: int) -> int:
     return os.open(".", base | os.O_DIRECTORY, dir_fd=pinned)
 
 
-def open_beneath(root, parts, directory: bool = False, create: bool = False) -> int:
+def open_beneath(root, parts, directory: bool = False, create: bool = False, dir_mode: int = 0o777) -> int:
     """A read-only descriptor for `root/parts[0]/parts[1]/...`, reached by walking down from an opened `root`: each component
     is opened relative to the descriptor of the one before it with O_NOFOLLOW, so no link is ever followed and a path that
     is swapped for a link after it was checked cannot redirect the open. A file (the default) is checked with fstat before
     anyone reads it, and only a regular file is returned; O_NONBLOCK keeps a FIFO swapped in from blocking the open. With
     `directory` the last component is a directory too; with `create` a missing directory is made relative to its parent's
-    descriptor, so a new directory is never made through a link. A component is a plain name: `..`, `.`, an empty one or one
-    holding a separator would walk out of `root` or past a check, and is refused. `root` is a path, opened here, or a
+    descriptor, so a new directory is never made through a link (with `dir_mode`, before the umask). A component is a plain
+    name: `..`, `.`, an empty one or one holding a separator would walk out of `root` or past a check, and is refused. `root` is a path, opened here, or a
     PackRoot, whose pinned descriptor the walk starts from: then nothing is resolved by name at all. Raises OSError.
     Needs HAVE_DIR_FD."""
     if any(part in ("", ".", "..") or os.sep in part for part in parts):
@@ -56,7 +56,7 @@ def open_beneath(root, parts, directory: bool = False, create: bool = False) -> 
             except FileNotFoundError:
                 if not (create and want_dir):
                     raise
-                os.mkdir(part, dir_fd=fd)
+                os.mkdir(part, dir_mode, dir_fd=fd)
                 nxt = os.open(part, flags, dir_fd=fd)
             os.close(fd)
             fd = nxt
