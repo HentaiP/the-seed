@@ -443,8 +443,13 @@ class TemplateAndTypeTests(unittest.TestCase):
                  "z/README.md": (self.TPL / "zone-README.md").read_text(encoding="utf-8"),
                  "z/environment.yaml": (self.TPL / "environment.yaml").read_text(encoding="utf-8"),
                  "z/npcs/npc.md": (self.TPL / "npc-persona.md").read_text(encoding="utf-8"),
+                 "z/personas/p.md": (self.TPL / "persona.md").read_text(encoding="utf-8"),
                  "z/quests/q.md": (self.TPL / "quest.md").read_text(encoding="utf-8")}
         self.assertEqual(errors(files, base=False), [])
+        with TempPack(files, base=False) as root:
+            zone = S.load_zone(root / "z", root)
+            self.assertEqual([p.npc_id for p in zone.personas], ["npc-blacksmith-01"])
+            self.assertEqual(len(zone.personas[0].anchors), 5)
 
     def test_template_field_types(self):
         cases = [({"z/environment.yaml": ENV.replace("temperature_c: 17", "temperature_c: 17\n  humdity_pct: 5")}, "unknown key"),
