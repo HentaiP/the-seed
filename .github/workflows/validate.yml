@@ -28,6 +28,15 @@ jobs:
           python kernel/runtime/test_boundary_probe.py
           python kernel/runtime/seed_runtime.py --audit kernel/runtime/examples/mistweir --strict
           python scripts/test_seed_mcp.py
+      - name: SDK package graph, SDK tests & golden turns
+        run: |
+          python sdk/python/tests/test_import_direction.py
+          python sdk/python/tests/test_fs.py
+          python sdk/python/tests/test_pack.py
+          python sdk/python/tests/test_llm.py
+          python sdk/python/tests/test_session.py
+          python sdk/python/tests/test_cli.py
+          python tests/golden/run_golden.py
       - name: Syntax Check Web3D Engine Modules
         run: |
           node --check engine/web3d/glb-rig-loader.js
