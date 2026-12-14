@@ -16,7 +16,8 @@ everywhere else it is `"id": null`. `params.task` on a request is ignored: no `t
 SIGTERM and SIGHUP end the server (exit status 143 or 129) through `theseed.mcp.termination`, after the scratch
 directory of a running call is removed; this module is the one place that names and installs them.
 
-    seed-mcp --root .                 # installed
+    seed-mcp --root .                 # installed (from a checkout: its templates and specs are served)
+    seed-mcp --root . --checkout ~/the-seed     # installed anywhere else: name the checkout to serve
     python scripts/seed_mcp.py --root .
 """
 
@@ -124,8 +125,8 @@ def encode_message(payload: dict | list, *, omit_null_id: bool = False) -> bytes
 class SeedServer(SeedTools):
     """One MCP session over one trusted pack root: the tools (`SeedTools`) behind the JSON-RPC protocol."""
 
-    def __init__(self, root):
-        super().__init__(root)
+    def __init__(self, root, checkout=None):
+        super().__init__(root, checkout)
         self.initialized = False
         self.protocol_version: str | None = None
 
@@ -410,12 +411,15 @@ def main(argv: list[str] | None = None) -> int:
         description="The Seed — MCP stdio server (read-only specs and templates, offline zone validation)")
     parser.add_argument("--root", default=".",
                         help="trusted pack root for zone validation (default: current directory)")
+    parser.add_argument("--checkout", default=None,
+                        help="the repository checkout whose templates/ and specs are served (default: the checkout "
+                             "this server runs from; an installed copy outside one needs this)")
     args = parser.parse_args(argv)
     install_termination_handlers()
     out = sys.stdout.buffer
     sys.stdout = sys.stderr               # anything that is not a protocol message goes to stderr
     try:
-        server = SeedServer(args.root)
+        server = SeedServer(args.root, args.checkout)
         try:
             return server.serve(sys.stdin.buffer, out)
         finally:

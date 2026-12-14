@@ -2179,6 +2179,109 @@ class TestCheckoutLifetime(unittest.TestCase):
             self.assertEqual(call(server, "list_templates")["structuredContent"]["templates"][0]["name"], "quest.md")
 
 
+class TestCheckoutOption(unittest.TestCase):
+    """`--checkout` names the checkout whose templates and specs are served, pinned like the root. An installed copy that
+    lies in no checkout and is given none refuses to start, in one line that names the option."""
+
+    INITIALIZE = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                  "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "c", "version": "1"}}}
+    GET_TEMPLATE = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {"name": "get_template", "arguments": {"name": "quest.md"}}}
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="seed-mcp-checkout-option-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.base = Path(self.tmp)
+
+    def checkout(self, name: str, template: str) -> Path:
+        repo = fake_checkout(self.base / name)
+        (repo / "templates" / "quest.md").write_text(template, encoding="utf-8")
+        return repo
+
+    def run_command(self, command: list[str], stdin: str = "", **env) -> subprocess.CompletedProcess:
+        return subprocess.run(command, input=stdin, capture_output=True, text=True, timeout=60, cwd=self.tmp,
+                              env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", **env})
+
+    def test_the_named_checkout_is_the_one_served(self):
+        repo = self.checkout("named", "NAMED TEMPLATE\n")
+        server = M.SeedServer(EXAMPLE, checkout=repo)
+        self.addCleanup(server.close)
+        self.assertEqual(server.checkout.path, repo.resolve())
+        self.assertEqual(call(server, "get_template", name="quest.md")["structuredContent"]["text"], "NAMED TEMPLATE\n")
+        stdin = "\n".join(json.dumps(m) for m in (self.INITIALIZE, self.GET_TEMPLATE)) + "\n"
+        done = self.run_command([sys.executable, "-B", str(HERE / "seed_mcp.py"), "--root", str(EXAMPLE),
+                                 "--checkout", str(repo)], stdin)
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        answer = json.loads(done.stdout.splitlines()[1])
+        self.assertEqual(answer["result"]["structuredContent"]["text"], "NAMED TEMPLATE\n")
+
+    def test_the_named_checkout_is_pinned_like_the_root(self):
+        trusted = self.checkout("trusted/checkout", "ORIGINAL TEMPLATE\n")
+        self.checkout("decoy/checkout", "DECOY TEMPLATE\n")
+        server = M.SeedServer(EXAMPLE, checkout=self.base / "trusted" / "checkout")
+        self.addCleanup(server.close)
+        (self.base / "trusted").rename(self.base / "trusted.orig")             # an ancestor is swapped for a link
+        os.symlink(self.base / "decoy", self.base / "trusted")
+        self.assertTrue(trusted.joinpath("templates", "quest.md").is_file())      # the path now leads to the decoy
+        self.assertEqual(call(server, "get_template", name="quest.md")["structuredContent"]["text"],
+                         "ORIGINAL TEMPLATE\n")
+
+    @staticmethod
+    def outside_any_checkout() -> Path:
+        """A new directory that no checkout holds (TMPDIR itself may lie inside one), for an installed copy."""
+        for parent in (tempfile.gettempdir(), "/tmp", "/var/tmp", str(Path.home())):
+            real = Path(os.path.realpath(parent))
+            if real.is_dir() and not any((d / "templates").is_dir() and (d / "kernel" / "KERNEL_SPEC.md").is_file()
+                                         for d in (real, *real.parents)):
+                return Path(tempfile.mkdtemp(prefix="seed-mcp-installed-", dir=real))
+        raise unittest.SkipTest("no temporary directory outside a checkout")
+
+    def test_an_installed_copy_outside_a_checkout_names_the_option(self):
+        """The packages copied out of the checkout, as a regular (not editable) install leaves them."""
+        outside = self.outside_any_checkout()
+        self.addCleanup(shutil.rmtree, outside, True)
+        site = outside / "site-packages"
+        for source in sorted((REPO / "sdk" / "python").glob("*/src/theseed")):
+            shutil.copytree(source, site / "theseed", dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
+        command = [sys.executable, "-B", "-c", "import sys; from theseed.cli import mcp_main; sys.exit(mcp_main(sys.argv[1:]))",
+                   "--root", str(EXAMPLE)]
+        located = self.run_command([sys.executable, "-B", "-c", "from theseed.mcp import tools; print(tools.REPO_DIR)"],
+                                   PYTHONPATH=str(site))
+        self.assertEqual(located.stdout, "None\n", located.stderr)
+        refused = self.run_command(command, PYTHONPATH=str(site))
+        self.assertEqual((refused.returncode, refused.stdout), (2, ""))
+        self.assertEqual(len(refused.stderr.splitlines()), 1, refused.stderr)
+        self.assertTrue(refused.stderr.startswith("seed_mcp: no repository checkout"), refused.stderr)
+        self.assertIn("--checkout", refused.stderr)
+        stdin = "\n".join(json.dumps(m) for m in (self.INITIALIZE, self.GET_TEMPLATE)) + "\n"
+        served = self.run_command(command + ["--checkout", str(REPO)], stdin, PYTHONPATH=str(site))
+        self.assertEqual((served.returncode, served.stderr), (0, ""))
+        text = json.loads(served.stdout.splitlines()[1])["result"]["structuredContent"]["text"]
+        self.assertEqual(text, (REPO / "templates" / "quest.md").read_text(encoding="utf-8"))
+
+    def test_a_checkout_that_cannot_be_used_is_refused_at_startup(self):
+        (self.base / "file").write_text("x", encoding="utf-8")
+        (self.base / "empty").mkdir()
+        for given, why in (("nope", "not found"), ("file", "not a directory"), ("empty", "templates/ is missing")):
+            with self.subTest(given):
+                with self.assertRaises(M.StartupError) as caught:
+                    M.SeedServer(EXAMPLE, checkout=self.base / given)
+                self.assertIn(why, str(caught.exception))
+                done = self.run_command([sys.executable, "-B", str(HERE / "seed_mcp.py"), "--root", str(EXAMPLE),
+                                         "--checkout", str(self.base / given)])
+                self.assertEqual((done.returncode, done.stdout), (2, ""))
+                self.assertIn(why, done.stderr)
+
+    def test_the_tools_say_the_same_when_no_checkout_is_known(self):
+        with mock.patch.object(TOOLS, "REPO_DIR", None):
+            with self.assertRaises(M.StartupError) as caught:
+                M.SeedServer(EXAMPLE)
+            self.assertEqual(str(caught.exception), TOOLS.NO_CHECKOUT)
+            for helper in (lambda: M.template_names(), lambda: M.read_repo_text(["templates", "quest.md"], "q")):
+                with self.assertRaises(M.ToolError):
+                    helper()
+
+
 # --------------------------------------------------------------------------- a FIFO cannot hang an open
 
 

@@ -6,7 +6,7 @@
     seed preview <zone> [--pack-root DIR] [--no-plan] [...]
     seed probe <zone> [--pack-root DIR] [--npc ID] [--base-url URL --model NAME] [--dry-run] [...]
     seed nexus [--test | --demo | --convert AVATAR.json --target PROFILE]
-    seed-mcp [--root DIR]
+    seed-mcp [--root DIR] [--checkout DIR]
 
 Each subcommand runs the same code as the entry point it replaces (`seed_runtime.py`, `boundary_probe.py`,
 `nexus_convert.py`, `seed_mcp.py`) and prints the same output.

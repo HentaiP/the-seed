@@ -14,8 +14,9 @@ one component at a time, its type is checked with `fstat()` before anything is r
 read, and directories are listed lazily through a descriptor. The budgets passed (`ValidationLimits`: entries visited,
 bytes read, directory depth, YAML work, diagnostics, report size) are enforced there too, for every tool, and a spent
 budget is a bounded error, never an exception. The repository's own `templates/` and specs are read the same way,
-anchored at the checkout (`REPO_DIR`), never at the pack root. Both the root and the checkout are opened once, when the
-tools are made, and kept open: renaming or replacing either, or an ancestor, afterwards changes nothing that is served.
+anchored at the checkout (`--checkout`, else `REPO_DIR`: the checkout this package runs from), never at the pack root.
+Both the root and the checkout are opened once, when the tools are made, and kept open: renaming or replacing either, or
+an ancestor, afterwards changes nothing that is served.
 Nothing here opens a socket or spawns a process.
 
 Writes
@@ -54,18 +55,22 @@ from theseed.pack.loader import check_chain, load_zone_at, read_text
 from . import termination
 
 
-def _checkout() -> Path:
-    """The repository checkout this package belongs to: the nearest directory above it that holds `templates/` and the
-    kernel spec (a checkout's `sdk/python/theseed-mcp/src/theseed/mcp`). A command line that knows better sets REPO_DIR."""
+def _checkout() -> Path | None:
+    """The repository checkout this package runs from: the nearest directory above it that holds `templates/` and the
+    kernel spec (a checkout's `sdk/python/theseed-mcp/src/theseed/mcp`). None for an installed copy that lies in no
+    checkout: `--checkout` names one then. A command line that knows better sets REPO_DIR."""
     here = Path(__file__).resolve()
     for parent in here.parents:
         if (parent / "templates").is_dir() and (parent / "kernel" / "KERNEL_SPEC.md").is_file():
             return parent
-    return here.parents[6] if len(here.parents) > 6 else here.parent
+    return None
 
 
-#: The checkout whose templates/ and specs the tools serve (never the pack root).
+#: The checkout whose templates/ and specs the tools serve (never the pack root), unless the tools are given one.
 REPO_DIR = _checkout()
+
+NO_CHECKOUT = ("no repository checkout holds this installed copy, so there are no templates or specs to serve; "
+               "pass --checkout <dir>: a clone of the-seed, the directory that holds templates/ and kernel/")
 
 MAX_RESULT_BYTES = 262_144         # one serialized tool result (content + structuredContent)
 MAX_RESULT_TEXT_BYTES = MAX_RESULT_BYTES // 2     # text that a result carries twice
@@ -479,6 +484,8 @@ def template_names(checkout: PackRoot | None = None) -> list[str]:
     the server opened at startup; without it REPO_DIR is opened for this one call."""
     meter = Meter(ValidationLimits(max_entries=MAX_TEMPLATE_ENTRIES))
     root = checkout if checkout is not None else REPO_DIR
+    if root is None:
+        raise ToolError(NO_CHECKOUT)
     base = checkout.path if checkout is not None else REPO_DIR
     try:
         entries = scan_beneath(root, ["templates"], meter)
@@ -495,6 +502,8 @@ def read_repo_text(parts: list[str], label: str, checkout: PackRoot | None = Non
     checkout the server opened at startup, or REPO_DIR opened for this one call."""
     problems: list[str] = []
     base = checkout.path if checkout is not None else REPO_DIR
+    if base is None:
+        raise ToolError(NO_CHECKOUT)
     text = read_text(base.joinpath(*parts), label, problems, limit=MAX_REPO_FILE_BYTES,
                              root=checkout if checkout is not None else REPO_DIR)
     if text is None:
@@ -669,14 +678,15 @@ def check_scaffold_inputs(args: dict) -> tuple[str, str, str]:
 class SeedTools:
     """The tools over one trusted pack root, without a transport (`theseed.mcp.stdio.SeedServer` serves them).
 
-    The root is opened once, here, and so is the repository checkout the specs and templates come from: every call
-    reads them through those two descriptors (`theseed.fs.PackRoot`), so swapping either directory, or an ancestor of
-    it, after startup cannot change what is served. Where the descriptor-relative calls are not available (see
-    fs_support_problem) the tools refuse to start. `run_tool(tool, arguments)` runs one tool and returns its result;
-    `close()` releases the two descriptors.
+    The root is opened once, here, and so is the repository checkout the specs and templates come from (`checkout`, else
+    the checkout this package runs from, REPO_DIR): every call reads them through those two descriptors
+    (`theseed.fs.PackRoot`), so swapping either directory, or an ancestor of it, after startup cannot change what is
+    served. An installed copy that lies in no checkout and is given none refuses to start (`NO_CHECKOUT`), as the tools
+    do where the descriptor-relative calls are not available (see fs_support_problem). `run_tool(tool, arguments)` runs
+    one tool and returns its result; `close()` releases the two descriptors.
     """
 
-    def __init__(self, root: Path | str):
+    def __init__(self, root: Path | str, checkout: Path | str | None = None):
         problem = fs_support_problem()
         if problem:
             raise StartupError(f"unsupported platform: {problem}; the descriptor-based containment "
@@ -692,8 +702,17 @@ class SeedTools:
             raise StartupError(f"--root {shown!r} cannot be used: {exc.strerror or type(exc).__name__}") from None
         self.root = self.pack.path
         try:
+            if checkout is not None:          # the operator's own --checkout: checked like --root, then pinned
+                named = os.fspath(checkout)
+                if not os.path.exists(checkout):
+                    raise ToolError(f"--checkout {named!r} cannot be used: not found")
+                if not os.path.isdir(checkout):
+                    raise ToolError(f"--checkout {named!r} cannot be used: not a directory")
+            where = checkout if checkout is not None else REPO_DIR
+            if where is None:
+                raise ToolError(NO_CHECKOUT)
             try:
-                self.checkout = PackRoot.open(REPO_DIR)
+                self.checkout = PackRoot.open(where)
             except OSError as exc:
                 raise ToolError("templates/ is missing from the repository checkout "
                                 f"({exc.strerror or type(exc).__name__})") from None

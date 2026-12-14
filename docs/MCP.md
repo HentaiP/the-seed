@@ -27,6 +27,9 @@ python3 scripts/seed_mcp.py --root .
 # 裝好 SDK 之後（sdk/python/dev-install.sh）是同一個指令
 seed-mcp --root .
 
+# 不是從 checkout 安裝的 seed-mcp：用 --checkout 指定要提供範本與規格的 checkout（the-seed 的 clone）
+seed-mcp --root ./my-pack --checkout ~/the-seed
+
 # 測試（完全離線，會自己起伺服器子行程）
 python3 scripts/test_seed_mcp.py
 ```
@@ -87,7 +90,7 @@ python3 scripts/test_seed_mcp.py
 {"mcpServers": {"the-seed": {"command": "python3", "args": ["scripts/seed_mcp.py", "--root", "."]}}}
 ```
 
-`--root` 的相對路徑以啟動時的工作目錄為準。要驗證別的倉庫裡的世界包，把 `--root` 指到那個倉庫；`templates/` 與規格仍然讀本倉庫（`scripts/seed_mcp.py` 所在的 checkout），不受 `--root` 影響。安裝後的 `seed-mcp` 讀的是 SDK 所在的 checkout（以 `sdk/python/dev-install.sh` 的 editable 模式安裝時就是這個倉庫）；不是從 checkout 安裝的話找不到範本與規格，伺服器在 stderr 說明後以結束碼 2 退出。
+`--root` 的相對路徑以啟動時的工作目錄為準。要驗證別的倉庫裡的世界包，把 `--root` 指到那個倉庫；`templates/` 與規格仍然讀本倉庫（`scripts/seed_mcp.py` 所在的 checkout），不受 `--root` 影響。安裝後的 `seed-mcp` 讀的是 SDK 所在的 checkout（以 `sdk/python/dev-install.sh` 的 editable 模式安裝時就是這個倉庫）；不是從 checkout 安裝的話，用 `--checkout <目錄>` 指定一個 the-seed 的 clone（放著 `templates/` 與 `kernel/` 的那個目錄），它和 `--root` 一樣在啟動時開啟一次、之後一直握著。範本與規格不隨套件安裝（只有一份來源：checkout）。沒有 checkout 也沒給 `--checkout` 時，伺服器在 stderr 印一行說明（點名 `--checkout`）後以結束碼 2 退出。
 
 ## 寫入 → 驗證 → 修正
 
