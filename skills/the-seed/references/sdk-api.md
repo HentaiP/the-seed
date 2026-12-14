@@ -172,7 +172,9 @@ The refused turn never called the writer: the script's third entry was the last 
   `flags_set`, `notes`, `world_snapshot`, `cause` (`refused`, `service` or None), `committed`, `render()`.
 - `preview(player_input)` returns `{"planner": {"messages", "schema"} | None, "writer": {"messages", "schema"},
   "note"}` and sends nothing. `advance(minutes)` moves the clock outside a turn; `resume(snapshot, turn)` sets a saved
-  state. `session_id` is the id `{session}` headers send.
+  state and drops what the session held of the turns it played (histories, last plan and outcome, recall).
+  `session_id` is the id `{session}` headers send. `World(zone, seed=0, start_minute=0)` refuses a start minute that is
+  not a whole number of at least 0 (`ValueError`).
 
 ## Memory and saves: `theseed.memory`, `theseed.session.save`
 

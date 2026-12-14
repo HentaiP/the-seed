@@ -74,6 +74,15 @@ class SameOutputTests(unittest.TestCase):
                 self.assertEqual(new[0], 0, new[2])
                 self.assert_same(new, old(OLD_RUNTIME, "--zone", str(ZONE), "--pack-root", str(EXAMPLE), "--dry-run", *extra))
 
+    def test_a_clock_option_below_zero_is_a_usage_error(self):
+        for option in ("--start-minute", "--minutes-per-turn"):
+            for command in ("preview", "play"):
+                with self.subTest(option=option, command=command):
+                    code, _, err = seed(command, str(ZONE), "--pack-root", str(EXAMPLE), option, "-1")
+                    self.assertEqual(code, 2, err)
+                    self.assertIn(option, err)
+                    self.assertIn("a whole number that is not negative", err)
+
     def test_a_zone_that_does_not_validate_is_listed_the_same_way(self):
         with tempfile.TemporaryDirectory() as tmp:
             zone = Path(tmp) / "zones" / "z"

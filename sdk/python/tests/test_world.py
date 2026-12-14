@@ -46,6 +46,15 @@ def everything(world: World) -> dict:
             "cast": [n.id for n in speakable(world)], "last_reply": world.last_reply}
 
 
+class ClockTests(unittest.TestCase):
+    def test_a_clock_starts_at_a_whole_minute_that_is_not_negative(self):
+        zone = load_zone(EXAMPLE, "zones/zone-001")
+        for bad in (-1, -90, 1.5, "25", True, None):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                World(zone, start_minute=bad)
+        self.assertEqual(World(zone, start_minute=0).minute, 0)
+
+
 class SnapshotTests(unittest.TestCase):
     def played(self) -> Session:
         """Four turns over a lantern day and a half: the shallows relit by day, the ferry girl met, the beast driven off

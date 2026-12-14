@@ -256,7 +256,8 @@ automatically on a new game; a resumed save starts where it stopped. Commands, w
 
 Any other line, including an unknown `/word`, is played as an action. `--script FILE` reads actions line by line
 (blank lines skipped) and stops at its end. `--no-plan` skips the planner; `--minutes-per-turn`, `--start-minute` and
-`--seed` set the clock and weather. `seed play` without a model cannot play: see the troubleshooting table in
+`--seed` set the clock and weather (the two minute options are whole numbers of at least 0: `must be a whole number that
+is not negative`). `seed play` without a model cannot play: see the troubleshooting table in
 [SKILL.md](../SKILL.md).
 
 ## Golden turns

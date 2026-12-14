@@ -53,6 +53,18 @@ def finite_number(text: str) -> float:
     return value
 
 
+def whole_minutes(text: str) -> int:
+    """An argparse type: a whole number of minutes that is not negative (the clock, a save and a memory event all
+    refuse a minute below zero)."""
+    try:
+        value = int(text)
+    except ValueError:
+        value = -1
+    if value < 0:
+        raise argparse.ArgumentTypeError("must be a whole number that is not negative")
+    return value
+
+
 def handle_command(s: Session, line: str) -> str | None:
     w = s.world
     cmd, _, arg = line.partition(" ")
@@ -163,8 +175,8 @@ def add_preview_save_options(ap: argparse.ArgumentParser) -> None:
 def add_world_options(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--seed", type=int, default=0,
                     help="seeds the engine's weather only; it is not sent to the model, whose replies vary from run to run")
-    ap.add_argument("--start-minute", type=int, default=0)
-    ap.add_argument("--minutes-per-turn", type=int, default=5)
+    ap.add_argument("--start-minute", type=whole_minutes, default=0)
+    ap.add_argument("--minutes-per-turn", type=whole_minutes, default=5)
     ap.add_argument("--no-plan", action="store_true", help="skip the planning call (the writer proposes flags)")
 
 

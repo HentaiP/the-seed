@@ -255,9 +255,10 @@ class Session:
                            embedding=getattr(self.models, "embedding", None) if lanes else None,
                            decision=getattr(self.models, "decision", None) if lanes else None)
 
-    def _recall(self, ids: list[str], query: RecallQuery, notes: list[str] | None) -> str:
-        """The memory block of the NPCs `ids` (those that keep memory) for one writer request, and the texts it holds
-        kept for the echo guard. Any failure: no memory this turn, and a note (when `notes` is given)."""
+    def _recall(self, ids: list[str], text: str, lanes: bool, notes: list[str] | None) -> str:
+        """The memory block of the NPCs `ids` (those that keep memory) for one writer request, recalled for `text`, and
+        the texts it holds kept for the echo guard. Any failure, the query's own included: no memory this turn, and a
+        note (when `notes` is given)."""
         self._recalled = []
         by_id = {n.id: n for n in self.world.npcs}
         wanted = [by_id[i] for i in ids if i in by_id and self.memory_policy.records(i)]
@@ -265,6 +266,7 @@ class Session:
             return ""
         blocks, recalled = [], []
         try:
+            query = self._recall_query(text, lanes)
             for npc in wanted:
                 # a tier without core impressions (VENDOR) never shows one, whatever a core.md of it holds
                 core = self.memory.core(npc.id) if self.memory_policy.rule(npc.id).core else ""
@@ -289,10 +291,10 @@ class Session:
         """Record what a committed turn's cast witnessed and was told (`turn_events`)."""
         if not self.remembers():
             return
-        events = turn_events(self.world, turn=self.turn, minute=self.world.minute, cast=cast,
-                             records=self.memory_policy.records, player_input=player_input, plan=plan, scene=scene,
-                             flags=flags, recalled=self._recalled)
-        try:
+        try:                                      # the turn is committed: whatever fails here only costs the memory
+            events = turn_events(self.world, turn=self.turn, minute=self.world.minute, cast=cast,
+                                 records=self.memory_policy.records, player_input=player_input, plan=plan, scene=scene,
+                                 flags=flags, recalled=self._recalled)
             for event in events:
                 self.memory.record(event)
         except Exception as failure:              # the turn is committed whatever the memory does
@@ -382,7 +384,7 @@ class Session:
         recalled = ""
         if self.plan and self.memory is not None:     # the first lane only: a dry run calls no model
             ids = [canonical_speaker(world, name).id for name in shown]
-            recalled = self._recall(ids, self._recall_query(recall_text(player_input, None, shown), lanes=False), None)
+            recalled = self._recall(ids, recall_text(player_input, None, shown), False, None)
         msgs = self.writer_messages(player_input, shown, recalled) if self.plan else self.messages_for(player_input)
         planner = None
         if self.plan:
@@ -414,8 +416,7 @@ class Session:
             recalled = ""
             if self.memory is not None:
                 ids = [canonical_speaker(self.world, name).id for name in cast_names]
-                recalled = self._recall(ids, self._recall_query(recall_text(player_input, plan, cast_names), lanes=True),
-                                        notes)
+                recalled = self._recall(ids, recall_text(player_input, plan, cast_names), True, notes)
             msgs = self.writer_messages(player_input, cast_names, recalled)
             msgs[-1] = {"role": "user", "content": msgs[-1]["content"] + "\n" + SEC_PLAN + "\n" + dump_json(plan)}
         else:

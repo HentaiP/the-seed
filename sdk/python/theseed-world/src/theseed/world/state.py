@@ -37,6 +37,8 @@ class World:
     def __init__(self, zone: Zone, seed: int = 0, start_minute: int = 0):
         if zone.errors:
             raise ValueError("zone has validation errors; run --audit to see them")
+        if isinstance(start_minute, bool) or not isinstance(start_minute, int) or start_minute < 0:
+            raise ValueError("the start minute is a whole number that is not negative")    # as a snapshot's minute is
         self.zone = zone
         self.seed = seed
         self.minute = start_minute

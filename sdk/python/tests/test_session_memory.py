@@ -418,6 +418,22 @@ def sqlite3_error():
 
 
 class FailureTests(unittest.TestCase):
+    def test_a_memory_failure_before_the_recall_or_right_after_the_commit_never_blocks_a_turn(self):
+        from unittest import mock
+        from theseed.memory import MemoryRuleError
+        from theseed.session import engine as ENGINE
+        cases = [("the recall query", "RecallQuery", "（記憶：本回合不帶記憶（MemoryRuleError））"),
+                 ("the events of the turn", "turn_events", "（記憶：本回合沒有寫入記憶（MemoryRuleError））")]
+        for label, name, note in cases:
+            with self.subTest(label):
+                s, _ = session(RELIGHT + MEET, memory=InMemoryStore())
+                s.act("點燈。")
+                with mock.patch.object(ENGINE, name, side_effect=MemoryRuleError("broken")):
+                    result = s.act("小芮，你今天要撐船嗎？")
+                self.assertEqual(result.status, "committed")
+                self.assertIn(note, result.notes)
+                self.assertEqual(s.turn, 2)
+
     def test_a_memory_failure_never_blocks_a_turn(self):
         for broken, note in (("recall", "（記憶：本回合不帶記憶（OSError））"),
                              ("record", "（記憶：本回合沒有寫入記憶（TimeoutError））")):
