@@ -245,14 +245,23 @@ def _settled_error(url: str, code: int, reason: str) -> urllib.error.HTTPError:
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        # Neither the destination nor the full request URL goes into the exception: both can carry credentials or
-        # tokens (userinfo, query), and an exception message travels into logs, tracebacks and reports. The status
-        # code is the whole story: the response is closed here, and neither its body nor its headers (Location names
-        # the destination) are kept.
+    """Every redirect status is refused here, before anything of the answer is looked at. The library's own handler
+    reads Location first: it refuses some targets itself (another scheme), with an exception that quotes the target and
+    keeps the headers and the open response, and fails outright on a malformed one. Neither the destination nor the
+    full request URL goes into the exception: both can carry credentials or tokens (userinfo, query), and an exception
+    message travels into logs, tracebacks and reports. The status code is the whole story: the response is closed, and
+    neither its body nor its headers (Location names the destination) are kept. Being a subclass of the library's
+    handler keeps that one out of the opener."""
+
+    def _refuse(self, req, fp, code, msg, headers):
         if fp is not None:
             fp.close()
         raise _settled_error(req.full_url, code, "redirect refused")
+
+    http_error_301 = http_error_302 = http_error_303 = http_error_307 = http_error_308 = _refuse
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self._refuse(req, fp, code, msg, headers)
 
 
 class _QuietErrors(urllib.request.HTTPDefaultErrorHandler):

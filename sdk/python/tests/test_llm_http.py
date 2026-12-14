@@ -166,6 +166,25 @@ class NetworkRuleTests(unittest.TestCase):
         self.assertEqual(target.requests, [])
         self.assertEqual(len(source.requests), 2)
 
+    def test_a_redirect_the_library_would_refuse_or_fail_on_is_answered_with_its_status_alone(self):
+        """urllib's own redirect handler refuses some targets (another scheme) before it asks whether to follow, and
+        fails outright on a malformed one: either way its exception would carry the server's Location, its headers and
+        an open response. Every redirect status is answered by the client itself, from the status alone."""
+        cases = [(301, "ftp://user:s3cret@example.invalid/x?token=s3cret"), (302, "http://[s3cret/x"),
+                 (303, "file:///s3cret/passwd"), (307, "javascript:s3cret()"), (308, "ftp://example.invalid/s3cret")]
+        for status, location in cases:
+            stub = Stub(self, {"/v1/embeddings": lambda h, s=status, loc=location: (s, {"Location": loc,
+                                                                                        "X-Echo": "s3cret"}, b"s3cret")})
+            with self.subTest(status=status, location=location):
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    OpenAIEmbedding(stub.base + "/v1", "e", api_key=KEY).embed(["a"])
+                error = caught.exception
+                shown = " ".join(str(part) for part in (error, repr(error), error.url, error.msg, error.hdrs, error.reason))
+                self.assertNotIn("s3cret", shown)
+                self.assertEqual(error.code, status)
+                self.assertTrue(error.fp.closed)                       # settled: nothing of the answer is kept open
+                self.assertEqual(error_category(error), f"HTTPError, HTTP {status}")
+
     def test_proxies_from_the_environment_are_ignored(self):
         proxy = Stub(self, {})
         stub = Stub(self, {"/v1/embeddings": json_answer({"data": [{"index": 0, "embedding": [0.5]}]})})
