@@ -7,6 +7,8 @@ sent. Nothing here opens a socket. Each scenario returns one JSON document (a fi
   illegal_flag        the planner proposes what the gatekeeper refuses: every such turn is discarded, nothing changes
   writer_left_out     the flag needs an NPC on stage and the writer leaves him out: one retry, then the turn is void
   writer_format_retry the writer (and the planner) answer badly once and are retried with a note
+  service_unavailable the model service fails (a refused connection, HTTP 503, a timeout): the turn says so, not that it
+                      broke a rule; the last attempt decides, and a refusal keeps its wording
   no_plan             three turns without the planner: the writer proposes the flag itself
   probe_ferry_girl    the knowledge-boundary probe of the persona NPC with a scripted writer and judge
   preview             the dry runs, as printed
@@ -21,6 +23,8 @@ The engine is reached through `adapter` only.
 from __future__ import annotations
 
 import copy
+import email.message
+import io
 import json
 import shutil
 import tempfile
@@ -60,6 +64,18 @@ def refused() -> urllib.error.URLError:
     return urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
 
 
+def unavailable(code: int) -> urllib.error.HTTPError:
+    """An error status as the client raises it: the status alone, nothing the server sent, already closed."""
+    error = urllib.error.HTTPError("http://127.0.0.1:8080/v1/chat/completions", code, "HTTP error", email.message.Message(),
+                                   io.BytesIO(b""))
+    error.close()
+    return error
+
+
+def timed_out() -> TimeoutError:
+    return TimeoutError("timed out")
+
+
 def plan(intent: str, beat: str, progress: str, on_stage: list, flags: list) -> dict:
     return {"player_intent": intent, "beat": beat, "progress": progress, "on_stage": on_stage, "set_flags": flags}
 
@@ -70,9 +86,9 @@ def scene(narration: str, present: list, lines: list, choices: list, **extra) ->
 
 
 def play(name: str, about: str, turns: list, *, zone=None, seed: int = 7, start_minute: int = 25,
-         minutes_per_turn: int = 10, plan_mode: bool = True, variant: str | None = None) -> dict:
+         minutes_per_turn: int = 10, plan_mode: bool = True, variant: str | None = None, act=None) -> dict:
     """Run `turns` ([(player line, scripted answers)]) through one session; one model serves planner and writer, as a
-    single endpoint does in play."""
+    single endpoint does in play. `act` records a turn (default: `adapter.act`)."""
     zone = zone if zone is not None else adapter.load_zone(adapter.ZONE, adapter.EXAMPLE)
     model = ScriptedModel("model", [a for _, answers in turns for a in answers])
     session = adapter.new_session(zone, model, seed=seed, start_minute=start_minute,
@@ -82,7 +98,7 @@ def play(name: str, about: str, turns: list, *, zone=None, seed: int = 7, start_
               "plan": plan_mode, "state_before": adapter.state(session), "turns": []}
     for line, answers in turns:
         asked = len(model.calls)
-        result = adapter.act(session, line)
+        result = (act or adapter.act)(session, line)
         sent = model.calls[asked:]
         if len(sent) != len(answers):
             raise AssertionError(f"{name}: {line!r} used {len(sent)} of its {len(answers)} scripted answers")
@@ -201,6 +217,26 @@ def writer_format_retry() -> dict:
     ]
     return play("writer_format_retry", "answers that are not JSON, miss a field, have one choice, come wrapped in an array, "
                 "or never arrive (a refused connection) are retried once with the engine's note; every turn commits", turns)
+
+
+# --------------------------------------------------------------------------- (d2) the model service fails
+
+def service_unavailable() -> dict:
+    hello = "我走到燈守塔下，向艾德溫打招呼。"
+    greet = plan("向燈守打招呼", "艾德溫在塔下補燈芯", "日常互動", [WARDEN], [])
+    turns = [
+        (hello, [refused(), refused()]),
+        (hello, [unavailable(503), greet, timed_out(), timed_out()]),
+        (hello, [greet, "抱歉，我先描述一下場景：燈守塔很高。", refused()]),
+        (hello, [refused(), "我想一下……"]),
+        (hello, [unavailable(502), plan("擊殺水獸", "玩家在淺灘擊殺水獸", "推進劇情", [], ["mw_beast_slain"])]),
+        (hello, [greet, scene("你踩著濕滑的石板走到燈守塔下，艾德溫蹲在塔門口排燈芯，燈油的味道混著河泥。", [WARDEN],
+                              [(WARDEN, "外地人？霧起之前回村裡。")], ["問他霧的事", "四處走走"])]),
+    ]
+    return play("service_unavailable", "the model service fails: a planner that never answers, a writer that times out "
+                "and a writer whose retry cannot reach the model end the turn with the service notice (cause service); "
+                "a turn whose last attempt is a bad answer, and a refused flag after a failed call, keep the rules notice "
+                "(cause refused); nothing changes until the normal turn at the end", turns, act=adapter.act_cause)
 
 
 # --------------------------------------------------------------------------- (e) no planner
@@ -429,5 +465,6 @@ def memory_companion() -> dict:
 
 
 SCENARIOS = {"normal_run": normal_run, "illegal_flag": illegal_flag, "writer_left_out": writer_left_out,
-             "writer_format_retry": writer_format_retry, "no_plan": no_plan, "probe_ferry_girl": probe_ferry_girl,
+             "writer_format_retry": writer_format_retry, "service_unavailable": service_unavailable, "no_plan": no_plan,
+             "probe_ferry_girl": probe_ferry_girl,
              "preview": preview, "memory_vendor": memory_vendor, "memory_companion": memory_companion}

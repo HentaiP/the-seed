@@ -117,6 +117,13 @@ def act(session, line: str) -> dict:
             "notes": list(result.notes), "output": result.render()}
 
 
+def act_cause(session, line: str) -> dict:
+    """`act`, and why a discarded turn was discarded (`TurnResult.cause`: "refused", "service"; None when committed)."""
+    result = session.act(line)
+    return {"status": result.status, "cause": result.cause, "text": result.text, "flags_set": sorted(result.flags_set),
+            "notes": list(result.notes), "output": result.render()}
+
+
 def state(session) -> dict:
     """Everything the engine holds after a turn: the world's clock, cycles, weather and flags, and the session's history."""
     world = session.world

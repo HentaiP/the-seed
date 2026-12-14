@@ -102,7 +102,7 @@ from theseed.llm.client import (BAD_BASE_PARTS, BAD_BASE_URL, DECODE_ERRORS, DEF
 from theseed.llm.client import OpenAICompatible as LLM  # noqa: E402,F401  (the name the runtime gave its client)
 from theseed.llm.replies import MAX_RESPONSE_DEPTH, _pairs_hook, check_decoded_json, parse_model_json, unwrap  # noqa: E402,F401
 from theseed.session import engine as _engine  # noqa: E402
-from theseed.session.engine import DISCARDED_TURN, TurnResult  # noqa: E402,F401
+from theseed.session.engine import DISCARDED_TURN, SERVICE_UNAVAILABLE_TURN, TurnResult  # noqa: E402,F401
 from theseed.session.gate import (ATTEMPT_BEFORE_RE, CLAUSE_SPLIT_RE, MAGIC_RE, NEG_BEFORE_RE,  # noqa: E402,F401
                                   PROGRESS_VALUES, SCHEMA_LEAK_RE, _names_array, _str_list, clean_choices, clean_line,
                                   magic_violations, matches_schema, normalize_names, plan_schema, render_turn,

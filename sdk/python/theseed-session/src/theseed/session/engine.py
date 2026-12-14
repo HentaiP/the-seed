@@ -2,7 +2,8 @@
 
 The engine owns the state and the models only propose. A plan is gatekept before the writer sees anything; any flag or
 cast rejection discards the whole turn at once (a rejected outcome never gets a second attempt), while format, prose and
-transport problems are retried within a small budget. A discarded turn changes nothing.
+transport problems are retried within a small budget. A discarded turn changes nothing, and it says why: the gatekeeper
+refused it (`DISCARDED_TURN`), or the model service could not be used (`SERVICE_UNAVAILABLE_TURN`).
 
 With a memory store the session also remembers (`theseed.session.memory`): the plan-mode writer gets one block per NPC on
 stage with what it recalls, a committed turn records what the validated cast witnessed and was told, and when the world's
@@ -32,6 +33,7 @@ from .prompts import (MAGIC_RULES, MEMORY_RULE, PERSONA_RULE, PLANNER_PROMPT, SY
                       build_turn_message, persona_prompt_block)
 
 DISCARDED_TURN = "（引擎：本回合不符合世界規則，已作廢，世界狀態沒有改變。請換一個行動。）"
+SERVICE_UNAVAILABLE_TURN = "（引擎：模型服務暫時無法使用，本回合沒有進行，世界狀態沒有改變。）"
 
 
 @dataclass(frozen=True)
@@ -39,23 +41,28 @@ class TurnResult:
     """What one turn did. `status` is "committed" or "discarded" (a discarded turn changed nothing); `text` is what the
     player is shown (empty when discarded); `flags_set` holds the world flag the turn established, if any; `notes` are the
     engine's own lines about the turn (retries, refusals, the flag), in order. `world_snapshot` is `World.snapshot()` after
-    the turn (for a discarded turn, the unchanged state): what a save file stores."""
+    the turn (for a discarded turn, the unchanged state): what a save file stores. `cause` says why a turn was discarded:
+    "refused" when the gatekeeper refused it (a flag, the cast, a duplicate key, a format or prose that never came right)
+    and "service" when its last attempt could not reach the model (an HTTP error status, a timeout, a connection that
+    could not be used: the transport errors); None for a committed turn."""
 
     status: str
     text: str
     flags_set: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
     world_snapshot: dict | None = None
+    cause: str | None = None
 
     @property
     def committed(self) -> bool:
         return self.status == "committed"
 
     def render(self) -> str:
-        """The turn as the command line prints it: the text and then the notes, or the notice of a discarded turn and
-        then the notes."""
+        """The turn as the command line prints it: the text and then the notes, or the notice of a discarded turn (the
+        service one when the model service failed it, the rules one otherwise) and then the notes."""
         if self.status == "discarded":
-            return DISCARDED_TURN + ("\n" + "\n".join(self.notes) if self.notes else "")
+            notice = SERVICE_UNAVAILABLE_TURN if self.cause == "service" else DISCARDED_TURN
+            return notice + ("\n" + "\n".join(self.notes) if self.notes else "")
         return self.text + ("\n\n" + "\n".join(self.notes) if self.notes else "")
 
 
@@ -195,10 +202,13 @@ class Session:
             return ["set_flags（每回合最多一個）"]
         return self.world.check_flags(proposals, cast=cast)[1]
 
-    def _plan(self, pmsgs: list[dict], notes: list[str]) -> tuple[dict, set[str]] | None:
-        """Plan and gatekeep BEFORE the writer sees anything. `pmsgs` is the planner's request. Format problems
-        are retried; any flag or cast rejection discards the turn."""
+    def _plan(self, pmsgs: list[dict], notes: list[str]) -> tuple[dict, set[str]] | str:
+        """Plan and gatekeep BEFORE the writer sees anything. `pmsgs` is the planner's request. Format and transport
+        problems are retried; any flag or cast rejection discards the turn. (plan, validated stage), or the cause of the
+        discard (`TurnResult.cause`): "service" when the last attempt could not reach the model, else "refused"."""
+        failed = "refused"
         for _ in range(self.attempts):
+            failed = "refused"
             schema = plan_schema(self.world)
             malformed = False
             try:
@@ -206,26 +216,27 @@ class Session:
                                        ("on_stage",))
             except DuplicateKeyError:
                 notes.append("（規劃輸出損壞：JSON 物件含重複的鍵）")
-                return None
+                return "refused"
             except (MalformedResponse, UnusableResponse) as e:  # judge the object that was found, then reject the response
                 plan, malformed = normalize_names(self.world, e.candidate, ("on_stage",)), True
             except DECODE_ERRORS:
                 plan = None
             except TRANSPORT_ERRORS as e:
                 notes.append(f"（模型服務錯誤：{error_category(e)}）")
+                failed = "service"
                 continue
             if isinstance(plan, dict):
                 stage, dropped = self._ids(plan.get("on_stage", []))
                 problems = self._flag_problem(plan, stage, None) + (["安排了不得登場的人物"] if dropped else [])
                 if problems:
                     notes.append("⛔ 守門拒絕規劃（" + "、".join(problems) + "），本回合作廢")
-                    return None
+                    return "refused"
                 if not malformed and valid_plan(plan, shape_schema(schema)):
                     names = {n.id: n.name for n in self.world.npcs}
                     return {**plan, "on_stage": [names[i] for i in sorted(stage)]}, stage
             notes.append("（規劃格式不符 schema，要求重寫）")
             pmsgs = pmsgs + [{"role": "user", "content": SEC_NOTE + "規劃格式不正確，請照 schema 重新輸出。"}]
-        return None
+        return failed
 
     def _scene(self, obj: dict) -> tuple[dict, set[str]]:
         """Drop quote-only lines; map names to canonical ids. Returns (turn, ids present)."""
@@ -234,8 +245,8 @@ class Session:
                  if has_visible_text(clean_line(d["line"]))]
         return {**obj, "dialogue": lines}, present
 
-    def _discard(self, notes: list[str]) -> "TurnResult":
-        return TurnResult("discarded", "", (), tuple(notes), self.world.snapshot())
+    def _discard(self, notes: list[str], cause: str = "refused") -> "TurnResult":
+        return TurnResult("discarded", "", (), tuple(notes), self.world.snapshot(), cause)
 
     # ------------------------------------------------------------------ memory
 
@@ -390,8 +401,8 @@ class Session:
         plan, stage = None, None    # stage: the cast the planner was validated for; with a plan it alone decides who is present
         if self.plan:
             planned = self._plan(self.planner_messages(player_input), notes)
-            if planned is None:
-                return self._discard(notes)
+            if isinstance(planned, str):
+                return self._discard(notes, planned)
             plan, stage = planned
             cast_names = list(plan.get("on_stage") or [])
             recalled = ""
@@ -409,9 +420,9 @@ class Session:
         schema = turn_schema(self.world, cast_names, with_flags=not self.plan)
         prev = self.history[-1]["content"] if self.history else ""
         plan_flags = list(plan.get("set_flags") or []) if plan else None
-        obj, text, cast, accepted_preview = None, "", set(), []
+        obj, text, cast, accepted_preview, failed = None, "", set(), [], "refused"
         for attempt in range(self.attempts):  # retries only for format, prose and transport problems
-            raw, malformed, echo = None, False, True        # echo: whether `raw` may be sent back with a retry note
+            raw, malformed, echo, failed = None, False, True, "refused"     # echo: whether `raw` may be sent back with a retry note
             try:
                 raw = normalize_names(self.world, unwrap(self.llm.chat_json(msgs, schema, "turn")), ("present", "dialogue"))
             except DuplicateKeyError:
@@ -425,6 +436,7 @@ class Session:
                 raw = None
             except TRANSPORT_ERRORS as e:
                 notes.append(f"（模型服務錯誤：{error_category(e)}）")
+                failed = "service"
                 continue
             problem = "上一段輸出格式不正確，請照 schema 重新輸出。"
             if isinstance(raw, dict):
@@ -455,8 +467,8 @@ class Session:
                 if raw is not None and echo:
                     msgs = msgs + [{"role": "assistant", "content": json.dumps(_jsonable(raw), ensure_ascii=False)}]
                 msgs = msgs + [{"role": "user", "content": SEC_NOTE + problem}]
-        if obj is None:
-            return self._discard(notes)
+        if obj is None:             # the attempts ran out: on a model that could not be reached, or on a bad answer
+            return self._discard(notes, failed)
         final_ok, final_rej = self.world.check_flags(accepted_preview, cast=cast)  # revalidate before committing
         if final_rej:
             return self._discard(notes + ["（最終檢查拒絕：" + ", ".join(final_rej) + "）"])

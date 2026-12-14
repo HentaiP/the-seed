@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 import sys
 import unittest
+import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,7 +22,7 @@ for _src in sorted(HERE.parent.glob("*/src"), reverse=True):      # run from a c
 
 from theseed.llm import ModelSet, OpenAICompatible, UnconfiguredText  # noqa: E402
 from theseed.pack import load_zone  # noqa: E402
-from theseed.session import DISCARDED_TURN, Session, TurnResult  # noqa: E402
+from theseed.session import DISCARDED_TURN, SERVICE_UNAVAILABLE_TURN, Session, TurnResult  # noqa: E402
 from theseed.world import World  # noqa: E402
 
 EXAMPLE = REPO / "kernel" / "runtime" / "examples" / "mistweir"
@@ -36,7 +37,14 @@ class Scripted:
 
     def chat_json(self, messages, schema, name, temperature=None):
         self.calls.append(name)
-        return self.answers.pop(0)
+        answer = self.answers.pop(0)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+
+def refused() -> urllib.error.URLError:
+    return urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
 
 
 def world(minute: int = 25) -> World:
@@ -62,8 +70,29 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(len(result.notes), 1)
         self.assertIn("mw_beast_slain", result.notes[0])
         self.assertEqual(result.render(), DISCARDED_TURN + "\n" + result.notes[0])
+        self.assertEqual(result.cause, "refused")
         self.assertEqual((session.turn, session.world.minute, session.world.flags), (0, 0, set()))
         self.assertEqual(result.world_snapshot, session.world.snapshot())             # the unchanged state
+
+    def test_a_turn_the_model_service_failed_says_so_and_not_that_it_broke_a_rule(self):
+        cases = [("planner never answers", (refused(), refused()), "service"),
+                 ("writer never answers", (PLAN, TimeoutError("timed out"), refused()), "service"),
+                 ("writer answers badly, then cannot be reached", (PLAN, "not an object", refused()), "service"),
+                 ("writer cannot be reached, then answers badly", (PLAN, refused(), "not an object"), "refused"),
+                 ("planner cannot be reached, then proposes a refused flag",
+                  (refused(), {**PLAN, "set_flags": ["mw_beast_slain"]}), "refused")]
+        for label, answers, cause in cases:
+            with self.subTest(label):
+                session = Session(world(), Scripted(*answers))
+                before = session.world.snapshot()
+                result = session.act("我四處看看。")
+                self.assertEqual((result.status, result.cause, result.text), ("discarded", cause, ""))
+                notice = SERVICE_UNAVAILABLE_TURN if cause == "service" else DISCARDED_TURN
+                self.assertEqual(result.render(), notice + "\n" + "\n".join(result.notes))
+                self.assertIn("（模型服務錯誤：", result.render())
+                self.assertEqual((session.turn, session.world.snapshot(), result.world_snapshot), (0, before, before))
+        committed = Session(world(), Scripted(refused(), PLAN, SCENE)).act("我四處看看。")
+        self.assertEqual((committed.status, committed.cause), ("committed", None))     # a retry that got through
 
     def test_the_options_are_keywords_and_a_model_can_come_in_a_set(self):
         models = SimpleNamespace(text=Scripted(PLAN, SCENE))

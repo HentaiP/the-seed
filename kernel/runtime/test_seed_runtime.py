@@ -500,10 +500,11 @@ class SessionTests(unittest.TestCase):
         w = world(20)
         http429 = urllib.error.HTTPError("http://x", 429, "Too Many Requests", {}, io.BytesIO(b""))
         self.addCleanup(http429.close)
-        for exc in (ValueError("bad json"), TimeoutError("timed out"), http429, urllib.error.URLError("refused")):
+        for exc, notice in ((ValueError("bad json"), S.DISCARDED_TURN), (TimeoutError("timed out"), S.SERVICE_UNAVAILABLE_TURN),
+                            (http429, S.SERVICE_UNAVAILABLE_TURN), (urllib.error.URLError("refused"), S.SERVICE_UNAVAILABLE_TURN)):
             b = Broken(exc)
             out = S.Session(w, b).act("x")
-            self.assertTrue(out.startswith(S.DISCARDED_TURN), exc)
+            self.assertTrue(out.startswith(notice), exc)        # a model that cannot be reached broke no rule
             self.assertEqual((b.n, w.minute, w.flags), (2, 20, set()))
         self.assertFalse(S.valid_plan({}, S.plan_schema(w)))
         self.assertFalse(S.valid_plan({**PLAN, "progress": []}, S.plan_schema(w)))
@@ -2249,7 +2250,7 @@ class ErrorPathTests(unittest.TestCase):
             for plan_mode in (True, False):
                 with self.subTest(exc=type(exc).__name__, plan=plan_mode):
                     out = S.Session(w, RaisingLLM(exc), plan=plan_mode).act("x")
-                    self.assertTrue(out.startswith(S.DISCARDED_TURN))
+                    self.assertTrue(out.startswith(S.SERVICE_UNAVAILABLE_TURN))     # the service failed; no rule was broken
                     for bad in LEAKS + ("SENTINEL", "nonnumeric", "connect to"):
                         self.assertNotIn(bad, out)
                     self.assertIn(S.error_category(exc), out)

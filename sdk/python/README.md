@@ -43,8 +43,10 @@ with PackRoot.open("kernel/runtime/examples/mistweir") as root:
     print(audit(root, strict=True).text)
 
 session = Session(World(zone, seed=0), text_model)   # text_model：OpenAICompatible(base_url, model) 或任何 TextGeneration
-result = session.act("我走到燈守塔下。")              # result.status、result.text、result.flags_set、result.notes
+result = session.act("我走到燈守塔下。")              # result.status、result.text、result.flags_set、result.notes、result.cause
 ```
+
+作廢的回合不改變任何狀態，`result.cause` 說明原因：`"refused"` 是守門拒絕（旗標、登場、格式一直不對），玩家看到「本回合不符合世界規則，已作廢」；`"service"` 是最後一次嘗試連不上模型服務（HTTP 錯誤狀態、逾時、連線不能用），玩家看到「模型服務暫時無法使用，本回合沒有進行，世界狀態沒有改變」，換一個行動沒有用，稍後再試即可。
 
 記憶與存檔（預設關閉；關閉時每個請求都和以前一樣）：
 
