@@ -37,6 +37,9 @@ An NPC's tier is its persona's `tier`; an NPC without a persona is `AMBIENT` and
 | `WORLD_UNIQUE` | yes | yes (and `intents.jsonl`, kept empty until intents get triggers) | no | 2,000 | 2,400 characters |
 
 In the example pack 小芮 has a persona with `tier: "VENDOR"`: she remembers; 艾德溫 has no persona: he does not.
+A tier without core impressions never shows one in a writer request, whatever a `core.md` of it holds. One NPC id met
+in two zones must have one tier in both, and a `VENDOR` (whose memory belongs to its zone) one zone: otherwise the
+policy refuses the second zone (`ValueError`), since one zone's reset would clear, or miss, the other's memory.
 
 ## What a committed turn records
 
@@ -158,9 +161,11 @@ evidence checks.
 
 ## Forgetting and zone resets (library only)
 
-`store.forget(npc_id, event_ids=[...])` removes events, `store.forget(npc_id, all=True)` everything including the core;
-`store.reset_zone(zone_id)` clears the `VENDOR` NPCs of that zone. What is removed is backed up in `consolidation.md`
-first. `seed play` never calls them: moving between zones is still open work.
+`store.forget(npc_id, event_ids=[...])` removes events, and what rests on them: an `inferred` event citing one, and
+every line of `core.md` that cites one (a section left empty goes too; hand-written lines stay).
+`store.forget(npc_id, all=True)` removes everything including the core; `store.reset_zone(zone_id)` clears the `VENDOR`
+NPCs of that zone. What is removed is backed up in `consolidation.md` first. `seed play` never calls them: moving
+between zones is still open work.
 
 ## The save directory
 

@@ -120,6 +120,27 @@ class TierPolicyTests(Stores):
         self.assertTrue(rules["COMPANION"].core and not rules["COMPANION"].zone_scoped)
         self.assertTrue(rules["WORLD_UNIQUE"].core and rules["WORLD_UNIQUE"].intents)
 
+    def test_one_npc_id_in_two_zones_is_refused_where_a_zone_owns_its_memory(self):
+        from types import SimpleNamespace as NS
+
+        def zone(zone_id, tier):
+            return NS(personas=[NS(npc_id="npc-trader", tier=tier)], npcs=[NS(id="npc-trader")], env={"zone_id": zone_id},
+                      readme_meta={})
+        policy = TierPolicy.from_zone(zone("zone-a", "VENDOR"))
+        policy.add_zone(zone("zone-a", "VENDOR"))                              # the same zone again: nothing new
+        with self.assertRaises(ValueError) as caught:
+            policy.add_zone(zone("zone-b", "VENDOR"))                          # whose reset would clear it?
+        self.assertIn("npc-trader", str(caught.exception))
+        self.assertEqual((policy.scoped_to("zone-a"), policy.scoped_to("zone-b")), (["npc-trader"], []))
+        with self.assertRaises(ValueError):
+            TierPolicy.from_zone(zone("zone-a", "VENDOR")).add_zone(zone("zone-b", "COMPANION"))   # two tiers
+        travelling = TierPolicy.from_zone(zone("zone-a", "COMPANION"))
+        travelling.add_zone(zone("zone-b", "COMPANION"))                       # a companion goes across zones
+        self.assertEqual(travelling.tier("npc-trader"), "COMPANION")
+        given = TierPolicy({"npc-trader": "VENDOR"}, {"npc-trader": "zone-a"})
+        given.add_zone(zone("zone-b", "VENDOR"))                               # what was given stays as it was given
+        self.assertEqual(given.zone_of("npc-trader"), "zone-a")
+
     def test_a_store_keeps_nothing_for_a_tier_that_remembers_nothing(self):
         policy = TierPolicy({"npc-ambient": "AMBIENT", "npc-quest": "QUEST_GIVER", FERRY: "VENDOR"})
         for label, store in self.stores(policy):
@@ -418,6 +439,32 @@ class ConsolidationTests(Stores):
         store.record(ev("燈亮了。", importance=8))
         self.assertEqual(store.consolidate(FERRY, now_minute=10, models=object()).method, "rules")
         self.assertIn("模型版：not used", store.log(FERRY))
+
+    def test_forgetting_events_takes_what_rests_on_them_out_of_the_core(self):
+        hand = "- 她怕霧。"
+        for label, store in self.stores(TierPolicy({FERRY: "COMPANION"})):
+            with self.subTest(label):
+                seen = store.record(ev("第 1 輪・白晝，淺灘：在場的有玩家、小芮。引擎確認成立：mw_shallows_relit。", importance=8))
+                said = store.record(ev("玩家說：「我會游泳。」", origin="told", kind="utterance", importance=4))
+                store.record(ev("她覺得玩家點燈很可靠。", origin="inferred", kind="impression", evidence=(seen.id,)))
+                store.consolidate(FERRY, now_minute=10)
+                core = store.core(FERRY)
+                if label == "memory":
+                    store._cores[FERRY] = core.replace("# 核心印象\n", f"# 核心印象\n\n## 手寫\n{hand}\n", 1)
+                else:
+                    (self.save / "memory" / FERRY / "core.md").write_text(
+                        core.replace("# 核心印象\n", f"# 核心印象\n\n## 手寫\n{hand}\n", 1), encoding="utf-8")
+                self.assertIn(seen.id, store.core(FERRY))
+                self.assertEqual(store.forget(FERRY, event_ids=[seen.id]), 2)          # and the inference resting on it
+                core = store.core(FERRY)
+                self.assertNotIn(seen.id, core)
+                self.assertNotIn("mw_shallows_relit", core)
+                self.assertNotIn("可靠", core)
+                self.assertIn(f"玩家說：「我會游泳。」（{said.id}）", core)                # what was not forgotten stays
+                self.assertIn(hand, core)
+                self.assertNotIn("## 親眼所見", core)                                   # an emptied section goes too
+                self.assertEqual([e.id for e in store.events(FERRY)], [said.id])
+                self.assertIn("mw_shallows_relit", store.log(FERRY))                    # backed up first
 
     def test_forget(self):
         for label, store in self.stores(TierPolicy({FERRY: "COMPANION"})):

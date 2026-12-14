@@ -354,6 +354,16 @@ class SecondLaneTests(unittest.TestCase):
         self.assertEqual(len(recalled), 1)
         self.assertTrue(embedding.calls)
 
+    def test_a_tier_without_core_impressions_never_shows_one(self):
+        store = InMemoryStore()                                          # the ferry girl is a VENDOR: no core
+        store._cores[FERRY] = "# 核心印象\n\n## 手寫\n- 她其實會一種水下的秘術。\n"     # a core.md someone wrote anyway
+        s, model = session(RELIGHT + MEET, memory=store)
+        s.act("點燈。")
+        s.act("小芮，你今天要撐船嗎？")
+        for call in model.calls:
+            for message in call["messages"]:
+                self.assertNotIn("水下的秘術", message["content"])
+
     def test_a_dry_run_recalls_with_the_first_lane_only(self):
         store = InMemoryStore()
         store.record(MemoryEvent(FERRY, 0, 0, "witnessed", "flag", "玩家在淺灘把燈籠重新點亮。", importance=8))

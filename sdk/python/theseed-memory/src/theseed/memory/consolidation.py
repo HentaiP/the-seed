@@ -95,6 +95,39 @@ def _qualifies(event: MemoryEvent) -> bool:
     return True                                   # authored and inferred events are kept in the core whatever they weigh
 
 
+def without_events(core: str, gone: set[str]) -> str:
+    """`core` without the lines that rest on an event of `gone` (their ids end the line), and without a section of this
+    module that is left empty; "" when nothing but the title is left. Hand-written lines stay."""
+    out: list[str] = []
+    for line in core.splitlines():
+        if set(_sources(line.strip()) or ()) & gone:
+            continue
+        out.append(line)
+    kept: list[str] = []
+    for index, line in enumerate(out):
+        stripped = line.strip()
+        if stripped in CORE_HEADINGS and stripped != CORE_TITLE:
+            following = next((later.strip() for later in out[index + 1:] if later.strip()), None)
+            if following is None or following in CORE_HEADINGS:
+                continue                                     # a section of this module, left empty
+        kept.append(line)
+    text = "\n".join(kept).strip("\n")
+    return "" if not text or text.strip() == CORE_TITLE else text + "\n"
+
+
+def dependents(events: list[MemoryEvent], gone: set[str]) -> set[str]:
+    """`gone` and every inferred event resting, directly or through another inference, on one of them."""
+    out = set(gone)
+    changed = True
+    while changed:
+        changed = False
+        for event in events:
+            if event.id not in out and event.origin == "inferred" and set(event.evidence) & out:
+                out.add(event.id)
+                changed = True
+    return out
+
+
 def build_core(events: list[MemoryEvent], old_core: str, cap: int) -> str:
     """The rules' core impressions (see the module docstring); "" when there is nothing to keep."""
     kept_hand = hand_lines(old_core)

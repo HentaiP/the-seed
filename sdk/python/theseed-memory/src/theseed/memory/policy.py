@@ -9,7 +9,9 @@
 
 An NPC's tier is its persona's `tier`; an NPC without a persona is AMBIENT and remembers nothing. A policy is built from
 the zones a session plays (`TierPolicy.from_zone`); a store without one keeps everything at the COMPANION rule and knows
-no zones, so `reset_zone` clears nothing.
+no zones, so `reset_zone` clears nothing. One NPC id learned from two zones must have one tier in both, and an NPC whose
+memory a zone owns (VENDOR) one zone: otherwise one zone's reset would clear, or miss, the other's (ValueError). What a
+policy was given explicitly stays as it was given.
 """
 
 from __future__ import annotations
@@ -60,6 +62,7 @@ class TierPolicy:
                 raise ValueError(f"a tier is one of {', '.join(TIERS)}")
             self._tiers[npc_id] = tier
         self._zones.update(zones or {})
+        self._given = set(self._tiers) | set(self._zones)        # explicit: never changed nor questioned by a zone
 
     @classmethod
     def from_zone(cls, zone) -> "TierPolicy":
@@ -68,15 +71,28 @@ class TierPolicy:
         return policy
 
     def add_zone(self, zone) -> None:
-        """Learn the NPCs of `zone` that the policy does not know yet: their persona's tier (AMBIENT without one) and this
-        zone as theirs. A tier or zone the policy was given stays as it was given."""
+        """Learn the NPCs of `zone`: their persona's tier (AMBIENT without one) and this zone as theirs. An NPC already
+        learned from another zone must have the same tier there, and, when its tier's memory belongs to a zone (VENDOR),
+        the same zone: ValueError otherwise, and nothing of this zone is learned. A tier or zone the policy was given
+        stays as it was given."""
         tiers = {persona.npc_id: persona.tier for persona in getattr(zone, "personas", [])}
         where = zone_id_of(zone)
+        learned: list[tuple[str, str]] = []
         for npc in getattr(zone, "npcs", []):
             tier = tiers.get(npc.id, "AMBIENT")
-            self._tiers.setdefault(npc.id, tier if tier in TIERS else "AMBIENT")
+            tier = tier if tier in TIERS else "AMBIENT"
+            if npc.id not in self._given and npc.id in self._tiers:
+                if self._tiers[npc.id] != tier:
+                    raise ValueError(f"NPC {npc.id} has the tier {self._tiers[npc.id]} in one zone and {tier} in another")
+                known = self._zones.get(npc.id)
+                if TIER_RULES[tier].zone_scoped and where is not None and known is not None and known != where:
+                    raise ValueError(f"the memory of {npc.id} ({tier}) belongs to one zone, and it is in {known} and "
+                                     f"{where}: give it an id of its own in each")
+            learned.append((npc.id, tier))
+        for npc_id, tier in learned:
+            self._tiers.setdefault(npc_id, tier)
             if where is not None:
-                self._zones.setdefault(npc.id, where)
+                self._zones.setdefault(npc_id, where)
 
     def tier(self, npc_id: str) -> str:
         return self._tiers.get(npc_id, "AMBIENT")

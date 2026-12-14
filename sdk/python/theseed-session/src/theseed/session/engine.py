@@ -266,7 +266,8 @@ class Session:
         blocks, recalled = [], []
         try:
             for npc in wanted:
-                core = self.memory.core(npc.id)
+                # a tier without core impressions (VENDOR) never shows one, whatever a core.md of it holds
+                core = self.memory.core(npc.id) if self.memory_policy.rule(npc.id).core else ""
                 found = self.memory.recall(npc.id, query)
                 if notes is not None:
                     notes.extend(getattr(found, "notes", []))

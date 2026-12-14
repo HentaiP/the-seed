@@ -53,7 +53,7 @@ from typing import Protocol, runtime_checkable
 from theseed.core.ids import NAME_RE
 from theseed.fs.saves import SaveRoot
 
-from .consolidation import NOT_USED, log_entry, model_core, plan_consolidation, reset_entry
+from .consolidation import NOT_USED, dependents, log_entry, model_core, plan_consolidation, reset_entry, without_events
 from .events import (ConsolidationReport, MemoryConflict, MemoryEvent, MemoryRuleError, RecallQuery, Recalled,
                      Recollection, event_id, event_number)
 from .policy import TierPolicy, rule_for
@@ -302,8 +302,9 @@ class _StoreLogic:
 
     def forget(self, npc_id: str, *, event_ids: list[str] | None = None, all: bool = False) -> int:
         """Remove the events `event_ids` (or, with `all`, every event and the core impressions too); how many events went.
-        What is removed is backed up in consolidation.md first. A file changed meanwhile by something that took no lock
-        raises MemoryConflict, and nothing is forgotten."""
+        What rests on a forgotten event goes with it: an inferred event citing it, and every line of the core
+        impressions that cites one of them. What is removed is backed up in consolidation.md first. A file changed
+        meanwhile by something that took no lock raises MemoryConflict, and nothing is forgotten."""
         self._writable()
         check_npc_id(npc_id)
         return self._forget(npc_id, event_ids, all, "忘記")
@@ -314,15 +315,18 @@ class _StoreLogic:
             if state is None:
                 return 0
             events, _bad, old_core, _through, fingerprint = state
-            wanted = set(event_ids or [])
-            removed = list(events) if everything else [e for e in events if e.id in wanted]
+            wanted = {e.id for e in events} if everything else dependents(events, set(event_ids or []))
+            removed = [e for e in events if e.id in wanted]
             if not removed and not (everything and old_core):
                 return 0
-            kept = [] if everything else [e for e in events if e.id not in wanted]
-            entry = reset_entry(title, removed=removed, old_core=old_core if everything else "")
+            kept = [e for e in events if e.id not in wanted]
+            core = "" if everything else without_events(old_core, wanted)
+            changed = core != old_core
+            entry = reset_entry(title, removed=removed, old_core=old_core if changed else "")
             if self._fingerprint(npc_id) != fingerprint:      # compared again, inside the lock, right before replacing
                 raise MemoryConflict(CONFLICT)
-            self._replace(npc_id, kept, "" if everything else None, entry, intents="" if everything else None)
+            self._replace(npc_id, kept, core if changed or everything else None, entry,
+                          intents="" if everything else None)
             return len(removed)
 
     def reset_zone(self, zone_id: str) -> None:
