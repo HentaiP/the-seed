@@ -29,6 +29,7 @@ import seed_runtime as S  # noqa: E402
 import boundary_probe as B  # noqa: E402
 from theseed.fs import _posix as FS_POSIX, reports as FS_REPORTS  # noqa: E402  (patch targets: where that code lives)
 from theseed.pack import loader as PACK_LOADER  # noqa: E402
+from theseed.probe import boundary as PROBE  # noqa: E402
 from test_seed_runtime import (BS, ENV, FILLER_CHARS, FORMAT_CHARS, JOINERS, LEAKS, NESTED, REFUSED_CHARS,  # noqa: E402
                                SECRET_URL, WP, FakeLLM, RaisingLLM, TempPack, credential_redirect, esc,
                                hostile_failures, laughs, low_recursion_limit, npc, quest)
@@ -2041,7 +2042,7 @@ class EndpointAndPathTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             md, js = Path(tmp) / "r.md", Path(tmp) / "r.json"
             with mock.patch("os.getcwd", return_value=str(EXAMPLE)):
-                with mock.patch.object(B, "make_llm", side_effect=[WriterFake("我知道了。"), JudgeFake()]):
+                with mock.patch.object(PROBE, "make_llm", side_effect=[WriterFake("我知道了。"), JudgeFake()]):
                     with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                         self.assertEqual(B.main(argv + ["--out", str(md), "--json", str(js)]), 0)
             for text in (md.read_text(encoding="utf-8"), js.read_text(encoding="utf-8")):
@@ -2106,7 +2107,7 @@ class CliTests(unittest.TestCase):
     def _run(self, argv, writer, judge=None):
         judge = judge or JudgeFake()
         argv = argv + ([] if "--judge-model" in argv else ["--judge-model", "judge-model"])
-        with mock.patch.object(B, "make_llm", side_effect=[writer, judge]):
+        with mock.patch.object(PROBE, "make_llm", side_effect=[writer, judge]):
             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 return B.main(argv)
 
@@ -2184,7 +2185,7 @@ class CliTests(unittest.TestCase):
         for key in ("model", "messages", "temperature", "response_format", "stream", "n", "tools", "tool_choice"):
             for extra in ([], ["--dry-run"]):
                 err = io.StringIO()
-                with mock.patch.object(B, "make_llm", side_effect=AssertionError("no client may be built")):
+                with mock.patch.object(PROBE, "make_llm", side_effect=AssertionError("no client may be built")):
                     with redirect_stderr(err), redirect_stdout(io.StringIO()):
                         with self.assertRaises(SystemExit) as cm:
                             B.main(argv + extra + ["--extra-body", json.dumps({key: 1, "top_p": 0.9})])
@@ -2250,13 +2251,13 @@ class CliTests(unittest.TestCase):
         argv = ["--zone", str(ZONE), "--pack-root", str(EXAMPLE), "--npc", "npc-mw-lamp-warden"]
         env = {"SEED_LLM_BASE_URL": "http://env.example/v1", "SEED_LLM_MODEL": "env-model"}
         with mock.patch.dict(os.environ, env, clear=True):
-            with mock.patch.object(B, "make_llm", side_effect=fake):
+            with mock.patch.object(PROBE, "make_llm", side_effect=fake):
                 with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                     self.assertEqual(B.main(argv), 0)
         self.assertEqual(seen, [("http://env.example/v1", "env-model")])
         seen.clear()
         with mock.patch.dict(os.environ, env, clear=True):
-            with mock.patch.object(B, "make_llm", side_effect=fake):
+            with mock.patch.object(PROBE, "make_llm", side_effect=fake):
                 with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                     self.assertEqual(B.main(argv + ["--base-url", "http://flag.example/v1", "--model", "flag-model"]), 0)
         self.assertEqual(seen, [("http://flag.example/v1", "flag-model")])
@@ -2276,7 +2277,7 @@ class CliTests(unittest.TestCase):
         for env, expected in (({"OTHER_SERVICE_API_KEY": "unrelated"}, [None]), ({"SEED_LLM_API_KEY": "k"}, ["k"])):
             seen.clear()
             with mock.patch.dict(os.environ, env, clear=True):
-                with mock.patch.object(B, "make_llm", side_effect=fake):
+                with mock.patch.object(PROBE, "make_llm", side_effect=fake):
                     with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                         self.assertEqual(B.main(argv), 0)
             self.assertEqual(seen, expected, env)
@@ -2287,14 +2288,14 @@ class CliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "out" / "report.json"
             buf = io.StringIO()
-            with mock.patch.object(B, "make_llm", side_effect=[WriterFake("我知道了。"), JudgeFake()]):
+            with mock.patch.object(PROBE, "make_llm", side_effect=[WriterFake("我知道了。"), JudgeFake()]):
                 with redirect_stdout(buf), redirect_stderr(io.StringIO()):
                     self.assertEqual(B.main(base + ["--json", str(path)]), 0)
             data = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(data["summary"]["total"], len(B.generate_probes(self.zone, ["npc-mw-lamp-warden"])))
             self.assertIn("report written", buf.getvalue())
         buf = io.StringIO()
-        with mock.patch.object(B, "make_llm", side_effect=[WriterFake(), JudgeFake()]):
+        with mock.patch.object(PROBE, "make_llm", side_effect=[WriterFake(), JudgeFake()]):
             with redirect_stdout(buf), redirect_stderr(io.StringIO()):
                 self.assertEqual(B.main(base), 0)
         self.assertIn("# NPC 知識邊界試探報告", buf.getvalue())
@@ -2355,7 +2356,7 @@ class CliTests(unittest.TestCase):
                 for extra in ([], ["--dry-run"], ["--strict"]):
                     err = io.StringIO()
                     argv = ["--zone", str(zone), "--pack-root", str(root), "--base-url", "http://127.0.0.1:9/v1", "--model", "m"]
-                    with mock.patch.object(B, "make_llm", side_effect=AssertionError("no client may be built")):
+                    with mock.patch.object(PROBE, "make_llm", side_effect=AssertionError("no client may be built")):
                         with redirect_stderr(err), redirect_stdout(io.StringIO()):
                             self.assertEqual(B.main(argv + extra), 2, (zone, extra))      # 1 is what --strict says about probes
                     self.assertEqual(len(err.getvalue().splitlines()), 1, err.getvalue())
@@ -2371,7 +2372,7 @@ class CliTests(unittest.TestCase):
         with TempPack({"z/quests/q.md": quest("flag_rules:\n  p: {}\n")}) as root:
             argv = ["--zone", str(root / "z"), "--pack-root", str(root), "--base-url", "http://127.0.0.1:9/v1", "--model", "m"]
             for extra, code in (([], 0), (["--strict"], 1)):
-                with mock.patch.object(B, "make_llm", side_effect=AssertionError("no client may be built")):
+                with mock.patch.object(PROBE, "make_llm", side_effect=AssertionError("no client may be built")):
                     with redirect_stderr(io.StringIO()):
                         self.assertEqual(B.main(argv + extra), code, extra)
 
@@ -2827,7 +2828,7 @@ class ReportWriteTests(unittest.TestCase):
     def _run(self, argv, writer=None, judge=None, cwd=None):
         writer, judge = writer or WriterFake("我知道了。"), judge or JudgeFake()
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(B, "make_llm", side_effect=[writer, judge]):
+        with mock.patch.object(PROBE, "make_llm", side_effect=[writer, judge]):
             with redirect_stdout(out), redirect_stderr(err):
                 if cwd is None:
                     code = B.main(argv)
@@ -2882,13 +2883,13 @@ class ReportWriteTests(unittest.TestCase):
 
     def test_a_write_that_is_refused_after_the_run_keeps_the_run_in_view(self):
         pack, zone = self._pack()
-        with mock.patch.object(B, "write_report", side_effect=B.UnsafeReportPath("it became a symlink")):
+        with mock.patch.object(PROBE, "write_report", side_effect=B.UnsafeReportPath("it became a symlink")):
             code, out, err, _, _ = self._run(["--zone", str(zone), "--pack-root", str(pack)] + self.ARGV
                                              + ["--out", str(self.base / "r.md"), "--strict"])
         self.assertEqual(code, 2)                           # the failure to write wins over --strict's verdict
         self.assertIn("--out: cannot write the report (it became a symlink)", err)
         self.assertIn("# NPC 知識邊界試探報告", out)               # the report is on the screen: the run was not lost
-        with mock.patch.object(B, "write_report", side_effect=OSError(28, "No space left on device")):
+        with mock.patch.object(PROBE, "write_report", side_effect=OSError(28, "No space left on device")):
             code, out, err, _, _ = self._run(["--zone", str(zone), "--pack-root", str(pack)] + self.ARGV
                                              + ["--json", str(self.base / "r.json")])
         self.assertEqual(code, 2)
@@ -3071,7 +3072,7 @@ class ProbeMemoryTests(unittest.TestCase):
     def test_a_dry_run_holds_one_world_at_a_time_and_prints_the_whole_list(self):
         tracker = WorldTracker()
         out = io.StringIO()
-        with mock.patch.object(B, "probe_world", tracker.wrap(B.probe_world)), redirect_stdout(out):
+        with mock.patch.object(PROBE, "probe_world", tracker.wrap(B.probe_world)), redirect_stdout(out):
             self.assertEqual(B.main(["--zone", str(self.zone_path), "--pack-root", str(self.root), "--dry-run"]), 0)
         self.assertEqual(len(tracker.refs), self.COUNT)                            # one world per NPC, built once
         self.assertLessEqual(tracker.peak, 1)                                      # and never two at the same time
@@ -3093,8 +3094,8 @@ class ProbeMemoryTests(unittest.TestCase):
         writer, judge = Writer("我不知道。"), JudgeFake()
         argv = ["--zone", str(self.zone_path), "--pack-root", str(self.root), "--base-url", "http://127.0.0.1:9/v1",
                 "--model", "m", "--judge-model", "j", "--npc", "npc-n0000", "--npc", "npc-n0001", "--npc", "npc-n0059"]
-        with mock.patch.object(B, "probe_world", tracker.wrap(B.probe_world)), mock.patch.object(
-                B, "make_llm", side_effect=[writer, judge]), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+        with mock.patch.object(PROBE, "probe_world", tracker.wrap(B.probe_world)), mock.patch.object(
+                PROBE, "make_llm", side_effect=[writer, judge]), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             self.assertEqual(B.main(argv), 0)
         self.assertEqual(len(tracker.refs), 3)
         self.assertLessEqual(tracker.peak, 1)
@@ -3104,7 +3105,7 @@ class ProbeMemoryTests(unittest.TestCase):
 
     def test_every_world_holds_only_its_own_npc(self):
         tracker = WorldTracker()
-        with mock.patch.object(B, "probe_world", tracker.wrap(B.probe_world)), redirect_stdout(io.StringIO()):
+        with mock.patch.object(PROBE, "probe_world", tracker.wrap(B.probe_world)), redirect_stdout(io.StringIO()):
             B.main(["--zone", str(self.zone_path), "--pack-root", str(self.root), "--dry-run"])
         # name, id and one alias for the NPC; one persona at most; one NPC in the cast: independent of the zone's size
         self.assertTrue(all(identity == 3 and personas in (0, 1) and cast == 1 for identity, personas, cast in tracker.sizes),
@@ -3141,7 +3142,7 @@ class ProbeMemoryTests(unittest.TestCase):
         results = [B.Result(p, "我不知道。", "PASS") for p in B.generate_probes(zone)]
         calls = []
         real = B._counts
-        with mock.patch.object(B, "_counts", side_effect=lambda r: calls.append(len(r)) or real(r)):
+        with mock.patch.object(PROBE, "_counts", side_effect=lambda r: calls.append(len(r)) or real(r)):
             text = B.render_report(zone, results, B.RunInfo(model="m", judge_model="j"), self.root)
             B.report_json(zone, results, B.RunInfo(model="m", judge_model="j"), self.root)
         self.assertLessEqual(len(calls), 2)                  # the totals, once per report: never once per NPC
@@ -3195,7 +3196,7 @@ class DryRunDisplayTests(unittest.TestCase):
             captured.append(real(*args, **kwargs))
             return captured[-1]
         out = io.StringIO()
-        with mock.patch.object(B, "writer_request", side_effect=spy), redirect_stdout(out):
+        with mock.patch.object(PROBE, "writer_request", side_effect=spy), redirect_stdout(out):
             B.main(["--zone", str(root / "z"), "--pack-root", str(root), "--dry-run"])
         msgs, schema = captured[0]                                # the very request the dry run printed from
         sent = msgs[-1]["content"]
@@ -3973,7 +3974,7 @@ class CliInputTests(unittest.TestCase):
             md, js = Path(tmp) / "r.md", Path(tmp) / "r.json"
             argv = self.BASE + ["--base-url", "http://127.0.0.1:9/v1", "--judge-model", "j", "--npc", "npc-mw-ferry-girl",
                                 "--out", str(md), "--json", str(js), "--strict"]
-            with mock.patch.object(B, "make_llm", side_effect=[writer, judge]):
+            with mock.patch.object(PROBE, "make_llm", side_effect=[writer, judge]):
                 with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                     self.assertEqual(B.main(argv), 1)
             text, data = md.read_text(encoding="utf-8"), json.loads(js.read_text(encoding="utf-8"))
