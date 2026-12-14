@@ -20,9 +20,9 @@ model's name.
 
 from .adapters import OpenAIEmbedding, OpenAISpeech, OpenAITranscription
 from .client import (DECODE_ERRORS, DEFAULT_MAX_TOKENS, KEY_VARIABLE, MAX_AUDIO_BYTES, MAX_RESPONSE_BYTES,
-                     RESERVED_BODY_KEYS, TRANSPORT_ERRORS, Endpoint, OpenAICompatible, check_extra_body,
-                     decode_json_response, encode_multipart, error_category, parse_extra_body, request_parameters,
-                     resolve_api_key, sanitize_endpoint)
+                     RESERVED_BODY_KEYS, TRANSPORT_ERRORS, USER_AGENT, VERSION, Endpoint, OpenAICompatible,
+                     check_extra_body, check_user_agent, decode_json_response, encode_multipart, error_category,
+                     parse_extra_body, request_parameters, resolve_api_key, sanitize_endpoint)
 from .contracts import (Capability, CloneSpeech, Decision, Embedding, EmbeddingCapability, NotConfigured, Speech,
                         TextGeneration, Transcription, UnconfiguredDecision, UnconfiguredEmbedding, UnconfiguredSpeech,
                         UnconfiguredText, UnconfiguredTranscription, is_configured)
@@ -38,8 +38,8 @@ __all__ = ["Answer", "CAPABILITIES", "Capability", "CloneSpeech", "DECODE_ERRORS
            "MAX_AUDIO_BYTES", "MAX_CRITERIA", "MAX_DECISION_BYTES", "MAX_RESPONSE_BYTES", "MAX_RESPONSE_DEPTH",
            "ModelSet", "NotConfigured", "OpenAICompatible", "OpenAIEmbedding", "OpenAISpeech", "OpenAITranscription",
            "Question", "RESERVED_BODY_KEYS", "ScriptError", "Speech", "TRANSPORT_ERRORS", "TextBackedDecision",
-           "TextGeneration", "Transcription", "UnconfiguredDecision", "UnconfiguredEmbedding", "UnconfiguredSpeech",
-           "UnconfiguredText", "UnconfiguredTranscription", "check_decoded_json", "check_extra_body", "check_request",
-           "check_result", "decision_schema", "decode_json_response", "encode_multipart", "error_category",
+           "TextGeneration", "Transcription", "USER_AGENT", "UnconfiguredDecision", "UnconfiguredEmbedding",
+           "UnconfiguredSpeech", "UnconfiguredText", "UnconfiguredTranscription", "VERSION", "check_decoded_json",
+           "check_extra_body", "check_request", "check_result", "check_user_agent", "decision_schema", "decode_json_response", "encode_multipart", "error_category",
            "is_configured", "parse_config", "parse_extra_body", "parse_model_json", "parse_script", "request_parameters",
            "resolve_api_key", "sanitize_endpoint", "silent_wav", "unwrap"]

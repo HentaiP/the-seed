@@ -23,7 +23,8 @@ from theseed.core.limits import ValidationLimits
 from theseed.core.text import display_text, safe_line
 from theseed.fs.access import PackRoot
 from theseed.fs.saves import SaveRoot
-from theseed.llm.client import RESERVED_BODY_KEYS, OpenAICompatible, error_category, parse_extra_body, resolve_api_key
+from theseed.llm.client import (RESERVED_BODY_KEYS, USER_AGENT, OpenAICompatible, check_user_agent, error_category,
+                                parse_extra_body, resolve_api_key)
 from theseed.llm.models import MAX_CONFIG_BYTES, ModelSet, parse_config
 from theseed.memory import InMemoryStore, SqliteStore
 from theseed.pack.auditing import run_audit
@@ -95,6 +96,8 @@ def add_model_options(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--extra-body", default="{}", help="extra request JSON object, e.g. '{\"top_p\":0.9}' (may not set "
                          + ", ".join(RESERVED_BODY_KEYS) + ")")
     ap.add_argument("--temperature", type=finite_number, default=0.8)
+    ap.add_argument("--user-agent", metavar="TEXT", default=None,
+                    help=f"the User-Agent every model request sends (default: {USER_AGENT}; printable ASCII, at most 256)")
 
 
 SIDE_CAPABILITIES = ("decision", "embedding", "speech", "transcription")
@@ -219,6 +222,11 @@ def capability_config(args: argparse.Namespace, ap: argparse.ArgumentParser, ext
         config["decision"] = {"via": "text"}
     if args.embedding_dimensions is not None:
         config["embedding"] = {**(config.get("embedding") or {}), "dimensions": args.embedding_dimensions}
+    if args.user_agent is not None:         # the option replaces every User-Agent the file sets
+        config["user_agent"] = args.user_agent
+        for name in ("text", *SIDE_CAPABILITIES):
+            if isinstance(config.get(name), dict):
+                config[name] = {k: v for k, v in config[name].items() if k != "user_agent"}
     return config
 
 
@@ -257,12 +265,17 @@ def run(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
         extra = parse_extra_body(args.extra_body)
     except ValueError as e:
         ap.error(f"--extra-body: {e}")
+    if args.user_agent is not None:
+        try:
+            check_user_agent(args.user_agent)
+        except ValueError as e:     # the message never quotes the value
+            ap.error(f"--user-agent: {e}")
     world = World(zone, seed=args.seed, start_minute=args.start_minute)
     config = capability_config(args, ap, extra)
     try:
         if config is None:
-            models = OpenAICompatible(args.base_url, args.model, resolve_api_key(), args.temperature,
-                                      extra=extra) if args.base_url and args.model else None
+            models = OpenAICompatible(args.base_url, args.model, resolve_api_key(), args.temperature, extra=extra,
+                                      user_agent=args.user_agent) if args.base_url and args.model else None
         else:
             models = ModelSet.from_config(config)
     except ValueError as e:     # the messages of these constructors never quote the value that was wrong

@@ -218,8 +218,9 @@ class DecisionHTTP:
     (`{"status": ..., "answers": {...}}`), which is checked here like any other. Interface and wire shape only: the SDK
     ships no such service. A failed call is an "error" result whose `error` is the failure's category."""
 
-    def __init__(self, base_url: str, model: str | None = None, *, api_key: str | None = None, timeout: float = 60):
-        self.endpoint = Endpoint(base_url, api_key=api_key, timeout=timeout)
+    def __init__(self, base_url: str, model: str | None = None, *, api_key: str | None = None, timeout: float = 60,
+                 user_agent: str | None = None):
+        self.endpoint = Endpoint(base_url, api_key=api_key, timeout=timeout, user_agent=user_agent)
         self.model = model
 
     def capabilities(self) -> Capability:

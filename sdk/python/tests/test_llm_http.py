@@ -14,6 +14,7 @@ import io
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -28,9 +29,9 @@ for _src in sorted(HERE.parent.glob("*/src"), reverse=True):      # run from a c
         sys.path.insert(0, str(_src))
 
 from theseed.core.errors import UnusableResponse  # noqa: E402
-from theseed.llm import (MAX_RESPONSE_BYTES, DecisionHTTP, Endpoint, ModelSet, OpenAICompatible,  # noqa: E402
-                         OpenAIEmbedding, OpenAISpeech, OpenAITranscription, encode_multipart, error_category,
-                         resolve_api_key, silent_wav)
+from theseed.llm import (MAX_RESPONSE_BYTES, USER_AGENT, DecisionHTTP, Endpoint, ModelSet,  # noqa: E402
+                         OpenAICompatible, OpenAIEmbedding, OpenAISpeech, OpenAITranscription, check_user_agent,
+                         encode_multipart, error_category, resolve_api_key, silent_wav)
 
 KEY = "seed-test-key-7f3a9c"
 QUESTIONS = {"pick": {"type": "choice", "instructions": "x", "criteria": {"a": "A", "b": "B"}}}
@@ -38,7 +39,7 @@ QUESTIONS = {"pick": {"type": "choice", "instructions": "x", "criteria": {"a": "
 
 class Stub:
     """A local HTTP server answering from `routes` ({path: callable(handler) -> (status, headers, body)}), recording
-    every request (method, path, headers, body). Unknown paths get 404."""
+    every request (method, path, headers, every header line as sent, body). Unknown paths get 404."""
 
     def __init__(self, case: unittest.TestCase, routes=None):
         self.requests, self.routes = [], dict(routes or {})
@@ -54,7 +55,7 @@ class Stub:
                 length = int(self.headers.get("Content-Length") or 0)
                 body = self.rfile.read(length) if length else b""
                 stub.requests.append({"method": self.command, "path": self.path, "headers": dict(self.headers),
-                                      "body": body})
+                                      "lines": list(self.headers.items()), "body": body})
                 route = stub.routes.get(self.path.split("?", 1)[0])
                 status, headers, payload = route(self) if route else (404, {}, b"nope")
                 try:
@@ -95,6 +96,28 @@ def json_answer(value, status=200, **headers):
 
 def completion(content: str):
     return json_answer({"choices": [{"message": {"content": content}}]})
+
+
+def sent(request: dict, name: str) -> list[str]:
+    """Every value of the header `name` (any case) in one recorded request, in the order sent."""
+    return [value for key, value in request["lines"] if key.lower() == name.lower()]
+
+
+def every_adapter(base: str, **options) -> list:
+    """One call of every network adapter against a stub serving `every_route()`, made with `options`."""
+    return [lambda: OpenAICompatible(base + "/v1", "m", KEY, **options).chat_json([], {}, "t"),
+            lambda: OpenAIEmbedding(base + "/v1", "e", **options).embed(["a"]),
+            lambda: OpenAISpeech(base + "/v1", "s", voice="alto", **options).synthesize(None, "x"),
+            lambda: OpenAITranscription(base + "/v1", "r", **options).transcribe(silent_wav(0.05)),
+            lambda: DecisionHTTP(base + "/v1", "d", **options).evaluate({}, QUESTIONS)]
+
+
+def every_route() -> dict:
+    return {"/v1/chat/completions": completion('{"ok": 1}'),
+            "/v1/embeddings": json_answer({"data": [{"index": 0, "embedding": [1.0]}]}),
+            "/v1/audio/speech": lambda h: (200, {"Content-Type": "audio/wav"}, silent_wav(0.05)),
+            "/v1/audio/transcriptions": json_answer({"text": "x"}),
+            "/v1/decide": json_answer({"status": "selected", "answers": {"pick": {"choice": "a"}}})}
 
 
 class NetworkRuleTests(unittest.TestCase):
@@ -251,6 +274,54 @@ class NetworkRuleTests(unittest.TestCase):
         with self.assertRaises(ValueError) as caught:
             OpenAIEmbedding(stub.base + "/v2", "e").embed(["a"])
         self.assertEqual(str(caught.exception), "the response is not JSON")
+
+
+class UserAgentTests(unittest.TestCase):
+    """Every request says what it is: the-seed and its version, or what the caller chose; never the library's default."""
+
+    def test_every_adapter_says_the_seed_and_its_version_and_nothing_else(self):
+        version = re.search(r'^version = "([^"]+)"', (HERE.parent / "theseed-llm" / "pyproject.toml").read_text(
+            encoding="utf-8"), re.M).group(1)
+        self.assertEqual(USER_AGENT, f"the-seed/{version}")
+        stub = Stub(self, every_route())
+        for call in every_adapter(stub.base):
+            call()
+        self.assertEqual(len(stub.requests), 5)
+        for request in stub.requests:
+            with self.subTest(request["path"]):
+                self.assertEqual(sent(request, "User-Agent"), [USER_AGENT])          # exactly one, ours
+                self.assertNotIn("python", json.dumps(request["lines"]).lower())
+
+    def test_a_chosen_user_agent_replaces_it_everywhere(self):
+        stub = Stub(self, every_route())
+        for call in every_adapter(stub.base, user_agent="lantern-game/2.1 (+https://example.org/bot)"):
+            call()
+        config = {"base_url": stub.base + "/v1", "user_agent": "from-the-file/1",
+                  "text": {"model": "t"}, "embedding": {"model": "e", "user_agent": "the-embedder/3"}}
+        models = ModelSet.from_config(config, environ={})
+        models.text.chat_json([], {}, "t")
+        models.embedding.embed(["a"])
+        agents = [sent(r, "User-Agent") for r in stub.requests]
+        self.assertEqual(agents, [["lantern-game/2.1 (+https://example.org/bot)"]] * 5
+                         + [["from-the-file/1"], ["the-embedder/3"]])
+
+    def test_a_user_agent_that_cannot_be_sent_is_refused_without_echoing_it(self):
+        secret = "s3cret"
+        for bad in ("", " ", f"{secret}\r\nX-Injected: 1", f"{secret}\n", f"{secret}\x00", f"{secret}\x7f",
+                    f"{secret}\t", f"{secret}/\u71c8", f" {secret}", f"{secret} ", secret * 60, None, 7, b"seed/1"):
+            with self.subTest(repr(bad)[:40]):
+                for build in (lambda v: check_user_agent(v), lambda v: Endpoint("http://127.0.0.1:9/v1", user_agent=v),
+                              lambda v: OpenAICompatible("http://127.0.0.1:9/v1", "m", user_agent=v),
+                              lambda v: ModelSet.from_config({"base_url": "http://127.0.0.1:9/v1", "user_agent": v,
+                                                              "text": {"model": "m"}}, environ={})):
+                    if bad is None and build is not check_user_agent:
+                        continue                                                    # None is the default there
+                    with self.assertRaises(ValueError) as caught:
+                        build(bad)
+                    self.assertNotIn(secret, str(caught.exception))
+        self.assertEqual(check_user_agent("a" * 256), "a" * 256)
+        with self.assertRaises(ValueError):
+            check_user_agent("a" * 257)
 
 
 class AdapterShapeTests(unittest.TestCase):

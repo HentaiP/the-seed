@@ -42,11 +42,11 @@ class OpenAIEmbedding:
     model's name) and `dimensions` (0 until known): the key an index of these vectors is versioned by."""
 
     def __init__(self, base_url: str, model: str, *, api_key: str | None = None, dimensions: int | None = None,
-                 timeout: float = 60):
+                 timeout: float = 60, user_agent: str | None = None):
         if dimensions is not None and (isinstance(dimensions, bool) or not isinstance(dimensions, int)
                                        or not 1 <= dimensions <= MAX_DIMENSIONS):
             raise ValueError(f"dimensions is a number from 1 to {MAX_DIMENSIONS}")
-        self.endpoint = Endpoint(base_url, api_key=api_key, timeout=timeout)
+        self.endpoint = Endpoint(base_url, api_key=api_key, timeout=timeout, user_agent=user_agent)
         self.model, self.asked, self.dimensions = model, dimensions, dimensions or 0
 
     def capabilities(self) -> EmbeddingCapability:
@@ -92,10 +92,10 @@ class OpenAISpeech:
     endpoint's voices (the adapter's `voice` when None)."""
 
     def __init__(self, base_url: str, model: str, *, voice: str | None = None, api_key: str | None = None,
-                 timeout: float = 120):
+                 timeout: float = 120, user_agent: str | None = None):
         if voice is not None and (not isinstance(voice, str) or not VOICE_RE.match(voice)):
             raise ValueError("a voice is a name of 1-64 letters, digits or _.:-")
-        self.endpoint = Endpoint(base_url, api_key=api_key, timeout=timeout)
+        self.endpoint = Endpoint(base_url, api_key=api_key, timeout=timeout, user_agent=user_agent)
         self.model, self.voice = model, voice
 
     def capabilities(self) -> Capability:
@@ -122,8 +122,9 @@ class OpenAITranscription:
     """Text from an OpenAI-compatible `/audio/transcriptions` endpoint: the clip goes out as the multipart `file`
     (`audio.wav`, audio/wav) with `model`, `response_format=json` and, when given, `language`."""
 
-    def __init__(self, base_url: str, model: str, *, api_key: str | None = None, timeout: float = 120):
-        self.endpoint = Endpoint(base_url, api_key=api_key, timeout=timeout)
+    def __init__(self, base_url: str, model: str, *, api_key: str | None = None, timeout: float = 120,
+                 user_agent: str | None = None):
+        self.endpoint = Endpoint(base_url, api_key=api_key, timeout=timeout, user_agent=user_agent)
         self.model = model
 
     def capabilities(self) -> Capability:

@@ -5,8 +5,9 @@ adapters elsewhere in this package) sends its requests through an `Endpoint`, an
 configured endpoint only, built from its parsed parts (scheme, authority, path and query; userinfo and a fragment are
 refused when the endpoint is configured); redirects are refused; proxies from the environment are ignored; the key comes
 from SEED_LLM_API_KEY or another variable named SEED_<NAME> (`resolve_api_key`), and is sent as a bearer token and never
-shown; a response is read up to a byte limit and no further; JSON is checked for nesting depth and Unicode before anyone
-walks it; and a failure says its category and HTTP status, never its message, its URL or its body.
+shown; every request says `User-Agent: the-seed/<version>` (`USER_AGENT`) unless a `user_agent` replaces it, never the
+library's own; a response is read up to a byte limit and no further; JSON is checked for nesting depth and Unicode before
+anyone walks it; and a failure says its category and HTTP status, never its message, its URL or its body.
 """
 
 from __future__ import annotations
@@ -29,6 +30,12 @@ from theseed.core.text import _short, decoded_nodes
 
 from .contracts import Capability
 from .replies import MAX_RESPONSE_DEPTH, _pairs_hook, check_decoded_json, parse_model_json
+
+#: The SDK's version: every package of it has this one (a test holds it to their pyproject.toml files).
+VERSION = "0.1.0"
+#: What a request says it is unless `user_agent` says otherwise. Never the HTTP library's default: some services refuse it.
+USER_AGENT = f"the-seed/{VERSION}"
+MAX_USER_AGENT = 256
 
 THINK_RE = re.compile(r"\A\s*<think>.*?</think>", re.S)
 # Request fields the client sets itself; --extra-body may not carry them.
@@ -70,6 +77,23 @@ def request_parameters(extra: dict | None = None, max_tokens: int = DEFAULT_MAX_
     temperature, response format): `max_tokens` and whatever `--extra-body` added, which may replace it. The one
     definition: `OpenAICompatible.chat_json` builds its body from it and a report states the same dictionary."""
     return {"max_tokens": max_tokens, **(extra or {})}
+
+
+def _printable_ascii(text: str) -> bool:
+    return all(" " <= ch <= "~" for ch in text)
+
+
+BAD_USER_AGENT = (f"a User-Agent is 1-{MAX_USER_AGENT} printable ASCII characters, without control characters or spaces "
+                  "at either end (the value is not echoed)")
+
+
+def check_user_agent(value) -> str:
+    """`value` when it can be sent as the User-Agent: 1-MAX_USER_AGENT printable ASCII characters (no control character,
+    nothing a header cannot carry), not starting or ending with a space. ValueError otherwise, without the value."""
+    if (not isinstance(value, str) or not 1 <= len(value) <= MAX_USER_AGENT or not _printable_ascii(value)
+            or value != value.strip()):
+        raise ValueError(BAD_USER_AGENT)
+    return value
 
 
 UNPARSEABLE_ENDPOINT = "（無法解析的端點）"
@@ -223,15 +247,16 @@ def encode_multipart(fields: dict[str, str], files: dict[str, tuple[str, str, by
 class Endpoint:
     """One configured service endpoint, and the one HTTP client every model adapter of the SDK talks through.
 
-    `Endpoint(base_url, api_key=None, timeout=600)` checks the URL once (http or https, a host, no userinfo, no fragment:
-    ValueError otherwise, whose message never quotes the value) and keeps its parsed parts; `url(route)` is the URL of
-    one route below it, built from those parts (`/v1?api-version=1` and `chat/completions` give
+    `Endpoint(base_url, api_key=None, timeout=600, user_agent=None)` checks the URL once (http or https, a host, no
+    userinfo, no fragment: ValueError otherwise, whose message never quotes the value) and keeps its parsed parts;
+    `url(route)` is the URL of one route below it, built from those parts (`/v1?api-version=1` and `chat/completions` give
     `/v1/chat/completions?api-version=1`). `post` sends one request there and reads at most `limit` bytes of the answer
-    (UnusableResponse when there are more); `post_json`, `post_multipart` and `post_for_bytes` build on it. Redirects are
+    (UnusableResponse when there are more); `post_json`, `post_multipart` and `post_for_bytes` build on it. Every request
+    says `User-Agent: <user_agent>` (`USER_AGENT` when None; `check_user_agent` decides what may be sent). Redirects are
     refused, environment proxies ignored, and an error status is an HTTPError holding the status alone (`error_category`
     is what a report may say about any failure). `repr()` shows the sanitised endpoint, never the key."""
 
-    def __init__(self, base_url: str, *, api_key: str | None = None, timeout: float = 600):
+    def __init__(self, base_url: str, *, api_key: str | None = None, timeout: float = 600, user_agent: str | None = None):
         parsed, host, _ = _split_endpoint(base_url)     # the port is checked here too, not at the first request
         if parsed.scheme not in ("http", "https") or not host:
             raise ValueError(BAD_BASE_URL) from None
@@ -240,8 +265,10 @@ class Endpoint:
         self._base = f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}"
         self._query = parsed.query
         self.api_key, self.timeout = api_key, timeout
+        self.user_agent = USER_AGENT if user_agent is None else check_user_agent(user_agent)
         # credentials never follow a redirect, ambient proxy variables are ignored, and an error keeps its status only
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, _QuietErrors)
+        self.opener.addheaders = []         # the library's own User-Agent is never added; every request sets ours
 
     def url(self, route: str) -> str:
         """The URL of `route` (a fixed path such as `embeddings`) below the endpoint; a query stays a query."""
@@ -249,7 +276,7 @@ class Endpoint:
 
     def post(self, route: str, body: bytes, content_type: str, *, limit: int = MAX_RESPONSE_BYTES) -> tuple[bytes, str]:
         """POST `body` to `route`: (the response bytes, at most `limit` of them, and the response's content type)."""
-        headers = {"Content-Type": content_type}
+        headers = {"Content-Type": content_type, "User-Agent": self.user_agent}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         req = urllib.request.Request(self.url(route), data=body, headers=headers, method="POST")
@@ -296,8 +323,9 @@ class OpenAICompatible:
     limit, and an error saying its category and HTTP status, never its message."""
 
     def __init__(self, base_url: str, model: str, api_key: str | None = None, temperature: float = 0.8,
-                 max_tokens: int = DEFAULT_MAX_TOKENS, extra: dict | None = None, timeout: int = 600):
-        self.endpoint = Endpoint(base_url, api_key=api_key, timeout=timeout)
+                 max_tokens: int = DEFAULT_MAX_TOKENS, extra: dict | None = None, timeout: int = 600, *,
+                 user_agent: str | None = None):
+        self.endpoint = Endpoint(base_url, api_key=api_key, timeout=timeout, user_agent=user_agent)
         self.url = self.endpoint.url("chat/completions")
         self.model, self.temperature = model, temperature
         try:

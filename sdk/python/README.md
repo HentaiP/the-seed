@@ -72,6 +72,7 @@ seed validate kernel/runtime/examples/mistweir/zones/zone-001 --pack-root kernel
 seed audit kernel/runtime/examples/mistweir --strict
 seed preview kernel/runtime/examples/mistweir/zones/zone-001 --pack-root kernel/runtime/examples/mistweir
 seed play <zone> --pack-root <pack> --base-url <url> --model <name>      # 金鑰只從 SEED_LLM_API_KEY 讀
+seed play <zone> ... --user-agent my-game/1.0          # 換掉預設的 User-Agent（the-seed/<版號>）
 seed play <zone> ... --save saves/one                  # 每個動作後寫 world.json；目錄裡已有存檔就接著玩
 seed play <zone> ... --memory saves/one                # 同上，另外記 NPC 記憶（--memory 就是同一個存檔目錄）
 seed play <zone> ... --memory saves/one --decision-via-text   # 記憶召回用文字模型代答篩選；--models FILE 一次設定全部能力
@@ -83,6 +84,8 @@ seed nexus --convert avatar.json --target ballistic_frontier  # 與 MCP 的 nexu
 seed-mcp --root kernel/runtime/examples/mistweir
 seed-mcp --root <pack> --checkout <the-seed 的 clone>          # 不是從 checkout 安裝時，指定範本與規格的來源
 ```
+
+模型請求一律帶 `User-Agent: the-seed/<版號>`（現在是 `the-seed/0.1.0`），不用 HTTP 函式庫的預設值：有些服務會直接拒絕函式庫的預設值。`seed play`／`seed preview`／`seed probe` 的 `--user-agent`，或 models 設定檔的 `user_agent`（最上層是全部能力的預設，各能力區段可以各自設定），可以換掉它：只能是可印的 ASCII（不含控制字元，頭尾不能是空白），最多 256 個字元；`--user-agent` 會蓋過設定檔裡的每一個。
 
 每個 `seed` 子指令跑的都是它所取代的舊入口的同一段程式，輸出相同（`tests/test_cli.py` 逐位元組比對）。不安裝也能用：舊的入口（`kernel/runtime/seed_runtime.py`、`kernel/runtime/boundary_probe.py`、`scripts/seed_mcp.py`、`scripts/nexus_convert.py`）會自己把 `sdk/python/*/src` 加進 `sys.path`，參數與輸出照舊，也照舊提供原本的名稱給 import 它們的程式。
 

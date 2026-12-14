@@ -7,13 +7,14 @@ A configuration object (strict: unknown keys are refused, numbers are finite):
 
     {"base_url": "http://127.0.0.1:8080/v1",          default endpoint of every capability
      "api_key_env": "SEED_LLM_API_KEY",               default key variable (SEED_<NAME>)
+     "user_agent": "my-game/1.0",                     default User-Agent (otherwise the-seed/<version>)
      "text":          {"model": "...", "temperature": 0.8, "max_tokens": 1200, "extra_body": {...}},
      "decision":      {"via": "text"}  or  {"model": "..."}           (a dedicated service: POST <base>/decide)
      "embedding":     {"model": "...", "dimensions": 256},
      "speech":        {"model": "...", "voice": "..."},
      "transcription": {"model": "..."}}
 
-Every capability section may also set its own `base_url`, `api_key_env` and `timeout`. A section without a `model` (and
+Every capability section may also set its own `base_url`, `api_key_env`, `timeout` and `user_agent`. A section without a `model` (and
 a decision without `via: text`) leaves that capability unconfigured. Keys are never written in a configuration: it names
 the environment variable that holds one, and only a SEED_<NAME> variable may be named. Model names are opaque strings:
 nothing here, or anywhere in the engine, branches on one.
@@ -30,7 +31,8 @@ from dataclasses import dataclass
 from theseed.core.text import decoded_nodes
 
 from .adapters import OpenAIEmbedding, OpenAISpeech, OpenAITranscription
-from .client import BAD_KEY_VARIABLE, DEFAULT_MAX_TOKENS, KEY_VARIABLE, KEY_VARIABLE_RE, OpenAICompatible, check_extra_body
+from .client import (BAD_KEY_VARIABLE, DEFAULT_MAX_TOKENS, KEY_VARIABLE, KEY_VARIABLE_RE, OpenAICompatible, check_extra_body,
+                     check_user_agent)
 from .contracts import (UnconfiguredDecision, UnconfiguredEmbedding, UnconfiguredSpeech, UnconfiguredText,
                         UnconfiguredTranscription, is_configured)
 from .decision import DecisionHTTP, TextBackedDecision
@@ -39,13 +41,13 @@ from .replies import _pairs_hook, check_decoded_json
 CAPABILITIES = ("text", "decision", "embedding", "speech", "transcription")
 _STAND_INS = {"text": UnconfiguredText, "decision": UnconfiguredDecision, "embedding": UnconfiguredEmbedding,
               "speech": UnconfiguredSpeech, "transcription": UnconfiguredTranscription}
-_COMMON = {"model", "base_url", "api_key_env", "timeout"}
+_COMMON = {"model", "base_url", "api_key_env", "timeout", "user_agent"}
 _SECTION_KEYS = {"text": _COMMON | {"temperature", "max_tokens", "extra_body"},
                  "decision": _COMMON | {"via", "temperature"},
                  "embedding": _COMMON | {"dimensions"},
                  "speech": _COMMON | {"voice"},
                  "transcription": set(_COMMON)}
-_TOP_KEYS = {"base_url", "api_key_env", "timeout", *CAPABILITIES}
+_TOP_KEYS = {"base_url", "api_key_env", "timeout", "user_agent", *CAPABILITIES}
 MAX_CONFIG_BYTES = 65_536
 
 
@@ -117,7 +119,7 @@ def _build(config: Mapping, environ: Mapping) -> ModelSet:
     unknown = sorted(str(k) for k in set(config) - _TOP_KEYS)
     if unknown:
         raise ValueError(f"unknown keys {unknown}; the configuration takes {sorted(_TOP_KEYS)}")
-    defaults = {k: config[k] for k in ("base_url", "api_key_env", "timeout") if k in config}
+    defaults = {k: config[k] for k in ("base_url", "api_key_env", "timeout", "user_agent") if k in config}
     sections = {}
     for name in CAPABILITIES:
         section = config.get(name)
@@ -173,6 +175,7 @@ def _make(name: str, section: Mapping, environ: Mapping):
         raise ValueError("base_url must be text")
     key = _key(section, environ)
     timeout = _number(section.get("timeout", 600 if name == "text" else 120), "timeout", 1, 3600)
+    agent = {"user_agent": check_user_agent(section["user_agent"])} if "user_agent" in section else {}
     if name == "text":
         extra = section.get("extra_body", {})
         if not isinstance(extra, dict):
@@ -182,15 +185,15 @@ def _make(name: str, section: Mapping, environ: Mapping):
             raise ValueError("extra_body may not hold NaN or Infinity")
         return OpenAICompatible(base_url, model, key, _number(section.get("temperature", 0.8), "temperature", 0, 2),
                                 _number(section.get("max_tokens", DEFAULT_MAX_TOKENS), "max_tokens", 1, 1_000_000, True),
-                                extra=extra, timeout=timeout)
+                                extra=extra, timeout=timeout, **agent)
     if name == "decision":
-        return DecisionHTTP(base_url, model, api_key=key, timeout=timeout)
+        return DecisionHTTP(base_url, model, api_key=key, timeout=timeout, **agent)
     if name == "embedding":
         dimensions = section.get("dimensions")
         if dimensions is not None:
             _number(dimensions, "dimensions", 1, 16_384, True)
-        return OpenAIEmbedding(base_url, model, api_key=key, dimensions=dimensions, timeout=timeout)
+        return OpenAIEmbedding(base_url, model, api_key=key, dimensions=dimensions, timeout=timeout, **agent)
     if name == "speech":
         voice = section.get("voice")
-        return OpenAISpeech(base_url, model, voice=voice, api_key=key, timeout=timeout)
-    return OpenAITranscription(base_url, model, api_key=key, timeout=timeout)
+        return OpenAISpeech(base_url, model, voice=voice, api_key=key, timeout=timeout, **agent)
+    return OpenAITranscription(base_url, model, api_key=key, timeout=timeout, **agent)
