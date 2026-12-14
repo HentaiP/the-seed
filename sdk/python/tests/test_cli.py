@@ -138,8 +138,8 @@ class OutputEncodingTests(unittest.TestCase):
         sys.path[:0] = [p for p in SOURCES if p not in sys.path]
         from theseed.cli import streams
         raw = io.BytesIO()
-        stream = io.TextIOWrapper(raw, encoding=encoding, errors="strict")
-        quiet = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")       # the runner's own stderr is not touched
+        stream = io.TextIOWrapper(raw, encoding=encoding, errors="strict", newline="\n")    # no CRLF on Windows
+        quiet = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", newline="\n")   # the runner's stderr is not touched
         with mock.patch.object(sys, "stdout", stream), mock.patch.object(sys, "stderr", quiet), \
                 mock.patch.dict(os.environ, environ or {}, clear=False):
             if environ is None:
