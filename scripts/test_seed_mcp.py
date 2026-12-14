@@ -1758,8 +1758,8 @@ class TestYamlLimits(ServerTestCase):
         self.assertEqual(self.server.request("ping")["result"], {})
 
     def test_the_budgets_are_only_there_when_asked_for(self):
-        """The runtime's own command line passes no ValidationLimits: no depth, node or number cap. Anchors and
-        aliases are refused either way."""
+        """A library caller that passes no ValidationLimits gets no depth, node or number cap (the command line and this
+        server always pass them). Anchors and aliases are refused either way."""
         deep = "[" * (M.LIMITS.yaml_depth * 2) + "]" * (M.LIMITS.yaml_depth * 2)
         self.assertEqual(len(M.runtime.load_yaml(deep)), 1)
         with self.assertRaises(M.runtime.yaml.YAMLError):

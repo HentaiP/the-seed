@@ -138,8 +138,7 @@ TEMP_PARENT_DEFAULTS = ("/tmp", "/var/tmp", "/usr/tmp")   # tried in this order 
 RESULT_TOO_LARGE = ("the result would exceed the 256 KiB response budget; "
                     "narrow the request and call the tool again")
 
-#: YAML and reference-analysis budgets handed to the runtime. The runtime's own command line
-#: passes none of these, so `seed_runtime.py --audit` behaves exactly as before.
+#: YAML, file and reference-analysis budgets handed to the runtime: the same defaults its own command line uses.
 LIMITS = runtime.ValidationLimits()
 
 #: relpaths accepted by validate_zone_files: the files a zone may contain (the patterns also go into the

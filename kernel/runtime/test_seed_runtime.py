@@ -3418,7 +3418,7 @@ class NumberLengthTests(unittest.TestCase):
                         "1:" * 40 + "1.0", "!!int " + "7" * 65, "!!float " + "1" * 65):
             with self.subTest(literal=literal[:24]):
                 self.refused(f"a: {literal}\n")
-                self.assertEqual(list(S.load_yaml(f"a: {literal}\n")), ["a"])      # the command line has no such limit
+                self.assertEqual(list(S.load_yaml(f"a: {literal}\n")), ["a"])      # without limits there is no such cap
 
     def test_a_number_at_the_cap_is_still_a_number(self):
         for literal, value in (("1" * 64, int("1" * 64)), ("0x" + "f" * 62, int("f" * 62, 16)),
@@ -3498,7 +3498,7 @@ class FlagAnalysisBudgetTests(unittest.TestCase):
         self.assertIn("more", loops[0])
         self.assertTrue(loops[0].endswith("c0000"))
         full = [e for e in self.chain_zone(40, None, loop_back=True).errors if "circular" in e]
-        self.assertEqual(full[0].count("→"), 40)            # the command line still prints the whole loop
+        self.assertEqual(full[0].count("→"), 40)            # without limits the whole loop is printed
 
     def test_many_back_edges_cannot_print_many_huge_loops(self):
         n = 600
@@ -3765,7 +3765,7 @@ class BoundedDiagnosticsTests(unittest.TestCase):
         self.assertEqual(len(zone.errors), self.LIMITS.max_unknown_keys + 1)
         self.assertEqual(zone.error_total, 1000)                  # the count is the real one
 
-    def test_the_command_line_keeps_a_plain_list_and_every_message(self):
+    def test_without_limits_a_plain_list_keeps_every_message(self):
         env = ENV + "".join(f"junk_{i}: 1\n" for i in range(1000))
         zone = zone_of({"z/environment.yaml": env}, None)
         self.assertIs(type(zone.errors), list)
@@ -3980,10 +3980,43 @@ class AggregateYamlBudgetTests(unittest.TestCase):
         self.assertFalse(zone_of(files, None).stopped)
 
 
+class CommandLineBudgetTests(unittest.TestCase):
+    """The command line validates under the budgets the MCP server uses (`ValidationLimits()`): one safety layer, one set
+    of budgets. A number literal longer than 64 characters is what only the budgets refuse."""
+
+    LONG = "1" * 65
+
+    def test_an_audit_from_the_command_line_applies_the_default_budgets(self):
+        files = zones_pack(1, env=ENV + f"diameter_km: {self.LONG}\n")
+        with TempPack(files, base=False) as root:
+            self.assertEqual(S.run_audit(root, strict=True)[1], 0)          # the library without limits accepts it
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(S.main(["--audit", str(root), "--strict"]), 1)
+        self.assertIn("environment.yaml: does not parse (a number is longer than 64 characters", out.getvalue())
+
+    def test_a_zone_from_the_command_line_applies_the_default_budgets(self):
+        with TempPack({"z/environment.yaml": ENV + f"diameter_km: {self.LONG}\n"}) as root:
+            self.assertEqual(S.load_zone(root / "z", root).errors, [])
+            err = io.StringIO()
+            with redirect_stderr(err), redirect_stdout(io.StringIO()):
+                self.assertEqual(S.main(["--zone", str(root / "z"), "--pack-root", str(root), "--dry-run"]), 2)
+        self.assertIn("zone does not match the Seed formats", err.getvalue())
+        self.assertIn("a number is longer than 64 characters", err.getvalue())
+
+    def test_the_example_audit_reads_the_same_under_the_budgets(self):
+        report, code = S.run_audit(EXAMPLE, strict=True)
+        self.assertEqual(S.run_audit(EXAMPLE, strict=True, limits=S.ValidationLimits()), (report, code))
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(S.main(["--audit", str(EXAMPLE), "--strict"]), code)
+        self.assertEqual(out.getvalue(), report + "\n")
+
+
 class UnknownKeyRenderingTests(unittest.TestCase):
     """A YAML key is rendered with _show and in bounded number, never with str().
 
-    Only the command line's loader can hand such a key over: the guarded one refuses the number itself.
+    Only a loader without limits can hand such a key over: the guarded one refuses the number itself.
     """
 
     HUGE = "0x" + "f" * 5000          # an integer of 20,000 bits: hexadecimal has no digit limit, str() does
@@ -4028,7 +4061,7 @@ class UnknownKeyRenderingTests(unittest.TestCase):
         self.assertLess(len(errors[0]), 400)
         errors = []
         S._unknown({"b": 1, "a": 2, "ok": 3}, {"ok"}, "x", errors)
-        self.assertEqual(errors, ["x: unknown keys ['a', 'b']"])       # the text the command line always printed
+        self.assertEqual(errors, ["x: unknown keys ['a', 'b']"])       # the text the runtime always printed
 
     def test_every_collection_in_a_message_is_listed_in_bounded_number(self):
         self.assertEqual(S._list_text(["a", "b"]), "['a', 'b']")

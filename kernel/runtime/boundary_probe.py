@@ -821,7 +821,7 @@ def main(argv: list[str] | None = None) -> int:
         ap.error(f"--extra-body: {e}")
 
     try:
-        zone = S.load_zone(args.zone, args.pack_root)
+        zone = S.load_zone(args.zone, args.pack_root, limits=S.ValidationLimits())
     except SystemExit as e:     # a missing zone, or one outside the pack root: a usage error (2), not a --strict failure (1)
         print(S.safe_line(e.code), file=sys.stderr)
         return 2

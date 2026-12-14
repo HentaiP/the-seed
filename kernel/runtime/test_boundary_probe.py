@@ -2336,6 +2336,17 @@ class CliTests(unittest.TestCase):
         self.assertTrue(all(ln.startswith("  - ") for ln in lines[1:]), lines)
         self.assertNotIn("\x1b", err.getvalue())
 
+    def test_the_command_line_validates_under_the_default_budgets(self):
+        """The probe loads its zone under `ValidationLimits()`, as the runtime's command line and the MCP server do: a number
+        literal longer than 64 characters is what only the budgets refuse."""
+        with TempPack({"z/environment.yaml": ENV + "diameter_km: " + "1" * 65 + "\n", "z/npcs/a.md": npc()}) as root:
+            self.assertEqual(S.load_zone(root / "z", root).errors, [])          # the library without limits accepts it
+            err = io.StringIO()
+            with redirect_stderr(err), redirect_stdout(io.StringIO()):
+                self.assertEqual(B.main(["--dry-run", "--zone", str(root / "z"), "--pack-root", str(root)]), 2)
+        self.assertIn("nothing will be probed", err.getvalue())
+        self.assertIn("a number is longer than 64 characters", err.getvalue())
+
     def test_a_missing_or_outside_zone_is_a_usage_error_not_a_strict_failure(self):
         with TempPack({}) as root:
             for zone in (root / "missing", Path(tempfile.gettempdir()) / "elsewhere", ZONE):

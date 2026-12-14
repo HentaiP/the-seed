@@ -322,10 +322,10 @@ _UniqueKeyLoader.yaml_implicit_resolvers = {
 
 @dataclass(frozen=True)
 class ValidationLimits:
-    """Optional budgets for one validation run (the command line passes none).
+    """Budgets for one validation run.
 
-    The MCP server passes these so one crafted world pack cannot turn a bounded request into
-    unbounded work. `yaml_nodes` and `yaml_depth` bound a single document; `yaml_total_*` bound all the
+    The command line and the MCP server both pass `ValidationLimits()`, so one crafted world pack cannot turn
+    a bounded run into unbounded work; a caller of the library that passes none gets no budgets. `yaml_nodes` and `yaml_depth` bound a single document; `yaml_total_*` bound all the
     YAML one validation (or one whole audit) parses, so many small documents cannot add up to
     unbounded work either. `yaml_number_chars` bounds one number literal: what a number costs to
     construct is not covered by the node count (a sexagesimal `1:1:1:...` is one node, built by
@@ -369,7 +369,7 @@ class ValidationLimits:
 class Diagnostics(list):
     """The error list of one bounded validation.
 
-    The command line uses a plain list and nothing here applies to it. With limits this is still a list of
+    A validation without limits uses a plain list and nothing here applies to it. With limits this is still a list of
     messages in order, but it stops *storing* them at `max_zone_errors` (and one file at
     `max_file_errors`) while `total` keeps counting every error that was found. `total` is therefore what
     to compare when asking "did this file add an error?" or "how many errors are there?"; `len()` is only
@@ -1552,7 +1552,7 @@ def load_zone(path: Path, boundary: Path | None = None,
               session: ValidationSession | None = None) -> Zone:
     """Load and fully validate a zone. `boundary` is the trusted pack root (default: cwd).
     Zone.errors is empty only if everything matches the Seed formats.
-    `limits` is optional (the command line passes none): see ValidationLimits. `session` is what an
+    `limits` is optional (the command line passes the defaults): see ValidationLimits. `session` is what an
     audit shares between its zones (see ValidationSession); a single zone gets a session of its own."""
     raw_root = Path(boundary if boundary is not None else os.getcwd())
     given = single_root(raw_root if raw_root.is_absolute() else Path(os.getcwd()) / raw_root)   # no '..' collapsing yet
@@ -1664,7 +1664,7 @@ def cross_validate(zone: Zone, limits: ValidationLimits | None = None) -> None:
 
     The prerequisite analysis is iterative (a long chain of flags is a loop, not a recursion depth)
     and works on bit sets, so its cost follows the size of the dependency graph. With `limits` it
-    is also bounded: see ValidationLimits. Without them (the command line) nothing is capped.
+    is also bounded: see ValidationLimits. Without them nothing is capped.
     """
     errors = zone.errors
     add = _diagnostic_sink(errors, limits)
@@ -2967,7 +2967,7 @@ def run_audit_report(root: Path, strict: bool = False, max_zones: int | None = N
     and the bytes of the whole audit are bounded by one budget each (the walk that finds the zones has an
     entry budget of its own; spending it, or the depth cap, is an audit that could not run: status 2). With
     limits the report is accumulated under a byte cap while the counters keep the full totals; without them
-    (the command line) nothing is capped.
+    nothing is capped.
     """
     if not root.is_dir():
         return AuditReport(f"audit root not found: {safe_line(root)}", 2)
@@ -3110,12 +3110,12 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     if args.audit:
-        report, code = run_audit(args.audit, args.strict)
+        report, code = run_audit(args.audit, args.strict, limits=ValidationLimits())
         print(report, file=sys.stderr if code == 2 else sys.stdout)
         return code
     if not args.zone:
         ap.error("--zone or --audit is required")
-    zone = load_zone(args.zone, args.pack_root)
+    zone = load_zone(args.zone, args.pack_root, limits=ValidationLimits())
     if zone.errors:
         print("zone does not match the Seed formats; nothing will run:", file=sys.stderr)
         for err in zone.errors:
