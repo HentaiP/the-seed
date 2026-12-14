@@ -128,16 +128,23 @@ def sanitize_endpoint(url: str) -> str:
     return f"{parts.scheme}://{shown}{':' + str(port) if port else ''}{path}"
 
 
+def _settled_error(url: str, code: int, reason: str) -> urllib.error.HTTPError:
+    """An HTTPError that holds a status code and nothing else: no headers, an empty body, and already closed, so a handler
+    that only reports its category (all a handler may do with it) leaves nothing to clean up."""
+    error = urllib.error.HTTPError(sanitize_endpoint(url), code, reason, email.message.Message(), io.BytesIO(b""))
+    error.close()
+    return error
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         # Neither the destination nor the full request URL goes into the exception: both can carry credentials or
         # tokens (userinfo, query), and an exception message travels into logs, tracebacks and reports. The status
         # code is the whole story: the response is closed here, and neither its body nor its headers (Location names
-        # the destination) are kept, so a handler that only reports the category leaves nothing open.
+        # the destination) are kept.
         if fp is not None:
             fp.close()
-        raise urllib.error.HTTPError(sanitize_endpoint(req.full_url), code, "redirect refused", email.message.Message(),
-                                     io.BytesIO(b""))
+        raise _settled_error(req.full_url, code, "redirect refused")
 
 
 class _QuietErrors(urllib.request.HTTPDefaultErrorHandler):
@@ -148,8 +155,7 @@ class _QuietErrors(urllib.request.HTTPDefaultErrorHandler):
     def http_error_default(self, req, fp, code, msg, hdrs):
         if fp is not None:
             fp.close()
-        raise urllib.error.HTTPError(sanitize_endpoint(req.full_url), code, "HTTP error", email.message.Message(),
-                                     io.BytesIO(b""))
+        raise _settled_error(req.full_url, code, "HTTP error")
 
 
 #: The variable the key is read from unless another is named; a named one must be SEED_<NAME> too.

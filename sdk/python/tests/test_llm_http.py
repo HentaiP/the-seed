@@ -196,7 +196,7 @@ class NetworkRuleTests(unittest.TestCase):
             shown = str(failure) + repr(failure) + str(failure.url) + str(failure.reason) + str(dict(failure.headers or {}))
             self.assertNotIn(KEY, shown)
             self.assertNotIn("Broken", shown)
-            self.assertEqual(failure.read(), b"")                       # the body the server sent is gone
+            self.assertTrue(failure.fp.closed)                        # nothing the server sent is kept, nothing left open
         self.assertTrue(all(r["headers"]["Authorization"] == f"Bearer {KEY}" for r in stub.requests))
 
     def test_the_key_never_appears_in_errors_reprs_or_logs(self):
