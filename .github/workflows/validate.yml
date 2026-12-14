@@ -33,6 +33,7 @@ jobs:
           python sdk/python/tests/test_import_direction.py
           python sdk/python/tests/test_fs.py
           python sdk/python/tests/test_saves.py
+          python sdk/python/tests/test_save.py
           python sdk/python/tests/test_pack.py
           python sdk/python/tests/test_world.py
           python sdk/python/tests/test_llm.py

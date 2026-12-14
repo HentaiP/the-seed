@@ -1,0 +1,135 @@
+"""The save format, version 1: `<save>/world.json`, beside the NPC memory of `<save>/memory/`.
+
+    {"schema": "the-seed/save/v1",
+     "pack": {"files": {"world-pack.yaml": "sha256:…", "zones/zone-001/environment.yaml": "sha256:…", …}},
+     "world": {…World.snapshot()…},
+     "turn": 12}
+
+`pack` locks a save to the pack it was played with: the SHA-256 of every pack file the zone load read
+(`theseed.fs.PackRoot.record_reads`), by its path below the pack root. On resume the zone is loaded again and the two
+locks compared: any difference is listed file by file and the save is not resumed unless the caller accepts the change
+(`accept_pack_change`; `seed play --accept-pack-change`). An accepted change drops the flags the zone no longer declares
+(each one named) and restores the rest as usual.
+
+`world.json` is written through `theseed.fs.SaveRoot` only, by an atomic replace: it holds the old state or the new one,
+never half of either. It is read strictly (no repeated keys, no NaN, the shapes above) and a save that does not fit is a
+SaveError, never a partial resume.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+
+from theseed.fs.saves import SaveRoot
+
+SAVE_SCHEMA = "the-seed/save/v1"
+WORLD_FILE = "world.json"
+MAX_SAVE_BYTES = 1024 * 1024
+DIGEST_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
+PATH_RE = re.compile(r"\A[^/\x00]+(/[^/\x00]+)*\Z")
+
+
+class SaveError(ValueError):
+    """A save that cannot be read or resumed; the message says why (never quoting the file's contents)."""
+
+
+class PackChanged(SaveError):
+    """The pack changed since the save was written: `changes` lists the files (changed, added, removed)."""
+
+    def __init__(self, changes: list[str]):
+        super().__init__(f"the world pack changed since this save ({len(changes)} file(s))")
+        self.changes = list(changes)
+
+
+def pack_lock(reads: dict[str, str]) -> dict:
+    """A save's pack lock from what a zone load read (path -> "sha256:<hex>"), the paths in order."""
+    return {"files": dict(sorted(reads.items()))}
+
+
+def lock_changes(saved: dict, current: dict) -> list[str]:
+    """What differs between two pack locks, one line per file: "changed: <path>", "added: <path>", "removed: <path>"."""
+    old, new = saved.get("files", {}), current.get("files", {})
+    lines = [f"changed: {path}" for path in sorted(set(old) & set(new)) if old[path] != new[path]]
+    lines += [f"added: {path}" for path in sorted(set(new) - set(old))]
+    lines += [f"removed: {path}" for path in sorted(set(old) - set(new))]
+    return lines
+
+
+def _unique(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError("a key is repeated")
+        out[key] = value
+    return out
+
+
+def _not_json(name: str):
+    raise ValueError(f"{name} is not JSON")
+
+
+class SaveGame:
+    """The save of one directory: `exists()`, `read()`, `write(session, lock)`, `resume(session, lock, ...)`. `root` is the
+    save directory as a SaveRoot (it is not closed here)."""
+
+    def __init__(self, root: SaveRoot):
+        self.root = root
+
+    def exists(self) -> bool:
+        return self.root.kind(WORLD_FILE) is not None
+
+    def read(self) -> dict:
+        """The save, checked (SaveError otherwise): exactly its four keys, this schema, a lock of paths and digests, a
+        world snapshot object and a turn count."""
+        try:
+            data = self.root.read_bytes(WORLD_FILE, limit=MAX_SAVE_BYTES)
+        except OSError as failure:
+            raise SaveError(f"{WORLD_FILE} cannot be read ({failure.strerror or type(failure).__name__})") from None
+        try:
+            save = json.loads(data.decode("utf-8"), object_pairs_hook=_unique, parse_constant=_not_json)
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            save = None
+        if not isinstance(save, dict) or set(save) != {"schema", "pack", "world", "turn"}:
+            raise SaveError(f"{WORLD_FILE} is not a save of this format (one JSON object: schema, pack, world, turn)")
+        if save["schema"] != SAVE_SCHEMA:
+            raise SaveError(f"{WORLD_FILE} is not a {SAVE_SCHEMA} save")
+        files = save["pack"].get("files") if isinstance(save["pack"], dict) and set(save["pack"]) == {"files"} else None
+        if not isinstance(files, dict) or not all(isinstance(k, str) and PATH_RE.match(k) and isinstance(v, str)
+                                                  and DIGEST_RE.match(v) for k, v in files.items()):
+            raise SaveError(f"{WORLD_FILE}: pack must be {{\"files\": {{path: \"sha256:<hex>\"}}}}")
+        if not isinstance(save["world"], dict):
+            raise SaveError(f"{WORLD_FILE}: world must be a world snapshot")
+        turn = save["turn"]
+        if isinstance(turn, bool) or not isinstance(turn, int) or turn < 0:
+            raise SaveError(f"{WORLD_FILE}: turn must be an integer that is not negative")
+        return save
+
+    def write(self, session, lock: dict) -> None:
+        """Write the session's state (its world's snapshot and its turn count) with `lock`, atomically."""
+        save = {"schema": SAVE_SCHEMA, "pack": lock, "world": session.world.snapshot(), "turn": session.turn}
+        text = json.dumps(save, ensure_ascii=False, indent=1, allow_nan=False) + "\n"
+        self.root.write_atomic(WORLD_FILE, text.encode("utf-8"))
+
+    def resume(self, session, lock: dict, *, accept_pack_change: bool = False) -> list[str]:
+        """Set `session` to the saved state (`Session.resume`); the warnings of an accepted pack change. A changed pack
+        raises PackChanged unless `accept_pack_change`; a snapshot that does not fit the zone raises SaveError."""
+        save = self.read()
+        changes = lock_changes(save["pack"], lock)
+        snapshot = save["world"]
+        warnings = []
+        if changes:
+            if not accept_pack_change:
+                raise PackChanged(changes)
+            warnings += [f"the world pack changed since this save: {change}" for change in changes]
+            flags = snapshot.get("flags")
+            if isinstance(flags, list):
+                gone = [f for f in flags if isinstance(f, str) and f not in session.world.allowed_flags]
+                if gone:
+                    snapshot = {**snapshot, "flags": [f for f in flags if f not in gone]}
+                    warnings += [f"flag {name} is no longer declared: it is dropped" for name in gone]
+        try:
+            session.resume(snapshot, save["turn"])
+        except ValueError as failure:
+            raise SaveError(f"the save does not fit this zone: {failure}") from None
+        return warnings

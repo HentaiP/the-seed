@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""The save format v1 (world.json and its pack lock) and `seed play --save / --memory`, end to end against a local stub
+chat endpoint (127.0.0.1 only).
+
+    python sdk/python/tests/test_save.py
+"""
+
+from __future__ import annotations
+
+import hashlib
+import http.server
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[2]
+SOURCES = [str(p) for p in sorted(HERE.parent.glob("*/src"))]
+for _src in reversed(SOURCES):
+    if _src not in sys.path:
+        sys.path.insert(0, _src)
+
+from theseed.fs import PackRoot, SaveRoot  # noqa: E402
+from theseed.llm import FakeText  # noqa: E402
+from theseed.pack import load_zone  # noqa: E402
+from theseed.pack.loader import load_zone_at  # noqa: E402
+from theseed.session import Session  # noqa: E402
+from theseed.session.save import SAVE_SCHEMA, PackChanged, SaveError, SaveGame, lock_changes, pack_lock  # noqa: E402
+from theseed.world import World  # noqa: E402
+
+EXAMPLE = REPO / "kernel" / "runtime" / "examples" / "mistweir"
+SEED = "import sys; from theseed.cli import main; sys.exit(main(sys.argv[1:]))"
+POSIX = os.name == "posix"
+
+
+def plan(beat, on_stage, flags=()):
+    return {"player_intent": beat, "beat": beat, "progress": "推進劇情", "on_stage": on_stage, "set_flags": list(flags)}
+
+
+def scene(narration, present, lines=()):
+    return {"narration": narration, "present": present, "dialogue": [{"speaker": w, "line": l} for w, l in lines],
+            "choices": ["往前走", "回頭"]}
+
+
+SCRIPT = [plan("點亮淺灘的燈籠", [], ["mw_shallows_relit"]), scene("燈籠一盞一盞亮起來。", []),
+          plan("小芮撐船靠岸", ["小芮"]), scene("小芮撐著船靠岸。", ["小芮"], [("小芮", "燈是你點的？")]),
+          plan("小芮指著下游", ["小芮"]), scene("小芮指著下游的燈桿。", ["小芮"], [("小芮", "第三根燈桿那裡。")])]
+
+
+class TempPack(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(os.path.realpath(tempfile.mkdtemp(prefix="theseed-save-")))
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.pack = self.base / "pack"
+        shutil.copytree(EXAMPLE, self.pack, ignore=shutil.ignore_patterns("__pycache__"))
+        self.zone_dir = self.pack / "zones" / "zone-001"
+
+    def load(self):
+        with PackRoot.open(self.pack) as root:
+            root.record_reads()
+            zone = load_zone_at(self.zone_dir, root)
+            return zone, pack_lock(root.reads)
+
+
+class PackLockTests(TempPack):
+    def test_the_lock_is_every_file_the_zone_load_read(self):
+        zone, lock = self.load()
+        self.assertEqual(sorted(lock["files"]), ["world-pack.yaml", "zones/zone-001/README.md",
+                                                 "zones/zone-001/environment.yaml",
+                                                 "zones/zone-001/npcs/npc-ferry-girl.md",
+                                                 "zones/zone-001/npcs/npc-lamp-warden.md",
+                                                 "zones/zone-001/personas/npc-mw-ferry-girl.md",
+                                                 "zones/zone-001/quests/quest-shallows-lanterns.md"])
+        for path, digest in lock["files"].items():
+            self.assertEqual(digest, "sha256:" + hashlib.sha256((self.pack / path).read_bytes()).hexdigest())
+        self.assertEqual(list(lock["files"]), sorted(lock["files"]))
+        with PackRoot.open(self.pack) as root:                       # a root that records nothing keeps nothing
+            load_zone_at(self.zone_dir, root)
+            self.assertIsNone(root.reads)
+
+    def test_changes_are_listed_file_by_file(self):
+        _, before = self.load()
+        (self.zone_dir / "npcs" / "npc-lamp-warden.md").write_text(
+            (self.zone_dir / "npcs" / "npc-lamp-warden.md").read_text(encoding="utf-8").replace("燈不能熄", "燈絕不能熄"),
+            encoding="utf-8")
+        (self.zone_dir / "README.md").unlink()
+        _, after = self.load()
+        self.assertEqual(lock_changes(before, after), ["changed: zones/zone-001/npcs/npc-lamp-warden.md",
+                                                       "removed: zones/zone-001/README.md"])
+        self.assertEqual(lock_changes(after, before), ["changed: zones/zone-001/npcs/npc-lamp-warden.md",
+                                                       "added: zones/zone-001/README.md"])
+
+
+class SaveGameTests(TempPack):
+    def played(self) -> tuple[Session, dict]:
+        zone, lock = self.load()
+        session = Session(World(zone, seed=5, start_minute=25), FakeText([{"reply": r} for r in SCRIPT[:4]]),
+                          minutes_per_turn=10)
+        session.act("點燈。")
+        session.act("小芮你好。")
+        return session, lock
+
+    def open_save(self) -> SaveRoot:
+        root = SaveRoot.open(self.base / "save", create=True)
+        self.addCleanup(root.close)
+        return root
+
+    def test_a_save_round_trips(self):
+        session, lock = self.played()
+        game = SaveGame(self.open_save())
+        self.assertFalse(game.exists())
+        game.write(session, lock)
+        self.assertTrue(game.exists())
+        data = json.loads((self.base / "save" / "world.json").read_text(encoding="utf-8"))
+        self.assertEqual(list(data), ["schema", "pack", "world", "turn"])
+        self.assertEqual((data["schema"], data["turn"], data["world"]), (SAVE_SCHEMA, 2, session.world.snapshot()))
+        self.assertEqual(data["pack"], lock)
+        if POSIX:
+            self.assertEqual(stat.S_IMODE((self.base / "save" / "world.json").stat().st_mode), 0o600)
+        zone, now = self.load()
+        fresh = Session(World(zone), None)
+        self.assertEqual(game.resume(fresh, now), [])
+        self.assertEqual((fresh.world.snapshot(), fresh.turn), (session.world.snapshot(), 2))
+
+    def test_a_changed_pack_is_refused_unless_the_change_is_accepted(self):
+        session, lock = self.played()
+        game = SaveGame(self.open_save())
+        game.write(session, lock)
+        quest = self.zone_dir / "quests" / "quest-shallows-lanterns.md"
+        text = quest.read_text(encoding="utf-8")
+        quest.write_text(text.replace("mw_shallows_relit", "mw_shallows_lit"), encoding="utf-8")
+        (self.zone_dir / "npcs" / "npc-ferry-girl.md").write_text(
+            (self.zone_dir / "npcs" / "npc-ferry-girl.md").read_text(encoding="utf-8").replace("mw_shallows_relit",
+                                                                                               "mw_shallows_lit"),
+            encoding="utf-8")
+        zone, now = self.load()
+        fresh = Session(World(zone), None)
+        with self.assertRaises(PackChanged) as caught:
+            game.resume(fresh, now)
+        self.assertEqual(caught.exception.changes, ["changed: zones/zone-001/npcs/npc-ferry-girl.md",
+                                                    "changed: zones/zone-001/quests/quest-shallows-lanterns.md"])
+        self.assertEqual(fresh.turn, 0)                                  # nothing was restored
+        warnings = game.resume(fresh, now, accept_pack_change=True)
+        self.assertIn("flag mw_shallows_relit is no longer declared: it is dropped", warnings)
+        self.assertEqual((fresh.turn, fresh.world.flags, fresh.world.minute), (2, set(), session.world.minute))
+
+    def test_a_save_that_is_not_one_is_refused(self):
+        session, lock = self.played()
+        root = self.open_save()
+        game = SaveGame(root)
+        game.write(session, lock)
+        good = json.loads((self.base / "save" / "world.json").read_text(encoding="utf-8"))
+        zone, now = self.load()
+        bad = ['{"schema": 1, "schema": 2}', '{"turn": NaN}', "[]", "not json", json.dumps({**good, "schema": "v0"}),
+               json.dumps({**good, "turn": -1}), json.dumps({**good, "turn": True}), json.dumps({**good, "extra": 1}),
+               json.dumps({**good, "pack": {"files": {"world-pack.yaml": "md5:x"}}}),
+               json.dumps({**good, "pack": {"files": {"../x": "sha256:" + "0" * 64}}}),
+               json.dumps({**good, "world": {**good["world"], "zone_id": "zone-999"}}),
+               json.dumps({**good, "world": []})]
+        for text in bad:
+            with self.subTest(text[:40]):
+                root.write_atomic("world.json", text.encode())
+                with self.assertRaises(SaveError):
+                    game.resume(Session(World(zone), None), now)
+
+    @unittest.skipUnless(POSIX and hasattr(os, "symlink"), "POSIX links")
+    def test_world_json_is_never_written_through_a_link(self):
+        session, lock = self.played()
+        outside = self.base / "outside.json"
+        outside.write_text("untouched", encoding="utf-8")
+        root = self.open_save()
+        os.symlink(outside, self.base / "save" / "world.json")
+        with self.assertRaises(OSError):
+            SaveGame(root).write(session, lock)
+        self.assertEqual(outside.read_text(encoding="utf-8"), "untouched")
+
+
+class StubChat:
+    """A local chat-completions endpoint answering from a script, in order."""
+
+    def __init__(self, case: unittest.TestCase, replies: list):
+        self.replies, self.requests = [json.dumps(r, ensure_ascii=False) for r in replies], []
+        stub = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                request = json.loads(body)
+                stub.requests.append(request)
+                schema = request.get("response_format", {}).get("json_schema", {})
+                if schema.get("name") == "decision":             # every memory is relevant
+                    content = json.dumps({name: {"yes": True} for name in schema["schema"]["properties"]})
+                else:
+                    content = stub.replies.pop(0) if stub.replies else "{}"
+                data = json.dumps({"choices": [{"message": {"content": content}}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        case.addCleanup(self.close)
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.server.server_address[1]}/v1"
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class PlayCommandTests(TempPack):
+    def seed(self, *args: str) -> tuple[int, str, str]:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SEED_LLM_")}
+        env.update({"PYTHONPATH": os.pathsep.join(SOURCES), "PYTHONDONTWRITEBYTECODE": "1"})
+        done = subprocess.run([sys.executable, "-B", "-c", SEED, *args], capture_output=True, text=True, timeout=120,
+                              cwd=str(self.base), env=env)
+        return done.returncode, done.stdout, done.stderr
+
+    def play(self, stub, script_lines, *extra):
+        script = self.base / "actions.txt"
+        script.write_text("\n".join(script_lines) + "\n", encoding="utf-8")
+        return self.seed("play", str(self.zone_dir), "--pack-root", str(self.pack), "--base-url", stub.url, "--model", "m",
+                         "--script", str(script), "--start-minute", "25", "--minutes-per-turn", "10", *extra)
+
+    def test_play_saves_remembers_and_resumes(self):
+        stub = StubChat(self, SCRIPT[:4])
+        save = self.base / "save"
+        code, out, err = self.play(stub, ["小芮你好。"], "--memory", str(save))
+        self.assertEqual((code, err), (0, ""))
+        world = json.loads((save / "world.json").read_text(encoding="utf-8"))
+        self.assertEqual((world["turn"], world["world"]["flags"]), (2, ["mw_shallows_relit"]))
+        ledger = (save / "memory" / "npc-mw-ferry-girl" / "events.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual([json.loads(l)["kind"] for l in ledger], ["scene", "said", "utterance"])
+        self.assertFalse((save / "memory" / "npc-mw-lamp-warden").exists())
+        stub2 = StubChat(self, SCRIPT[4:])
+        code, out, err = self.play(stub2, ["燈桿在哪？"], "--memory", str(save))
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("（讀取存檔：已進行 2 回合", out)
+        self.assertEqual(len(stub2.requests), 2)                         # no opening turn on a resumed save
+        writer = stub2.requests[1]["messages"][-1]["content"]
+        self.assertIn("===== memory: npc-mw-ferry-girl =====", writer)
+        self.assertIn('{"來源": "親眼所見", "時間": "第 1 輪・白晝", "內容": "小芮撐船靠岸"}', writer)
+        self.assertIn('{"來源": "有人說過", "時間": "第 1 輪・白晝", "內容": "玩家說：「小芮你好。」"}', writer)
+        self.assertEqual(json.loads((save / "world.json").read_text(encoding="utf-8"))["turn"], 3)
+
+    def test_a_changed_pack_stops_the_resume_until_it_is_accepted(self):
+        save = self.base / "save"
+        self.assertEqual(self.play(StubChat(self, SCRIPT[:2]), [], "--save", str(save))[0], 0)
+        self.assertFalse((save / "memory").exists())                      # --save alone keeps no memory
+        readme = self.zone_dir / "README.md"
+        readme.write_text(readme.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        code, out, err = self.play(StubChat(self, []), [], "--save", str(save))
+        self.assertEqual(code, 2)
+        self.assertIn("changed: zones/zone-001/README.md", err)
+        self.assertIn("--accept-pack-change", err)
+        code, out, err = self.play(StubChat(self, []), [], "--save", str(save), "--accept-pack-change")
+        self.assertEqual(code, 0)
+        self.assertIn("warning: the world pack changed since this save: changed: zones/zone-001/README.md", err)
+
+    def test_the_capability_options_reach_the_engine(self):
+        models = self.base / "models.json"
+        models.write_text(json.dumps({"decision": {"via": "text"}}), encoding="utf-8")
+        stub = StubChat(self, SCRIPT)
+        code, out, err = self.play(stub, ["小芮你好。", "燈桿在哪？小芮。"], "--memory", str(self.base / "save"),
+                                   "--models", str(models))
+        self.assertEqual((code, err), (0, ""))
+        names = [r["response_format"]["json_schema"]["name"] for r in stub.requests]
+        self.assertEqual(names, ["turn_plan", "turn", "turn_plan", "turn", "turn_plan", "decision", "turn"])
+        decision = stub.requests[5]
+        questions = json.loads(decision["messages"][1]["content"])["questions"]
+        self.assertTrue(questions and all(q["type"] == "yes_no" for q in questions.values()))
+        self.assertNotIn("（記憶：", out)
+        for bad, why in (('{"decision": {"via": "telepathy"}}', "via is text or http"), ("[1]", "one JSON object"),
+                         ('{"text": {"model": "m", "api_key": "x"}}', "never written")):
+            models.write_text(bad, encoding="utf-8")
+            code, out, err = self.play(StubChat(self, []), [], "--models", str(models))
+            self.assertEqual(code, 2)
+            self.assertIn(why, err)
+
+    def test_memory_and_save_name_one_directory(self):
+        code, out, err = self.play(StubChat(self, []), [], "--memory", str(self.base / "a"), "--save", str(self.base / "b"))
+        self.assertEqual(code, 2)
+        self.assertIn("--memory", err)
+
+
+if __name__ == "__main__":
+    unittest.main()

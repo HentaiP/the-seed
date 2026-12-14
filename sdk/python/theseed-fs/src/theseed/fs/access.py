@@ -13,6 +13,7 @@ for the one call.
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
 import stat
 from pathlib import Path
@@ -63,11 +64,20 @@ class PackRoot:
     with O_NOFOLLOW per component, so renaming or replacing the root, an ancestor of it or a directory on the way after
     it was opened cannot send anything elsewhere. `path` is where the root was when it was opened (for messages and
     labels); `given` is that path as it was spelled, before links were resolved. Close it when done (it is a context
-    manager); one that is never closed gives its descriptor back when it is collected.
+    manager); one that is never closed gives its descriptor back when it is collected. `record_reads()` makes it keep
+    the SHA-256 of every file read through it from then on (`reads`): what a save's pack lock is made of.
     """
 
     def __init__(self, path: Path, given: Path, fd: int | None, backend: str):
         self.path, self.given, self.fd, self.backend = path, given, fd, backend
+        self.reads: dict[str, str] | None = None
+
+    def record_reads(self) -> dict[str, str]:
+        """From now on, every file read whole through this root is kept in `reads` (its `/`-separated path below the root
+        -> "sha256:<hex>" of the bytes read), which is returned."""
+        if self.reads is None:
+            self.reads = {}
+        return self.reads
 
     @classmethod
     def open(cls, path) -> "PackRoot":
@@ -317,7 +327,10 @@ def read_limited(path: Path, limit: int, root=None) -> bytes:
     else:
         f = open(path, "rb")
     with f:
-        return f.read(limit + 1)
+        data = f.read(limit + 1)
+    if isinstance(root, PackRoot) and root.reads is not None and len(data) <= limit:
+        root.reads["/".join(root.parts(path))] = "sha256:" + hashlib.sha256(data).hexdigest()
+    return data
 
 
 def single_root(path: Path) -> Path:

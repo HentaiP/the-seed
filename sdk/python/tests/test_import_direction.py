@@ -173,6 +173,15 @@ class ImportDirectionTests(unittest.TestCase):
                 problems.append(f"{module} imports theseed.{imported}: {package} does not depend on it")
         self.assertEqual(problems, [])
 
+    def test_llm_uses_core_alone_and_memory_core_and_fs(self):
+        """The design's two narrow packages: the model contracts lean on core only; memory reaches its files through fs
+        (the one edge the design added for it) and nothing else."""
+        self.assertEqual((GRAPH["llm"], GRAPH["memory"]), ({"core"}, {"core", "fs"}))
+        used: dict[str, set[str]] = {p: set() for p in GRAPH}
+        for package, module, path in self.modules:
+            used[package] |= theseed_imports(ast.parse(path.read_text(encoding="utf-8")), module) - {package}
+        self.assertEqual((used["llm"], used["memory"]), ({"core"}, {"core", "fs"}))
+
     def test_core_does_no_io(self):
         problems = []
         for package, module, path in self.modules:

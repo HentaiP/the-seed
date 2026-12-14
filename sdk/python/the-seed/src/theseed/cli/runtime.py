@@ -3,7 +3,9 @@
 
 A zone is validated before anything runs (under the default budgets, `ValidationLimits()`); a zone with any error is
 listed and nothing runs. Play reads actions from the terminal or a script; the dry run prints the requests a first turn
-would send and calls no model.
+would send and calls no model. `seed play` alone also saves and remembers: `--save DIR` keeps `world.json` there (a new
+save, or the one it resumes), `--memory DIR` keeps NPC memory there as well (and saves there too), and the models beyond
+the text model come from `--models FILE` and the per-capability options.
 """
 
 from __future__ import annotations
@@ -17,11 +19,16 @@ from pathlib import Path
 
 from theseed.core.limits import ValidationLimits
 from theseed.core.text import display_text, safe_line
-from theseed.llm.client import RESERVED_BODY_KEYS, OpenAICompatible, parse_extra_body, resolve_api_key
+from theseed.fs.access import PackRoot
+from theseed.fs.saves import SaveRoot
+from theseed.llm.client import RESERVED_BODY_KEYS, OpenAICompatible, error_category, parse_extra_body, resolve_api_key
+from theseed.llm.models import MAX_CONFIG_BYTES, ModelSet, parse_config
+from theseed.memory import SqliteStore
 from theseed.pack.auditing import run_audit
 from theseed.pack.loader import load_zone_at
 from theseed.session.engine import Session
 from theseed.session.prompts import quest_board
+from theseed.session.save import PackChanged, SaveError, SaveGame, pack_lock
 from theseed.world.state import World, npc_gates, routine_now
 
 HELP = "指令：/look（不耗時） /wait 分鐘 /time /flags /npcs /quests /quit；其他輸入都是行動，每回合推進 {m} 分鐘。"
@@ -51,8 +58,8 @@ def handle_command(s: Session, line: str) -> str | None:
             return "用法：/wait 分鐘（正整數）"
         if minutes <= 0:
             return "用法：/wait 分鐘（正整數）"
-        w.advance(minutes)
-        return f"……時間流逝。{w.clock_text()}｜天氣 {w.weather() or '—'}"
+        notes = s.advance(minutes)
+        return f"……時間流逝。{w.clock_text()}｜天氣 {w.weather() or '—'}" + "".join("\n" + note for note in notes)
     if cmd == "/flags":
         return ("已成立：" + (", ".join(sorted(w.flags)) or "（無）")
                 + "\n目前可成立：" + (", ".join(sorted(w.settable_flags())) or "（無）"))
@@ -84,6 +91,32 @@ def add_model_options(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--extra-body", default="{}", help="extra request JSON object, e.g. '{\"top_p\":0.9}' (may not set "
                          + ", ".join(RESERVED_BODY_KEYS) + ")")
     ap.add_argument("--temperature", type=finite_number, default=0.8)
+
+
+SIDE_CAPABILITIES = ("decision", "embedding", "speech", "transcription")
+
+
+def add_capability_options(ap: argparse.ArgumentParser) -> None:
+    """The models beyond the text model (`seed play`): a configuration file and per-capability overrides."""
+    group = ap.add_argument_group("model capabilities (optional; keys come from SEED_* environment variables only)")
+    group.add_argument("--models", type=Path, metavar="FILE",
+                       help="a JSON configuration of the capabilities (theseed.llm.models); the options below override it")
+    for capability in SIDE_CAPABILITIES:
+        group.add_argument(f"--{capability}-model", metavar="NAME", help=f"the {capability} model")
+        group.add_argument(f"--{capability}-base-url", metavar="URL",
+                           help=f"the {capability} endpoint (default: --base-url)")
+    group.add_argument("--decision-via-text", action="store_true",
+                       help="answer decisions with the text model (memory recall filtering)")
+    group.add_argument("--embedding-dimensions", type=int, metavar="N", help="the vector size to ask for")
+
+
+def add_save_options(ap: argparse.ArgumentParser) -> None:
+    """Where `seed play` saves and remembers."""
+    ap.add_argument("--save", type=Path, metavar="DIR", help="save the world to DIR/world.json (resumed when it exists)")
+    ap.add_argument("--memory", type=Path, metavar="DIR",
+                    help="keep NPC memory in DIR/memory/ (and save there too: --memory implies --save DIR)")
+    ap.add_argument("--accept-pack-change", action="store_true",
+                    help="resume a save although the world pack changed since it was written")
 
 
 def add_world_options(ap: argparse.ArgumentParser) -> None:
@@ -136,6 +169,47 @@ def print_preview(preview: dict) -> None:
           + display_text(json.dumps(preview["writer"]["schema"], ensure_ascii=False, indent=1)))
 
 
+def capability_config(args: argparse.Namespace, ap: argparse.ArgumentParser, extra: dict) -> dict | None:
+    """The configuration object `--models` and the per-capability options describe (None when none of them is given):
+    the file first, every option over it, and the text model from --base-url and --model when they are set."""
+    given = [c for c in SIDE_CAPABILITIES if getattr(args, f"{c}_model", None) or getattr(args, f"{c}_base_url", None)]
+    if not (getattr(args, "models", None) or given or getattr(args, "decision_via_text", False)
+            or getattr(args, "embedding_dimensions", None) is not None):
+        return None
+    config: dict = {}
+    if args.models is not None:
+        try:
+            with open(args.models, "rb") as f:
+                raw = f.read(MAX_CONFIG_BYTES + 1)
+            config = parse_config(raw.decode("utf-8"))
+        except (OSError, UnicodeDecodeError) as e:
+            ap.error(f"--models: cannot be read ({getattr(e, 'strerror', None) or type(e).__name__})")
+        except ValueError as e:
+            ap.error(f"--models: {e}")
+    if args.base_url and "base_url" not in config:
+        config["base_url"] = args.base_url
+    if args.base_url and args.model:
+        config["text"] = {**(config.get("text") or {}), "model": args.model, "base_url": args.base_url,
+                          "temperature": args.temperature, "extra_body": extra}
+    for capability in SIDE_CAPABILITIES:
+        model, url = getattr(args, f"{capability}_model", None), getattr(args, f"{capability}_base_url", None)
+        if model or url:
+            section = config[capability] = dict(config.get(capability) or {})
+            if model:
+                section["model"] = model
+            if url:
+                section["base_url"] = url
+    if args.decision_via_text:
+        config["decision"] = {"via": "text"}
+    if args.embedding_dimensions is not None:
+        config["embedding"] = {**(config.get("embedding") or {}), "dimensions": args.embedding_dimensions}
+    return config
+
+
+def _same_directory(a: Path, b: Path) -> bool:
+    return os.path.realpath(a) == os.path.realpath(b)
+
+
 def run(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
     """The runtime command on parsed arguments (see `build_parser`); `ap.error` reports a usage error."""
     if args.audit:
@@ -144,7 +218,22 @@ def run(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
         return code
     if not args.zone:
         ap.error("--zone or --audit is required")
-    zone = load_zone_at(args.zone, args.pack_root, limits=ValidationLimits())
+    memory_dir, save_dir = getattr(args, "memory", None), getattr(args, "save", None)
+    if memory_dir is not None and save_dir is not None and not _same_directory(memory_dir, save_dir):
+        ap.error("--memory keeps memory and the save in one directory: give it alone, or --save the same directory")
+    save_dir = memory_dir if memory_dir is not None else save_dir
+    lock = None
+    if save_dir is None:
+        zone = load_zone_at(args.zone, args.pack_root, limits=ValidationLimits())
+    else:                       # the pack root is opened here, so the files the load reads can be locked to the save
+        try:
+            pack = PackRoot.open(args.pack_root if args.pack_root is not None else os.getcwd())
+        except OSError as e:
+            ap.error(f"--pack-root cannot be opened ({e.strerror or type(e).__name__})")
+        with pack:
+            pack.record_reads()
+            zone = load_zone_at(args.zone, pack, limits=ValidationLimits())
+            lock = pack_lock(pack.reads)
     if zone.errors:
         print_zone_errors(zone)
         return 2
@@ -153,20 +242,73 @@ def run(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
     except ValueError as e:
         ap.error(f"--extra-body: {e}")
     world = World(zone, seed=args.seed, start_minute=args.start_minute)
+    config = capability_config(args, ap, extra)
     try:
-        llm = OpenAICompatible(args.base_url, args.model, resolve_api_key(), args.temperature,
-                               extra=extra) if args.base_url and args.model else None
-    except ValueError as e:     # the messages of this constructor never quote the value that was wrong
+        if config is None:
+            models = OpenAICompatible(args.base_url, args.model, resolve_api_key(), args.temperature,
+                                      extra=extra) if args.base_url and args.model else None
+        else:
+            models = ModelSet.from_config(config)
+    except ValueError as e:     # the messages of these constructors never quote the value that was wrong
         ap.error(str(e))
-    session = Session(world, llm, plan=not args.no_plan, minutes_per_turn=args.minutes_per_turn)
+    if save_dir is None:
+        session = Session(world, models, plan=not args.no_plan, minutes_per_turn=args.minutes_per_turn)
+        return play(args, session, zone)
+    try:
+        root = SaveRoot.open(save_dir, create=True)
+    except OSError as e:
+        print(f"the save directory cannot be used ({e.strerror or type(e).__name__})", file=sys.stderr)
+        return 2
+    with root:
+        store = SqliteStore(root) if memory_dir is not None else None
+        try:
+            session = Session(world, models, memory=store, plan=not args.no_plan, minutes_per_turn=args.minutes_per_turn)
+            game = SaveGame(root)
+            resumed = False
+            if game.exists():
+                try:
+                    warnings = game.resume(session, lock, accept_pack_change=args.accept_pack_change)
+                except PackChanged as changed:
+                    print("the world pack changed since this save was written:", file=sys.stderr)
+                    for change in changed.changes:
+                        print(f"  - {safe_line(change)}", file=sys.stderr)
+                    print("resume it anyway with --accept-pack-change, or start a new save elsewhere", file=sys.stderr)
+                    return 2
+                except SaveError as e:
+                    print(f"the save cannot be resumed: {safe_line(e)}", file=sys.stderr)
+                    return 2
+                for warning in warnings:
+                    print(f"warning: {safe_line(warning)}", file=sys.stderr)
+                resumed = True
+            return play(args, session, zone, game=game, lock=lock, resumed=resumed)
+        finally:
+            if store is not None:
+                store.close()
+
+
+def save_now(game: SaveGame | None, session: Session, lock: dict | None) -> None:
+    """Write the save after a turn or a command; a failure is said and play goes on (the last save stays whole)."""
+    if game is None:
+        return
+    try:
+        game.write(session, lock)
+    except OSError as e:
+        print(f"（存檔失敗：{error_category(e)}）", file=sys.stderr)
+
+
+def play(args: argparse.Namespace, session: Session, zone, *, game: SaveGame | None = None, lock: dict | None = None,
+         resumed: bool = False) -> int:
+    """The dry run, or the play loop (with a save: written after every line, and a resumed one starts where it was)."""
     first = FIRST_ACTION
     if args.dry_run:
         print_preview(session.preview(first))
         return 0
 
     print(f"⚡ {safe_line(zone.world_name)} — {safe_line(zone.name)}\n{HELP.format(m=args.minutes_per_turn)}\n")
+    if resumed:
+        print(f"（讀取存檔：已進行 {session.turn} 回合｜{session.world.clock_text()}）\n")
     lines = args.script.read_text(encoding="utf-8").splitlines() if args.script else None
-    pending = [first]
+    pending = [] if resumed else [first]
     while True:
         if pending:
             line = pending.pop(0)
@@ -187,9 +329,11 @@ def run(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
             break
         if line == "/look":
             print("\n" + display_text(session.act("我停下來，仔細觀察周圍的環境。", advance=False).render()))
+            save_now(game, session, lock)
             continue
         out = handle_command(session, line) if line.startswith("/") else None
         print(display_text(out) if out is not None else "\n" + display_text(session.act(line).render()))
+        save_now(game, session, lock)
     return 0
 
 
