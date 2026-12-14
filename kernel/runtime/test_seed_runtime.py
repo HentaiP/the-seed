@@ -30,6 +30,7 @@ import yaml
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import seed_runtime as S  # noqa: E402
+from theseed.fs import _posix as FS_POSIX, access as FS_ACCESS  # noqa: E402  (patch targets: where that code lives)
 
 EXAMPLE = HERE / "examples" / "mistweir"
 ZONE = EXAMPLE / "zones" / "zone-001"
@@ -2246,7 +2247,7 @@ class ErrorPathTests(unittest.TestCase):
         class Odd(OSError):
             pass
         for e, want in ((Odd(), "Odd"), (PermissionError(13, "Permission denied", "/secret/path"), "Permission denied")):
-            with mock.patch.object(S, "open", side_effect=e, create=True):
+            with mock.patch.object(FS_ACCESS, "open", side_effect=e, create=True):
                 errs = []
                 self.assertIsNone(S.read_text(Path("/nonexistent/x.md"), "x.md", errs))
             self.assertEqual(errs, [f"x.md: cannot be read ({want})"])
@@ -4122,7 +4123,7 @@ def write_tree(root: Path, files: dict) -> None:
 
 
 class RecordingOs:
-    """Stands in for `os` inside seed_runtime only and logs every open() call."""
+    """Stands in for `os` inside one module only (theseed.fs._posix, which walks the tree) and logs every open() call."""
 
     def __init__(self, real, log):
         self._real, self._log = real, log
@@ -4302,7 +4303,7 @@ class DescriptorReadTests(unittest.TestCase):
                                       "quests/q.md": quest("flag_rules:\n  p: {}\n")})
         with TempPack(files, base=False) as root:
             opened: list = []
-            with mock.patch.object(S, "os", RecordingOs(os, opened)):
+            with mock.patch.object(FS_POSIX, "os", RecordingOs(os, opened)):
                 S.run_audit_report(root, strict=True, limits=S.ValidationLimits())
                 S.load_zone(root / "zones" / "zone-000", root)
             self.assertGreater(len(opened), 40)

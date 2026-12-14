@@ -1,0 +1,63 @@
+"""Descriptor-relative file access (POSIX).
+
+The one module of the SDK that walks a directory tree by descriptor: every component is opened relative to the
+descriptor of the one before it with O_NOFOLLOW, so no link is ever followed and a path swapped for a link after it was
+looked at cannot redirect an open. Where the platform lacks these calls (`HAVE_DIR_FD` is false) the callers in
+`theseed.fs` fall back to path-based access and say so.
+"""
+
+from __future__ import annotations
+
+import errno
+import os
+import stat
+
+HAVE_DIR_FD = (hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
+               and all(f in os.supports_dir_fd for f in (os.open, os.stat, os.mkdir, os.unlink, os.rename)))
+
+
+def open_beneath(root, parts, directory: bool = False, create: bool = False) -> int:
+    """A read-only descriptor for `root/parts[0]/parts[1]/...`, reached by walking down from an opened `root`: each component
+    is opened relative to the descriptor of the one before it with O_NOFOLLOW, so no link is ever followed and a path that
+    is swapped for a link after it was checked cannot redirect the open. A file (the default) is checked with fstat before
+    anyone reads it, and only a regular file is returned; O_NONBLOCK keeps a FIFO swapped in from blocking the open. With
+    `directory` the last component is a directory too; with `create` a missing directory is made relative to its parent's
+    descriptor, so a new directory is never made through a link. A component is a plain name: `..`, `.`, an empty one or one
+    holding a separator would walk out of `root` or past a check, and is refused. Raises OSError. Needs HAVE_DIR_FD."""
+    if any(part in ("", ".", "..") or os.sep in part for part in parts):
+        raise OSError(errno.EINVAL, "not a plain path below the root")
+    base = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(root, base | os.O_DIRECTORY)
+    try:
+        for i, part in enumerate(parts):
+            want_dir = directory or i < len(parts) - 1
+            flags = base | os.O_NOFOLLOW | (os.O_DIRECTORY if want_dir else getattr(os, "O_NONBLOCK", 0))
+            try:
+                nxt = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if not (create and want_dir):
+                    raise
+                os.mkdir(part, dir_fd=fd)
+                nxt = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        if not directory and not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _kind(entry: os.DirEntry) -> str:
+    """"link", "dir", "file" or "other" for one directory entry, as lstat sees it: a link is a link, whatever it points to."""
+    try:
+        if entry.is_symlink():
+            return "link"
+        if entry.is_dir(follow_symlinks=False):
+            return "dir"
+        if entry.is_file(follow_symlinks=False):
+            return "file"
+    except OSError:
+        pass
+    return "other"

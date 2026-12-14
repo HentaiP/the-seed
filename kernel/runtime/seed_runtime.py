@@ -80,6 +80,8 @@ from theseed.core.text import (ALLOWED_FORMAT, MAX_LISTED_ITEMS, SHOWN_CHARS, _B
                                reject_format_characters, replace_surrogates, report_text, safe_line,
                                strip_format_characters, visible_form)
 from theseed.core.types import Npc, Persona, Phase, Quest, Zone  # noqa: E402,F401
+from theseed.fs._posix import HAVE_DIR_FD, _kind, open_beneath  # noqa: E402,F401
+from theseed.fs.access import _inside, _link_below, read_limited, safe_file, scan_beneath, single_root  # noqa: E402,F401
 
 # --------------------------------------------------------------------------- constants
 
@@ -426,102 +428,6 @@ def decoded_text_problem(data, source: str | None = None) -> str | None:
     return None
 
 
-def _inside(path: Path, root: Path) -> bool:
-    try:
-        path.resolve().relative_to(root.resolve())
-        return True
-    except ValueError:
-        return False
-
-
-def safe_file(path: Path, root: Path) -> bool:
-    """Regular, non-symlink file whose resolved path stays inside `root`."""
-    return path.is_file() and not path.is_symlink() and _inside(path, root)
-
-
-HAVE_DIR_FD = (hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
-               and all(f in os.supports_dir_fd for f in (os.open, os.stat, os.mkdir, os.unlink, os.rename)))
-
-
-def open_beneath(root, parts, directory: bool = False, create: bool = False) -> int:
-    """A read-only descriptor for `root/parts[0]/parts[1]/...`, reached by walking down from an opened `root`: each component
-    is opened relative to the descriptor of the one before it with O_NOFOLLOW, so no link is ever followed and a path that
-    is swapped for a link after it was checked cannot redirect the open. A file (the default) is checked with fstat before
-    anyone reads it, and only a regular file is returned; O_NONBLOCK keeps a FIFO swapped in from blocking the open. With
-    `directory` the last component is a directory too; with `create` a missing directory is made relative to its parent's
-    descriptor, so a new directory is never made through a link. A component is a plain name: `..`, `.`, an empty one or one
-    holding a separator would walk out of `root` or past a check, and is refused. Raises OSError. Needs HAVE_DIR_FD."""
-    if any(part in ("", ".", "..") or os.sep in part for part in parts):
-        raise OSError(errno.EINVAL, "not a plain path below the root")
-    base = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(root, base | os.O_DIRECTORY)
-    try:
-        for i, part in enumerate(parts):
-            want_dir = directory or i < len(parts) - 1
-            flags = base | os.O_NOFOLLOW | (os.O_DIRECTORY if want_dir else getattr(os, "O_NONBLOCK", 0))
-            try:
-                nxt = os.open(part, flags, dir_fd=fd)
-            except FileNotFoundError:
-                if not (create and want_dir):
-                    raise
-                os.mkdir(part, dir_fd=fd)
-                nxt = os.open(part, flags, dir_fd=fd)
-            os.close(fd)
-            fd = nxt
-        if not directory and not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise OSError(errno.EINVAL, "not a regular file")
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
-
-
-def _kind(entry: os.DirEntry) -> str:
-    """"link", "dir", "file" or "other" for one directory entry, as lstat sees it: a link is a link, whatever it points to."""
-    try:
-        if entry.is_symlink():
-            return "link"
-        if entry.is_dir(follow_symlinks=False):
-            return "dir"
-        if entry.is_file(follow_symlinks=False):
-            return "file"
-    except OSError:
-        pass
-    return "other"
-
-
-def scan_beneath(root, parts, meter: "Meter | None" = None) -> list[tuple[str, str]]:
-    """(name, kind) of every entry of the directory `root/parts[0]/...`, sorted by name; kind is "dir", "file", "link"
-    or "other" (see `_kind`). Where the platform has descriptor-relative calls the directory is opened by
-    `open_beneath` and listed through that descriptor, so no link on the way is followed; elsewhere it is listed by path.
-    Every entry is charged to `meter` before it is looked at, and the listing is lazy: a directory of millions of
-    entries stops at the budget (BudgetSpent) without ever being read into memory. Raises OSError."""
-    fd = None
-    if HAVE_DIR_FD and os.scandir in os.supports_fd:
-        fd = open_beneath(root, parts, directory=True)
-    found = []
-    try:
-        with os.scandir(fd if fd is not None else Path(root).joinpath(*parts)) as entries:
-            for entry in entries:
-                if meter is not None:
-                    meter.entry()
-                found.append((entry.name, _kind(entry)))
-    finally:
-        if fd is not None:
-            os.close(fd)
-    found.sort()
-    return found
-
-
-def _link_below(path: Path, root: Path) -> bool:
-    """Whether `path` or a directory between it and `root` is a symlink. The kernel says ELOOP for a link as the
-    last component and ENOTDIR for one above it: a failed open asks this to say what it was."""
-    try:
-        return any(p.is_symlink() for p in (path, *path.parents) if root in p.parents)
-    except OSError:
-        return False
-
-
 def read_text(path: Path, where: str, errors: list[str], limit: int | None = None, root: Path | None = None,
               meter: "Meter | None" = None) -> str | None:
     """The file's text. At most `limit` bytes (default MAX_FILE_BYTES) are read, as bytes, before anything is
@@ -532,14 +438,7 @@ def read_text(path: Path, where: str, errors: list[str], limit: int | None = Non
     all there is. The bytes read are charged to `meter` (BudgetSpent when its budget is spent)."""
     limit = MAX_FILE_BYTES if limit is None else limit
     try:
-        if root is not None and HAVE_DIR_FD:
-            if root not in path.parents:
-                raise OSError(errno.EXDEV, "outside the pack root")
-            f = os.fdopen(open_beneath(root, path.relative_to(root).parts), "rb")
-        else:
-            f = open(path, "rb")
-        with f:
-            raw = f.read(limit + 1)
+        raw = read_limited(path, limit, root)
     except OSError as e:
         linked = e.errno in (errno.ELOOP, errno.ENOTDIR) and root is not None and _link_below(path, root)
         errors.append(f"{where}: cannot be read ({'symlinks are refused' if linked else e.strerror or type(e).__name__})")
@@ -1070,12 +969,6 @@ def _files(folder: Path, root: Path, errors: list[str], boundary: Path | None = 
             continue
         out.append(p)
     return out
-
-
-def single_root(path: Path) -> Path:
-    """`path` with a leading `//` spelled `/`. POSIX leaves exactly two leading slashes implementation-defined and pathlib
-    keeps them, but on Linux `//x` and `/x` are one place: a comparison of path components must not tell them apart."""
-    return Path(os.sep, *path.parts[1:]) if path.anchor == os.sep * 2 else path
 
 
 class ValidationSession:

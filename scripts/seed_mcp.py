@@ -81,9 +81,7 @@ import json
 import math
 import os
 import re
-import secrets
 import signal
-import stat
 import sys
 import traceback
 import types
@@ -100,6 +98,12 @@ sys.dont_write_bytecode = True
 if str(RUNTIME_DIR) not in sys.path:
     sys.path.insert(0, str(RUNTIME_DIR))
 import seed_runtime as runtime  # noqa: E402  (the reference implementation next door)
+from theseed.core.text import bounded_repr  # noqa: E402
+from theseed.fs.scratch import (MOVED_SCRATCH, TEMP_PARENT_DEFAULTS, Scratch, ScratchError,  # noqa: E402,F401
+                                _CREATE_FLAGS, _DIR_FLAGS, _FD_FLAGS, _NO_FD_OPS, _SCRATCH_DIR_MODE,
+                                _SCRATCH_FILE_MODE, _empty_directory, _open_error, _same_object, create_scratch,
+                                fs_support_problem, make_dir_at, open_temp_parent, reopen,
+                                temp_parent_candidates, trust_problem, write_file_at)
 
 # --------------------------------------------------------------------------- constants
 
@@ -134,7 +138,6 @@ MAX_TITLES = 64                    # nexus_convert: keeps a packet bounded
 MAX_TITLE_CHARS = 200
 TRUNCATION_MARKER = "\n…（內容超過上限，已截斷）"
 OMISSION_PREFIX = "…另有 "           # starts the last errors[] entry when some errors are not listed
-TEMP_PARENT_DEFAULTS = ("/tmp", "/var/tmp", "/usr/tmp")   # tried in this order only when TMPDIR is unset
 RESULT_TOO_LARGE = ("the result would exceed the 256 KiB response budget; "
                     "narrow the request and call the tool again")
 
@@ -348,16 +351,6 @@ def describe_names(names, limit: int = MAX_LISTED_NAMES, width: int = MAX_NAME_E
     hidden = len(ordered) - len(shown)
     return "[" + ", ".join(shown) + (f", … and {hidden} more" if hidden else "") + "]"
 
-
-def bounded_repr(value: Any, limit: int = MAX_ECHO_CHARS) -> str:
-    """repr() of user input, cut before it can inflate a message."""
-    if isinstance(value, str):
-        return repr(value[:limit])[:-1] + ("…'" if len(value) > limit else "'")
-    try:
-        text = repr(value)
-    except (RecursionError, ValueError):
-        return f"<{type(value).__name__}>"
-    return text if len(text) <= limit else text[:limit] + "…"
 
 
 def utf8_len(text: str) -> int:
@@ -579,145 +572,6 @@ def template_description(name: str, text: str) -> str:
     return "(no description)"
 
 
-# --------------------------------------------------------------------------- filesystem helpers (POSIX)
-#
-# What the server itself does to the filesystem: the platform check and the private scratch directory below.
-# Packs, templates and specs are read by the runtime's loader, never from here.
-
-#: Every open happens before its type is known: a name that was a regular file when it was listed can be a
-#: FIFO by the time it is opened. None of them may block the single-threaded server: O_NONBLOCK makes open() on a
-#: FIFO return at once. O_NOCTTY keeps a terminal device from becoming the controlling terminal. A flag this
-#: platform lacks reads as 0 here, which is why fs_support_problem() checks for each of them first.
-_FD_FLAGS = (getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-             | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0))
-_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _FD_FLAGS
-_NO_FD_OPS = "descriptor-relative filesystem access is not available on this platform"
-#: Creating a file below a directory descriptor: never through a symlink, never over a name that exists.
-_CREATE_FLAGS = (os.O_WRONLY | getattr(os, "O_CREAT", 0) | getattr(os, "O_EXCL", 0)
-                 | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOCTTY", 0))
-_SCRATCH_DIR_MODE = 0o700
-_SCRATCH_FILE_MODE = 0o600
-
-
-def fs_support_problem() -> str | None:
-    """Why descriptor-relative filesystem access cannot be relied on here (None when it can).
-
-    The scratch directory needs `dir_fd=` operations (creating and removing what is in it), `scandir` on a
-    descriptor and the no-follow / no-block / directory-only open flags, and the runtime's reads need its own
-    descriptor-relative opens (`runtime.HAVE_DIR_FD`). Nothing falls back to a weaker mode: a platform that
-    lacks any of them is refused before the first filesystem access.
-    """
-    missing = [name for name in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK", "O_NOCTTY", "O_CLOEXEC")
-               if not hasattr(os, name)]
-    if missing:
-        return "this platform has no " + ", ".join(f"os.{name}" for name in missing)
-    for label, function, supported in (
-            ("open(dir_fd=...)", os.open, os.supports_dir_fd),
-            ("stat(dir_fd=...)", os.stat, os.supports_dir_fd),
-            ("mkdir(dir_fd=...)", os.mkdir, os.supports_dir_fd),
-            ("unlink(dir_fd=...)", os.unlink, os.supports_dir_fd),
-            ("rmdir(dir_fd=...)", os.rmdir, os.supports_dir_fd),
-            ("stat(follow_symlinks=False)", os.stat, os.supports_follow_symlinks),
-            ("scandir(<directory descriptor>)", os.scandir, os.supports_fd)):
-        if function not in supported:
-            return f"this platform has no {label}"
-    if not runtime.HAVE_DIR_FD:
-        return "the runtime has no descriptor-relative opens here (runtime.HAVE_DIR_FD)"
-    return None
-
-
-def _open_error(exc: OSError, label: str, dir_fd: int | None = None,
-                name: str | None = None) -> ToolError:
-    if exc.errno in (errno.ELOOP, errno.ENOTDIR) and dir_fd is not None and name is not None:
-        try:                     # Linux reports ENOTDIR for O_NOFOLLOW|O_DIRECTORY on a symlink
-            if stat.S_ISLNK(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode):
-                return ToolError(f"{label}: symlinks are refused")
-        except OSError:
-            pass
-    if exc.errno == errno.ELOOP:
-        return ToolError(f"{label}: symlinks are refused")
-    if exc.errno == errno.ENOENT:
-        return ToolError(f"{label}: not found")
-    if exc.errno == errno.ENOTDIR:
-        return ToolError(f"{label}: not a directory")
-    return ToolError(f"{label}: cannot be opened ({exc.strerror or exc})")
-
-
-def _same_object(dir_fd: int, name: str, fd: int, label: str) -> None:
-    """The opened descriptor must be the inode `name` points at: no symlink, no swap.
-
-    `label` is how the entry is named in an error message.
-    """
-    try:
-        named = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-    except NotImplementedError:
-        raise ToolError(_NO_FD_OPS) from None
-    except OSError as exc:
-        raise _open_error(exc, label, dir_fd, name) from None
-    opened = os.fstat(fd)
-    if (named.st_dev, named.st_ino) != (opened.st_dev, opened.st_ino):
-        raise ToolError(f"{label}: is a symlink, or changed while it was being opened; "
-                        "refusing to read it")
-
-
-def reopen(dir_fd: int, label: str) -> int:
-    """A new descriptor, with its own directory position, for the directory `dir_fd` names.
-
-    It is opened as "." relative to the descriptor, so it is the same inode and never a path lookup.
-    It is deliberately not os.dup(): a duplicate shares the open file description, and on some
-    filesystems (btrfs, for one) a directory read through a description opened earlier does not list
-    the entries created after that open, which would hide every file written after the directory was made.
-    """
-    try:
-        return os.open(".", _DIR_FLAGS, dir_fd=dir_fd)
-    except OSError as exc:
-        raise _open_error(exc, label) from None
-
-
-# ----- writing: only ever relative to a pinned directory descriptor
-
-
-def make_dir_at(parent_fd: int, name: str) -> int:
-    """Create the directory `name` below a directory descriptor and open it: the new descriptor.
-
-    Created with mkdirat (an existing name, a symlink included, is an error, never reused) and opened
-    with O_NOFOLLOW; the descriptor must be the very directory that was just created. The caller closes it.
-    """
-    try:
-        os.mkdir(name, _SCRATCH_DIR_MODE, dir_fd=parent_fd)
-        fd = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
-    except OSError as exc:
-        raise ToolError(f"cannot write the private scratch directory: {exc.strerror or exc}") from None
-    try:
-        _same_object(parent_fd, name, fd, "the private scratch directory")
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
-
-
-def write_file_at(parent_fd: int, name: str, data: bytes) -> None:
-    """Create the file `name` below a directory descriptor (O_CREAT|O_EXCL|O_NOFOLLOW) and write `data` into it.
-
-    The bytes go out through os.fdopen on the descriptor that was just created, not through a path.
-    The file object never owns the descriptor (`closefd=False`) and it is closed exactly once, here: a
-    termination signal can arrive at any bytecode boundary, including in the middle of os.fdopen, and
-    two owners of one descriptor would close it twice -- and the second close would raise in place of
-    the signal's exception, which is how a request to stop gets lost.
-    """
-    try:
-        fd = os.open(name, _CREATE_FLAGS, _SCRATCH_FILE_MODE, dir_fd=parent_fd)
-    except OSError as exc:
-        raise ToolError(f"cannot write the private scratch directory: {exc.strerror or exc}") from None
-    try:
-        with os.fdopen(fd, "wb", closefd=False) as handle:          # flushed when the block ends
-            handle.write(data)
-    except OSError as exc:
-        raise ToolError(f"cannot write the private scratch directory: {exc.strerror or exc}") from None
-    finally:
-        os.close(fd)
-
-
 # --------------------------------------------------------------------------- scratch space
 
 #: SIGTERM turns into an exception wherever the main thread happens to be (Python runs its signal
@@ -760,271 +614,6 @@ def _release() -> None:
         raise TerminationSignal(signum)
 
 
-MOVED_SCRATCH = ("the private scratch directory was moved or replaced while the call was running; "
-                 "refusing to use it")
-
-
-def temp_parent_candidates() -> list[str]:
-    """Where the scratch directory may be made: `TMPDIR` alone when it is set, else the system defaults.
-
-    The choice is explicit. A configured TMPDIR is the operator's decision, so nothing is tried behind
-    it; with none, `/tmp`, `/var/tmp` and `/usr/tmp` are tried in that order. The current directory is
-    never a candidate, which Python's own tempfile module would fall back to at the very end.
-    """
-    configured = os.environ.get("TMPDIR")
-    return [configured] if configured else list(TEMP_PARENT_DEFAULTS)
-
-
-def trust_problem(info: os.stat_result) -> str | None:
-    """Why a directory cannot be the parent of a private directory (None when it can).
-
-    Trusted means that nobody else can rename or replace the entries in it: owned by this server's user
-    or root, and not writable by group or others unless it is sticky (as /tmp is). A group-writable
-    directory of the server's own group is accepted: that is how a user's private group works.
-    """
-    if not stat.S_ISDIR(info.st_mode):
-        return "is not a directory"
-    if info.st_uid not in (0, os.geteuid()):
-        return f"is owned by another user (uid {info.st_uid})"
-    others = stat.S_IWOTH | (stat.S_IWGRP if info.st_gid != os.getegid() else 0)
-    if info.st_mode & others and not info.st_mode & stat.S_ISVTX:
-        return (f"is writable by other users (mode {stat.S_IMODE(info.st_mode):04o}) and is not sticky, "
-                "so they could rename what is inside it")
-    return None
-
-
-def open_temp_parent(path: str) -> int:
-    """The trusted parent directory, opened once: a symlink in `path` is resolved by the kernel, once."""
-    if not os.path.isabs(path):
-        raise ToolError("is not an absolute path")
-    try:
-        fd = os.open(path, _DIR_FLAGS & ~os.O_NOFOLLOW)
-    except OSError as exc:
-        raise ToolError(f"cannot be opened ({exc.strerror or exc})") from None
-    try:
-        problem = trust_problem(os.fstat(fd))
-        if problem:
-            raise ToolError(problem)
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
-
-
-def _empty_directory(top_fd: int) -> list[str]:
-    """Remove everything below an open directory, through descriptors only (no path is looked up).
-
-    Iterative; a symlink is unlinked, never followed. Returns what could not be removed.
-    """
-    problems: list[str] = []
-
-    def listing(fd: int) -> list[tuple[str, bool]]:
-        with os.scandir(fd) as entries:
-            return [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
-
-    try:
-        stack: list[tuple[int, list[tuple[str, bool]], str | None, int | None]] = [
-            (top_fd, listing(top_fd), None, None)]
-    except OSError as exc:
-        return [f"cannot be listed ({exc.strerror or exc})"]
-    try:
-        while stack:
-            fd, entries, name, parent_fd = stack[-1]
-            if entries:
-                child, is_dir = entries.pop()
-                try:
-                    if is_dir:
-                        sub = os.open(child, _DIR_FLAGS, dir_fd=fd)
-                        try:
-                            stack.append((sub, listing(sub), child, fd))
-                        except BaseException:
-                            os.close(sub)
-                            raise
-                    else:
-                        os.unlink(child, dir_fd=fd)
-                except OSError as exc:
-                    problems.append(f"{child}: {exc.strerror or exc}")
-                continue
-            stack.pop()
-            if parent_fd is not None:
-                os.close(fd)
-                try:
-                    os.rmdir(name, dir_fd=parent_fd)
-                except OSError as exc:
-                    problems.append(f"{name}: {exc.strerror or exc}")
-    finally:
-        for fd, _entries, _name, parent_fd in stack:
-            if parent_fd is not None:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
-    return problems
-
-
-class Scratch:
-    """The private directory one call works in: pinned by descriptor, written and removed only through it.
-
-    Its parent and the directory itself are opened once, when it is made, and every directory and file
-    below it is created relative to a descriptor. Renaming the scratch directory, or any ancestor of it,
-    afterwards therefore cannot redirect a write. The runtime reads what was written *by path*, so
-    `verify()` checks that the path still names the pinned directory (the caller asks before and after).
-    """
-
-    def __init__(self, parent_fd: int, parent_path: str, name: str, fd: int):
-        self.parent_fd, self.name, self.fd = parent_fd, name, fd
-        self.path = Path(parent_path) / name
-        info = os.fstat(fd)
-        self.identity = (info.st_dev, info.st_ino)
-        self._dirs: dict[tuple[str, ...], int] = {}
-        self._removed = False
-
-    @classmethod
-    def make(cls, parent_fd: int, parent_path: str) -> "Scratch":
-        """A new `seed-mcp-<random>` directory (mode 0700) in the trusted parent; takes over `parent_fd`."""
-        for _ in range(32):
-            name = "seed-mcp-" + secrets.token_hex(8)
-            try:
-                os.mkdir(name, _SCRATCH_DIR_MODE, dir_fd=parent_fd)
-            except FileExistsError:
-                continue
-            except OSError as exc:
-                raise ToolError(f"cannot create a directory there ({exc.strerror or exc})") from None
-            try:
-                fd = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
-            except OSError as exc:
-                with contextlib.suppress(OSError):
-                    os.rmdir(name, dir_fd=parent_fd)
-                raise ToolError(f"cannot open the directory it made ({exc.strerror or exc})") from None
-            try:
-                _same_object(parent_fd, name, fd, "the private scratch directory")
-                return cls(parent_fd, parent_path, name, fd)
-            except BaseException:
-                os.close(fd)
-                with contextlib.suppress(OSError):
-                    os.rmdir(name, dir_fd=parent_fd)
-                raise
-        raise ToolError("cannot find an unused name for the directory")
-
-    def dir(self, parts: list[str] | tuple[str, ...]) -> int:
-        """The descriptor of a directory below the scratch directory, creating it (and its parents) once."""
-        key = tuple(parts)
-        if not key:
-            return self.fd
-        fd = self._dirs.get(key)
-        if fd is None:
-            fd = self._dirs[key] = make_dir_at(self.dir(key[:-1]), key[-1])
-        return fd
-
-    def write(self, parts: list[str], data: bytes) -> None:
-        """Create the file `<scratch>/parts...` (its directories as needed) and write `data` to it."""
-        write_file_at(self.dir(parts[:-1]), parts[-1], data)
-
-    def verify(self) -> None:
-        """The path the runtime will read still names the pinned directory: nothing moved or replaced it."""
-        try:
-            info = os.lstat(self.path)
-        except OSError:
-            raise ToolError(MOVED_SCRATCH) from None
-        if (info.st_dev, info.st_ino) != self.identity or not stat.S_ISDIR(info.st_mode):
-            raise ToolError(MOVED_SCRATCH)
-
-    def _where_now(self) -> str | None:
-        """The path the pinned directory has now (procfs on Linux, F_GETPATH on macOS); None if unknown."""
-        try:
-            path = os.readlink(f"/proc/self/fd/{self.fd}")
-        except OSError:
-            try:
-                import fcntl
-                raw = fcntl.fcntl(self.fd, fcntl.F_GETPATH, b"\0" * 1024)
-                path = os.fsdecode(raw.split(b"\0", 1)[0])
-            except (ImportError, AttributeError, OSError):
-                return None
-        if not path.startswith("/") or path.endswith(" (deleted)"):
-            return None
-        try:
-            info = os.lstat(path)
-        except OSError:
-            return None
-        same = (info.st_dev, info.st_ino) == self.identity and stat.S_ISDIR(info.st_mode)
-        return path if same else None
-
-    def _remove_entry(self) -> list[str]:
-        """Remove the (now empty) directory itself: by its name in the pinned parent while that name still
-        is this directory, otherwise where it was moved to."""
-        try:
-            if os.fstat(self.fd).st_nlink == 0:
-                return []                       # somebody already removed it
-            try:
-                info = os.stat(self.name, dir_fd=self.parent_fd, follow_symlinks=False)
-            except FileNotFoundError:
-                info = None
-            if info is not None and (info.st_dev, info.st_ino) == self.identity:
-                os.rmdir(self.name, dir_fd=self.parent_fd)
-                return []
-            moved = self._where_now()
-            if moved is None:
-                return [f"it was moved away from {self.name!r}; its contents are removed and the empty "
-                        "directory is left where it went"]
-            os.rmdir(moved)
-            return []
-        except OSError as exc:
-            return [exc.strerror or str(exc)]
-
-    def remove(self) -> None:
-        """Remove everything, through the pinned descriptors; what cannot be removed is reported on stderr.
-
-        Once only: the descriptors are closed here, and a second call must not close a number that has
-        meanwhile been given to something else.
-        """
-        if self._removed:
-            return
-        self._removed = True
-        problems: list[str] = []
-        try:
-            for fd in self._dirs.values():
-                with contextlib.suppress(OSError):
-                    os.close(fd)
-            self._dirs.clear()
-            try:
-                # Listed through a descriptor of its own: one opened before the entries were created may
-                # not list them (btrfs), and the pinned one was opened before anything was written.
-                fresh = reopen(self.fd, "the private scratch directory")
-            except ToolError as exc:
-                problems.append(str(exc))
-            else:
-                try:
-                    problems += _empty_directory(fresh)
-                finally:
-                    os.close(fresh)
-            problems += self._remove_entry()
-        finally:
-            for fd in (self.fd, self.parent_fd):
-                with contextlib.suppress(OSError):
-                    os.close(fd)
-        for message in problems:
-            print(f"seed_mcp: could not remove {self.path}: {message}", file=sys.stderr)
-
-
-def create_scratch() -> Scratch:
-    """Make the private scratch directory in a trusted parent (see temp_parent_candidates, trust_problem)."""
-    explicit = bool(os.environ.get("TMPDIR"))
-    problems: list[str] = []
-    for path in temp_parent_candidates():
-        where = f"{'TMPDIR ' if explicit else ''}{bounded_repr(path, 3 * MAX_NAME_ECHO_CHARS)}"
-        try:
-            parent_fd = open_temp_parent(path)
-        except ToolError as exc:
-            problems.append(f"{where} {exc}")
-            continue
-        try:
-            return Scratch.make(parent_fd, path)
-        except ToolError as exc:
-            os.close(parent_fd)
-            problems.append(f"{where}: {exc}")
-    raise ToolError("cannot create the private temporary directory (" + "; ".join(problems)
-                    + "); TMPDIR must name an absolute path of a directory you own that other users cannot "
-                    "write to (or a sticky one such as /tmp)")
-
-
 @contextlib.contextmanager
 def private_scratch():
     """A private temporary directory (a Scratch), removed when the block ends, however it ends.
@@ -1039,6 +628,9 @@ def private_scratch():
     _hold()
     try:
         scratch = create_scratch()
+    except ScratchError as exc:            # no directory could be made: a tool error, like every other refusal
+        _release()
+        raise ToolError(str(exc)) from None
     except BaseException:
         _release()
         raise
@@ -1054,7 +646,8 @@ def private_scratch():
             except TerminationSignal as exc:
                 received = exc.signum
         try:
-            scratch.remove()
+            for problem in scratch.remove():
+                print(f"seed_mcp: {problem}", file=sys.stderr)
         finally:
             _release()
 
@@ -1843,7 +1436,7 @@ class SeedServer:
                                 + f"; allowed arguments: {sorted(known)}")
         try:
             structured, text = tool.handler(arguments)
-        except ToolError as exc:
+        except (ToolError, ScratchError) as exc:     # the scratch directory's refusals are tool errors too
             return tool_failure(tool, str(exc))
         # ok: false is a tool-level failure (bad input or a failed validation), reported as a result
         return build_result(tool, structured, text)

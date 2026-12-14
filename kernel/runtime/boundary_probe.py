@@ -32,7 +32,6 @@ import json
 import math
 import os
 import re
-import stat
 import sys
 from collections import Counter
 from dataclasses import dataclass, field
@@ -42,6 +41,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:  # pragma: no cover - import path for `python -m` style callers
     sys.path.insert(0, str(HERE))
 import seed_runtime as S  # noqa: E402
+from theseed.fs import reports as _reports  # noqa: E402
 
 # --------------------------------------------------------------------------- constants
 
@@ -654,125 +654,22 @@ def iter_probe_lines(probes: list[Probe]):
 
 # --------------------------------------------------------------------------- writing reports
 
-class UnsafeReportPath(ValueError):
-    """A report destination that is not a plain file location: a symlink, a link inside the pack, a directory or other
-    special file, or no file name at all. The message names the problem, never file contents."""
-
-
-def _within(path: str, root: str) -> bool:
-    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
-
-
-def report_target(path, boundary: Path | None = None) -> tuple[str, str]:
-    """(directory, file name) that a report may be written to, or `UnsafeReportPath`. Nothing on disk changes.
-
-    A pack is untrusted input and a report is written to a path the user typed, so a link planted in the pack must not
-    redirect that write. Walking the path from its root, a symlink below the pack root (`boundary`: `--pack-root`, else the
-    working directory, as for the zone) is refused; one outside it is the user's own and is followed. `..` means the
-    physical parent. The destination itself may not be a symlink anywhere, and must be absent or a regular file. The
-    root is spelled once (`//x` is `/x`), so the same place cannot pass for two when the walk compares it with the pack
-    root, and `report_identity` compares destinations by the directory they name, not by how it was typed."""
-    real_boundary = os.path.realpath(boundary if boundary is not None else os.getcwd())
-    raw = Path(os.fspath(path))
-    absolute = S.single_root(raw if raw.is_absolute() else Path(os.getcwd()) / raw)
-    parts = absolute.parts
-    name = parts[-1] if len(parts) > 1 else ""
-    if name in ("", ".", ".."):
-        raise UnsafeReportPath("the path must end in a file name")
-    current = Path(absolute.anchor)
-    for part in parts[1:-1]:
-        if part == "..":
-            current = current.parent               # `current` is never a link, so this is the physical parent
-            continue
-        step = current / part
-        if os.path.islink(step):
-            if _within(str(current), real_boundary):
-                raise UnsafeReportPath(f"{S.safe_line(part)!r} is a symlink inside the pack root; "
-                                       "a report is never written through a link in the pack")
-            current = Path(os.path.realpath(step))       # the user's own link, outside the pack
-            continue
-        if os.path.lexists(step) and not os.path.isdir(step):
-            raise UnsafeReportPath(f"{S.safe_line(part)!r} is not a directory")
-        current = step
-    destination = os.path.join(str(current), name)
-    if os.path.islink(destination):
-        raise UnsafeReportPath(f"{S.safe_line(name)!r} is a symlink; a report replaces a file, it does not follow a link")
-    if os.path.lexists(destination) and not stat.S_ISREG(os.lstat(destination).st_mode):
-        raise UnsafeReportPath(f"{S.safe_line(name)!r} exists and is not a regular file")
-    return str(current), name
-
-
-def report_identity(directory: str, name: str) -> tuple:
-    """What two report destinations are compared by: the directory's identity (device and inode, so two spellings of one
-    directory are one) and the file name. A directory that does not exist yet is named by its nearest existing parent's
-    identity plus the names still to be made."""
-    missing: list[str] = []
-    while not os.path.isdir(directory):
-        directory, tail = os.path.split(directory)
-        missing.insert(0, tail)
-    found = os.stat(directory)
-    return found.st_dev, found.st_ino, tuple(missing), name
+# Where and how a report is written is theseed.fs's business: no link planted in the pack is followed, and the file is
+# replaced in one atomic step through a held directory descriptor.
+UnsafeReportPath = _reports.UnsafeReportPath
+report_target = _reports.report_target
+report_identity = _reports.report_identity
+REPORT_TEMP_PREFIX = ".seed-probe-"          # the temporary file next to a report being written
 
 
 def write_report(path, text: str, boundary: Path | None = None) -> None:
-    """Write `text` to `path` as UTF-8, safely: the destination is validated (`report_target`), its directory is opened once
-    (missing ones made) from the root without following a link and held open, and the bytes go to a new file in it
-    (created exclusively, so never through a link) and replace the destination in one atomic step, all relative to that
-    descriptor: a directory swapped for something else after the check cannot redirect the write. A link or hard link
-    planted at the destination is replaced, never opened: the file it pointed at is not touched. A failure leaves the previous
-    report, or none, and removes the temporary file; it never leaves half of a new report. Where the platform has no
-    descriptor-relative calls (S.HAVE_DIR_FD) the same steps are made by pathname."""
-    directory, name = report_target(path, boundary)
-    data = text.encode("utf-8")
-    pinned = S.HAVE_DIR_FD
-    if pinned:
-        parts = Path(directory).parts
-        dfd = S.open_beneath(parts[0], parts[1:], directory=True, create=True)
-    else:
-        os.makedirs(directory, exist_ok=True)
-        dfd = None
+    """Write `text` to `path` as UTF-8, safely (`theseed.fs.write_report`): the destination is validated
+    (`report_target`), the bytes go to a new file next to it and replace it in one atomic step, and a failure leaves the
+    previous report, or none."""
+    _reports.write_report(path, text, boundary, temp_prefix=REPORT_TEMP_PREFIX)
 
-    def at(entry: str) -> str:      # an entry of that directory: its bare name relative to the descriptor, else its path
-        return entry if pinned else os.path.join(directory, entry)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    temporary = None
-    try:
-        for _ in range(16):
-            candidate = ".seed-probe-" + os.urandom(6).hex() + ".tmp"
-            try:
-                fd = os.open(at(candidate), flags, 0o666, dir_fd=dfd)       # the process umask decides the permissions
-            except FileExistsError:
-                continue
-            temporary = candidate
-            break
-        else:
-            raise OSError("cannot create a temporary file next to the report")
-        try:
-            f = os.fdopen(fd, "wb")
-        except BaseException:
-            os.close(fd)
-            raise
-        with f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        try:                                    # looked at again at the last moment, right before the swap
-            planted = stat.S_ISLNK(os.lstat(at(name), dir_fd=dfd).st_mode)
-        except FileNotFoundError:
-            planted = False
-        if planted:
-            raise UnsafeReportPath(f"{S.safe_line(name)!r} became a symlink")
-        os.replace(at(temporary), at(name), src_dir_fd=dfd, dst_dir_fd=dfd)
-        temporary = None
-    finally:
-        if temporary is not None:
-            try:
-                os.unlink(at(temporary), dir_fd=dfd)
-            except OSError:
-                pass
-        if dfd is not None:
-            os.close(dfd)
 
+# --------------------------------------------------------------------------- CLI
 
 # --------------------------------------------------------------------------- CLI
 

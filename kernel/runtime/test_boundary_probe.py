@@ -27,6 +27,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import seed_runtime as S  # noqa: E402
 import boundary_probe as B  # noqa: E402
+from theseed.fs import _posix as FS_POSIX, reports as FS_REPORTS  # noqa: E402  (patch targets: where that code lives)
 from test_seed_runtime import (BS, ENV, FILLER_CHARS, FORMAT_CHARS, JOINERS, LEAKS, NESTED, REFUSED_CHARS,  # noqa: E402
                                SECRET_URL, WP, FakeLLM, RaisingLLM, TempPack, credential_redirect, esc,
                                hostile_failures, laughs, low_recursion_limit, npc, quest)
@@ -2687,7 +2688,7 @@ class ReportWriteTests(unittest.TestCase):
         def spy(src, dst, **kwargs):
             seen.append((src, dst, kwargs))
             return real(src, dst, **kwargs)
-        with mock.patch.object(S, "HAVE_DIR_FD", False), mock.patch("os.replace", side_effect=spy):
+        with mock.patch.object(FS_POSIX, "HAVE_DIR_FD", False), mock.patch("os.replace", side_effect=spy):
             B.write_report(target, "x", self.pack)
         (src, dst, kwargs), = seen
         self.assertEqual((os.path.dirname(src), dst), (str(target.parent), str(target)))
@@ -2785,7 +2786,7 @@ class ReportWriteTests(unittest.TestCase):
             os.rename(self.pack / "reports", self.pack / "reports.moved")
             os.symlink(self.outside, self.pack / "reports")                      # ... and only then is it made a link
             return found
-        with mock.patch.object(B, "report_target", side_effect=check_then_swap):
+        with mock.patch.object(FS_REPORTS, "report_target", side_effect=check_then_swap):
             with self.assertRaises(OSError):                                      # opened with O_NOFOLLOW: refused, not followed
                 B.write_report(self.pack / "reports" / "r.md", "OVERWRITTEN", self.pack)
         self.assertUntouched()
@@ -3676,7 +3677,7 @@ class ContainedReadTests(unittest.TestCase):
                 done.append(rel)
             return ok
         with TempPack(self.FILES) as pack:
-            with mock.patch.object(S, "safe_file", checked_then_swapped), mock.patch.object(S, "HAVE_DIR_FD", dir_fd):
+            with mock.patch.object(S, "safe_file", checked_then_swapped), mock.patch.object(FS_POSIX, "HAVE_DIR_FD", dir_fd):
                 return S.load_zone(pack / "z", pack), done
 
     def _link_the_file(self, wanted):

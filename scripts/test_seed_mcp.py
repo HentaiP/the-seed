@@ -45,6 +45,7 @@ NEXUS_SCHEMA = REPO / "nexus" / "character-conversion.schema.json"
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 import seed_mcp as M  # noqa: E402  (unit tests for the pure helpers)
+from theseed.fs import _posix as FS_POSIX, scratch as SCRATCH  # noqa: E402  (patch targets: where that code lives)
 
 TOOL_NAMES = ["audit_pack", "get_spec", "get_template", "list_templates",
               "nexus_convert", "scaffold_zone", "validate_zone", "validate_zone_files"]
@@ -1544,7 +1545,7 @@ class TestContainment(ServerTestCase):
         try:
             fd = os.open("world-pack.yaml", os.O_RDONLY, dir_fd=root_fd)
             try:
-                with self.assertRaises(M.ToolError) as caught:
+                with self.assertRaises(SCRATCH.ScratchError) as caught:
                     M._same_object(root_fd, "zones", fd, "pack")
                 self.assertIn("changed", str(caught.exception))
             finally:
@@ -2039,7 +2040,7 @@ def frames_here() -> int:
 
 
 class RecordingOs:
-    """Stands in for `os` inside seed_mcp only (shutil and tempfile keep the real one) and logs open() calls."""
+    """Stands in for `os` inside one module only (shutil and tempfile keep the real one) and logs open() calls."""
 
     def __init__(self, real, log):
         self._real, self._log = real, log
@@ -2370,8 +2371,8 @@ class TestRootAndDescriptors(unittest.TestCase):
         server = local_server(self, self.root)
         by_server, by_runtime = [], []
         with mock.patch.dict(os.environ, {"TMPDIR": str(spool)}), \
-                mock.patch.object(M, "os", RecordingOs(os, by_server)), \
-                mock.patch.object(M.runtime, "os", RecordingOs(os, by_runtime)):
+                mock.patch.object(SCRATCH, "os", RecordingOs(os, by_server)), \
+                mock.patch.object(FS_POSIX, "os", RecordingOs(os, by_runtime)):
             self.assertTrue(call(server, "validate_zone", path=EXAMPLE_ZONE)["structuredContent"]["ok"])
             self.assertTrue(call(server, "audit_pack", path=".")["structuredContent"]["ok"])
             self.assertTrue(call(server, "get_spec", name="KERNEL_SPEC")["structuredContent"]["ok"])
@@ -3216,7 +3217,7 @@ class TestSigtermDeferral(unittest.TestCase):
             signal.raise_signal(signal.SIGTERM)          # in the middle of cleanup
             return real(fd)
 
-        with mock.patch.object(M, "_empty_directory", signal_then_empty):
+        with mock.patch.object(SCRATCH, "_empty_directory", signal_then_empty):
             with self.assertRaises(M.TerminationSignal):
                 with M.private_scratch() as scratch:
                     scratch.write(["file"], b"x")
@@ -3538,7 +3539,7 @@ class TestScratchWritesAreAnchored(unittest.TestCase):
                 state["attacked"] = True
                 attack()
 
-        return mock.patch.object(M, "write_file_at", writer), state
+        return mock.patch.object(SCRATCH, "write_file_at", writer), state
 
     def files_below(self, directory: Path) -> list[str]:
         return sorted(p.relative_to(directory).as_posix() for p in directory.rglob("*"))
@@ -3611,7 +3612,7 @@ class TestScratchWritesAreAnchored(unittest.TestCase):
                 return self._real.open(path, flags, mode, dir_fd=dir_fd)
 
         zone = zone_on_disk(self.root, "zones/zone-c")
-        with mock.patch.object(M, "os", Recording(os, [])):
+        with mock.patch.object(SCRATCH, "os", Recording(os, [])):
             call(self.server, "validate_zone_files", files=self.FILES, world_pack=MINIMAL_WORLD)
             call(self.server, "validate_zone", path=zone)              # reads only: nothing is created for these two
             call(self.server, "audit_pack", path=".")
@@ -3634,11 +3635,11 @@ class TestScratchWritesAreAnchored(unittest.TestCase):
         os.symlink(self.base, self.escape / "dirlink")
         M.write_file_at(fd, "new", b"1")
         for name in ("new", "link", "dirlink"):
-            with self.subTest(name), self.assertRaises(M.ToolError):
+            with self.subTest(name), self.assertRaises(SCRATCH.ScratchError):
                 M.write_file_at(fd, name, b"overwritten")
         os.close(M.make_dir_at(fd, "sub"))
         for name in ("sub", "new", "link", "dirlink"):
-            with self.subTest(dir=name), self.assertRaises(M.ToolError):
+            with self.subTest(dir=name), self.assertRaises(SCRATCH.ScratchError):
                 M.make_dir_at(fd, name)
         self.assertEqual((self.base / "victim").read_text(encoding="utf-8"), "untouched")
         self.assertEqual((self.escape / "new").read_bytes(), b"1")
@@ -3668,7 +3669,7 @@ class TestScratchWritesAreAnchored(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(scratch.path.stat().st_mode), 0o700)
             scratch.verify()
             os.rename(scratch.path, self.base / "renamed")
-            with self.assertRaises(M.ToolError):
+            with self.assertRaises(SCRATCH.ScratchError):
                 scratch.verify()
             os.rename(self.base / "renamed", scratch.path)
             scratch.verify()

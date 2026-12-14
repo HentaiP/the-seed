@@ -78,6 +78,20 @@ def _list_text(items, limit: int = MAX_LISTED_ITEMS) -> str:
     return "[" + ", ".join(shown) + (f", … and {more} more" if more else "") + "]"
 
 
+ECHO_CHARS = 200      # how much of a caller's input one message quotes back
+
+
+def bounded_repr(value, limit: int = ECHO_CHARS) -> str:
+    """repr() of user input, cut before it can inflate a message."""
+    if isinstance(value, str):
+        return repr(value[:limit])[:-1] + ("…'" if len(value) > limit else "'")
+    try:
+        text = repr(value)
+    except (RecursionError, ValueError):
+        return f"<{type(value).__name__}>"
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
 def safe_line(value) -> str:
     """Zone text as one printable line for terminal and audit output: line breaks, control characters and invisible
     or bidi marks (fillers and variation selectors included) become visible escapes (`\\n`, `\\x1b`, `\\u202e`), so a

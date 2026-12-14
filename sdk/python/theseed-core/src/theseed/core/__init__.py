@@ -12,7 +12,7 @@ from .limits import Diagnostics, Meter, ValidationLimits
 from .sections import (ENGINE_SECTIONS, PERSONA_FORBIDDEN_TAGS, SEC_FLAGS, SEC_NOTE, SEC_OPENING, SEC_OUTCOME,
                        SEC_PERSONA, SEC_PERSONA_RULE, SEC_PLACES, SEC_PLAN, SEC_PLAYER, SEC_QUESTS, SEC_RELATED,
                        SEC_ROSTER, SEC_STATE)
-from .text import (ALLOWED_FORMAT, decoded_nodes, decoded_strings, display_text, dump_json, format_characters,
+from .text import (ALLOWED_FORMAT, bounded_repr, decoded_nodes, decoded_strings, display_text, dump_json, format_characters,
                    has_unpaired_surrogate, has_visible_text, reject_format_characters, replace_surrogates, report_text,
                    safe_line, strip_format_characters, visible_form)
 from .types import Npc, Persona, Phase, Quest, ValidationResult, Zone
@@ -22,7 +22,7 @@ __all__ = [
     "MalformedResponse", "Meter", "NAME", "NAME_RE", "Npc", "PERSONA_FORBIDDEN_TAGS", "PackError", "Persona", "Phase",
     "Quest", "SEC_FLAGS", "SEC_NOTE", "SEC_OPENING", "SEC_OUTCOME", "SEC_PERSONA", "SEC_PERSONA_RULE", "SEC_PLACES",
     "SEC_PLAN", "SEC_PLAYER", "SEC_QUESTS", "SEC_RELATED", "SEC_ROSTER", "SEC_STATE", "UnusableResponse",
-    "ValidationLimits", "ValidationResult", "Zone", "decoded_nodes", "decoded_strings", "display_text", "dump_json",
+    "ValidationLimits", "ValidationResult", "Zone", "bounded_repr", "decoded_nodes", "decoded_strings", "display_text", "dump_json",
     "format_characters", "has_unpaired_surrogate", "has_visible_text", "reject_format_characters", "replace_surrogates",
     "report_text", "safe_line", "strip_format_characters", "visible_form",
 ]
