@@ -230,6 +230,19 @@ class BoundaryTests(unittest.TestCase):
             os.symlink(root / "secret.md", root / "z/npcs/leak.md")
             self.assertTrue(any("symlinks are refused" in e for e in S.load_zone(root / "z", root).errors))
 
+    def test_two_leading_slashes_name_the_same_place_as_one(self):
+        """POSIX leaves `//x` implementation-defined and pathlib keeps the spelling, but on Linux it is `/x`: the zone and the pack
+        root are compared by components, so either may be spelled either way."""
+        self.assertEqual(S.single_root(Path("//a/b")), Path("/a/b"))
+        self.assertEqual(S.single_root(Path("/a/b")), Path("/a/b"))
+        self.assertEqual(S.single_root(Path("a/b")), Path("a/b"))
+        two = "/" + str(ZONE)
+        self.assertTrue(two.startswith("//"))
+        for zone, root in ((two, EXAMPLE), (ZONE, "/" + str(EXAMPLE)), (two, "/" + str(EXAMPLE))):
+            self.assertEqual(S.load_zone(zone, root).errors, [], (zone, root))
+        with self.assertRaises(SystemExit):                                  # and the spelling is no way out of the pack root
+            S.load_zone("/" + str(EXAMPLE.parent), EXAMPLE)
+
 
 class WorldTests(unittest.TestCase):
     def test_clock_and_temperature(self):
@@ -365,16 +378,37 @@ class SessionTests(unittest.TestCase):
         finally:
             tp.__exit__()
 
-    def test_staged_npc_must_be_present_in_scene(self):
-        tp, w = make_world({"z/npcs/a.md": npc(), "z/quests/q.md": quest("flag_rules:\n  met: {npc_present: [npc-a]}\n")})
+    def test_the_validated_cast_decides_presence_and_the_writers_present_only_narrows_who_speaks(self):
+        """With a plan, the cast the planner was validated for is the only authority on who is on stage: the same plan gives
+        the same outcome, the same recorded cast and the same next planner request however the writer fills `present`."""
+        files = {"z/npcs/a.md": npc(), "z/quests/q.md": quest("flag_rules:\n  met: {npc_present: [npc-a]}\n")}
+        silent = {"narration": "A 在一旁點頭。", "present": ["A"], "dialogue": [], "choices": ["a", "b"]}
+        speaks = {**silent, "dialogue": [{"speaker": "A", "line": "嗯。"}]}
+        gone = {"narration": "塔下空無一人。", "present": [], "dialogue": [], "choices": ["a", "b"]}
+        for label, plan in (("flag", {**PLAN, "on_stage": ["A"], "set_flags": ["met"]}), ("no flag", {**PLAN, "on_stage": ["A"]})):
+            seen = []
+            for turn in (silent, speaks, gone):
+                tp, w = make_world(files)
+                try:
+                    s = S.Session(w, FakeLLM([plan, turn]))
+                    out = s.act("x")
+                    self.assertFalse(out.startswith(S.DISCARDED_TURN), (label, turn["narration"]))
+                    seen.append((sorted(w.flags), w.minute, s.last_outcome, s.planner_history, s.planner_messages("y"),
+                                 s.turn, "✅" in out))
+                finally:
+                    tp.__exit__()
+            self.assertEqual(seen[0], seen[1], label)
+            self.assertEqual(seen[0], seen[2], label)
+            self.assertEqual(seen[0][2]["實際在場"], ["A"], label)       # the plan's cast, not what the writer left out
+            self.assertEqual(seen[0][0], ["met"] if label == "flag" else [])
+        # the writer cannot widen it either: someone the plan did not stage is a format error, retried and then discarded
+        tp, w = make_world({**files, "z/npcs/b.md": npc("npc-b", "B")})
         try:
-            plan = {**PLAN, "on_stage": ["A"], "set_flags": ["met"]}
-            empty = {"narration": "塔下空無一人。", "present": [], "dialogue": [], "choices": ["a", "b"]}
-            s = S.Session(w, FakeLLM([plan, empty, {**empty, "narration": "還是沒人。"}]))
-            self.assertTrue(s.act("x").startswith(S.DISCARDED_TURN))
-            self.assertEqual((w.flags, s.last_plan), (set(), None))
-            silent = {"narration": "A 在一旁點頭。", "present": ["A"], "dialogue": [], "choices": ["a", "b"]}
-            self.assertIn("✅", S.Session(w, FakeLLM([plan, silent])).act("x"))
+            plan = {**PLAN, "on_stage": ["A"]}
+            wider = {**silent, "present": ["A", "B"]}
+            llm = FakeLLM([plan, wider, wider])
+            self.assertTrue(S.Session(w, llm).act("x").startswith(S.DISCARDED_TURN))
+            self.assertEqual(len(llm.calls), 3)
         finally:
             tp.__exit__()
 
@@ -641,8 +675,8 @@ class RetryAndAuditEdgeCasesTests(unittest.TestCase):
             self.assertTrue(S.Session(w, llm).act("x").startswith(S.DISCARDED_TURN))
             self.assertEqual(len(llm.calls), 1)
             ok_plan = {**p1, "on_stage": ["A"]}
-            empty = {"narration": "A 站在塔下。", "present": [], "dialogue": [], "choices": ["a", "b"]}
-            llm2 = FakeLLM([ok_plan, empty, {**empty, "present": ["A"]}])
+            wrong = {"narration": "A 站在塔下。", "present": [], "dialogue": [], "choices": ["a", "b"], "set_flags": ["met"]}
+            llm2 = FakeLLM([ok_plan, wrong, {**wrong, "set_flags": []}])      # a writer proposing a flag under a plan: void, once
             self.assertTrue(S.Session(w, llm2).act("x").startswith(S.DISCARDED_TURN))
             self.assertEqual(len(llm2.calls), 2)
             self.assertEqual(w.flags, set())
@@ -1314,6 +1348,107 @@ class ExtraBodyTests(unittest.TestCase):
             self.assertIn(needle, err.getvalue())
         with redirect_stdout(io.StringIO()):
             self.assertEqual(S.main(argv + ["--extra-body", '{"top_p": 0.9}']), 0)
+
+
+    def test_non_finite_numbers_are_refused_wherever_they_sit(self):
+        """json.loads reads `NaN`, `Infinity` and `1e999` (which overflows to infinity) without complaint, and json.dumps
+        writes them back as tokens that are not JSON: the endpoint would get an invalid body."""
+        for text in ('{"top_p": NaN}', '{"top_p": Infinity}', '{"top_p": -Infinity}', '{"top_p": 1e999}', '{"top_p": -1e999}',
+                     '{"a": {"b": [1, {"c": NaN}]}}', '{"a": [1e999]}', '{"stop": [1, 2], "x": {"y": 1E400}}'):
+            with self.subTest(text=text):
+                with self.assertRaises(ValueError) as cm:
+                    S.parse_extra_body(text)
+                self.assertIn("NaN, Infinity", str(cm.exception))
+        for fine in ('{"top_p": 0.9}', '{"x": 1e300}', '{"w": -1e-300}', '{"small": 1e-999}', '{"big": 12345678901234567890123}',
+                     '{"a": {"b": [0, -0.0, 1.5e3]}}'):
+            with self.subTest(fine=fine):
+                self.assertIsInstance(S.parse_extra_body(fine), dict)
+        for bad in (float("nan"), float("inf"), -float("inf")):               # built directly, without the parser
+            for extra in ({"top_p": bad}, {"a": [{"b": bad}]}):
+                with self.assertRaises(ValueError) as cm:
+                    S.LLM("http://127.0.0.1:9/v1", "m", extra=extra)
+                self.assertIn("extra request body", str(cm.exception))
+
+    def test_a_request_is_never_serialised_with_a_non_finite_number(self):
+        llm = S.LLM("http://127.0.0.1:9/v1", "m")
+        llm.extra["top_p"] = float("nan")                 # changed after the client was built: the last line of defence
+        with mock.patch.object(llm.opener, "open") as opened:
+            with self.assertRaises(ValueError):
+                llm.chat_json([{"role": "user", "content": "x"}], {"type": "object"}, "t")
+        opened.assert_not_called()                       # nothing invalid reaches the wire
+        sent = []
+        llm = S.LLM("http://127.0.0.1:9/v1", "m", extra={"top_p": 0.5})
+        with mock.patch.object(llm.opener, "open", side_effect=lambda req, timeout=None: sent.append(req.data) or JsonBody(
+                json.dumps({"choices": [{"message": {"content": "{}"}}]}).encode())):
+            llm.chat_json([{"role": "user", "content": "x"}], {"type": "object"}, "t")
+        json.loads(sent[0], parse_constant=lambda name: self.fail(name))            # a strict reader accepts every byte
+
+    def test_the_cli_refuses_them_before_anything_runs(self):
+        argv = ["--zone", str(ZONE), "--pack-root", str(EXAMPLE), "--dry-run"]
+        for extra in ('{"top_p": NaN}', '{"top_p": 1e999}'):
+            err = io.StringIO()
+            with redirect_stderr(err), redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as cm:
+                S.main(argv + ["--extra-body", extra])
+            self.assertEqual(cm.exception.code, 2)
+            self.assertIn("--extra-body", err.getvalue())
+            self.assertIn("NaN, Infinity", err.getvalue())
+        for bad in ("nan", "inf", "-inf", "1e999", "abc", ""):
+            err = io.StringIO()
+            with redirect_stderr(err), redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as cm:
+                S.main(argv + ["--temperature=" + bad])
+            self.assertEqual(cm.exception.code, 2, bad)
+            self.assertIn("must be a finite number", err.getvalue())
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(S.main(argv + ["--temperature", "0.5", "--extra-body", '{"top_p": 0.9}']), 0)
+
+
+class PathEscapeTests(unittest.TestCase):
+    """A path is user input, and early errors about it are raised before any zone text is read: they reach the terminal as
+    they are unless the path is escaped, so a path that holds a terminal escape must not carry it into the message."""
+    ESC = chr(0x1B) + "[2J" + chr(0x202E)
+
+    def _message(self, call):
+        with self.assertRaises(SystemExit) as cm:
+            call()
+        return str(cm.exception.code)
+
+    def assertEscaped(self, message, label):
+        for bad in (chr(0x1B), chr(0x202E)):
+            self.assertNotIn(bad, message, label)
+        self.assertIn(BS + "x1b", message, label)                  # the escape is still visible, as text
+
+    def test_early_zone_path_errors_cannot_carry_a_terminal_escape(self):
+        with TempPack({}) as root:
+            (root / "real").mkdir()
+            os.symlink(root / "real", root / ("link" + self.ESC))
+            cases = {"outside the pack root": lambda: S.load_zone(Path(tempfile.gettempdir()) / ("x" + self.ESC), root),
+                     "dot-dot below the root": lambda: S.load_zone(root / ("a" + self.ESC) / ".." / "z", root),
+                     "not found": lambda: S.load_zone(root / ("missing" + self.ESC), root),
+                     "a symlinked directory": lambda: S.load_zone(root / ("link" + self.ESC), root),
+                     "check_chain outside": lambda: S.check_chain(Path(os.sep) / ("x" + self.ESC), root),
+                     "check_chain link": lambda: S.check_chain(root / ("link" + self.ESC), root)}
+            for label, call in cases.items():
+                with self.subTest(label):
+                    self.assertEscaped(self._message(call), label)
+            # and the CLI that calls them, with the same escape in its --zone and --pack-root
+            for argv in (["--zone", str(root / ("missing" + self.ESC)), "--pack-root", str(root)],
+                         ["--zone", str(root / "real"), "--pack-root", str(root / ("nowhere" + self.ESC))]):
+                with self.subTest(argv=argv[0]):
+                    self.assertEscaped(self._message(lambda: S.main(argv)), str(argv))
+
+    def test_the_audit_root_in_its_error(self):
+        report, code = S.run_audit(Path(tempfile.gettempdir()) / ("nope" + self.ESC), True)
+        self.assertEqual(code, 2)
+        self.assertEscaped(report, "audit")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(S.main(["--audit", str(Path(tempfile.gettempdir()) / ("nope" + self.ESC))]), 2)
+        self.assertEscaped(err.getvalue(), "audit CLI")
+
+    def test_ordinary_paths_read_as_they_did(self):
+        with TempPack({}) as root:
+            self.assertIn(str(root / "missing"), self._message(lambda: S.load_zone(root / "missing", root)))
+            self.assertIn("小芮", self._message(lambda: S.load_zone(root / "小芮", root)))
 
 
 class TerminalOutputTests(unittest.TestCase):
@@ -2440,11 +2575,53 @@ class EndpointRedactionTests(unittest.TestCase):
                 S.LLM(template.format(s=self.SECRET), "m")
             self.assertNotIn(self.SECRET, str(cm.exception))
 
-    def test_a_good_url_with_a_credential_still_builds_a_client_and_never_shows_it(self):
-        url = f"https://user:{self.SECRET}@host:8443/v1;token={self.SECRET}/?key={self.SECRET}"
+    def test_a_url_with_a_query_still_builds_a_client_and_a_report_never_shows_it(self):
+        url = f"https://host:8443/v1;token={self.SECRET}/?key={self.SECRET}"
         llm = S.LLM(url, "m")
-        self.assertTrue(llm.url.endswith("/chat/completions"))
-        self.assertEqual(S.sanitize_endpoint(url), "https://host:8443/v1/")
+        self.assertEqual(llm.url, f"https://host:8443/v1;token={self.SECRET}/chat/completions?key={self.SECRET}")   # the request keeps it
+        self.assertEqual(S.sanitize_endpoint(url), "https://host:8443/v1/")                                      # the report does not
+
+    def test_the_request_url_is_built_from_the_parsed_parts(self):
+        """The endpoint goes on the path. A query stays a query and nothing lands in it or in a fragment."""
+        cases = {"http://h:9/v1": "http://h:9/v1/chat/completions", "http://h:9/v1/": "http://h:9/v1/chat/completions",
+                 "http://h:9": "http://h:9/chat/completions", "http://h:9/": "http://h:9/chat/completions",
+                 "http://h:9/v1?api-version=1": "http://h:9/v1/chat/completions?api-version=1",
+                 "http://h:9/v1/?api-version=1&x=2": "http://h:9/v1/chat/completions?api-version=1&x=2",
+                 "https://h/a/b//": "https://h/a/b/chat/completions", "http://h:9?x=1": "http://h:9/chat/completions?x=1"}
+        for base, want in cases.items():
+            self.assertEqual(S.LLM(base, "m").url, want, base)
+            parts = urllib.parse.urlsplit(S.LLM(base, "m").url)
+            self.assertTrue(parts.path.endswith("/chat/completions") and not parts.fragment, base)
+            self.assertNotIn("chat/completions", parts.query)
+
+    def test_userinfo_and_a_fragment_are_refused_before_a_client_exists_and_not_echoed(self):
+        s = self.SECRET
+        for url in (f"http://user:{s}@h/v1", f"http://{s}@h:9/v1", f"https://user@h/v1?x=1", f"http://h/v1#{s}", "http://h/v1#",
+                    f"http://h/v1?x=1#{s}", f"http://user:{s}@h/v1#frag"):
+            with self.subTest(url=url):
+                with self.assertRaises(ValueError) as cm:
+                    S.LLM(url, "m")
+                self.assertEqual(str(cm.exception), S.BAD_BASE_PARTS)
+                self.assertNotIn(s, repr(cm.exception) + str(cm.exception))
+                self.assertIsNone(cm.exception.__context__)
+        for argv in (["--dry-run"], []):                # both CLIs build the client before anything else runs
+            err, out = io.StringIO(), io.StringIO()
+            with redirect_stderr(err), redirect_stdout(out), self.assertRaises(SystemExit) as cm:
+                S.main(["--zone", str(ZONE), "--pack-root", str(EXAMPLE), "--base-url", f"http://u:{s}@h/v1", "--model", "m"] + argv)
+            self.assertEqual(cm.exception.code, 2)
+            self.assertIn("may not carry", err.getvalue())
+            self.assertNotIn(s, err.getvalue() + out.getvalue())
+
+    def test_the_request_really_goes_to_that_url(self):
+        seen = []
+
+        def opener(req, timeout=None):
+            seen.append(req.full_url)
+            return JsonBody(json.dumps({"choices": [{"message": {"content": "{}"}}]}).encode())
+        llm = S.LLM("http://127.0.0.1:9/v1?api-version=1", "m")
+        with mock.patch.object(llm.opener, "open", side_effect=opener):
+            llm.chat_json([{"role": "user", "content": "x"}], {"type": "object"}, "t")
+        self.assertEqual(seen, ["http://127.0.0.1:9/v1/chat/completions?api-version=1"])
 
     def test_a_refused_redirect_names_a_sanitised_url_only(self):
         s = self.SECRET
@@ -2517,6 +2694,8 @@ class ModelResponseTests(unittest.TestCase):
     call is retried or ends as an error, and the run goes on."""
     DEEP = "[" * 100000 + "]" * 100000                      # past any recursion limit
     SURROGATE = '{"narration": "' + BS + 'ud800", "present": [], "dialogue": [], "choices": ["a", "b"]}'
+    SURROGATE_PLAN = ('{"player_intent": "x", "beat": "' + BS + 'ud800", "progress": "' + PLAN["progress"]
+                      + '", "on_stage": [], "set_flags": []}')            # a plan with nothing for the gatekeeper to reject
 
     def _chat(self, *contents):
         endpoint = ScriptedEndpoint(contents)
@@ -2600,7 +2779,7 @@ class ModelResponseTests(unittest.TestCase):
 
     def test_the_play_path_discards_the_turn_and_goes_on(self):
         good_plan, good_turn = json.dumps(PLAN), json.dumps(NO_CAST, ensure_ascii=False)
-        for label, bad in (("deep", self.DEEP), ("surrogate", self.SURROGATE)):
+        for label, bad in (("deep", self.DEEP), ("surrogate", self.SURROGATE_PLAN)):
             with self.subTest(bad=label):
                 session, endpoint = self._session(True, [bad, bad, good_plan, good_turn])
                 out = session.act("x")                               # the planner fails twice: the turn is discarded
@@ -2626,6 +2805,132 @@ class ModelResponseTests(unittest.TestCase):
         session.act("x")
         self.assertEqual((session.history, session.planner_history, session.turn, session.world.flags,
                           session.world.minute), before)
+
+
+class GateBeforeFormatTests(unittest.TestCase):
+    """A response that is also unusable (nested too deep, or holding text that nothing can encode) is judged for its flag and
+    cast proposals first: a rejection voids the turn at once, with no retry, so being unusable can never hide a proposal the
+    gatekeeper would have rejected. What the gatekeeper has no objection to is then an ordinary format failure."""
+    DEEP = "[" * 40 + "]" * 40              # nests past MAX_RESPONSE_DEPTH, and well inside what the parser can follow
+    LONE = '"' + BS + 'ud800"'                # a JSON string that decodes to an unpaired surrogate
+    DEFECTS = {"surrogate": LONE, "depth": DEEP}
+    MET = {"z/npcs/a.md": npc(), "z/quests/q.md": quest("flag_rules:\n  met: {npc_present: [npc-a]}\n")}
+
+    @staticmethod
+    def _with(obj, defect):
+        return json.dumps(obj, ensure_ascii=False)[:-1] + ', "extra": ' + defect + "}"
+
+    @staticmethod
+    def _shapes(text):
+        return {"bare": text, "wrapped": "[" + text + "]", "trailing": text + " 以上是回應"}
+
+    def _session(self, world_, plan_mode, contents):
+        llm = S.LLM("http://127.0.0.1:9/v1", "m")
+        endpoint = ScriptedEndpoint(contents)
+        patcher = mock.patch.object(llm.opener, "open", side_effect=endpoint)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return S.Session(world_, llm, plan=plan_mode), endpoint
+
+    def _assert_voided_at_once(self, session, endpoint, out, calls, needle, label):
+        self.assertTrue(out.startswith(S.DISCARDED_TURN), (label, out))
+        self.assertIn(needle, out, label)
+        self.assertEqual(len(endpoint.requests), calls, label)             # not one more request: no retry, no second plan
+        self.assertEqual((session.world.minute, session.world.flags, session.history, session.planner_history, session.turn),
+                         (20, set(), [], [], 0), label)
+
+    def test_the_planner_proposes_a_flag_it_may_not_and_the_response_is_unusable_too(self):
+        good_plan, good_turn = json.dumps(PLAN), json.dumps(NO_CAST, ensure_ascii=False)
+        for defect_name, defect in self.DEFECTS.items():
+            for shape, text in self._shapes(self._with({**PLAN, "set_flags": ["undeclared"]}, defect)).items():
+                label = f"{defect_name}/{shape}"
+                session, endpoint = self._session(world(20), True, [text, good_plan, good_turn])
+                out = session.act("x")
+                self._assert_voided_at_once(session, endpoint, out, 1, "守門拒絕規劃（undeclared（未宣告））", label)
+                self.assertFalse(session.act("y").startswith(S.DISCARDED_TURN), label)      # and the run goes on
+
+    def test_the_planner_stages_someone_who_may_not_appear_and_the_response_is_unusable_too(self):
+        good_plan, good_turn = json.dumps(PLAN), json.dumps(NO_CAST, ensure_ascii=False)
+        for defect_name, defect in self.DEFECTS.items():
+            for shape, text in self._shapes(self._with({**PLAN, "on_stage": ["小芮"]}, defect)).items():
+                session, endpoint = self._session(world(20), True, [text, good_plan, good_turn])
+                self._assert_voided_at_once(session, endpoint, session.act("x"), 1, "安排了不得登場的人物", f"{defect_name}/{shape}")
+
+    def test_a_plan_with_nothing_to_reject_is_only_a_format_failure(self):
+        """The control: the same defects with nothing for the gatekeeper to object to are retried, then discarded as ever."""
+        good_plan, good_turn = json.dumps(PLAN), json.dumps(NO_CAST, ensure_ascii=False)
+        for defect_name, defect in self.DEFECTS.items():
+            for shape, text in self._shapes(self._with(PLAN, defect)).items():
+                session, endpoint = self._session(world(20), True, [text, text, good_plan, good_turn])
+                out = session.act("x")
+                self.assertTrue(out.startswith(S.DISCARDED_TURN), out)
+                self.assertIn("規劃格式不符", out)
+                self.assertEqual(len(endpoint.requests), 2, (defect_name, shape))           # both attempts were used
+                self.assertFalse(session.act("y").startswith(S.DISCARDED_TURN))
+
+    def test_the_writer_under_a_plan_proposes_a_flag_and_the_response_is_unusable_too(self):
+        good_plan, good_turn = json.dumps(PLAN), json.dumps(NO_CAST, ensure_ascii=False)
+        for defect_name, defect in self.DEFECTS.items():
+            for shape, text in self._shapes(self._with({**NO_CAST, "set_flags": ["undeclared"]}, defect)).items():
+                session, endpoint = self._session(world(20), True, [good_plan, text, good_turn])
+                self._assert_voided_at_once(session, endpoint, session.act("x"), 2, "計畫模式下敘事者不得提案旗標", f"{defect_name}/{shape}")
+
+    def test_the_writer_without_a_plan_proposes_a_flag_and_the_response_is_unusable_too(self):
+        good = json.dumps({**NO_CAST, "set_flags": []}, ensure_ascii=False)
+        for defect_name, defect in self.DEFECTS.items():
+            for shape, text in self._shapes(self._with({**NO_CAST, "set_flags": ["undeclared"]}, defect)).items():
+                session, endpoint = self._session(world(20), False, [text, good])
+                self._assert_voided_at_once(session, endpoint, session.act("x"), 1, "undeclared（未宣告）", f"{defect_name}/{shape}")
+
+    def test_the_writer_without_a_plan_leaves_out_a_needed_person_and_the_response_is_unusable_too(self):
+        tp, w = make_world(self.MET)
+        try:
+            good = json.dumps({**NO_CAST, "set_flags": []}, ensure_ascii=False)
+            for defect_name, defect in self.DEFECTS.items():
+                for shape, text in self._shapes(self._with({**NO_CAST, "set_flags": ["met"]}, defect)).items():
+                    w.flags.clear()
+                    session, endpoint = self._session(w, False, [text, good])
+                    out = session.act("x")
+                    self.assertTrue(out.startswith(S.DISCARDED_TURN), out)
+                    self.assertIn("met（需要的人物不在場）", out)
+                    self.assertEqual((len(endpoint.requests), w.flags, w.minute), (1, set(), 0), (defect_name, shape))
+        finally:
+            tp.__exit__()
+
+    def test_a_writer_response_nothing_objects_to_is_retried_and_an_unusable_one_is_not_repeated_back(self):
+        good_plan, good_turn = json.dumps(PLAN), json.dumps(NO_CAST, ensure_ascii=False)
+        unusable = '{"narration": ' + self.LONE + ', "present": [], "dialogue": [], "choices": ["a", "b"]}'
+        session, endpoint = self._session(world(20), True, [good_plan, unusable, good_turn])
+        self.assertFalse(session.act("x").startswith(S.DISCARDED_TURN))
+        retry = endpoint.requests[2]["messages"]                      # the second writer request
+        self.assertEqual([m["role"] for m in retry].count("assistant"), 0)       # nothing of the unusable object went back
+        self.assertNotIn("ud800", json.dumps(retry))
+        wrapped = "[" + json.dumps(NO_CAST, ensure_ascii=False) + "]"          # an ordinary wrapper is still repeated, as it was
+        session, endpoint = self._session(world(20), True, [good_plan, wrapped, good_turn])
+        self.assertFalse(session.act("x").startswith(S.DISCARDED_TURN))
+        self.assertEqual([m["role"] for m in endpoint.requests[2]["messages"]].count("assistant"), 1)
+
+    def test_an_object_that_was_never_decoded_has_nothing_to_judge(self):
+        """Nesting the parser itself cannot follow decodes nothing: it is a format failure, retried, as before."""
+        deep = "[" * 100000 + "]" * 100000
+        llm = S.LLM("http://127.0.0.1:9/v1", "m")
+        with mock.patch.object(llm.opener, "open", side_effect=ScriptedEndpoint([deep])):
+            with self.assertRaises(S.UnusableResponse) as cm:
+                llm.chat_json([{"role": "user", "content": "x"}], {"type": "object"}, "t")
+        self.assertIsNone(cm.exception.candidate)
+
+    def test_the_candidate_is_what_the_gatekeeper_would_have_judged(self):
+        llm = S.LLM("http://127.0.0.1:9/v1", "m")
+        cases = {"bare": ('{"set_flags": ["x"], "a": ' + self.LONE + '}', {"set_flags": ["x"], "a": chr(0xD800)}),
+                 "wrapped": ('[{"set_flags": ["x"], "a": ' + self.LONE + '}]', {"set_flags": ["x"], "a": chr(0xD800)}),
+                 "trailing": ('{"set_flags": ["x"], "a": ' + self.LONE + '} done', {"set_flags": ["x"], "a": chr(0xD800)}),
+                 "list of two": ('[{"a": ' + self.LONE + '}, {}]', None), "scalar": ('"' + BS + 'ud800"', None)}
+        for label, (text, want) in cases.items():
+            with mock.patch.object(llm.opener, "open", side_effect=ScriptedEndpoint([text])):
+                with self.assertRaises(S.UnusableResponse) as cm:
+                    llm.chat_json([{"role": "user", "content": "x"}], {"type": "object"}, "t")
+            self.assertEqual(cm.exception.candidate, want, label)
+            self.assertNotIn("ud800", str(cm.exception))
 
 
 # --------------------------------------------------------------------------- showing text on a terminal

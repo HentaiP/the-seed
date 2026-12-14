@@ -8,7 +8,7 @@
 | `zone-README.md` | 區域說明與「空間／地標」段 |
 | `environment.yaml` | 感官總線（sensory bus） |
 | `npc-persona.md` | NPC 卡（引擎讀的：`knows`／`does_not_know`、作息、邊界） |
-| `quest.md` | 任務與 `flag_rules` |
+| `quest.md` | 任務範本（選填的 `flag_rules` 不在範本裡，見 [`kernel/runtime/README.md`](../kernel/runtime/README.md)） |
 | `boss.md` / `skill.yaml` / `item.md` / `guild.md` / `audio.md` | 首領、技能、物品、公會、音訊 |
 
 ## `persona.md` — 敘事層的搭檔

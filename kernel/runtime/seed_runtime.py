@@ -36,6 +36,7 @@ Requires PyYAML. MIT (see LICENSE).
 from __future__ import annotations
 
 import argparse
+import errno
 import http.client
 import difflib
 import ipaddress
@@ -44,6 +45,7 @@ import math
 import os
 import random
 import re
+import stat
 import sys
 import unicodedata
 import urllib.error
@@ -322,19 +324,23 @@ def load_yaml(text: str, refuse_escaped_format: bool = False):
     return data
 
 
-def decoded_strings(data):
-    """Every string of a decoded YAML document, mapping keys included. Iterative: the document may be nested as deep
-    as the parser allowed, and walking it must not need more stack than parsing it did."""
+def decoded_nodes(data):
+    """Every node of a decoded document, mapping keys included. Iterative: the document may be nested as deep as the
+    parser allowed, and walking it must not need more stack than parsing it did."""
     stack = [data]
     while stack:
         node = stack.pop()
-        if isinstance(node, str):
-            yield node
-        elif isinstance(node, dict):
+        yield node
+        if isinstance(node, dict):
             stack.extend(node.values())
             stack.extend(node.keys())
         elif isinstance(node, (list, tuple, set, frozenset)):
             stack.extend(node)
+
+
+def decoded_strings(data):
+    """Every string of a decoded document (see `decoded_nodes`)."""
+    return (node for node in decoded_nodes(data) if isinstance(node, str))
 
 
 def decoded_text_problem(data, source: str | None = None) -> str | None:
@@ -487,12 +493,59 @@ def safe_file(path: Path, root: Path) -> bool:
     return path.is_file() and not path.is_symlink() and _inside(path, root)
 
 
-def read_text(path: Path, where: str, errors: list[str], limit: int | None = None) -> str | None:
+HAVE_DIR_FD = (hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
+               and all(f in os.supports_dir_fd for f in (os.open, os.stat, os.mkdir, os.unlink, os.rename)))
+
+
+def open_beneath(root, parts, directory: bool = False, create: bool = False) -> int:
+    """A read-only descriptor for `root/parts[0]/parts[1]/...`, reached by walking down from an opened `root`: each component
+    is opened relative to the descriptor of the one before it with O_NOFOLLOW, so no link is ever followed and a path that
+    is swapped for a link after it was checked cannot redirect the open. A file (the default) is checked with fstat before
+    anyone reads it, and only a regular file is returned; O_NONBLOCK keeps a FIFO swapped in from blocking the open. With
+    `directory` the last component is a directory too; with `create` a missing directory is made relative to its parent's
+    descriptor, so a new directory is never made through a link. A component is a plain name: `..`, `.`, an empty one or one
+    holding a separator would walk out of `root` or past a check, and is refused. Raises OSError. Needs HAVE_DIR_FD."""
+    if any(part in ("", ".", "..") or os.sep in part for part in parts):
+        raise OSError(errno.EINVAL, "not a plain path below the root")
+    base = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(root, base | os.O_DIRECTORY)
+    try:
+        for i, part in enumerate(parts):
+            want_dir = directory or i < len(parts) - 1
+            flags = base | os.O_NOFOLLOW | (os.O_DIRECTORY if want_dir else getattr(os, "O_NONBLOCK", 0))
+            try:
+                nxt = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if not (create and want_dir):
+                    raise
+                os.mkdir(part, dir_fd=fd)
+                nxt = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        if not directory and not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def read_text(path: Path, where: str, errors: list[str], limit: int | None = None, root: Path | None = None) -> str | None:
     """The file's text. At most `limit` bytes (default MAX_FILE_BYTES) are read, as bytes, before anything is
-    decoded or parsed; a longer file is an error and nothing more of it is touched."""
+    decoded or parsed; a longer file is an error and nothing more of it is touched. With `root` (the trusted pack root,
+    which `path` must lie below) the file is opened by `open_beneath`: containment is enforced by the open itself, not
+    by an earlier look at the path, so a file or directory replaced after that look cannot redirect the read outside the
+    pack. Where the platform has no such calls (not HAVE_DIR_FD) the read is a plain open and the caller's checks are
+    all there is."""
     limit = MAX_FILE_BYTES if limit is None else limit
     try:
-        with open(path, "rb") as f:
+        if root is not None and HAVE_DIR_FD:
+            if root not in path.parents:
+                raise OSError(errno.EXDEV, "outside the pack root")
+            f = os.fdopen(open_beneath(root, path.relative_to(root).parts), "rb")
+        else:
+            f = open(path, "rb")
+        with f:
             raw = f.read(limit + 1)
     except OSError as e:
         errors.append(f"{where}: cannot be read ({e.strerror or type(e).__name__})")
@@ -616,14 +669,15 @@ class Zone:
 # --------------------------------------------------------------------------- trust boundary
 
 def check_chain(zone: Path, boundary: Path) -> None:
-    """Zone must sit inside the trusted boundary with no symlinked directory in between."""
+    """Zone must sit inside the trusted boundary with no symlinked directory in between. A path is user input: it
+    reaches a message only through `safe_line`, so it cannot carry a terminal escape into the error."""
     if zone != boundary and boundary not in zone.parents:
-        raise SystemExit(f"zone {zone} is outside the trusted pack root {boundary} (use --pack-root)")
+        raise SystemExit(f"zone {safe_line(zone)} is outside the trusted pack root {safe_line(boundary)} (use --pack-root)")
     cur = boundary
     for part in zone.relative_to(boundary).parts:
         cur = cur / part
         if cur.is_symlink():
-            raise SystemExit(f"zone path contains a symlinked directory below the pack root: {cur}")
+            raise SystemExit(f"zone path contains a symlinked directory below the pack root: {safe_line(cur)}")
 
 
 def find_manifest(zone: Path, boundary: Path) -> Path | None:
@@ -664,9 +718,9 @@ def parse_frontmatter(text: str, where: str, errors: list[str], max_bytes: int |
     return meta, text[m.end():]
 
 
-def parse_manifest(path: Path, errors: list[str]) -> dict:
+def parse_manifest(path: Path, errors: list[str], root: Path | None = None) -> dict:
     where = "world-pack.yaml"
-    text = read_text(path, where, errors)
+    text = read_text(path, where, errors, root=root)
     if text is None:
         return {}
     try:
@@ -712,9 +766,9 @@ def parse_phases(items, where: str, errors: list[str]) -> list[Phase]:
     return out
 
 
-def parse_environment(path: Path, errors: list[str]) -> tuple[dict, list[Phase], list[tuple[str, list[Phase]]]]:
+def parse_environment(path: Path, errors: list[str], root: Path | None = None) -> tuple[dict, list[Phase], list[tuple[str, list[Phase]]]]:
     where = "environment.yaml"
-    text = read_text(path, where, errors)
+    text = read_text(path, where, errors, root=root)
     if text is None:
         return {}, [], []
     try:
@@ -761,10 +815,10 @@ def parse_environment(path: Path, errors: list[str]) -> tuple[dict, list[Phase],
     return env, primary, extra
 
 
-def parse_npc(path: Path, errors: list[str]) -> Npc | None:
+def parse_npc(path: Path, errors: list[str], root: Path | None = None) -> Npc | None:
     where = f"npcs/{path.name}"
     before = len(errors)
-    text = read_text(path, where, errors)
+    text = read_text(path, where, errors, root=root)
     if text is None:
         return None
     reject_format_characters(text, where, errors)    # names are identities: two that look alike must not differ
@@ -902,6 +956,9 @@ def parse_anchor_table(section: str, where: str, errors: list[str]) -> list[tupl
     for i, cells in enumerate(rows[2:], start=1):
         if len(cells) != 3:
             errors.append(f"{where}: {label} row {i} must have exactly 3 columns")
+        elif tuple(cells) == PERSONA_ANCHOR_COLUMNS or all(TABLE_RULE_RE.match(c) for c in cells):
+            errors.append(f"{where}: {label} row {i} repeats the header or the separator row (a second table right after the "
+                          "first one?)")
         elif not all(has_visible_text(c) for c in cells):      # a cell of invisible characters is empty
             errors.append(f"{where}: {label} row {i} has an empty cell")
         else:
@@ -927,7 +984,7 @@ def split_anchor_section(body: str, where: str, errors: list[str]) -> tuple[str,
         errors.append(f"{where}: {PERSONA_ANCHOR_HEADING[3:]} may appear only once (found {len(hits)} headings)")
         return body, None
     start = hits[0]
-    if lines[start].strip() != PERSONA_ANCHOR_HEADING:
+    if lines[start] != PERSONA_ANCHOR_HEADING:      # literally: padding before or after it is a near miss like any other
         errors.append(f"{where}: the section heading must be exactly `{PERSONA_ANCHOR_HEADING}`")
         return body, None
     end = next((i for i in range(start + 1, len(lines)) if ANCHOR_SECTION_END_RE.match(shown[i])), len(lines))
@@ -951,10 +1008,10 @@ def strip_html_comments(text: str) -> tuple[str, bool]:
         i = end + 3
 
 
-def parse_persona(path: Path, errors: list[str]) -> Persona | None:
+def parse_persona(path: Path, errors: list[str], root: Path | None = None) -> Persona | None:
     where = f"personas/{path.name}"
     before = len(errors)
-    text = read_text(path, where, errors)      # bounded binary read: nothing larger than MAX_FILE_BYTES is decoded
+    text = read_text(path, where, errors, root=root)      # bounded binary read: nothing larger than MAX_FILE_BYTES is decoded
     if text is None:
         return None
     reject_format_characters(text, where, errors)   # listed with the rest: the file is still read, its other errors show too
@@ -984,7 +1041,7 @@ def parse_persona(path: Path, errors: list[str]) -> Persona | None:
         return None             # an oversized body is not walked any further
     lines = body.splitlines()
     shown = [visible_form(ln) for ln in lines]      # what a reader sees: every check below looks at this, not at raw text
-    if any("```" in v or v.lstrip().startswith("~~~") for v in shown):
+    if any("```" in v or "~~~" in v for v in shown):      # anywhere in a visible line (a quote or a list item too), as for backticks
         errors.append(f"{where}: the body must be prose (code fences are refused)")
     for head in (v.lstrip() for v in shown):    # the body is data: it may not forge a delimiter or a section
         tag = next((t for t in PERSONA_FORBIDDEN_TAGS if head.startswith(t)), None)
@@ -1022,10 +1079,10 @@ def validate_rule(name: str, rule, where: str, errors: list[str]) -> dict | None
     return rule if len(errors) == before else None
 
 
-def parse_quest(path: Path, errors: list[str]) -> Quest | None:
+def parse_quest(path: Path, errors: list[str], root: Path | None = None) -> Quest | None:
     where = f"quests/{path.name}"
     before = len(errors)
-    text = read_text(path, where, errors)
+    text = read_text(path, where, errors, root=root)
     if text is None:
         return None
     meta, body = parse_frontmatter(text, where, errors)
@@ -1081,24 +1138,30 @@ def _files(folder: Path, root: Path, errors: list[str]) -> list[Path]:
     return out
 
 
+def single_root(path: Path) -> Path:
+    """`path` with a leading `//` spelled `/`. POSIX leaves exactly two leading slashes implementation-defined and pathlib
+    keeps them, but on Linux `//x` and `/x` are one place: a comparison of path components must not tell them apart."""
+    return Path(os.sep, *path.parts[1:]) if path.anchor == os.sep * 2 else path
+
+
 def load_zone(path: Path, boundary: Path | None = None) -> Zone:
     """Load and fully validate a zone. `boundary` is the trusted pack root (default: cwd).
     Zone.errors is empty only if everything matches the Seed formats."""
     raw_root = Path(boundary if boundary is not None else os.getcwd())
-    given = raw_root if raw_root.is_absolute() else Path(os.getcwd()) / raw_root   # no '..' collapsing yet
+    given = single_root(raw_root if raw_root.is_absolute() else Path(os.getcwd()) / raw_root)   # no '..' collapsing yet
     boundary = Path(os.path.realpath(given))                                         # resolve in filesystem order
-    raw_zone = Path(path) if Path(path).is_absolute() else Path(os.getcwd()) / Path(path)
+    raw_zone = single_root(Path(path) if Path(path).is_absolute() else Path(os.getcwd()) / Path(path))
     for prefix in (given, boundary):  # textual prefix (given or canonical spelling): rebase onto the real root
         if raw_zone.parts[:len(prefix.parts)] == prefix.parts:
             suffix = raw_zone.parts[len(prefix.parts):]
             if ".." in suffix:
-                raise SystemExit(f"zone path must not use '..' below the pack root: {path}")
+                raise SystemExit(f"zone path must not use '..' below the pack root: {safe_line(path)}")
             path = boundary.joinpath(*suffix)
             break
     else:
-        raise SystemExit(f"zone {raw_zone} is outside the trusted pack root {given} (use --pack-root)")
+        raise SystemExit(f"zone {safe_line(raw_zone)} is outside the trusted pack root {safe_line(given)} (use --pack-root)")
     if not path.is_dir():
-        raise SystemExit(f"zone directory not found: {path}")
+        raise SystemExit(f"zone directory not found: {safe_line(path)}")
     check_chain(path, boundary)
     errors: list[str] = []
     mdir = find_manifest(path, boundary)
@@ -1111,11 +1174,11 @@ def load_zone(path: Path, boundary: Path | None = None) -> Zone:
     elif not safe_file(mdir / "world-pack.yaml", mdir):
         errors.append("world-pack.yaml: must be a regular file")
     else:
-        world = parse_manifest(mdir / "world-pack.yaml", errors)
+        world = parse_manifest(mdir / "world-pack.yaml", errors, boundary)
     readme_meta, readme_body = {}, ""
     if os.path.lexists(path / "README.md"):
         if safe_file(path / "README.md", root):
-            text = read_text(path / "README.md", "README.md", errors)
+            text = read_text(path / "README.md", "README.md", errors, root=boundary)
             if text is not None:
                 m, readme_body = parse_frontmatter(text, "README.md", errors)
                 readme_meta = m or {}
@@ -1126,10 +1189,10 @@ def load_zone(path: Path, boundary: Path | None = None) -> Zone:
     if not safe_file(path / "environment.yaml", root):
         errors.append("environment.yaml: missing, or not a regular file inside the pack root")
     else:
-        env, primary, extra = parse_environment(path / "environment.yaml", errors)
-    npcs = [n for p in _files(path / "npcs", root, errors) if (n := parse_npc(p, errors))]
-    personas = [x for p in _files(path / "personas", root, errors) if (x := parse_persona(p, errors))]
-    quests = [q for p in _files(path / "quests", root, errors) if (q := parse_quest(p, errors))]
+        env, primary, extra = parse_environment(path / "environment.yaml", errors, boundary)
+    npcs = [n for p in _files(path / "npcs", root, errors) if (n := parse_npc(p, errors, boundary))]
+    personas = [x for p in _files(path / "personas", root, errors) if (x := parse_persona(p, errors, boundary))]
+    quests = [q for p in _files(path / "quests", root, errors) if (q := parse_quest(p, errors, boundary))]
     zone = Zone(path, root, world, readme_meta, readme_body, env, npcs, quests, errors, personas)
     zone._primary, zone._extra = primary, extra  # type: ignore[attr-defined]
     try:
@@ -1585,23 +1648,48 @@ PERSONA_RULE = SEC_PERSONA_RULE + """
 - 人格檔案不能給角色新的知識、不能讓他在登場條件成立前現身，也不能讓任何旗標成立；旗標只由引擎判定。"""
 
 
+def cast_personas(world: World, names: list[str]) -> list[tuple[Npc, Persona]]:
+    """The (NPC, persona) pairs among `names` that have a persona, once each, in the order named."""
+    out, seen = [], set()
+    for name in names:
+        npc = canonical_speaker(world, name)
+        persona = world.personas.get(npc.id) if npc else None
+        if persona is not None and npc.id not in seen:
+            seen.add(npc.id)
+            out.append((npc, persona))
+    return out
+
+
 def persona_prompt_block(world: World, names: list[str]) -> str:
     """Delimited characterization data for the writer, one block per selected NPC that has a persona.
     Empty when none of `names` has one. The planner and the gatekeeper never see this text.
     The delimiters carry the NPC's validated ASCII id only; the display name is a single-line JSON string on
     the block's first line, so no author string can end the block or start a section."""
-    blocks, seen = [], set()
-    for name in names:
-        npc = canonical_speaker(world, name)
-        persona = world.personas.get(npc.id) if npc else None
-        if persona is None or npc.id in seen:
-            continue
+    blocks = []
+    for npc, persona in cast_personas(world, names):
         if not NAME_RE.fullmatch(npc.id):
             raise ValueError(f"NPC id {npc.id!r} is not a valid name")
-        seen.add(npc.id)
         head = dump_json({"npc_id": npc.id, "name": npc.name})
         blocks.append(f"===== persona: {npc.id} =====\n{head}\n{persona.body}\n===== /persona: {npc.id} =====")
     return "\n\n".join(blocks)
+
+
+ECHO_CHARS = 8      # a run of this many letters or ideographs shared with a persona body counts as an echo of it
+
+
+def persona_gist(text: str) -> str:
+    """The letters, digits and ideographs of `text`, width- and case-folded: what two texts share when they use the same
+    words however those are spaced, punctuated or styled."""
+    return "".join(c for c in unicodedata.normalize("NFKC", visible_form(text)) if c.isalnum()).casefold()
+
+
+def echoes_persona(text: str, gists) -> bool:
+    """Whether `text` repeats a run of ECHO_CHARS or more of one of the persona `gists` (a gist shorter than that: all of
+    it). This follows the words, wherever they turn up: an echo is found in a turn that carried no persona block of its
+    own, because the writer repeated what an earlier turn had echoed. A paraphrase shares no such run and is not found."""
+    mine = persona_gist(text)
+    runs = {mine[i:i + ECHO_CHARS] for i in range(len(mine) - ECHO_CHARS + 1)}
+    return any(g in mine if len(g) < ECHO_CHARS else any(r in g for r in runs) for g in gists if g)
 
 
 # --------------------------------------------------------------------------- schemas & output checks
@@ -1757,7 +1845,13 @@ class UnusableResponse(ValueError):
     """The response is JSON, but nothing can be done with it safely: it nests deeper than the parser (or any code that
     walks the result) can follow, or it holds text that is not valid Unicode. It is a format failure like any other
     (`DECODE_ERRORS`): the call is retried or ends as an error, the run goes on. The class is the whole message; nothing
-    of the response is quoted."""
+    of the response is quoted. When an object was decoded, `candidate` is that object (the inner one of a one-element
+    array): the gatekeeper judges its flag and cast proposals first, as for `MalformedResponse`, so being unusable can
+    never hide a proposal it would have rejected. It is for judging only: it is never echoed or stored."""
+
+    def __init__(self, why: str, candidate: dict | None = None):
+        super().__init__(why)
+        self.candidate = candidate
 
 
 MAX_RESPONSE_DEPTH = 16      # nesting a decoded response may have; the schemas the engine sends are four levels deep at most
@@ -1800,18 +1894,25 @@ def parse_model_json(text: str):
     duplicate keys and a complete object followed by other text keep their classes (`MalformedResponse` carries the
     object, so the gatekeeper still judges it), and nesting past the parser's limit, nesting past MAX_RESPONSE_DEPTH and
     text that is not valid Unicode are `UnusableResponse`, never a `RecursionError` that would end the whole run."""
+    trailing = False
     try:
         try:
             obj = json.loads(text, object_pairs_hook=_pairs_hook)
         except json.JSONDecodeError:
-            cand, _ = json.JSONDecoder(object_pairs_hook=_pairs_hook).raw_decode(text)
-            if isinstance(cand, dict):
-                check_decoded_json(cand)
-                raise MalformedResponse("trailing text after the JSON object", cand) from None
-            raise
-    except RecursionError:
+            obj, _ = json.JSONDecoder(object_pairs_hook=_pairs_hook).raw_decode(text)
+            if not isinstance(obj, dict):
+                raise
+            trailing = True
+    except RecursionError:      # nothing was decoded: there is no object to judge
         raise UnusableResponse("nesting is too deep") from None
-    check_decoded_json(obj)
+    try:
+        check_decoded_json(obj)
+    except UnusableResponse as e:
+        inner = obj[0] if isinstance(obj, list) and len(obj) == 1 else obj      # what `unwrap` would have judged
+        e.candidate = inner if isinstance(inner, dict) else None
+        raise
+    if trailing:
+        raise MalformedResponse("trailing text after the JSON object", obj)
     return unwrap(obj)
 
 
@@ -1840,6 +1941,8 @@ def check_extra_body(extra: dict) -> None:
     if reserved:
         raise ValueError("may not set " + ", ".join(reserved)
                          + " (the client sets these request fields itself; use the dedicated option)")
+    if any(isinstance(n, float) and not math.isfinite(n) for n in decoded_nodes(extra)):   # json.loads reads NaN and 1e999
+        raise ValueError("may not hold NaN, Infinity or a number too large for JSON such as 1e999 (not valid JSON on the wire)")
 
 
 def request_parameters(extra: dict | None = None, max_tokens: int = DEFAULT_MAX_TOKENS) -> dict:
@@ -1851,6 +1954,7 @@ def request_parameters(extra: dict | None = None, max_tokens: int = DEFAULT_MAX_
 
 UNPARSEABLE_ENDPOINT = "（無法解析的端點）"
 BAD_BASE_URL = "base URL must be http(s)://host/... (the value is not echoed: it may carry credentials)"
+BAD_BASE_PARTS = "base URL may not carry user:password@ credentials or a #fragment (the value is not echoed)"
 
 
 def _split_endpoint(url) -> tuple[urllib.parse.SplitResult, str | None, int | None]:
@@ -1921,7 +2025,11 @@ class LLM:
         parsed, host, _ = _split_endpoint(base_url)     # the port is checked here too, not at the first request
         if parsed.scheme not in ("http", "https") or not host:
             raise ValueError(BAD_BASE_URL) from None
-        self.url = base_url.rstrip("/") + "/chat/completions"
+        if "@" in parsed.netloc or "#" in base_url:      # userinfo never reaches a request, and a fragment would swallow the path
+            raise ValueError(BAD_BASE_PARTS) from None
+        # The endpoint is appended to the path of the parsed URL; a query stays a query (`/v1?api-version=1`).
+        self.url = (f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}/chat/completions"
+                    + ("?" + parsed.query if parsed.query else ""))
         self.model, self.api_key, self.temperature = model, api_key, temperature
         try:
             check_extra_body(extra or {})
@@ -1942,7 +2050,8 @@ class LLM:
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        req = urllib.request.Request(self.url, data=json.dumps(body).encode(), headers=headers, method="POST")
+        req = urllib.request.Request(self.url, data=json.dumps(body, allow_nan=False).encode(), headers=headers,
+                                     method="POST")
         with self.opener.open(req, timeout=self.timeout) as resp:
             try:
                 data = json.load(resp)
@@ -1995,10 +2104,13 @@ class Session:
         # echo persona text). The planner's holds the player's actions and the plans the engine validated and
         # committed: nothing the writer produced is ever copied into it.
         self.history: list[dict] = []
-        # One flag per committed turn, in step with `history`: did that turn's writer request carry a persona block? The
-        # prose of such a turn can echo persona text, so the rule that keeps persona text a piece of data travels with
-        # every writer request whose history window still holds one (see `_writer_request`).
+        # One flag per committed turn, in step with `history`: does the turn hold persona text? It does when its writer
+        # request carried a persona block (its prose can echo the text), or when what it wrote or was asked repeats a
+        # persona body, by content (`echoes_persona`): the writer can repeat an echo in a turn that carries no block of its
+        # own. The rule that keeps persona text a piece of data travels with every writer request whose history window
+        # still holds such a turn (see `_writer_request`).
         self.history_persona: list[bool] = []
+        self._sent: dict[str, str] = {}           # npc id -> gist of the persona body some committed request carried
         self.planner_history: list[dict] = []
         self.planner_recent = ""                  # the planner's own last plan text: what its place lookup matches
         self.last_outcome: dict | None = None     # what the engine confirmed for the last committed turn
@@ -2027,18 +2139,18 @@ class Session:
         return self._writer_request(player_input, cast_names)[0]
 
     def _persona_in_history(self) -> bool:
-        """Whether the history window the writer is sent holds a turn whose request carried a persona block."""
+        """Whether the history window the writer is sent holds a turn with persona text (see `history_persona`)."""
         return bool(self.history_turns) and any(self.history_persona[-self.history_turns:])
 
-    def _writer_request(self, player_input: str, cast_names: list[str]) -> tuple[list[dict], bool]:
-        """(messages, whether they carry a persona block). The rule that keeps persona text characterization data rides with
-        the block, and also with every request whose history still holds a turn that carried one: the writer's own prose
-        from that turn is part of its context and can echo persona text after the persona has left the cast."""
-        block = persona_prompt_block(self.world, cast_names)
-        msgs = self.messages_for(player_input, persona_block=block)
-        if block or self._persona_in_history():
+    def _writer_request(self, player_input: str, cast_names: list[str]) -> tuple[list[dict], list[tuple[Npc, Persona]]]:
+        """(messages, the (NPC, persona) pairs whose block they carry). The rule that keeps persona text characterization
+        data rides with the block, and also with every request whose history still holds persona text: the writer's own
+        prose from such a turn is part of its context and can echo persona text after the persona has left the cast."""
+        carried = cast_personas(self.world, cast_names)
+        msgs = self.messages_for(player_input, persona_block=persona_prompt_block(self.world, cast_names))
+        if carried or self._persona_in_history():
             msgs[0] = {"role": "system", "content": msgs[0]["content"] + "\n" + PERSONA_RULE}
-        return msgs, bool(block)
+        return msgs, carried
 
     def planner_messages(self, player_input: str) -> list[dict]:
         """The planner's whole request. It is built from the engine state, the author's data, the player's actions,
@@ -2105,7 +2217,7 @@ class Session:
             except DuplicateKeyError:
                 notes.append("（規劃輸出損壞：JSON 物件含重複的鍵）")
                 return None
-            except MalformedResponse as e:  # judge the inner object, then reject the wrapper
+            except (MalformedResponse, UnusableResponse) as e:  # judge the object that was found, then reject the response
                 plan, malformed = normalize_names(self.world, e.candidate, ("on_stage",)), True
             except DECODE_ERRORS:
                 plan = None
@@ -2149,13 +2261,13 @@ class Session:
         if self.llm is None:
             raise RuntimeError("--base-url and --model are required to play; use --dry-run to inspect prompts")
         notes: list[str] = []
-        plan = None
-        carried = False         # whether this turn's writer request carries a persona block
+        plan, stage = None, None    # stage: the cast the planner was validated for; with a plan it alone decides who is present
+        carried: list[tuple[Npc, Persona]] = []     # the persona blocks this turn's writer request carries
         if self.plan:
             planned = self._plan(self.planner_messages(player_input), notes)
             if planned is None:
                 return self._discard(notes)
-            plan, _ = planned
+            plan, stage = planned
             cast_names = list(plan.get("on_stage") or [])
             msgs, carried = self._writer_request(player_input, cast_names)
             msgs[-1] = {"role": "user", "content": msgs[-1]["content"] + "\n" + SEC_PLAN + "\n" + dump_json(plan)}
@@ -2169,7 +2281,7 @@ class Session:
         plan_flags = list(plan.get("set_flags") or []) if plan else None
         obj, text, cast, accepted_preview = None, "", set(), []
         for attempt in range(self.attempts):  # retries only for format, prose and transport problems
-            raw, malformed = None, False
+            raw, malformed, echo = None, False, True        # echo: whether `raw` may be sent back with a retry note
             try:
                 raw = normalize_names(self.world, unwrap(self.llm.chat_json(msgs, schema, "turn")), ("present", "dialogue"))
             except DuplicateKeyError:
@@ -2177,6 +2289,8 @@ class Session:
                 return self._discard(notes)
             except MalformedResponse as e:  # judge the inner object, then reject the wrapper
                 raw, malformed = normalize_names(self.world, e.candidate, ("present", "dialogue")), True
+            except UnusableResponse as e:   # judge what could be decoded, then reject it; it is never repeated to the model
+                raw, malformed, echo = normalize_names(self.world, e.candidate, ("present", "dialogue")), True, False
             except DECODE_ERRORS:
                 raw = None
             except TRANSPORT_ERRORS as e:
@@ -2184,12 +2298,16 @@ class Session:
                 continue
             problem = "上一段輸出格式不正確，請照 schema 重新輸出。"
             if isinstance(raw, dict):
-                flag_problems = self._flag_problem(raw, self._ids(raw.get("present", []))[0], plan_flags)
+                # With a plan the validated stage is the cast; the writer's `present` can only narrow who speaks. Without
+                # one the writer's `present` is the only cast there is.
+                flag_problems = self._flag_problem(raw, stage if stage is not None else self._ids(raw.get("present", []))[0],
+                                                   plan_flags)
                 if flag_problems:  # never retried: the rejected outcome gets no second attempt this turn
                     notes.append("⛔ 守門拒絕（" + "、".join(flag_problems) + "），本回合作廢")
                     return self._discard(notes)
                 if not malformed and valid_turn(raw, shape_schema(schema)):
-                    cand, cast = self._scene(raw)
+                    cand, shown = self._scene(raw)
+                    cast = shown if stage is None else stage
                     text = render_turn(cand)
                     problem = self._violation(text, prev)
                     if problem is None:
@@ -2201,7 +2319,7 @@ class Session:
                     problem = "上一段輸出不符合 schema（必填欄位、未知欄位、人物名單或選項數），請重新輸出。"
             notes.append("（引擎退回：" + problem.split("。")[0][:60] + "）")
             if attempt + 1 < self.attempts:
-                if raw is not None:
+                if raw is not None and echo:
                     msgs = msgs + [{"role": "assistant", "content": json.dumps(_jsonable(raw), ensure_ascii=False)}]
                 msgs = msgs + [{"role": "user", "content": SEC_NOTE + problem}]
         if obj is None:
@@ -2218,7 +2336,8 @@ class Session:
         self.last_plan = plan
         self.world.last_reply = text[-600:]
         self.history += [{"role": "user", "content": player_input}, {"role": "assistant", "content": text}]
-        self.history_persona.append(carried)
+        self._sent.update({npc.id: persona_gist(persona.body) for npc, persona in carried})
+        self.history_persona.append(bool(carried) or echoes_persona(player_input + "\n" + text, self._sent.values()))
         if plan is not None:
             self._record_planner(player_input, plan, accepted, cast)
         self.turn += 1
@@ -2231,7 +2350,7 @@ class Session:
 
 def run_audit(root: Path, strict: bool = False) -> tuple[str, int]:
     if not root.is_dir():
-        return f"audit root not found: {root}", 2
+        return f"audit root not found: {safe_line(root)}", 2
     discovery: list[str] = []
     zone_dirs = find_zone_dirs(root, discovery)
     lines = ["# World-pack validation", "",
@@ -2269,6 +2388,17 @@ def run_audit(root: Path, strict: bool = False) -> tuple[str, int]:
 # --------------------------------------------------------------------------- CLI
 
 HELP = "指令：/look（不耗時） /wait 分鐘 /time /flags /npcs /quests /quit；其他輸入都是行動，每回合推進 {m} 分鐘。"
+
+
+def finite_number(text: str) -> float:
+    """An argparse type: a number that JSON can carry (`nan`, `inf` and `1e999` would put invalid JSON on the wire)."""
+    try:
+        value = float(text)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value):
+        raise argparse.ArgumentTypeError("must be a finite number")
+    return value
 
 
 def handle_command(s: Session, line: str) -> str | None:
@@ -2312,7 +2442,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--model", default=os.environ.get("SEED_LLM_MODEL"))
     ap.add_argument("--extra-body", default="{}", help="extra request JSON object, e.g. '{\"top_p\":0.9}' (may not set "
                          + ", ".join(RESERVED_BODY_KEYS) + ")")
-    ap.add_argument("--temperature", type=float, default=0.8)
+    ap.add_argument("--temperature", type=finite_number, default=0.8)
     ap.add_argument("--seed", type=int, default=0,
                     help="seeds the engine's weather only; it is not sent to the model, whose replies vary from run to run")
     ap.add_argument("--start-minute", type=int, default=0)
