@@ -48,7 +48,7 @@ class SessionTests(unittest.TestCase):
         result = session.act("我四處看看。")
         self.assertIsInstance(result, TurnResult)
         self.assertEqual((result.status, result.committed, result.flags_set, result.notes, result.world_snapshot),
-                         ("committed", True, (), (), None))
+                         ("committed", True, (), (), session.world.snapshot()))
         self.assertTrue(result.text.startswith("你走到燈守塔下"))
         self.assertIn("艾德溫：「燈芯還在，油沒了。」", result.text)
         self.assertEqual(result.render(), result.text)
@@ -62,6 +62,7 @@ class SessionTests(unittest.TestCase):
         self.assertIn("mw_beast_slain", result.notes[0])
         self.assertEqual(result.render(), DISCARDED_TURN + "\n" + result.notes[0])
         self.assertEqual((session.turn, session.world.minute, session.world.flags), (0, 0, set()))
+        self.assertEqual(result.world_snapshot, session.world.snapshot())             # the unchanged state
 
     def test_the_options_are_keywords_and_a_model_can_come_in_a_set(self):
         models = SimpleNamespace(text=Scripted(PLAN, SCENE))

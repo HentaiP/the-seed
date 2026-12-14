@@ -30,8 +30,8 @@ DISCARDED_TURN = "（引擎：本回合不符合世界規則，已作廢，世�
 class TurnResult:
     """What one turn did. `status` is "committed" or "discarded" (a discarded turn changed nothing); `text` is what the
     player is shown (empty when discarded); `flags_set` holds the world flag the turn established, if any; `notes` are the
-    engine's own lines about the turn (retries, refusals, the flag), in order. `world_snapshot` is reserved for the save
-    format and stays None for now."""
+    engine's own lines about the turn (retries, refusals, the flag), in order. `world_snapshot` is `World.snapshot()` after
+    the turn (for a discarded turn, the unchanged state): what a save file stores."""
 
     status: str
     text: str
@@ -200,9 +200,8 @@ class Session:
                  if has_visible_text(clean_line(d["line"]))]
         return {**obj, "dialogue": lines}, present
 
-    @staticmethod
-    def _discard(notes: list[str]) -> "TurnResult":
-        return TurnResult("discarded", "", (), tuple(notes))
+    def _discard(self, notes: list[str]) -> "TurnResult":
+        return TurnResult("discarded", "", (), tuple(notes), self.world.snapshot())
 
     def _violation(self, text: str, prev: str) -> str | None:
         if self.world.zone.magic_system == "none":
@@ -335,4 +334,4 @@ class Session:
         self.turn += 1
         if advance:
             self.world.advance(self.minutes_per_turn)
-        return TurnResult("committed", text, tuple(accepted), tuple(notes))
+        return TurnResult("committed", text, tuple(accepted), tuple(notes), self.world.snapshot())

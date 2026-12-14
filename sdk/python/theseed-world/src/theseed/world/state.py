@@ -14,6 +14,9 @@ from theseed.core.types import Npc, Persona, Phase, Zone
 PLACE_RE = re.compile(r"^(\s*)[-*]\s+\*\*([^*]+)\*\*")
 MAP_SECTION_RE = re.compile(r"空間|地圖|地形|拓撲|地標|Map|Layout|Spatial", re.I)
 WEATHER_SLOT_MIN = 30
+SNAPSHOT_VERSION = 1
+SNAPSHOT_KEYS = ("version", "world_id", "zone_id", "seed", "minute", "flags", "last_reply")
+LAST_REPLY_CHARS = 600            # what the place lookup keeps of the last reply
 
 
 def phase_at(phases: list[Phase], minute: int) -> tuple[Phase, int, int]:
@@ -76,14 +79,52 @@ class World:
     def advance(self, minutes: int) -> None:
         self.minute += max(0, int(minutes))
 
+    def cycle_minutes(self) -> int:
+        """How long one loop of the main cycle (one day of this world) lasts."""
+        return sum(p.minutes for p in self.phases)
+
     # save format
+    def zone_identity(self) -> tuple[str | None, str | None]:
+        """(world id, zone id) as the pack states them: what a snapshot is checked against when it is restored."""
+        world_id = self.zone.world.get("world_id")
+        zone_id = self.zone.env.get("zone_id") or self.zone.readme_meta.get("zone_id")
+        return (world_id if isinstance(world_id, str) else None, zone_id if isinstance(zone_id, str) else None)
+
     def snapshot(self) -> dict:
-        """The world's state as plain JSON data (clock, flags, cycles), for a save file. Not implemented yet."""
-        raise NotImplementedError("World.snapshot() is not implemented yet")
+        """The world's state as plain JSON data, its keys always in the order of SNAPSHOT_KEYS: what a save file holds and
+        what golden tests compare. It is what the engine decided and nothing derived: the clock (`minute`), the seed of the
+        weather, the established flags (sorted) and the tail of the last reply the place lookup matches against. The phase,
+        the other cycles, the weather, the temperature and who may appear all follow from these and the zone."""
+        world_id, zone_id = self.zone_identity()
+        return {"version": SNAPSHOT_VERSION, "world_id": world_id, "zone_id": zone_id, "seed": self.seed,
+                "minute": self.minute, "flags": sorted(self.flags), "last_reply": self.last_reply}
 
     def restore(self, snapshot: dict) -> None:
-        """Set the world's state back to what `snapshot()` returned. Not implemented yet."""
-        raise NotImplementedError("World.restore() is not implemented yet")
+        """Set the world back to what `snapshot()` returned. The snapshot is checked whole before anything changes
+        (ValueError naming the rule, and the world untouched): exactly the snapshot's keys, this version, this world and
+        zone, integers for the seed and a minute that is not negative, flags this zone declares, each once and no two that
+        exclude each other, and a last reply of at most LAST_REPLY_CHARS characters."""
+        if not isinstance(snapshot, dict) or set(snapshot) != set(SNAPSHOT_KEYS):
+            raise ValueError(f"a world snapshot has exactly the keys {list(SNAPSHOT_KEYS)}")
+        if snapshot["version"] != SNAPSHOT_VERSION:
+            raise ValueError(f"this engine restores world snapshots of version {SNAPSHOT_VERSION}")
+        if (snapshot["world_id"], snapshot["zone_id"]) != self.zone_identity():
+            raise ValueError("the snapshot is of another world or zone")
+        seed, minute, flags, last = snapshot["seed"], snapshot["minute"], snapshot["flags"], snapshot["last_reply"]
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise ValueError("the seed must be an integer")
+        if isinstance(minute, bool) or not isinstance(minute, int) or minute < 0:
+            raise ValueError("the minute must be an integer that is not negative")
+        if not isinstance(flags, list) or not all(isinstance(f, str) for f in flags) or len(set(flags)) != len(flags):
+            raise ValueError("the flags must be a list of distinct names")
+        undeclared = sorted(set(flags) - self.allowed_flags)
+        if undeclared:
+            raise ValueError(f"this zone declares no flag {undeclared[0]!r}")
+        if any(pair <= set(flags) for pair in self.exclusive):
+            raise ValueError("the snapshot holds two flags that exclude each other")
+        if not isinstance(last, str) or len(last) > LAST_REPLY_CHARS:
+            raise ValueError(f"the last reply must be text of at most {LAST_REPLY_CHARS} characters")
+        self.seed, self.minute, self.flags, self.last_reply = seed, minute, set(flags), last
 
     def clock_text(self) -> str:
         p, t, cycle = self.phase()
