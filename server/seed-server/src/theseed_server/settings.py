@@ -11,9 +11,10 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
-import math
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+
+from theseed.core.numeric import finite_number
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
@@ -58,7 +59,7 @@ class Settings:
                 raise ValueError(f"{name} must be at least 1")
         for name in ("request_timeout_seconds", "read_timeout_seconds", "session_idle_seconds", "health_cache_seconds"):
             value = getattr(self, name)
-            if not math.isfinite(value) or value <= 0:
+            if not finite_number(value) or value <= 0:
                 raise ValueError(f"{name} must be a positive number of seconds")
         if self.max_connections < self.max_concurrency:
             raise ValueError("max_connections must be at least max_concurrency")

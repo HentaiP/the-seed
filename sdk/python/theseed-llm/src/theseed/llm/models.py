@@ -32,6 +32,7 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+from theseed.core.numeric import finite_number
 from theseed.core.text import decoded_nodes
 
 from .adapters import OpenAIEmbedding, OpenAISpeech, OpenAITranscription
@@ -113,8 +114,7 @@ def _text(value, label: str) -> str:
 
 
 def _number(value, label: str, low: float, high: float, integer: bool = False):
-    if (isinstance(value, bool) or not isinstance(value, (int, float)) or (integer and not isinstance(value, int))
-            or not math.isfinite(value) or not low <= value <= high):
+    if not finite_number(value) or (integer and not isinstance(value, int)) or not low <= value <= high:
         kind = "an integer" if integer else "a number"
         raise ValueError(f"{label} must be {kind} from {low:g} to {high:g}")
     return value

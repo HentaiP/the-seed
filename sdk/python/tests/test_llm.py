@@ -123,6 +123,19 @@ class FakeTests(unittest.TestCase):
         self.assertEqual([c["name"] for c in model.calls], ["turn_plan", "turn", "turn", "turn"])
         self.assertEqual(model.calls[0]["temperature"], 0.3)
 
+    def test_a_number_too_large_for_a_float_is_a_validation_failure_not_a_crash(self):
+        """JSON integers have no size: one of 401 digits is a number that float() cannot hold. Wherever the contracts
+        check a number it is refused the way any wrong number is, never an OverflowError out of the check."""
+        from theseed.llm.decision import check_result
+        from theseed.llm.models import ModelSet as Models
+        huge = 10 ** 401
+        result = check_result({"q": {"type": "yes_no", "instructions": "x", "criteria": {}}},
+                              {"status": "selected", "answers": {"q": {"yes": True, "probability": huge}}})
+        self.assertEqual(result["status"], "error")
+        for section in ({"timeout": huge}, {"temperature": huge}, {"max_tokens": huge}, {"temperature": -huge}):
+            with self.subTest(section), self.assertRaises(ValueError):
+                Models.from_config({"text": {"model": "m", "base_url": "http://127.0.0.1:9/v1", **section}}, environ={})
+
     def test_a_wrapped_object_with_trailing_text_is_found_and_judged(self):
         """Two defects at once (a one-object array, then other text) still give the object, for the gatekeeper."""
         from theseed.llm.replies import parse_model_json

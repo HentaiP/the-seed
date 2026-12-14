@@ -446,6 +446,9 @@ class SettingsTests(unittest.TestCase):
                     Settings(**{**base.__dict__, **change}).check()
                 self.assertIn(why, str(caught.exception))
         self.assertEqual(Settings(**{**base.__dict__, "host": "::1"}).check().host, "::1")
+        for name in ("request_timeout_seconds", "read_timeout_seconds", "session_idle_seconds", "health_cache_seconds"):
+            with self.subTest(name), self.assertRaises(ValueError):         # a JSON integer float() cannot hold
+                Settings(**{**base.__dict__, name: 10 ** 401}).check()
 
 
 class CommandTests(unittest.TestCase):

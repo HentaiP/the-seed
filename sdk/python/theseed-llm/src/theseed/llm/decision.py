@@ -32,10 +32,10 @@ from __future__ import annotations
 
 import copy
 import json
-import math
 import re
 from typing import Literal, NotRequired, TypedDict
 
+from theseed.core.numeric import finite_number
 from theseed.core.text import dump_json
 
 from .client import DECODE_ERRORS, TRANSPORT_ERRORS, Endpoint, EndpointAdapter, bind_session, error_category
@@ -142,7 +142,7 @@ def _probability(value) -> float | None | bool:
     """A probability as a float, None when absent, False when it is not one."""
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= 1:
+    if not finite_number(value) or not 0 <= value <= 1:
         return False
     return float(value)
 

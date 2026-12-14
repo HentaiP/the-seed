@@ -16,8 +16,9 @@ opaque string sent to the endpoint; an embedding's is also its index version key
 
 from __future__ import annotations
 
-import math
 import re
+
+from theseed.core.numeric import finite_number
 
 from .client import MAX_AUDIO_BYTES, Endpoint, EndpointAdapter
 from .contracts import Capability, EmbeddingCapability
@@ -83,7 +84,7 @@ class OpenAIEmbedding(EndpointAdapter):
                     or vectors[index] is not None):
                 raise ValueError("malformed embeddings: the indices do not match the texts")
             if (not isinstance(vector, list) or not 1 <= len(vector) <= MAX_DIMENSIONS
-                    or not all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in vector)):
+                    or not all(finite_number(x) for x in vector)):
                 raise ValueError("malformed embeddings: a vector is a list of finite numbers")
             vectors[index] = [float(x) for x in vector]
         sizes = {len(v) for v in vectors}

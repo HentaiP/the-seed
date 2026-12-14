@@ -185,6 +185,13 @@ class NetworkRuleTests(unittest.TestCase):
                 self.assertTrue(error.fp.closed)                       # settled: nothing of the answer is kept open
                 self.assertEqual(error_category(error), f"HTTPError, HTTP {status}")
 
+    def test_a_vector_with_a_number_too_large_for_a_float_is_malformed(self):
+        huge = json.dumps({"data": [{"index": 0, "embedding": [0.5, 10 ** 401]}]}).encode("ascii")
+        stub = Stub(self, {"/v1/embeddings": lambda h: (200, {"Content-Type": "application/json"}, huge)})
+        with self.assertRaises(ValueError) as caught:
+            OpenAIEmbedding(stub.base + "/v1", "e").embed(["a"])
+        self.assertIn("malformed embeddings", str(caught.exception))
+
     def test_proxies_from_the_environment_are_ignored(self):
         proxy = Stub(self, {})
         stub = Stub(self, {"/v1/embeddings": json_answer({"data": [{"index": 0, "embedding": [0.5]}]})})
