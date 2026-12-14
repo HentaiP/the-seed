@@ -42,6 +42,13 @@ def find_zone_dirs(root, errors: list[str] | None = None, max_zones: int | None 
         return _find_zone_dirs(root, pack, errors, max_zones, meter)
 
 
+def _spelled(root: Path, parts: tuple[str, ...]) -> str:
+    """`root/parts...` as a message names it: the root as it is spelled here, then the components below it joined with
+    `/` on every platform (a relative path inside a pack is written with `/`)."""
+    text = str(root)
+    return text if not parts else text.rstrip("/\\") + "/" + "/".join(parts)
+
+
 def _find_zone_dirs(root: Path, pack: PackRoot, errors: list[str] | None, max_zones: int | None,
                     meter: "Meter | None") -> list[Path]:
     depth_cap = meter.limits.max_depth if meter is not None else None
@@ -54,7 +61,7 @@ def _find_zone_dirs(root: Path, pack: PackRoot, errors: list[str] | None, max_zo
             entries = scan_beneath(pack, parts, meter)
         except OSError as e:
             if errors is not None:
-                errors.append(f"{here}: cannot be read during discovery ({e.strerror or type(e).__name__})")
+                errors.append(f"{_spelled(root, parts)}: cannot be read during discovery ({e.strerror or type(e).__name__})")
             continue
         if (any(name == "environment.yaml" for name, _ in entries)
                 or lexists_beneath(pack, parts + ("environment.yaml",))):
@@ -73,7 +80,8 @@ def _find_zone_dirs(root: Path, pack: PackRoot, errors: list[str] | None, max_zo
                     raise BudgetSpent(f"directories below the audit target are nested more than {depth_cap} levels deep")
                 pending.append(parts + (name,))
             elif kind == "link" and errors is not None and is_dir_beneath(pack, parts + (name,)):
-                errors.append(f"{here / name}: a symlinked directory is not followed (a zone behind it would not be audited)")
+                errors.append(f"{_spelled(root, parts + (name,))}: a symlinked directory is not followed "
+                              "(a zone behind it would not be audited)")
     return sorted(out)
 
 
