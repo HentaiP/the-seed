@@ -343,6 +343,8 @@ class Session:
             raise ValueError("turn must be an integer that is not negative")
         self.world.restore(snapshot)
         self.turn = turn
+        self.history, self.planner_history, self.planner_recent = [], [], ""
+        self.last_outcome, self.last_plan, self._recalled = None, None, []
         self._day = self.world.phase()[2]
 
     def _violation(self, text: str, prev: str) -> str | None:

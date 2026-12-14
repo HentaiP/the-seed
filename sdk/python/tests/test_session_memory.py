@@ -437,6 +437,25 @@ class FailureTests(unittest.TestCase):
         store.broken = "consolidate"
         self.assertEqual(s.advance(60), ["（記憶：小芮的記憶整理失敗（OperationalError））"])
 
+    def test_resuming_a_used_session_forgets_the_abandoned_timeline(self):
+        """Resuming sets the world back; what the session held of the turns after that point (histories, the last plan
+        and outcome, what was recalled) belongs to a future that is gone, and no request may carry it."""
+        script = RELIGHT + [plan("小芮講起秘密航道", ["小芮"]),
+                            scene("小芮壓低聲音。", ["小芮"], [("小芮", "北邊蘆葦後面有一條秘密航道。")])]
+        script += [plan("玩家重新來過", []), scene("河岸很安靜，只有水聲。", [])]
+        s, model = session(script, memory=None)
+        saved, turn = s.world.snapshot(), s.turn
+        s.act("我帶燈油去淺灘把燈點亮。")
+        s.act("小芮，有沒有別的路？")
+        s.resume(saved, turn)
+        self.assertEqual((s.history, s.planner_history, s.planner_recent, s.last_outcome, s.last_plan, s._recalled),
+                         ([], [], "", None, None, []))
+        s.act("我四處看看。")
+        for call in model.calls[4:]:                                            # the planner and the writer after it
+            for message in call["messages"]:
+                for gone in ("秘密航道", "小芮，有沒有別的路？", "我帶燈油去淺灘把燈點亮。"):
+                    self.assertNotIn(gone, message["content"])
+
     def test_resume_sets_the_saved_state(self):
         s, _ = session(RELIGHT, memory=None)
         s.act("點燈。")

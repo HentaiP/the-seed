@@ -242,7 +242,8 @@ characters.
 
 ## Resuming, and a pack that changed
 
-A resumed session starts where it stopped (the conversation histories start empty):
+A resumed session starts where it stopped (the conversation histories, the last plan and outcome and what was
+recalled start empty; `Session.resume` drops them even on a session that played other turns before):
 
 ```text
 （讀取存檔：已進行 4 回合｜第 1 輪・白晝（clear_day）第 25 分／共 35 分）
