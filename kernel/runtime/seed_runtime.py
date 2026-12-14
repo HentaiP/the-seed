@@ -106,6 +106,12 @@ from theseed.pack.loader import load_zone_at as load_zone  # noqa: E402,F401  (t
 from theseed.world.state import (MAP_SECTION_RE, PLACE_RE, WEATHER_SLOT_MIN, World,  # noqa: E402,F401
                                   canonical_speaker, extract_places, npc_gates, phase_at, routine_now,
                                   speakable, weather_for_slot)
+from theseed.llm.client import (BAD_BASE_PARTS, BAD_BASE_URL, DECODE_ERRORS, DEFAULT_MAX_TOKENS,  # noqa: E402,F401
+                                RESERVED_BODY_KEYS, THINK_RE, TRANSPORT_ERRORS, UNPARSEABLE_ENDPOINT, _NoRedirect,
+                                _shown_host, _split_endpoint, check_extra_body, error_category, parse_extra_body,
+                                request_parameters, resolve_api_key, sanitize_endpoint)
+from theseed.llm.client import OpenAICompatible as LLM  # noqa: E402,F401  (the name the runtime gave its client)
+from theseed.llm.replies import MAX_RESPONSE_DEPTH, _pairs_hook, check_decoded_json, parse_model_json, unwrap  # noqa: E402,F401
 
 # --------------------------------------------------------------------------- constants
 
@@ -114,13 +120,9 @@ CLAUSE_SPLIT_RE = re.compile(r"[，,；;。！？!?\n]|\.\s")
 NEG_BEFORE_RE = re.compile(r"(沒有|沒|無|不是|並非|不存在|不用|不靠|禁止|不能|無法|不會)(施放|使用|發動|召喚|念出)?(任何|半點|一絲|什麼)?$"
                            r"|\b(no|not|without|never|cannot)\s+(any\s+|a\s+)?$", re.I)
 ATTEMPT_BEFORE_RE = re.compile(r"(試圖|嘗試|想要|假裝)(要)?$|\b(tries|try|tried|attempts?|attempted)\s+to\s+(cast\s+)?(a\s+)?$", re.I)
-THINK_RE = re.compile(r"\A\s*<think>.*?</think>", re.S)
 SCHEMA_LEAK_RE = re.compile(r"^\W*(narration|dialogue|choices|set_flags|speaker|line)\b|:\s*\[", re.I)
 
 PROGRESS_VALUES = ["推進劇情", "揭露資訊", "引入阻礙或代價", "日常互動"]
-# Request fields the client sets itself; --extra-body may not carry them.
-RESERVED_BODY_KEYS = ("model", "messages", "temperature", "response_format", "stream", "n", "tools", "tool_choice")
-DEFAULT_MAX_TOKENS = 1200       # the client's `max_tokens` unless --extra-body sets its own
 
 
 SYSTEM_RULES = """你是開源虛擬世界 {world} 的文字潛行 GM。
@@ -415,247 +417,7 @@ def too_similar(a: str, b: str, threshold: float = 0.75) -> bool:
     return bool(a and b) and difflib.SequenceMatcher(None, a, b).ratio() >= threshold
 
 
-# --------------------------------------------------------------------------- LLM
-
-
-MAX_RESPONSE_DEPTH = 16      # nesting a decoded response may have; the schemas the engine sends are four levels deep at most
-
-
-def check_decoded_json(obj) -> None:
-    """Refuse a decoded model response that nests deeper than MAX_RESPONSE_DEPTH or holds an unpaired surrogate. Both
-    decode without complaint (`"\\ud800"` is valid JSON to Python's parser) and fail later: a deep structure when the
-    first recursive helper walks it, a surrogate when a report, a request or a terminal has to encode it. Iterative, so
-    the check itself cannot be the thing that overflows."""
-    stack = [(obj, 1)]
-    while stack:
-        node, depth = stack.pop()
-        if isinstance(node, str):
-            if has_unpaired_surrogate(node):
-                raise UnusableResponse("text that is not valid Unicode")
-        elif isinstance(node, dict):
-            if depth > MAX_RESPONSE_DEPTH:
-                raise UnusableResponse("nesting is too deep")
-            for key, value in node.items():
-                stack.append((key, depth + 1))
-                stack.append((value, depth + 1))
-        elif isinstance(node, list):
-            if depth > MAX_RESPONSE_DEPTH:
-                raise UnusableResponse("nesting is too deep")
-            stack.extend((item, depth + 1) for item in node)
-
-
-def _pairs_hook(pairs):
-    out = {}
-    for k, v in pairs:
-        if k in out:
-            raise DuplicateKeyError(f"duplicate key {_show(k)} in model output")
-        out[k] = v
-    return out
-
-
-def parse_model_json(text: str):
-    """The JSON value in a model's reply text. The failures of untrusted input are all handled ones: invalid JSON,
-    duplicate keys and a complete object followed by other text keep their classes (`MalformedResponse` carries the
-    object, so the gatekeeper still judges it), and nesting past the parser's limit, nesting past MAX_RESPONSE_DEPTH and
-    text that is not valid Unicode are `UnusableResponse`, never a `RecursionError` that would end the whole run."""
-    trailing = False
-    try:
-        try:
-            obj = json.loads(text, object_pairs_hook=_pairs_hook)
-        except json.JSONDecodeError:
-            obj, _ = json.JSONDecoder(object_pairs_hook=_pairs_hook).raw_decode(text)
-            if not isinstance(obj, dict):
-                raise
-            trailing = True
-    except RecursionError:      # nothing was decoded: there is no object to judge
-        raise UnusableResponse("nesting is too deep") from None
-    try:
-        check_decoded_json(obj)
-    except UnusableResponse as e:
-        inner = obj[0] if isinstance(obj, list) and len(obj) == 1 else obj      # what `unwrap` would have judged
-        e.candidate = inner if isinstance(inner, dict) else None
-        raise
-    if trailing:
-        raise MalformedResponse("trailing text after the JSON object", obj)
-    return unwrap(obj)
-
-
-def parse_extra_body(text: str) -> dict:
-    """The `--extra-body` JSON object, checked before anything runs: it must be an object without repeated
-    keys, and it may not set a request field the client controls (RESERVED_BODY_KEYS), because a silently
-    replaced model, message list or temperature would make the run something other than what it reports."""
-    try:
-        extra = json.loads(text, object_pairs_hook=_pairs_hook)
-    except ValueError as e:     # JSONDecodeError and DuplicateKeyError
-        raise ValueError(f"not valid JSON ({_short(e)})") from None
-    except RecursionError:
-        raise ValueError("not valid JSON (nesting is too deep)") from None
-    if not isinstance(extra, dict):
-        raise ValueError("must be a JSON object")
-    try:
-        check_decoded_json(extra)
-    except UnusableResponse as e:
-        raise ValueError(f"{e} (at most {MAX_RESPONSE_DEPTH} levels, valid Unicode text)") from None
-    check_extra_body(extra)
-    return extra
-
-
-def check_extra_body(extra: dict) -> None:
-    reserved = [k for k in RESERVED_BODY_KEYS if k in extra]
-    if reserved:
-        raise ValueError("may not set " + ", ".join(reserved)
-                         + " (the client sets these request fields itself; use the dedicated option)")
-    if any(isinstance(n, float) and not math.isfinite(n) for n in decoded_nodes(extra)):   # json.loads reads NaN and 1e999
-        raise ValueError("may not hold NaN, Infinity or a number too large for JSON such as 1e999 (not valid JSON on the wire)")
-
-
-def request_parameters(extra: dict | None = None, max_tokens: int = DEFAULT_MAX_TOKENS) -> dict:
-    """The request fields a call carries besides the ones the client sets from its own arguments (model, messages,
-    temperature, response format): `max_tokens` and whatever `--extra-body` added, which may replace it. The one
-    definition: `LLM.chat_json` builds its body from it and a report states the same dictionary."""
-    return {"max_tokens": max_tokens, **(extra or {})}
-
-
-UNPARSEABLE_ENDPOINT = "（無法解析的端點）"
-BAD_BASE_URL = "base URL must be http(s)://host/... (the value is not echoed: it may carry credentials)"
-BAD_BASE_PARTS = "base URL may not carry user:password@ credentials or a #fragment (the value is not echoed)"
-
-
-def _split_endpoint(url) -> tuple[urllib.parse.SplitResult, str | None, int | None]:
-    """(parts, host, port) of an endpoint URL. A URL that cannot be parsed raises a ValueError that says nothing about
-    it: the parser's own message can quote the authority (and so its credentials), and an exception chain would carry
-    that message along. The error is raised `from None` and outside the `except` block, so no exception is active when it
-    is created and the parser's one is not even kept as its implicit context."""
-    try:
-        parts = urllib.parse.urlsplit(url)
-        found = parts, parts.hostname, parts.port
-    except (ValueError, TypeError, AttributeError):
-        found = None
-    if found is None:
-        raise ValueError(BAD_BASE_URL) from None
-    return found
-
-
-def _shown_host(host: str) -> str | None:
-    """The host as a report may show it, or None when what the URL calls its host is not one: a name or IPv4 address
-    (letters, digits, `-`, `_`, `.` of any script) or an IPv6 literal (its address only, without a zone id). Whatever else
-    sits in the authority (`host;token=x`) is not a host."""
-    if ":" in host:
-        try:
-            return f"[{ipaddress.ip_address(host.partition('%')[0])}]"
-        except ValueError:
-            return None
-    return host if host and all(ch.isalnum() or ch in ".-_" for ch in host) else None
-
-
-def sanitize_endpoint(url: str) -> str:
-    """An endpoint as a shared report may show it: scheme, host, port and path only. Userinfo (`user:secret@`), the query
-    string, the fragment and `;parameters` are dropped, because they are where credentials live. Parameters are cut from
-    every path segment: `urlparse` separates them from the last segment only, so `/v1;token=x/` keeps them there."""
-    if not url:
-        return ""
-    try:
-        parts, host, port = _split_endpoint(str(url))
-    except ValueError:
-        return UNPARSEABLE_ENDPOINT
-    shown = _shown_host(host) if host else None
-    if not parts.scheme or shown is None:
-        return UNPARSEABLE_ENDPOINT
-    segments = [(segment.split(";", 1)[0], segment) for segment in parts.path.split("/")]
-    path = "/".join(kept for kept, original in segments if kept or not original)     # a segment of parameters only is gone
-    if parts.path.startswith("/") and not path.startswith("/"):
-        path = "/" + path
-    return f"{parts.scheme}://{shown}{':' + str(port) if port else ''}{path}"
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        # Neither the destination nor the full request URL goes into the exception: both can carry credentials or
-        # tokens (userinfo, query), and an exception message travels into logs, tracebacks and reports. The status
-        # code is the whole story.
-        raise urllib.error.HTTPError(sanitize_endpoint(req.full_url), code, "redirect refused", headers, fp)
-
-
-def resolve_api_key() -> str | None:
-    """Only SEED_LLM_API_KEY. Other services' variables are never picked up implicitly."""
-    return os.environ.get("SEED_LLM_API_KEY") or None
-
-
-class LLM:
-    """Any endpoint that serves a `/chat/completions` API with `response_format: json_schema`."""
-
-    def __init__(self, base_url: str, model: str, api_key: str | None = None, temperature: float = 0.8,
-                 max_tokens: int = DEFAULT_MAX_TOKENS, extra: dict | None = None, timeout: int = 600):
-        parsed, host, _ = _split_endpoint(base_url)     # the port is checked here too, not at the first request
-        if parsed.scheme not in ("http", "https") or not host:
-            raise ValueError(BAD_BASE_URL) from None
-        if "@" in parsed.netloc or "#" in base_url:      # userinfo never reaches a request, and a fragment would swallow the path
-            raise ValueError(BAD_BASE_PARTS) from None
-        # The endpoint is appended to the path of the parsed URL; a query stays a query (`/v1?api-version=1`).
-        self.url = (f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}/chat/completions"
-                    + ("?" + parsed.query if parsed.query else ""))
-        self.model, self.api_key, self.temperature = model, api_key, temperature
-        try:
-            check_extra_body(extra or {})
-        except ValueError as e:
-            raise ValueError(f"extra request body {e}") from None
-        self.max_tokens, self.extra, self.timeout = max_tokens, extra or {}, timeout
-        # credentials never follow a redirect, and ambient proxy variables are ignored
-        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
-
-    def chat_json(self, messages: list[dict], schema: dict, name: str, temperature: float | None = None) -> dict:
-        # The fields this client controls come last, so nothing in `extra` can replace them
-        # (the constructor refuses such keys; this order keeps that true even if `extra` is changed later).
-        body = {**request_parameters(self.extra, self.max_tokens),
-                "model": self.model, "messages": messages,
-                "temperature": self.temperature if temperature is None else temperature,
-                "response_format": {"type": "json_schema",
-                                    "json_schema": {"name": name, "strict": True, "schema": schema}}}
-        headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-        req = urllib.request.Request(self.url, data=json.dumps(body, allow_nan=False).encode(), headers=headers,
-                                     method="POST")
-        with self.opener.open(req, timeout=self.timeout) as resp:
-            try:
-                data = json.load(resp)
-            except RecursionError:      # an envelope nested past the parser's limit is an unusable response, not a crash
-                raise UnusableResponse("nesting is too deep") from None
-        choices = data.get("choices") if isinstance(data, dict) else None
-        message = choices[0].get("message") if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
-        content = message.get("content") if isinstance(message, dict) else None
-        if not isinstance(content, str):
-            raise ValueError("malformed completion envelope")
-        text = THINK_RE.sub("", content, count=1).strip() if content.lstrip().startswith("<think>") else content.strip()
-        text = text.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-        return parse_model_json(text)
-
-
 # --------------------------------------------------------------------------- session
-
-def unwrap(obj):
-    """A one-element array holding an object is malformed, but its object is still gatekept."""
-    if isinstance(obj, list) and len(obj) == 1 and isinstance(obj[0], dict):
-        raise MalformedResponse("JSON object wrapped in an array", obj[0])
-    return obj
-
-
-DECODE_ERRORS = (KeyError, IndexError, TypeError, ValueError, AttributeError)
-# Transport/provider failures (429, timeouts, refused connections) also consume the attempt budget.
-TRANSPORT_ERRORS = (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, OSError)
-
-
-def error_category(e: BaseException) -> str:
-    """All that a report, a player's screen or a prompt may say about a failed call: the exception's class and, for an
-    HTTP error, its status code. Never the message and never a URL: a refused redirect names its destination, an
-    invalid URL echoes part of itself, and either can carry a credential or a token (userinfo, query string)."""
-    name = type(e).__name__
-    if isinstance(e, urllib.error.HTTPError):
-        code = e.code
-        return f"{name}, HTTP {code}" if isinstance(code, int) and 100 <= code <= 599 else name
-    if isinstance(e, urllib.error.URLError) and isinstance(e.reason, BaseException):
-        return f"{name} ({type(e.reason).__name__})"
-    return name
 
 
 class Session:

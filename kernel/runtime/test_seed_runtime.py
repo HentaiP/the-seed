@@ -1589,6 +1589,12 @@ def python_sources():
     return sorted(p for p in REPO.rglob("*.py") if not _SKIPPED_DIRS & set(p.relative_to(REPO).parts))
 
 
+def runtime_sources():
+    """The runtime's own code: the two entry points next to this test and every module of the SDK packages they load."""
+    return [HERE / "seed_runtime.py", HERE / "boundary_probe.py",
+            *sorted(p for p in REPO.glob("sdk/python/*/src/theseed/**/*.py") if "__pycache__" not in p.parts)]
+
+
 def _quote_of(text):
     """(quote character, is triple) of the start token of a string or an f-string."""
     body = text[_STRING_PREFIX.match(text).end():]
@@ -2261,7 +2267,7 @@ class ErrorPathTests(unittest.TestCase):
         watched = {"TRANSPORT_ERRORS", "DECODE_ERRORS", "DuplicateKeyError", "MalformedResponse", "HTTPError", "URLError",
                    "InvalidURL"}
         checked = 0
-        for path in (HERE / "seed_runtime.py", HERE / "boundary_probe.py"):
+        for path in runtime_sources():
             tree = ast.parse(path.read_text(encoding="utf-8"))
             parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
             for handler in (n for n in ast.walk(tree) if isinstance(n, ast.ExceptHandler)):
@@ -2718,7 +2724,7 @@ class EndpointRedactionTests(unittest.TestCase):
         parser's own message (which can quote the authority) out. A new call site has to go through the wrapper."""
         parsers = {"urlparse", "urlsplit", "urlunparse", "urlunsplit", "urljoin", "parse_qs", "parse_qsl"}
         found = 0
-        for path in (HERE / "seed_runtime.py", HERE / "boundary_probe.py"):
+        for path in runtime_sources():
             tree = ast.parse(path.read_text(encoding="utf-8"))
             for fn in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
                 for call in [n for n in ast.walk(fn) if isinstance(n, ast.Call)]:
