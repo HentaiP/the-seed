@@ -1846,6 +1846,46 @@ class ReturnCostTests(Stores):
             self.assertEqual([e.turn for e in fresh.events(WARDEN)], [1])  # brought back when used
 
 
+    def test_a_return_walks_to_no_place_a_case_twin_makes_unusable(self):
+        """A save whose every directory has a sibling whose name differs from it only in case (a companion's, a zone's, a
+        vendor's): such a place is refused when it is used, as the walk to it would refuse it, so a return puts it behind
+        at once instead of walking to it (one listing of every directory above it per place), and still lists each
+        directory of the memory once."""
+        for companions, zones, vendors in ((300, 0, 0), (0, 6, 25), (150, 4, 20)):
+            with self.subTest(companions=companions, zones=zones, vendors=vendors):
+                _, store = self.stores(self.POLICY)[1]
+                store.record(at(1, "霜落在渡口。"))
+                store.record(at(2, "霧起了。"))
+                memory = self.save / "memory"
+                try:
+                    (memory / "npc-Twin-check").mkdir()
+                    (memory / "npc-twin-check").mkdir()
+                except FileExistsError:
+                    self.skipTest("this file system does not keep names that differ only in case apart")
+                for twin in ("npc-Twin-check", "npc-twin-check"):
+                    (memory / twin).rmdir()
+                entries = 1                                                  # the ferry girl's
+                for n in range(companions):
+                    for name in (f"npc-c{n:04d}", f"npc-C{n:04d}"):
+                        (memory / name).mkdir()
+                        entries += 1
+                for z in range(zones):
+                    for zone in (f"zone-{z:03d}", f"ZONE-{z:03d}"):
+                        for n in range(vendors):
+                            for name in (f"npc-v{n:04d}", f"npc-V{n:04d}"):
+                                (memory / "zones" / zone / name).mkdir(parents=True)
+                    entries += 2 + 4 * vendors                                # its two names, and what they hold
+                entries += 1 if zones else 0                                  # memory/zones itself
+                fresh = SqliteStore(self.save, policy=self.POLICY)
+                self.addCleanup(fresh.close)
+                with self.counted(fresh), self.assertRaises(MemoryRuleError):
+                    fresh.discard_after(1)                                   # the twins could not be brought back
+                self.assertLessEqual(self.listed, entries + 2)                # and memory/.lock
+                self.assertEqual([e.turn for e in fresh.events(FERRY)], [1])
+                for npc in ["npc-c0000", "npc-C0000"] if companions else []:
+                    with self.assertRaises(MemoryRuleError):              # and each of them is refused when used
+                        fresh.events(npc)
+
     def test_a_return_never_takes_a_directory_another_differs_from_only_in_case(self):
         """The listing that finds a place checks it as the walk to it would: a directory whose name another one's
         differs from only in case, there or above it, is never taken for an NPC's own, and every operation on it is

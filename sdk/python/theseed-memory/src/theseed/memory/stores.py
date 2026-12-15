@@ -512,16 +512,23 @@ class _StoreLogic:
         once the others are done. A return that cannot list every place of the memory (a directory of it that is a file
         or a link, a listing that fails, one that holds more than a store lists) brings back the places it listed and
         marks the whole store behind: every other place is brought back before it is used again, to the earliest such
-        save (`_place`), until a return lists every place; MemoryRuleError says so. Each place is brought back to the
-        earliest save it was not brought back for. A read-only store writes nothing: from then on it shows every NPC as
-        it would be once brought back."""
+        save (`_place`), until a return lists every place; MemoryRuleError says so. A place its listing found unusable (a
+        directory a sibling's name differs from only in case, there or above it, which every operation refuses) is put
+        behind as one that could not be brought back, without walking to it, so a return costs time linear in what it
+        lists. Each place is brought back to the earliest save it was not brought back for. A read-only store writes
+        nothing: from then on it shows every NPC as it would be once brought back."""
         _check_return(turn, half_life)
         places, complete = self._places()
         if not complete:                          # what was not listed is brought back when it is used
             self._unlisted.append((turn, half_life))
         gone, failed = 0, 0
-        for place in places:
+        for place, usable in places:
             due = min([(turn, half_life)] + [d for d in [self._pending(place)] if d is not None], key=lambda d: d[0])
+            if not usable:                        # refused whenever it is used: it waits, and is never walked to here
+                self._behind[place] = due
+                self._reached[place] = len(self._unlisted)
+                failed += 1
+                continue
             try:
                 gone += self._discard_place(place, *due)
             except Exception:                     # this NPC waits, refused, until it can be brought back
@@ -674,8 +681,8 @@ class InMemoryStore(_StoreLogic):
         prefix = f"{ZONES_DIR}/{zone_id}/"
         return sorted(p for p in set(self._events) | set(self._cores) if p.startswith(prefix))
 
-    def _places(self) -> tuple[list[str], bool]:
-        return sorted(set(self._events) | set(self._cores)), True
+    def _places(self) -> tuple[list[tuple[str, bool]], bool]:
+        return [(place, True) for place in sorted(set(self._events) | set(self._cores))], True
 
     def _keyword(self, place: str, wanted: list[str], events: dict[str, MemoryEvent]) -> dict[str, float]:
         return keyword_scores(wanted, {key: e.text for key, e in events.items()})
@@ -817,16 +824,17 @@ class SqliteStore(_StoreLogic):
         return [f"{ZONES_DIR}/{zone_id}/{entry.name}" for entry in self._listing(f"memory/{ZONES_DIR}/{zone_id}")
                 if entry.kind == "dir" and _is_npc_id(entry.name)]
 
-    def _places(self) -> tuple[list[str], bool]:
-        """The place of every NPC whose memory the save keeps that could be listed (the directories of memory/ named by
-        an NPC id, and those of every zone below memory/zones/ named by a zone id), and whether every place could be: a
-        directory of the memory that is not one (a file, a link), that cannot be listed (any OSError), that holds more
-        entries than a store lists (nothing in it is read either, `_listing`), or one past MAX_RETURN_ENTRIES entries
-        listed in all makes the listing incomplete, and the return brings back what it holds when it is used
+    def _places(self) -> tuple[list[tuple[str, bool]], bool]:
+        """(place, usable) of every NPC whose memory the save keeps that could be listed (the directories of memory/
+        named by an NPC id, and those of every zone below memory/zones/ named by a zone id), and whether every place
+        could be: a directory of the memory that is not one (a file, a link), that cannot be listed (any OSError), that
+        holds more entries than a store lists (nothing in it is read either, `_listing`), or one past MAX_RETURN_ENTRIES
+        entries listed in all makes the listing incomplete, and the return brings back what it holds when it is used
         (`discard_after`). Nothing here raises for a listing. Each directory is listed once, and the listing that found
         a place is the one its directory is checked by (a directory, no sibling whose name differs only in case, the
-        same for every directory above it, as `_walk` checks them): its place is known from then on (`_dir`), so a
-        return costs time linear in what it lists."""
+        same for every directory above it, as `_walk` checks them): a usable place is known from then on (`_dir`), and
+        an unusable one is refused when it is used, as `_walk` would refuse it, so a return never walks to it and costs
+        time linear in what it lists."""
         room, complete = MAX_RETURN_ENTRIES, True
 
         def listed(rel: str):
@@ -846,18 +854,19 @@ class SqliteStore(_StoreLogic):
             return [(entry.name, folded[entry.name.casefold()] == 1) for entry in entries
                     if entry.kind == "dir" and is_id(entry.name)]
 
-        places: list[str] = []
+        places: list[tuple[str, bool]] = []
         top = listed("memory")
         for name, checked in named(top, _is_npc_id):
-            places.append(name)
+            places.append((name, checked))
             if checked:
                 self._dirs.setdefault(name, f"memory/{name}")
         zones_checked = [checked for name, checked in named(top, lambda n: n == ZONES_DIR)] == [True]
         for zone, zone_checked in named(listed(f"memory/{ZONES_DIR}"), _is_zone_id):
             for name, checked in named(listed(f"memory/{ZONES_DIR}/{zone}"), _is_npc_id):
                 place = f"{ZONES_DIR}/{zone}/{name}"
-                places.append(place)
-                if zones_checked and zone_checked and checked:
+                usable = zones_checked and zone_checked and checked
+                places.append((place, usable))
+                if usable:
                     self._dirs.setdefault(place, f"memory/{place}")
         return places, complete
 

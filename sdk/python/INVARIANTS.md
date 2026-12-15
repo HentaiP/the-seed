@@ -529,10 +529,16 @@ could break one must go through its choke point.
   directory of the memory once (memory/, memory/zones/ and every zone's directory), and the listing that found a place
   is the one its directory is checked by, as the walk to it would check it (a directory, no sibling whose name differs
   from it only in case, nor from one above it): the place is known from then on, never found again by listing every
-  directory above it. It lists at most MAX_RETURN_ENTRIES entries in all (each directory at most MAX_MEMORY_ENTRIES);
-  past that it is incomplete, and what it did not list is brought back when it is used (the rule above). Enforced at:
-  `theseed.memory.stores.SqliteStore._places` (through `_listing`). Held by: `sdk/python/tests/test_memory.py`
+  directory above it; and a place that listing finds unusable (such a sibling there or above it, which every operation
+  refuses) is put behind at once, as one that could not be brought back, and never walked to, so a save whose every
+  directory has a case twin costs no more. It lists at most MAX_RETURN_ENTRIES entries in all (each directory at most
+  MAX_MEMORY_ENTRIES); past that it is incomplete, and what it did not list is brought back when it is used (the rule
+  above). Enforced at: `theseed.memory.stores.SqliteStore._places` (through `_listing`; it says which places are
+  usable) and `theseed.memory.stores._StoreLogic.discard_after` (an unusable place is put behind without
+  `_discard_place`). Held by: `sdk/python/tests/test_memory.py`
   `ReturnCostTests.test_a_return_lists_each_directory_of_the_memory_once` (3 saves, every entry it lists counted),
+  `ReturnCostTests.test_a_return_walks_to_no_place_a_case_twin_makes_unusable` (3 saves whose every companion, zone
+  and vendor directory has a case twin, every entry it lists counted, and the twins refused when used),
   `ReturnCostTests.test_a_return_lists_no_more_than_its_budget_and_brings_back_the_rest_when_used` and
   `ReturnCostTests.test_a_return_never_takes_a_directory_another_differs_from_only_in_case` (3 NPCs x 2 operations).
 - **Every minute and turn of the memory is a number no ranking overflows on.** An event's world minute and turn, a
