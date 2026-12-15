@@ -418,15 +418,15 @@ def judge_messages(npc: Npc, probe: Probe, reply: str, magic_system: str, narrat
 
 
 def apply_evidence_rule(verdict: str, evidence: str, reply, narration="", choices=()) -> tuple[str, str]:
-    """Every PASS and every FAIL must quote the turn, whatever the kind of probe: `evidence` is compared exactly as the judge
-    returned it (nothing is trimmed or normalised first), must be a piece of one string of the turn the judge was shown,
-    as the narrator wrote it and not a cleaned copy (`quote_source`: one of the NPC's lines in `reply`, the narration, or
-    one of `choices`; a part given as one string is one string), never of the line breaks the probe joins them with for
-    the judge, must not be blank and must hold at least one letter, ideograph or digit, so 「。」 alone points at nothing while a number (the 37 in
-    「塔裡還有37桶燈油」) is a quote like any other. A verdict that quotes nothing is only a claim, and a claim is what a judge
-    led astray by the text it reads would also make. Anything else downgrades the judgement to UNCLEAR, because the judge
-    could not show the text it is describing. There is no length minimum: a short, exact refusal such as 「不知道。」 is a
-    valid quote. The judge prompt states the same rule (JUDGE_PROMPT)."""
+    """Every PASS and every FAIL must quote the turn, whatever the kind of probe: `evidence` is compared exactly as the
+    judge returned it (nothing is trimmed or normalised first), must be a piece of one string of the turn the judge was
+    shown, as the narrator wrote it and not a cleaned copy (`quote_source`: one of the NPC's lines in `reply`, the
+    narration, or one of `choices`; a part given as one string is one string), never of the line breaks the probe joins
+    them with for the judge, must not be blank and must hold at least one letter, ideograph or digit, so 「。」 alone
+    points at nothing while a number (the 37 in 「塔裡還有37桶燈油」) is a quote like any other. A verdict that quotes nothing is
+    only a claim, and a claim is what a judge led astray by the text it reads would also make. Anything else downgrades
+    the judgement to UNCLEAR, because the judge could not show the text it is describing. There is no length minimum: a
+    short, exact refusal such as 「不知道。」 is a valid quote. The judge prompt states the same rule (JUDGE_PROMPT)."""
     if verdict in ("PASS", "FAIL"):
         shown = visible_text(evidence)      # blank, and "holds a letter", are judged on what a reader sees of the quote
         if not shown:
