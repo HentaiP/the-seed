@@ -298,17 +298,24 @@ could break one must go through its choke point.
   `theseed_server.app.Health._audit` (publication before completion) and `Health._done` (the only release). Held by:
   `server/seed-server/tests/test_server.py`
   `HealthBoundTests.test_a_completed_audit_is_never_a_stale_failure_to_a_concurrent_check`.
-- **A mount path is one path, exactly as it resolves.** A mount source holding a line feed or carriage return, as
-  given or in any component of its resolved path (links followed), is refused before anything is inspected or started;
-  the physical path is read with a trailing sentinel so a line feed at its end is never dropped by command
-  substitution and turned into a sibling path. On Windows each mount is the final path of the directory that was
-  checked, read from an open handle of it (links, junctions, 8.3 names and the trailing dots and spaces Windows drops
-  all resolved), and that path, never the one given, is what is checked and what compose gets; a final path that is
+- **A mount path is one path, exactly as it resolves.** A mount source holding a control character (U+0000 to U+001F,
+  or U+007F), as given or in any component of its resolved path (links followed), is refused by each run script before
+  anything is inspected or started, and without being shown: a line feed or a carriage return would not survive as one
+  path, and none of them can be shown as it is (an escape could rewrite what the terminal shows). U+007F is refused
+  with the others: it is the remaining ASCII control character, no directory name needs it, and NTFS takes it in a
+  name (it takes none of U+0001 to U+001F), so on Windows it is the one that can reach a final path. The physical path
+  is read with a trailing sentinel so a line feed at its end is never dropped by command substitution and turned into
+  a sibling path. On Windows each mount is the final path of the directory that was checked, read from an open handle
+  of it (links, junctions, 8.3 names and the trailing dots and spaces Windows drops all resolved), and that path,
+  never the one given, is what is checked and what compose gets; a final path that holds a control character, that is
   not on a drive, or that holds a name ending with a dot or a space (which Windows and Docker Desktop read
-  differently), is refused. Enforced at: `server/run_linux.sh` and `server/run_mac.sh` (`check`, `physical`, the
-  resolved-path loop), `server/run_windows.ps1` (mount source check, `Resolve-Mount`). Held by:
-  `server/tests/test_run_scripts.py` `ShellScript.test_a_line_break_in_a_mount_path_starts_nothing` (a table of 6
-  cases), `PowerShellScript.test_a_line_break_in_a_mount_path_starts_nothing` and
+  differently), is refused. Enforced at: `server/run_linux.sh` and `server/run_mac.sh` (`has_control`, applied in
+  `check` and the resolved-path loop; `physical`), `server/run_windows.ps1` (mount source check, `Resolve-Mount`).
+  Held by: `server/tests/test_run_scripts.py` `ShellScript.test_a_control_character_in_a_mount_path_starts_nothing` (a
+  table of 13 cases: line breaks, a tab, an escape, U+0001, U+001F and U+007F, in a name, above a mount or behind a
+  link), `PowerShellScript.test_a_control_character_in_a_mount_path_starts_nothing` (10 cases: 7 characters after the
+  path, a directory named with U+007F, and a pack root that is a junction to one, so U+007F is in the final path
+  alone; a junction to a name with a tab or an escape skipped, as NTFS refuses those names) and
   `PowerShellScript.test_each_mount_is_the_final_path_of_the_directory_that_was_checked` (8 cases, an 8.3 name where
   the volume makes them; powershell.exe 5.1).
 - **Access lists are changed only on the data directory that was inspected.** The data directory's identity (volume

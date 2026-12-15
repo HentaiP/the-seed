@@ -8,9 +8,10 @@
 #
 # Packs is the world-pack root (read only at /packs), Config a directory that may hold server.json (read only at
 # /config), Data the one writable directory (/data: the token, later the saves). Each is given as an absolute path on
-# a drive (C:\...) without a .. component and without a line feed or carriage return, and all three must already
-# exist: every missing or refused one is listed and nothing is started. Data may neither lie inside Packs or Config
-# nor hold one of them (compared by what each directory and every directory above it is, its volume and file id, never
+# a drive (C:\...) without a .. component and without a control character (U+0000 to U+001F, or U+007F: none can be
+# shown as it is, and a line break would not survive as one path), and all three must already exist: every missing or
+# refused one is listed and nothing is started. Data may neither lie inside Packs or Config nor hold one of them
+# (compared by what each directory and every directory above it is, its volume and file id, never
 # by how it is spelled: links, junctions, 8.3 names and other mounts of one volume are that directory still): through
 # the writable /data the container could change what it may only read. Data keeps the token, and on Docker Desktop a
 # file the container writes there takes the directory's own access list, so Data must be yours alone, and so must
@@ -34,9 +35,10 @@
 # read. Each mount is handed to Docker Desktop as the final path of the directory that was checked, read from an open
 # handle of it (links,
 # junctions, 8.3 names and the trailing dots and spaces Windows drops all resolved), never as given, in its /c/...
-# form; a final path that is not on a drive, or that holds a name ending with a dot or a space (Windows and Docker
-# Desktop read such a name differently), is refused. The image is built from this checkout when it is not there yet
-# (SEED_IMAGE names it), the container is published on 127.0.0.1:SEED_PORT (default 8765; 1 to 65535 in ASCII digits
+# form; a final path that holds a control character, that is not on a drive, or that holds a name ending with a dot
+# or a space (Windows and Docker Desktop read such a name differently), is refused. The image is built from this
+# checkout when it is not there yet (SEED_IMAGE names it), the container is published on 127.0.0.1:SEED_PORT
+# (default 8765; 1 to 65535 in ASCII digits
 # without a leading zero, anything else is refused before anything is looked at); once it is healthy the token's
 # fingerprint is printed with where to read the token itself, and otherwise where its log is, nothing of the token (it
 # may have refused one others could read, which must never be used again). The fingerprint is printed only for a token
@@ -165,10 +167,10 @@ foreach ($mount in @(@("packs", $Packs, "SEED_PACKS"), @("config", $Config, "SEE
     $label, $value, $variable = $mount
     if (-not $value) {
         $missing += "  ${label}: not given (-$label or $variable)"
+    } elseif ($value -match '[\x00-\x1f\x7f]') {        # before anything of the path is shown
+        $refused += "  ${label}: the path holds a control character (a line break, a tab or another of U+0000 to U+001F, or U+007F)"
     } elseif ($value -notmatch '^[A-Za-z]:[\\/]') {
         $refused += "  ${label}: $value is not an absolute path on a drive (C:\...)"
-    } elseif ($value -match '[\r\n]') {
-        $refused += "  ${label}: the path holds a line break (a line feed or carriage return)"
     } elseif (@($value -split '[\\/]' | Where-Object { $_ -match '^[. ]*\.[. ]*\.[. ]*$' }).Count -gt 0) {
         # .. itself, and what Windows reads as .. once it drops a name's trailing dots and spaces
         $refused += "  ${label}: $value has a .. component"
@@ -177,7 +179,7 @@ foreach ($mount in @(@("packs", $Packs, "SEED_PACKS"), @("config", $Config, "SEE
     }
 }
 if ($refused.Count -gt 0) {
-    [Console]::Error.WriteLine("${Name}: these mount sources are refused (each must be an absolute path without .. or a line break); nothing was started:")
+    [Console]::Error.WriteLine("${Name}: these mount sources are refused (each must be an absolute path without .. or a control character); nothing was started:")
     foreach ($line in $refused) { [Console]::Error.WriteLine($line) }
 }
 if ($missing.Count -gt 0) {
@@ -261,9 +263,13 @@ function Resolve-Mount([string]$Path) {
     # The final path of the directory $Path names, as a drive path (C:\...), read from an open handle of it: links,
     # junctions and 8.3 names resolved, and the trailing dots and spaces Windows drops dropped. That path is what is
     # checked below and what is mounted, never $Path as given: Docker Desktop reads a name as it is written, so a
-    # trailing dot or space Windows drops would name another directory there. A final path that is not on a drive, or
-    # that holds a name ending with a dot or a space (which Windows and Docker Desktop read differently), is refused.
+    # trailing dot or space Windows drops would name another directory there. A final path that holds a control
+    # character (U+0000 to U+001F, or U+007F), that is not on a drive, or that holds a name ending with a dot or a space
+    # (which Windows and Docker Desktop read differently), is refused.
     $final = Get-FinalPath $Path
+    if ($final -match '[\x00-\x1f\x7f]') {
+        Stop-Script "the final path of $Path holds a control character (a line break, a tab or another of U+0000 to U+001F, or U+007F), which no mount path may hold; nothing was started"
+    }
     if ($final -notmatch '\A\\\\\?\\([A-Za-z]:\\.*)\z') {
         Stop-Script "$Path is not on a drive (its final path is $final): Docker Desktop shares C:\... paths; nothing was started"
     }

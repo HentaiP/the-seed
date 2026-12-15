@@ -214,12 +214,14 @@ powershell -ExecutionPolicy Bypass -File server\run_windows.ps1 -Down
 The directories can also come from `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` (arguments win). Each script, in order:
 
 1. **Checks the three mount sources**: each must be an absolute path (on Windows one on a drive, `C:\...`) without a
-   `..` component and without a line feed or carriage return in any component of the path as given or as it resolves
-   (links followed: a shell would drop a trailing one and act on another directory), and an existing directory. Every
+   `..` component and without a control character (U+0000 to U+001F, or U+007F) in any component of the path as given
+   or as it resolves (links followed: a shell would drop a trailing line feed and act on another directory, and none of
+   them can be shown as it is, so a refused path is not shown), and an existing directory. U+007F is refused with the
+   others: no directory name needs it, and NTFS takes it in a name where it takes none of U+0001 to U+001F. Every
    refused or missing one is listed before it stops (exit 2, nothing started):
 
    ```text
-   run_linux.sh: these mount sources are refused (each must be an absolute path without .. or a line break); nothing was started:
+   run_linux.sh: these mount sources are refused (each must be an absolute path without .. or a control character); nothing was started:
      packs: packs is not an absolute path
    run_linux.sh: these mount sources are missing; nothing was started:
      data: /path/to/no-data is not an existing directory
@@ -301,8 +303,8 @@ The directories can also come from `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` (
 4. Runs `docker compose -f server/compose.yaml --env-file server/compose.env up -d` (port `SEED_PORT`, default 8765;
    on Windows each path becomes the final path of the directory that was checked, read from an open handle of it
    (links, junctions, 8.3 names and the trailing dots and spaces Windows drops resolved), never the path as given, in
-   the `/c/...` form Docker Desktop shares; a final path that is not on a drive or that holds a name ending with a dot
-   or a space is refused) and waits for the health check. Once the container is healthy it prints the token's
+   the `/c/...` form Docker Desktop shares; a final path that holds a control character, that is not on a drive, or
+   that holds a name ending with a dot or a space is refused) and waits for the health check. Once the container is healthy it prints the token's
    fingerprint and where to read it. Otherwise (`unhealthy`, or the container gone) it shows nothing of the token,
    which the server may have refused, only where the server's log is, and exits 1:
 

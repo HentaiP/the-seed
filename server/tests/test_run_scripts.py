@@ -766,47 +766,46 @@ class ShellScript(ScriptCase):
                     self.assertEqual(token.read_bytes(), TOKEN)
                     self.clear_acl(kind, path)
 
-    def test_a_line_break_in_a_mount_path_starts_nothing(self):
-        """A mount source, or a component of what it resolves to (a link followed), that holds a line feed or a
-        carriage return cannot be passed on as one path: the shell would drop a trailing line feed and resolve the
-        directory to another one. Refused, nothing changed, nothing started."""
+    def test_a_control_character_in_a_mount_path_starts_nothing(self):
+        """A mount source, or a component of what it resolves to (a link followed), that holds a control character
+        (U+0000 to U+001F, or U+007F) is refused: the shell would drop a trailing line feed and resolve the directory to
+        another one, and none of them can be shown as it is (an escape could rewrite what the terminal shows). Refused
+        without showing the path, nothing changed, nothing started."""
         packs, config = self.dirs["packs"], self.dirs["config"]
-        trailing = self.root / "data\n"
-        trailing.mkdir()
-        trailing.chmod(0o700)
-        carriage = self.root / "carriage\rreturn"
-        carriage.mkdir()
-        carriage.chmod(0o700)
-        middle = self.root / "mid\ndir"
-        middle.mkdir()
-        nested = middle / "data"
-        nested.mkdir()
-        nested.chmod(0o700)
-        real = self.root / "real\n"
-        real.mkdir()
-        real.chmod(0o700)
-        link = self.root / "alias"
-        link.symlink_to(real, target_is_directory=True)
+
+        def directory(*names: str) -> Path:
+            path = self.root.joinpath(*names)
+            path.mkdir(parents=True)
+            path.chmod(0o700)
+            return path
+        trailing = directory("data\n")
+        real = directory("real\n")
+        (self.root / "alias").symlink_to(real, target_is_directory=True)
+        tabbed = directory("tab\tbed")
+        (self.root / "alias-tab").symlink_to(tabbed, target_is_directory=True)
         cases = {
-            "a data directory whose name ends with a line feed":
-                self.mount_args(str(packs), str(config), str(trailing)),
-            "a carriage return in the name":
-                self.mount_args(str(packs), str(config), str(carriage)),
-            "a line feed in a directory above the data directory":
-                self.mount_args(str(packs), str(config), str(nested)),
-            "a pack directory whose name ends with a line feed":
-                self.mount_args(str(trailing), str(config), str(self.dirs["data"])),
-            "a link to a directory whose name ends with a line feed":
-                self.mount_args(str(packs), str(config), str(link)),
-            "a missing directory named with a line break":
-                self.mount_args(str(packs), str(config), str(self.root / "missing\n")),
+            "a data directory whose name ends with a line feed": (packs, config, trailing),
+            "a carriage return in the name": (packs, config, directory("carriage\rreturn")),
+            "a line feed in a directory above the data directory": (packs, config, directory("mid\ndir", "data")),
+            "a pack directory whose name ends with a line feed": (trailing, config, self.dirs["data"]),
+            "a link to a directory whose name ends with a line feed": (packs, config, self.root / "alias"),
+            "a missing directory named with a line break": (packs, config, self.root / "missing\n"),
+            "a tab in the name": (packs, config, tabbed),
+            "an escape in the name": (packs, config, directory("esc\x1b[2Jape")),
+            "U+0001 at the start of the name": (packs, config, directory("\x01data")),
+            "U+001F at the end of the name": (packs, config, directory("data\x1f")),
+            "U+007F in the name": (packs, config, directory("de\x7flete")),
+            "an escape in a directory above the config directory": (packs, directory("up\x1bper", "config"),
+                                                                     self.dirs["data"]),
+            "a link to a directory whose name holds a tab": (packs, config, self.root / "alias-tab"),
         }
-        for label, args in cases.items():
+        for label, mounts in cases.items():
             with self.subTest(label):
-                code, out, err, calls = self.run_script(self.protect_args(args))
+                code, out, err, calls = self.run_script(self.protect_args(self.mount_args(*map(str, mounts))))
                 self.assertEqual(code, 2, out + err)
-                self.assertIn("line break", err)
+                self.assertIn("control character", err)
                 self.assertIn("nothing was started", err)
+                self.assertIsNone(re.search(r"[\x00-\x09\x0b-\x1f\x7f]", out + err))      # shown as nothing
                 self.assertEqual(calls, [])
                 self.assertEqual(self.mode(), 0o700)
 
@@ -1424,16 +1423,39 @@ class PowerShellScript(ScriptCase):
                 self.assertIn("must be a number from 1 to 2147483647 (ASCII digits, no leading zero; 0 is root)", err)
                 self.assertEqual(calls, [])
 
-    def test_a_line_break_in_a_mount_path_starts_nothing(self):
-        for label, path in (("a line feed", str(self.dirs["data"]) + "\n"),
-                            ("a carriage return", str(self.dirs["data"]) + "\r")):
+    def test_a_control_character_in_a_mount_path_starts_nothing(self):
+        """A mount source that holds a control character (U+0000 to U+001F, or U+007F), as given or in the final path
+        of the directory it names, is refused without showing it: a line break would not survive as one path, and none
+        can be shown as it is. NTFS takes U+007F in a name but none of U+0001 to U+001F, so a junction given as the pack
+        root (which may be one) to a directory named with U+007F is what puts one in the final path alone (a junction to
+        one named with another is tried, and skipped where the volume refuses that name)."""
+        import _winapi
+        packs, data = str(self.dirs["packs"]), str(self.dirs["data"])
+        cases = {f"U+{ord(c):04X} after the data path": (packs, data + c) for c in "\n\r\t\x01\x1b\x1f\x7f"}
+        named = self.root / "de\x7flete"
+        named.mkdir()
+        cases["a data directory named with U+007F"] = (packs, str(named))
+        for c in "\x7f\t\x1b":
+            label = f"a pack root that is a junction to a directory named with U+{ord(c):04X}"
+            target = "\\\\?\\" + str(self.root / f"target{c}")
+            try:
+                os.mkdir(target)
+            except OSError:
+                with self.subTest(label):
+                    self.skipTest("this volume refuses such a name (NTFS refuses U+0001 to U+001F)")
+                continue
+            junction = self.root / f"junction-{ord(c):02x}"
+            _winapi.CreateJunction(target[4:], str(junction))
+            cases[label] = (str(junction), data)
+        for label, (packs_path, data_path) in cases.items():
             with self.subTest(label):
-                code, out, err, calls = self.run_script([], extra={"SEED_PACKS": str(self.dirs["packs"]),
-                                                                   "SEED_CONFIG": str(self.dirs["config"]),
-                                                                   "SEED_DATA": path})
+                code, out, err, calls = self.run_script([], image="present", extra={"SEED_PACKS": packs_path,
+                                                                                    "SEED_CONFIG": str(self.dirs["config"]),
+                                                                                    "SEED_DATA": data_path})
                 self.assertEqual(code, 2, out + err)
-                self.assertIn("line break", err)
+                self.assertIn("control character", err)
                 self.assertIn("nothing was started", err)
+                self.assertIsNone(re.search(r"[\x00-\x09\x0b\x0c\x0e-\x1f\x7f]", out + err))    # shown as nothing
                 self.assertEqual(calls, [])
 
     def test_protect_data_does_not_go_with_down(self):

@@ -7,31 +7,31 @@
 # PACKS is the world-pack root (read only at /packs), CONFIG a directory that may hold server.json (read only at
 # /config), DATA the one writable directory (/data: the token, later the saves). Each is given as an absolute path
 # without a .. component, and all three must already exist: every missing or refused one is listed and nothing is
-# started. A path holding a line feed or a carriage return, as given or in any component of what it resolves to (links
-# followed), is refused: a line break there would not survive as one path. DATA may neither lie inside PACKS or CONFIG
-# nor hold one of them (compared by what each directory and every directory above it is, its device and inode, never
-# by how it is spelled: another mount of the same directory is that directory): through the writable /data the
-# container could change what it may only read. DATA keeps the token, so it must be yours alone: a DATA that its group
-# or others may enter or read (mode & 077), or whose mode ls -ld does not show as private, is refused with the one
-# chmod that fixes it, and --protect-data runs that chmod first (after every check above), on the directory that was
-# looked at: in a subshell whose working directory it is, its device and inode checked, and only while its name still
-# leads to it (a link or another directory put in its place meanwhile is neither changed nor started, and is
-# reported). DATA/secrets must be a directory and its token a regular file, neither a link: anything else there (a
-# link to anywhere, a FIFO, a device, a directory) is refused with the command that deletes DATA/secrets before
-# anything about them is looked at, --protect-data included. (On Linux an access control list gives others no more
-# than the group letters of the mode show.) The image is built from this checkout when it is not there yet (SEED_IMAGE
-# names it), the container runs as you (so the token is yours to read), or as SEED_UID:SEED_GID when they are given,
-# and never as root: run as root, the script needs SEED_UID and SEED_GID, neither 0 (each 1 to 2147483647 in ASCII
-# digits without a leading zero, the largest Docker takes; anything else is refused with the port, before anything is
-# looked at). It is published on 127.0.0.1:SEED_PORT (default 8765; 1 to 65535 in ASCII digits without a leading zero,
-# anything else is refused before anything is looked at); once it is healthy the token's fingerprint is printed with
-# where to read the token itself, and otherwise where its log is, nothing of the token (it may have refused one others
-# could read, which must never be used again). The fingerprint is printed only for a token file that holds the token
-# alone, as the server takes it (32 to 256 of A-Z, a-z, 0-9, _ and -, nothing around it, not even a line end), so it
-# is always the one the server's log shows; any other file is the script's failure, with nothing of it shown. Every
-# docker compose call names the bundle's compose.env as its env file, so a .env beside compose.yaml is never read (it
-# could set the user to root or rename the project). `down` runs docker compose down --remove-orphans: it needs none
-# of the three directories, which may be gone by then.
+# started. A path holding a control character (U+0000 to U+001F, or U+007F), as given or in any component of what it
+# resolves to (links followed), is refused without being shown: a line break there would not survive as one path, and
+# none can be shown as it is. DATA may neither lie inside PACKS or CONFIG nor hold one of them (compared by what each
+# directory and every directory above it is, its device and inode, never by how it is spelled: another mount of the
+# same directory is that directory): through the writable /data the container could change what it may only read. DATA
+# keeps the token, so it must be yours alone: a DATA that its group or others may enter or read (mode & 077), or whose
+# mode ls -ld does not show as private, is refused with the one chmod that fixes it, and --protect-data runs that
+# chmod first (after every check above), on the directory that was looked at: in a subshell whose working directory it
+# is, its device and inode checked, and only while its name still leads to it (a link or another directory put in its
+# place meanwhile is neither changed nor started, and is reported). DATA/secrets must be a directory and its token a
+# regular file, neither a link: anything else there (a link to anywhere, a FIFO, a device, a directory) is refused
+# with the command that deletes DATA/secrets before anything about them is looked at, --protect-data included. (On
+# Linux an access control list gives others no more than the group letters of the mode show.) The image is built from
+# this checkout when it is not there yet (SEED_IMAGE names it), the container runs as you (so the token is yours to
+# read), or as SEED_UID:SEED_GID when they are given, and never as root: run as root, the script needs SEED_UID and
+# SEED_GID, neither 0 (each 1 to 2147483647 in ASCII digits without a leading zero, the largest Docker takes; anything
+# else is refused with the port, before anything is looked at). It is published on 127.0.0.1:SEED_PORT (default 8765;
+# 1 to 65535 in ASCII digits without a leading zero, anything else is refused before anything is looked at); once it
+# is healthy the token's fingerprint is printed with where to read the token itself, and otherwise where its log is,
+# nothing of the token (it may have refused one others could read, which must never be used again). The fingerprint is
+# printed only for a token file that holds the token alone, as the server takes it (32 to 256 of A-Z, a-z, 0-9, _ and
+# -, nothing around it, not even a line end), so it is always the one the server's log shows; any other file is the
+# script's failure, with nothing of it shown. Every docker compose call names the bundle's compose.env as its env
+# file, so a .env beside compose.yaml is never read (it could set the user to root or rename the project). `down` runs
+# docker compose down --remove-orphans: it needs none of the three directories, which may be gone by then.
 set -eu
 unset CDPATH     # every cd below goes where it says: a CDPATH would send a relative one elsewhere and print where it went
 HERE=$(cd "$(dirname "$0")" && pwd -P)
@@ -42,7 +42,6 @@ ENV_FILE="$HERE/compose.env"     # the only env file compose reads: never a .env
 USAGE="usage: $NAME [--protect-data] PACKS CONFIG DATA | $NAME down"
 NL='
 '
-CR=$(printf '\r')     # the two characters no mount path may hold: $(...) drops a trailing line feed
 
 protect=0
 count=0
@@ -63,6 +62,11 @@ for arg in "$@"; do
             esac ;;
     esac
 done
+
+has_control() {     # has_control TEXT: TEXT holds a control character (U+0000 to U+001F, or U+007F); one tr cannot
+                    # read through counts as one
+    [ "$(printf '%sx' "$1" | LC_ALL=C tr -d '\000-\037\177')" != "$1x" ]
+}
 
 need_docker() {
     command -v docker >/dev/null 2>&1 || { echo "$NAME: docker is not installed" >&2; exit 2; }
@@ -146,11 +150,12 @@ check() {     # check LABEL VALUE VARIABLE
 "
         return 0
     fi
-    case $2 in
-        *"$NL"*|*"$CR"*)
-            refused="${refused}  $1: the path holds a line break (a line feed or carriage return)
+    if has_control "$2"; then      # before anything of the path is shown
+        refused="${refused}  $1: the path holds a control character (a line break, a tab or another of U+0000 to U+001F, or U+007F)
 "
-            return 0 ;;
+        return 0
+    fi
+    case $2 in
         /*) ;;
         *)
             refused="${refused}  $1: $2 is not an absolute path
@@ -172,7 +177,7 @@ check packs "$PACKS" SEED_PACKS
 check config "$CONFIG" SEED_CONFIG
 check data "$DATA" SEED_DATA
 if [ -n "$refused" ]; then
-    printf '%s: these mount sources are refused (each must be an absolute path without .. or a line break); nothing was started:\n%s' \
+    printf '%s: these mount sources are refused (each must be an absolute path without .. or a control character); nothing was started:\n%s' \
         "$NAME" "$refused" >&2
 fi
 if [ -n "$missing" ]; then
@@ -184,7 +189,7 @@ fi
 
 # The physical path of each, with an x after it so that $(...) keeps a line feed at its end rather than dropping
 # it (the newline pwd ends its line with is taken off after the x); what is checked below is every component
-# of what each directory resolves to (links followed).
+# of what each directory resolves to (links followed): a control character there is refused as in the path given.
 physical() {     # physical DIR
     cd "$1" && pwd -P && printf x
 }
@@ -198,12 +203,11 @@ SEED_DATA=$(physical "$DATA")
 SEED_DATA=${SEED_DATA%x}
 SEED_DATA=${SEED_DATA%"$NL"}
 for pair in "packs=$SEED_PACKS" "config=$SEED_CONFIG" "data=$SEED_DATA"; do
-    case "${pair#*=}" in
-        *"$NL"*|*"$CR"*)        # nothing is passed on with a line break in it, nor cut back to a sibling
-            printf '%s: the resolved %s directory holds a line break (a line feed or carriage return), which no mount path can carry; nothing was started.\n' \
-                "$NAME" "${pair%%=*}" >&2
-            exit 2 ;;
-    esac
+    if has_control "${pair#*=}"; then       # nothing is passed on with one in it, nor cut back to a sibling
+        printf '%s: the resolved %s directory holds a control character (a line break, a tab or another of U+0000 to U+001F, or U+007F), which no mount path may hold; nothing was started.\n' \
+            "$NAME" "${pair%%=*}" >&2
+        exit 2
+    fi
 done
 
 # DATA is the one writable mount: it may neither lie inside a read-only one nor hold one, or the container could change
