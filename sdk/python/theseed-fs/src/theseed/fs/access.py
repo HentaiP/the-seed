@@ -27,7 +27,7 @@ from typing import NamedTuple
 from theseed.core.limits import Meter, ValidationLimits
 
 from . import _posix, _windows
-from ._posix import _kind, open_beneath, stat_kind
+from ._posix import _kind, check_spelling, open_beneath, stat_kind, unspellable
 
 
 class Entry(NamedTuple):
@@ -63,13 +63,17 @@ def _below(path: Path, root) -> tuple[str, ...]:
 
 def _plain_parts(rel) -> tuple[str, ...]:
     """The components of `rel`: a `/`-separated path below a root (`.` or "" is the root itself) or a sequence of names.
-    Every component is a plain name: `..`, `.`, an empty one or one holding a separator is refused (OSError EINVAL)."""
+    Every component is a plain name: `..`, `.`, an empty one, one holding a separator and one no file can have here (it
+    holds NUL or a lone surrogate the file system encoding cannot encode, `_posix.unspellable`: os.open would raise
+    ValueError for it, which no `except OSError` catches) are refused (OSError EINVAL), before anything is opened."""
     if isinstance(rel, (list, tuple)):
         parts = tuple(rel)
     else:
         text = os.fspath(rel)
+        if not isinstance(text, str):
+            raise OSError(errno.EINVAL, "not a plain path below the root")
         parts = () if text in ("", ".") else tuple(text.split("/"))
-    if any(not isinstance(p, str) or p in ("", ".", "..") or os.sep in p or "/" in p for p in parts):
+    if any(not isinstance(p, str) or p in ("", ".", "..") or os.sep in p or "/" in p or unspellable(p) for p in parts):
         raise OSError(errno.EINVAL, "not a plain path below the root")
     return parts
 
@@ -107,8 +111,8 @@ class PackRoot:
     @classmethod
     def open(cls, path) -> "PackRoot":
         """Open the directory `path` (relative to the working directory unless absolute). Raises OSError when it is not
-        a directory that can be opened."""
-        raw = Path(os.fspath(path))
+        a directory that can be opened (EINVAL for a path no file can have, `_posix.unspellable`)."""
+        raw = Path(check_spelling(os.fspath(path)))
         given = single_root(raw if raw.is_absolute() else Path(os.getcwd()) / raw)
         real = Path(os.path.realpath(given))
         backend = backend_name()
@@ -235,7 +239,8 @@ def _descriptors(root) -> bool:
 
 
 def _base(root) -> Path:
-    return root.path if isinstance(root, PackRoot) else Path(root)
+    """The path of `root`: a PackRoot's, or the root given as a path (OSError EINVAL when no file can have it)."""
+    return root.path if isinstance(root, PackRoot) else Path(check_spelling(root))
 
 
 def kind_beneath(root, parts) -> str | None:
@@ -474,7 +479,7 @@ def _read_regular(path, limit: int) -> bytes:
     is read (OSError EINVAL for anything but a regular file)."""
     flags = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
              | getattr(os, "O_BINARY", 0))
-    fd = os.open(os.fspath(path), flags)
+    fd = os.open(check_spelling(os.fspath(path)), flags)
     with os.fdopen(fd, "rb") as f:
         if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
             raise OSError(errno.EINVAL, "not a regular file", os.fspath(path))
@@ -485,9 +490,10 @@ def read_named(path, *, limit: int) -> bytes:
     """The bytes of the regular file at `path`, a file the user named (on the command line, like a pack root: its
     owner's word, so a link in the path is followed), at most `limit` of them: OSError EFBIG when it is larger, of which
     no more than `limit + 1` bytes are read. A directory, a FIFO, a device or a socket is refused (OSError EINVAL)
-    without waiting on it: the open does not block, and the file is checked with fstat before a byte is read."""
+    without waiting on it: the open does not block, and the file is checked with fstat before a byte is read. So is a
+    path no file can have (`_posix.unspellable`), before anything is opened."""
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
-    fd = os.open(os.fspath(path), flags)
+    fd = os.open(check_spelling(os.fspath(path)), flags)
     chunks, size = [], 0
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):

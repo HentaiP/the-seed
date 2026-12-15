@@ -17,7 +17,7 @@ from pathlib import Path
 from theseed.core.text import safe_line
 
 from . import _posix, _windows
-from ._posix import open_beneath
+from ._posix import open_beneath, unspellable
 from .access import backend_name, single_root
 
 _REPARSE_POINT = 0x400          # FILE_ATTRIBUTE_REPARSE_POINT: a junction is no symlink to os.path.islink, but a link here
@@ -34,7 +34,10 @@ def _is_link(path) -> bool:
 
 class UnsafeReportPath(ValueError):
     """A report destination that is not a plain file location: a symlink, a link inside the pack, a directory or other
-    special file, or no file name at all. The message names the problem, never file contents."""
+    special file, no file name at all, or a path no file can have. The message names the problem, never file contents."""
+
+
+UNSPELLABLE_PATH = "the path holds NUL or a lone surrogate: no file can be named so"
 
 
 REPORT_MODE = 0o600              # the report: its owner alone reads it, as everything else the SDK makes
@@ -141,8 +144,12 @@ def report_target(path, boundary: "Boundary | Path | None" = None) -> tuple[str,
     the directories the walk has reached, however they were spelled. `boundary` is a captured `Boundary` (its identity
     from when the pack was opened, which never changes) or a path looked up now; a root that cannot be looked up is
     refused, never taken for no fence. `..` means the physical parent. The destination itself may not be a link
-    anywhere, and must be absent or a regular file. The root is spelled once (`//x` is `/x`), and `report_identity`
-    compares destinations by the directory they name, not by how it was typed."""
+    anywhere, and must be absent or a regular file. A path no file can have (NUL, a lone surrogate the file system
+    encoding cannot encode: `_posix.unspellable`) is refused before anything is looked at. The root is spelled once
+    (`//x` is `/x`), and `report_identity` compares destinations by the directory they name, not by how it was
+    typed."""
+    if unspellable(path):
+        raise UnsafeReportPath(UNSPELLABLE_PATH)
     fence = _fence(boundary)
     raw = Path(os.fspath(path))
     absolute = single_root(raw if raw.is_absolute() else Path(os.getcwd()) / raw)
@@ -201,7 +208,10 @@ def report_identity(directory: str, name: str) -> tuple:
     so two names a file system might take for one are one, wherever it would tell them apart; a directory that does not
     exist yet either is named by its nearest existing parent's identity plus the names still to be made, folded too.
     A directory with no existing ancestor at all (an unavailable drive or share, a root that is its own parent) is
-    UnsafeReportPath: the climb stops at that root instead of splitting it forever."""
+    UnsafeReportPath: the climb stops at that root instead of splitting it forever, and so is a directory or a name no
+    file can have (`_posix.unspellable`)."""
+    if unspellable(directory) or unspellable(name):
+        raise UnsafeReportPath(UNSPELLABLE_PATH)
     try:
         info = os.lstat(os.path.join(directory, name))
     except OSError:

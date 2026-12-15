@@ -409,6 +409,182 @@ class ListingWithoutDescriptorListingTests(TempTree):
                 fs.scan_beneath(pack, ("d",))
 
 
+def _unencodable(name: str) -> bool:
+    try:
+        os.fsencode(name)
+    except UnicodeEncodeError:
+        return True
+    return False
+
+
+#: Names no file can have here: NUL anywhere, and lone surrogates the file system encoding cannot encode (on POSIX the
+#: high ones and the low ones below U+DC80; the rest are undecodable bytes, `surrogateescape`, and stay names; Windows
+#: names are UTF-16 and hold any of them).
+UNSPELLABLE = ("a\x00b.md", "\x00", "zone\x00") + tuple(name for name in ("\ud800", "a\udbffb.md", "\udc00x")
+                                                          if _unencodable(name))
+
+
+def outcome(act):
+    """What `act()` does: ("returns", value) or ("raises", the exception's class, its errno)."""
+    try:
+        value = act()
+    except Exception as exc:                 # whatever it is: compared below
+        return ("raises", type(exc), getattr(exc, "errno", None))
+    return ("returns", value)
+
+
+class UnspellableNameTests(TempTree):
+    """A name the platform cannot spell (it holds NUL, or a lone surrogate the file system encoding cannot encode) is
+    refused like any other name that is not plain, before anything is opened: an OSError (EINVAL), never the ValueError
+    os.open would raise, which passes every `except OSError` and reads as a closed root. Every entry point that takes a
+    name or a path, on this platform's backend and on the fallback."""
+
+    def setUp(self):
+        super().setUp()
+        self.tree(self.base / "pack", {"d/b.txt": "B"})
+        (self.base / "save").mkdir(mode=0o700)
+
+    def relative_entry_points(self, pack: PackRoot, save) -> dict:
+        """Every operation below a root that takes a name, each as a function of that name."""
+        def locked(name):
+            with save.lock(name, timeout=1):
+                pass
+        return {
+            "PackRoot.read_bytes": lambda n: pack.read_bytes(n, limit=10),
+            "PackRoot.read_bytes below": lambda n: pack.read_bytes(f"d/{n}", limit=10),
+            "PackRoot.listdir": lambda n: pack.listdir(n), "PackRoot.exists": lambda n: pack.exists(n),
+            "PackRoot.kind": lambda n: pack.kind(n), "PackRoot.is_dir": lambda n: pack.is_dir(n),
+            "PackRoot.sub": lambda n: pack.sub(n).close(),
+            "kind_beneath": lambda n: fs.kind_beneath(pack, ("d", n)), "scan_beneath": lambda n: fs.scan_beneath(pack, (n,)),
+            "is_dir_beneath": lambda n: fs.is_dir_beneath(pack, (n,)),
+            "lexists_beneath": lambda n: fs.lexists_beneath(pack, (n,)),
+            "is_link_beneath": lambda n: fs.is_link_beneath(pack, (n,)),
+            "read_limited below a root": lambda n: fs.read_limited(pack.path / "d" / n, 10, pack),
+            "read_limited below a path": lambda n: fs.read_limited(pack.path / "d" / n, 10, pack.path),
+            "safe_file": lambda n: fs.safe_file(pack.path / "d" / n, pack),
+            "scan_beneath below a path": lambda n: fs.scan_beneath(pack.path, (n,)),
+            "SaveRoot.write_atomic": lambda n: save.write_atomic(n, b"x"),
+            "SaveRoot.write_atomic below": lambda n: save.write_atomic(f"memory/{n}/core.md", b"x"),
+            "SaveRoot.append": lambda n: save.append(n, b"x"), "SaveRoot.mkdir": lambda n: save.mkdir(n),
+            "SaveRoot.makedirs": lambda n: save.makedirs(n), "SaveRoot.publish": lambda n: save.publish(n, b"x"),
+            "SaveRoot.read_private": lambda n: save.read_private(n, limit=10),
+            "SaveRoot.read_text": lambda n: save.read_text(n, limit=10), "SaveRoot.remove": lambda n: save.remove(n),
+            "SaveRoot.lock": locked, "SaveRoot.sub": lambda n: save.sub(n, create=True).close(),
+            "SaveRoot.listdir": lambda n: save.listdir(n),
+        }
+
+    def check_relative(self):
+        pack = self.opened(self.base / "pack")
+        save = fs.SaveRoot.open(self.base / "save")
+        self.addCleanup(save.close)
+        for label, act in self.relative_entry_points(pack, save).items():
+            expected = outcome(lambda: act(".."))                        # a name that is not plain, as it is refused
+            self.assertTrue(expected[0] == "returns" or (issubclass(expected[1], OSError) and expected[2] == errno.EINVAL),
+                            (label, expected))
+            for name in UNSPELLABLE:
+                with self.subTest(label, name=ascii(name)):
+                    self.assertEqual(outcome(lambda: act(name)), expected)
+        self.assertEqual(sorted(p.name for p in (self.base / "save").iterdir()), [])       # nothing was made
+
+    def test_every_operation_below_a_root_refuses_it_as_a_name_that_is_not_plain(self):
+        self.check_relative()
+
+    @unittest.skipUnless(SYMLINKS, NO_SYMLINKS)
+    def test_the_fallback_refuses_it_the_same_way(self):
+        with mock.patch.object(_posix, "HAVE_DIR_FD", False), mock.patch.object(_windows, "available", lambda: False):
+            self.assertEqual(backend_name(), "fallback")
+            self.check_relative()
+
+    def path_entry_points(self, name: str, scratch, directory) -> dict:
+        """Every operation that takes a path, or a name next to a descriptor, as a function of nothing, with the refusal
+        it refuses a path with."""
+        from theseed.fs import reports, scratch as SCRATCH
+        path, below = self.base / name, self.base / "pack" / name / "r.md"
+        cases = {
+            "PackRoot.open": (lambda: PackRoot.open(path).close(), OSError),
+            "SaveRoot.open": (lambda: fs.SaveRoot.open(path).close(), OSError),
+            "SaveRoot.open, made": (lambda: fs.SaveRoot.open(path, create=True).close(), OSError),
+            "read_named": (lambda: fs.read_named(path, limit=10), OSError),
+            "read_limited, the caller's own file": (lambda: fs.read_limited(path, 10), OSError),
+            "scan_beneath from a root path": (lambda: fs.scan_beneath(str(path), ()), OSError),
+            "kind_beneath from a root path": (lambda: fs.kind_beneath(str(path), ("x",)), OSError),
+            "kind_beneath of a root path": (lambda: fs.kind_beneath(str(path), ()), OSError),
+            "report_target": (lambda: reports.report_target(below, self.base / "pack"), reports.UnsafeReportPath),
+            "report_identity": (lambda: reports.report_identity(str(self.base), name), reports.UnsafeReportPath),
+            "report_identity of a directory": (lambda: reports.report_identity(str(path), "r.md"),
+                                               reports.UnsafeReportPath),
+            "write_report": (lambda: reports.write_report(below, "r", self.base / "pack"), reports.UnsafeReportPath),
+            "Scratch.write": (lambda: scratch.write(name, b"x"), fs.ScratchError),
+            "Scratch.write below": (lambda: scratch.write(["zone", name], b"x"), fs.ScratchError),
+            "Scratch.dir": (lambda: scratch.dir([name]), fs.ScratchError),
+        }
+        if directory is not None:
+            cases.update({
+                "open_beneath from a path": (lambda: os.close(fs.open_beneath(str(path), ["x"])), OSError),
+                "open_beneath below": (lambda: os.close(fs.open_beneath(str(self.base), ["pack", name])), OSError),
+                "open_temp_parent": (lambda: os.close(SCRATCH.open_temp_parent(str(path))), fs.ScratchError),
+                "make_dir_at": (lambda: os.close(SCRATCH.make_dir_at(directory, name)), fs.ScratchError),
+                "write_file_at": (lambda: SCRATCH.write_file_at(directory, name, b"x"), fs.ScratchError),
+            })
+        if _windows.available():
+            cases.update({
+                "the windows open_root": (lambda: _windows.open_root(path).close(), OSError),
+                "WindowsScratch.make": (lambda: SCRATCH.WindowsScratch.make(str(path)).remove(), fs.ScratchError),
+            })
+        return cases
+
+    def test_every_operation_on_a_path_refuses_it_with_its_own_refusal(self):
+        """A path holding such a name: the opens of a root, the helpers that take a root as a path or a descriptor to
+        walk from, the reads of a named file, the report destinations and the scratch directory's writes each refuse it
+        with the error they refuse a path with (OSError EINVAL, UnsafeReportPath, ScratchError), never a bare
+        ValueError; the opens of a root and the helpers given a root as a path on the fallback too."""
+        with mock.patch.dict(os.environ, {"TMPDIR": str(self.base)}):
+            scratch = fs.create_scratch()
+        self.addCleanup(scratch.remove)
+        directory = None
+        if POSIX:
+            directory = os.open(self.base, os.O_RDONLY | os.O_DIRECTORY)
+            self.addCleanup(os.close, directory)
+        before = sorted(p.name for p in self.base.iterdir())
+        fallback = ("PackRoot.open", "SaveRoot.open", "SaveRoot.open, made", "read_limited, the caller's own file",
+                    "scan_beneath from a root path", "kind_beneath from a root path", "kind_beneath of a root path")
+        for backend in ("this system", "fallback"):
+            for name in UNSPELLABLE:
+                for label, (act, refusal) in self.path_entry_points(name, scratch, directory).items():
+                    if backend == "fallback" and label not in fallback:
+                        continue
+                    with self.subTest(label, backend=backend, name=ascii(name)):
+                        if backend == "fallback":
+                            with mock.patch.object(_posix, "HAVE_DIR_FD", False), \
+                                    mock.patch.object(_windows, "available", lambda: False):
+                                found = outcome(act)
+                        else:
+                            found = outcome(act)
+                        self.assertEqual(found[0], "raises", found)
+                        self.assertTrue(issubclass(found[1], refusal), found)
+                        if refusal is OSError:
+                            self.assertEqual(found[2], errno.EINVAL, found)
+        self.assertEqual(sorted(p.name for p in self.base.iterdir()), before)                  # nothing was made
+        self.assertEqual([p.name for p in scratch.path.iterdir()], [])
+
+    @unittest.skipIf(os.name == "nt", "Windows names are UTF-16: they hold undecodable bytes as no name does")
+    def test_a_name_that_is_undecodable_bytes_is_still_a_name(self):
+        """The lone surrogates `surrogateescape` makes of bytes that are not UTF-8 encode back to those bytes: such a
+        name is a file's real name and is read like any other."""
+        name = b"q-\xff\xfe.md".decode("utf-8", "surrogateescape")
+        try:
+            (self.base / "pack" / "d" / name).write_bytes(b"Q")
+        except OSError:
+            self.skipTest("this file system refuses names that are not UTF-8")
+        pack = self.opened(self.base / "pack")
+        self.assertEqual(pack.read_bytes(f"d/{name}", limit=10), b"Q")
+        self.assertIn((name, "file"), pack.listdir("d"))
+        save = fs.SaveRoot.open(self.base / "save")
+        self.addCleanup(save.close)
+        save.write_atomic(name, b"S")
+        self.assertEqual(save.read_bytes(name, limit=10), b"S")
+
+
 class ReadNamedTests(TempTree):
     """`read_named` reads a file the user named (a models file, an avatar, a script): bounded, a regular file only,
     never waiting on a FIFO."""

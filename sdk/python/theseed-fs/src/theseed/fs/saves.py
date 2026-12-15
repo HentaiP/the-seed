@@ -47,7 +47,7 @@ import time
 from pathlib import Path
 
 from . import _posix, _windows
-from ._posix import open_beneath, stat_kind
+from ._posix import check_spelling, open_beneath, stat_kind
 from .access import Entry, PackRoot, _plain_parts, backend_name, single_root
 
 DIR_MODE = 0o700
@@ -153,8 +153,9 @@ class SaveRoot(PackRoot):
     @classmethod
     def open(cls, path, *, create: bool = False) -> "SaveRoot":
         """Open the directory `path` (relative to the working directory unless absolute), making it (0700, missing parents
-        included) when `create` is set. Raises OSError when it is not a directory that can be opened."""
-        raw = Path(os.fspath(path))
+        included) when `create` is set. Raises OSError when it is not a directory that can be opened (EINVAL, before
+        anything is made, for a path no file can have: `_posix.unspellable`)."""
+        raw = Path(check_spelling(os.fspath(path)))
         given = single_root(raw if raw.is_absolute() else Path(os.getcwd()) / raw)
         backend = backend_name()
         if create and not os.path.lexists(given):

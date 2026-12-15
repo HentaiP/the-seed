@@ -147,9 +147,10 @@ def make_dir_at(parent_fd: int, name: str) -> int:
 
     Created with mkdirat (an existing name, a symlink included, is an error, never reused) and opened
     with O_NOFOLLOW; the descriptor must be the very directory that was just created. The caller closes it.
+    A name no file can have (`_posix.unspellable`) is a ScratchError like every other refused name.
     """
     try:
-        os.mkdir(name, _SCRATCH_DIR_MODE, dir_fd=parent_fd)
+        os.mkdir(_posix.check_spelling(name), _SCRATCH_DIR_MODE, dir_fd=parent_fd)
         fd = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
     except OSError as exc:
         raise ScratchError(f"cannot write the private scratch directory: {exc.strerror or exc}") from None
@@ -168,10 +169,11 @@ def write_file_at(parent_fd: int, name: str, data: bytes) -> None:
     The file object never owns the descriptor (`closefd=False`) and it is closed exactly once, here: a
     termination signal can arrive at any bytecode boundary, including in the middle of os.fdopen, and
     two owners of one descriptor would close it twice -- and the second close would raise in place of
-    the signal's exception, which is how a request to stop gets lost.
+    the signal's exception, which is how a request to stop gets lost. A name no file can have
+    (`_posix.unspellable`) is a ScratchError like every other refused name.
     """
     try:
-        fd = os.open(name, _CREATE_FLAGS, _SCRATCH_FILE_MODE, dir_fd=parent_fd)
+        fd = os.open(_posix.check_spelling(name), _CREATE_FLAGS, _SCRATCH_FILE_MODE, dir_fd=parent_fd)
     except OSError as exc:
         raise ScratchError(f"cannot write the private scratch directory: {exc.strerror or exc}") from None
     try:
@@ -231,7 +233,7 @@ def open_temp_parent(path: str) -> int:
     if not os.path.isabs(path):
         raise ScratchError("is not an absolute path")
     try:
-        fd = os.open(path, _DIR_FLAGS & ~os.O_NOFOLLOW)
+        fd = os.open(_posix.check_spelling(path), _DIR_FLAGS & ~os.O_NOFOLLOW)
     except OSError as exc:
         raise ScratchError(f"cannot be opened ({exc.strerror or exc})") from None
     try:

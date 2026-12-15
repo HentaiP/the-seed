@@ -16,6 +16,30 @@ HAVE_DIR_FD = (hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
                and all(f in os.supports_dir_fd for f in (os.open, os.stat, os.mkdir, os.unlink, os.rename)))
 
 
+def unspellable(text) -> bool:
+    """Whether `text`, a name or a path, is one no file can have on this platform: it holds NUL, or a lone surrogate the
+    file system encoding cannot encode (on POSIX one that stands for no undecodable byte; Windows names are UTF-16 and
+    hold any). The os functions raise ValueError for such a name, which no `except OSError` catches and which reads as
+    the signal of a closed root: every entry point of theseed.fs refuses it first, as a name that is not plain."""
+    text = os.fspath(text)
+    if isinstance(text, bytes):
+        return b"\x00" in text
+    if "\x00" in text:
+        return True
+    try:
+        os.fsencode(text)
+    except UnicodeEncodeError:
+        return True
+    return False
+
+
+def check_spelling(text):
+    """`text` (a name or a path) when a file can be named so here, else OSError EINVAL (`unspellable`)."""
+    if unspellable(text):
+        raise OSError(errno.EINVAL, "not a name a file can have here (it holds NUL or a lone surrogate)")
+    return text
+
+
 def open_root(path) -> int:
     """A read-only descriptor for the directory `path`, the trusted root a PackRoot pins. The path is its owner's trust
     declaration: the kernel resolves it once, here, links included; nothing below it is resolved by name again."""
@@ -26,7 +50,7 @@ def _start(root, base: int) -> int:
     """The descriptor a walk starts from: a description of its own for the pinned root of a PackRoot (`root.fd`, opened
     as `.` below it, never by a name), else the directory `root` opened by path."""
     if isinstance(root, (str, bytes, os.PathLike)):
-        return os.open(root, base | os.O_DIRECTORY)
+        return os.open(check_spelling(root), base | os.O_DIRECTORY)
     pinned = getattr(root, "fd", None)
     if pinned is None:
         raise OSError(errno.ENOTSUP, "this root has no descriptor to walk from")
@@ -40,10 +64,12 @@ def open_beneath(root, parts, directory: bool = False, create: bool = False, dir
     anyone reads it, and only a regular file is returned; O_NONBLOCK keeps a FIFO swapped in from blocking the open. With
     `directory` the last component is a directory too; with `create` a missing directory is made relative to its parent's
     descriptor, so a new directory is never made through a link (with `dir_mode`, before the umask). A component is a plain
-    name: `..`, `.`, an empty one or one holding a separator would walk out of `root` or past a check, and is refused. `root` is a path, opened here, or a
-    PackRoot, whose pinned descriptor the walk starts from: then nothing is resolved by name at all. Raises OSError.
-    Needs HAVE_DIR_FD."""
-    if any(part in ("", ".", "..") or os.sep in part for part in parts):
+    name: `..`, `.`, an empty one or one holding a separator would walk out of `root` or past a check, and one no file
+    can have (`unspellable`) would make os.open raise ValueError; each is refused (OSError EINVAL). `root` is a path,
+    opened here, or a PackRoot, whose pinned descriptor the walk starts from: then nothing is resolved by name at all.
+    Raises OSError. Needs HAVE_DIR_FD."""
+    if any(not isinstance(part, str) or part in ("", ".", "..") or os.sep in part or unspellable(part)
+           for part in parts):
         raise OSError(errno.EINVAL, "not a plain path below the root")
     base = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
     fd = _start(root, base)

@@ -39,6 +39,8 @@ import errno
 import os
 import struct
 
+from ._posix import check_spelling
+
 NAME = "windows"
 IS_WINDOWS = os.name == "nt"
 
@@ -482,10 +484,11 @@ if _LOADED:        # pragma: no cover - exercised on Windows only
     # ------------------------------------------------------------------ opening by path: the trusted roots only
 
     def open_path(path, *, directory: bool = True, follow: bool = True) -> Handle:
-        """A handle for the file or directory at `path`, resolved by name (a root is its owner's trust declaration)."""
+        """A handle for the file or directory at `path`, resolved by name (a root is its owner's trust declaration). A
+        path holding NUL is refused (OSError EINVAL): the call would cut it there and open a shorter path."""
         flags = FILE_FLAG_BACKUP_SEMANTICS | (0 if follow else FILE_FLAG_OPEN_REPARSE_POINT)
         access = DIRECTORY_ACCESS if directory else LOOK_ACCESS
-        value = _CreateFileW(os.fspath(path), access, SHARE_ALL, None, OPEN_EXISTING, flags, None)
+        value = _CreateFileW(check_spelling(os.fspath(path)), access, SHARE_ALL, None, OPEN_EXISTING, flags, None)
         if value is None or value == INVALID_HANDLE_VALUE:
             raise _last_error(os.fspath(path))
         return Handle(value)

@@ -142,6 +142,20 @@ could break one must go through its choke point.
   `scripts/test_seed_mcp.py` `TestTools.test_validate_zone_files_limits_and_allowlist` and
   `TestInputSchemas.test_the_file_schema_carries_the_name_and_size_rules` (tables of refused relpaths, `personas/p.md`
   among them).
+- **A name no file can have is refused like any name that is not plain.** A name or a path holding NUL, or a lone
+  surrogate the file system encoding cannot encode (on POSIX one that stands for no undecodable byte: a name made of
+  undecodable bytes stays a name), is refused before anything is opened, as every other name that is not plain is:
+  OSError EINVAL below a root and for a path (a root's, a named file's, a descriptor walk's), UnsafeReportPath for a
+  report destination, ScratchError in the scratch directory; never the ValueError os.open raises, which passes every
+  `except OSError` and reads as the signal of a closed root. Enforced at: `theseed.fs._posix.unspellable` (through
+  `check_spelling`), called by `theseed.fs.access._plain_parts` for every name below a root and at each entry point
+  that takes a path: `PackRoot.open`, `SaveRoot.open`, `access._base`, `read_named`, `access._read_regular`,
+  `_posix.open_beneath` (and its `_start`), `reports.report_target`, `reports.report_identity`, `scratch.make_dir_at`,
+  `write_file_at`, `open_temp_parent`, `_windows.open_path`. Held by: `sdk/python/tests/test_fs.py`
+  `UnspellableNameTests.test_every_operation_below_a_root_refuses_it_as_a_name_that_is_not_plain` (28 operations x 6
+  names, each compared with its refusal of `..`), `test_the_fallback_refuses_it_the_same_way` (the same on the
+  fallback), `test_every_operation_on_a_path_refuses_it_with_its_own_refusal` (20 operations x 6 names on POSIX, 17 on
+  Windows, 7 again on the fallback), `test_a_name_that_is_undecodable_bytes_is_still_a_name`.
 
 ## Zone validity (`theseed.core`, `theseed.world`, `theseed.cli`, `theseed.probe`, `theseed.mcp`, the server)
 
