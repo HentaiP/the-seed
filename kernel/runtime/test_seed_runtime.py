@@ -428,14 +428,14 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual(seen[0], other, label)
             self.assertEqual(seen[0][2]["實際在場"], ["A"], label)       # the plan's cast, not what the writer left out
             self.assertEqual(seen[0][0], ["met"] if label == "flag" else [])
-        # the writer cannot widen it either: someone the plan did not stage is a format error, retried and then discarded
+        # the writer cannot widen it either: someone the plan did not stage voids the turn at once, never retried
         tp, w = make_world({**files, "z/npcs/b.md": npc("npc-b", "B")})
         try:
             plan = {**PLAN, "on_stage": ["A"]}
             wider = {**silent, "present": ["A", "B"]}
             llm = FakeLLM([plan, wider, wider])
             self.assertTrue(S.Session(w, llm).act("x").startswith(S.DISCARDED_TURN))
-            self.assertEqual(len(llm.calls), 3)
+            self.assertEqual(len(llm.calls), 2)
         finally:
             tp.__exit__()
 

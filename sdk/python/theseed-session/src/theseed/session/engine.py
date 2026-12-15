@@ -183,6 +183,21 @@ class Session:
                 dropped = True
         return ids, dropped
 
+    def _writer_cast_problem(self, obj, stage: set[str] | None) -> list[str]:
+        """The writer's cast, judged like the planner's and before any format check: a name in `present` or a speaker of
+        `dialogue` that is no NPC who may appear now (unknown, or gated), or, with a plan, one outside the validated stage,
+        discards the whole turn. An NPC of the cast missing from `present` is not judged here: the shape check retries it
+        (and a flag's NPC left out is `_left_out`'s retry). Entries that are not strings are the shape check's too."""
+        if not isinstance(obj, dict):
+            return []
+        names = list(obj["present"]) if isinstance(obj.get("present"), list) else []
+        if isinstance(obj.get("dialogue"), list):
+            names += [entry.get("speaker") for entry in obj["dialogue"] if isinstance(entry, dict)]
+        ids, dropped = self._ids(names)
+        if dropped or (stage is not None and ids - stage):
+            return ["敘事者安排了不得登場的人物"]
+        return []
+
     def _flag_problem(self, obj, cast: set[str], plan_flags: list[str] | None) -> list[str]:
         """Flag-related problems of a parsed response. Any problem here discards the whole turn:
         a rejected outcome never gets a second attempt within the same turn."""
@@ -457,8 +472,8 @@ class Session:
                 # that needs someone on stage still needs him in it: `_left_out`). Without a plan the writer's `present`
                 # is the only cast there is.
                 flag_problems = self._flag_problem(raw, stage if stage is not None else self._ids(raw.get("present", []))[0],
-                                                   plan_flags)
-                if flag_problems:  # never retried: the rejected outcome gets no second attempt this turn
+                                                   plan_flags) + self._writer_cast_problem(raw, stage)
+                if flag_problems:  # never retried: the rejected outcome (a flag, the cast) gets no second attempt this turn
                     notes.append("⛔ 守門拒絕（" + "、".join(flag_problems) + "），本回合作廢")
                     return self._discard(notes)
                 if not malformed and valid_turn(raw, shape_schema(schema)):

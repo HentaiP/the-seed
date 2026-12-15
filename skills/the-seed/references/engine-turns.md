@@ -27,11 +27,12 @@ player's line
    memory blocks of the NPCs on stage, `【玩家行動】` and `【本回合規劃（已由引擎驗證，照此撰寫）】` with the plan as JSON.
    Its schema: `narration`; `present` (only names from the validated cast); `dialogue` (`speaker` from the cast,
    `line`); `choices` (2 or 3). With `--no-plan` it also has `set_flags`.
-4. **Gatekeeper 2.** Flag problems are judged first and discard the turn. Then the shape (every field, nothing else,
-   speakers listed in `present`, no name twice, a non-empty narration, at least two usable choices), then the prose:
-   no magic in a world with `magic_system: none`, not a near copy of the last turn (75% similar or more), and every NPC
-   the turn's flag needs (`npc_present`) shown in `present`. A prose or shape problem is sent back with a note and
-   retried.
+4. **Gatekeeper 2.** Flag and cast problems are judged first and discard the turn: a name in `present` or a speaker
+   that is no NPC who may appear now (unknown, or not appearing yet), or, with a plan, one outside the validated
+   `on_stage`. Then the shape (every field, nothing else, speakers listed in `present`, no name twice, a non-empty
+   narration, at least two usable choices), then the prose: no magic in a world with `magic_system: none`, not a near
+   copy of the last turn (75% similar or more), and every NPC the turn's flag needs (`npc_present`) shown in `present`.
+   A prose or shape problem is sent back with a note and retried.
 5. **Commit.** The flag is checked once more with the validated cast, then set; the writer's text becomes the last
    reply (its last 600 characters are kept for the place lookup), both histories grow, the turn counter goes up, the
    NPCs on stage that keep memory record the turn (what the engine confirmed as `witnessed`, the beat and their lines
@@ -50,11 +51,12 @@ validated `on_stage`: the writer's `present` can only narrow who speaks, and nev
 | the planner proposes two flags | void, no retry | `⛔ 守門拒絕規劃（set_flags（每回合最多一個）），本回合作廢` |
 | the planner puts someone on stage who may not appear | void, no retry | `⛔ 守門拒絕規劃（安排了不得登場的人物），本回合作廢` |
 | the writer proposes a flag in plan mode | void, no retry | `⛔ 守門拒絕（set_flags（計畫模式下敘事者不得提案旗標）），本回合作廢` |
+| the writer puts someone in the scene who may not appear: an unknown name, an NPC not appearing yet, or (with a plan) one outside the validated `on_stage`; in `present` or as a speaker, with or without a plan | void, no retry | `⛔ 守門拒絕（敘事者安排了不得登場的人物），本回合作廢` |
 | a reply object repeats a JSON key | void, no retry | `（敘事輸出損壞：JSON 物件含重複的鍵）` (planner: `（規劃輸出損壞：JSON 物件含重複的鍵）`) |
 | a reply's object sits inside more than eight one-element arrays | void, no retry | `（敘事輸出損壞：JSON 物件包在太多層陣列裡，無法判讀）` (planner: `（規劃輸出損壞：JSON 物件包在太多層陣列裡，無法判讀）`) |
 | the plan breaks the schema | retried | `（規劃格式不符 schema，要求重寫）` |
 | the writer's reply is not one JSON object | retried | `（引擎退回：上一段輸出格式不正確，請照 schema 重新輸出）` |
-| the writer's reply breaks the schema | retried | `（引擎退回：上一段輸出不符合 schema（必填欄位、未知欄位、人物名單或選項數），請重新輸出）` |
+| the writer's reply breaks the schema (a speaker of the cast missing from `present` included) | retried | `（引擎退回：上一段輸出不符合 schema（必填欄位、未知欄位、人物名單或選項數），請重新輸出）` |
 | the flag needs an NPC the writer left out of `present` | retried | `（引擎退回：上一段沒有把本回合旗標需要在場的人物寫進場景）` |
 | the endpoint fails (HTTP error status, timeout, refused connection) | retried | `（模型服務錯誤：HTTPError, HTTP 503）`, `（模型服務錯誤：TimeoutError）`, `（模型服務錯誤：URLError (ConnectionRefusedError)）` |
 

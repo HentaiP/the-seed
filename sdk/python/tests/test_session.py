@@ -143,6 +143,44 @@ class SessionTests(unittest.TestCase):
                     self.assertEqual(len(model.calls), calls, result.notes)                  # one try, no retry
                     self.assertEqual((session.world.snapshot(), session.turn, session.history), (before, 0, []))
 
+    def test_a_writer_that_brings_someone_the_cast_does_not_allow_voids_the_turn_at_once(self):
+        """The writer's cast is judged before its format, in both modes: a name in `present` or a speaker that is no NPC
+        at all, one who may not appear now, or (with a plan) one outside the validated stage discards the turn on the first
+        answer; the valid answer after it is never asked for. A speaker of the cast missing from `present` is a format
+        problem, and retried."""
+        from theseed.llm import FakeText
+        stranger = {**SCENE, "present": ["路人甲"], "dialogue": [{"speaker": "路人甲", "line": "我也在。"}]}
+        gated = {**SCENE, "present": ["小芮"], "dialogue": []}                 # appears only once a flag is set
+        speaker = {**SCENE, "present": [], "dialogue": [{"speaker": "路人甲", "line": "我也在。"}]}
+        extra = {**SCENE, "present": ["艾德溫", "路人甲"]}
+        empty_stage = {**PLAN, "on_stage": []}
+        cases = [("without a plan: an unknown NPC", False, [stranger], 1),
+                 ("without a plan: an NPC who may not appear now", False, [gated], 1),
+                 ("without a plan: an unknown speaker", False, [speaker], 1),
+                 ("with a plan: an NPC outside the validated stage", True, [empty_stage, SCENE], 2),
+                 ("with a plan: an unknown NPC beside the stage", True, [PLAN, extra], 2),
+                 ("with a plan: an unknown speaker", True, [PLAN, {**SCENE, "dialogue": speaker["dialogue"]}], 2)]
+        for label, plan_mode, answers, calls in cases:
+            with self.subTest(label):
+                good = {**SCENE, "set_flags": []} if not plan_mode else SCENE
+                answers = [{**a, "set_flags": []} if not plan_mode else a for a in answers]
+                model = Scripted(*answers, good, good)
+                session = Session(world(), model, plan=plan_mode)
+                before = session.world.snapshot()
+                result = session.act("我四處看看。")
+                self.assertEqual((result.status, result.cause), ("discarded", "refused"), result.notes)
+                self.assertEqual(len(model.calls), calls)                                 # no second writer call
+                self.assertIn("不得登場的人物", result.notes[-1])
+                self.assertEqual((session.world.snapshot(), session.turn), (before, 0))
+        wrapped = FakeText([{"reply": PLAN}, {"reply": "[" + __import__("json").dumps(extra, ensure_ascii=False) + "] 以上"},
+                            {"reply": SCENE}])
+        result = Session(world(), wrapped).act("我四處看看。")
+        self.assertEqual((result.status, len(wrapped.calls)), ("discarded", 2))       # judged before its format
+        unlisted = {**SCENE, "present": []}                                           # a speaker of the cast, unlisted
+        model = Scripted(PLAN, unlisted, SCENE)
+        result = Session(world(), model).act("我四處看看。")
+        self.assertEqual((result.status, len(model.calls)), ("committed", 3))         # a format problem: retried
+
     def test_a_turn_the_model_service_failed_says_so_and_not_that_it_broke_a_rule(self):
         cases = [("planner never answers", (refused(), refused()), "service"),
                  ("writer never answers", (PLAN, TimeoutError("timed out"), refused()), "service"),
