@@ -20,7 +20,7 @@ seed preview pack/zones/zone-001 --pack-root pack --memory saves/one
 | `--save DIR` | `seed play` writes `DIR/world.json` after every line (turn or command) and resumes it when it exists |
 | `--memory DIR` | the same save, plus NPC memory in `DIR/memory/`; it implies `--save DIR` (a different `--save` is refused: `--memory keeps memory and the save in one directory: give it alone, or --save the same directory`) |
 | `--accept-pack-change` | resume although the pack changed since the save was written |
-| `seed preview --save DIR` / `--memory DIR` | show the next turn of that save, memory blocks included; reads only (a missing DIR is a new save) |
+| `seed preview --save DIR` / `--memory DIR` | show the next turn of that save, memory blocks included, the memory as the resumed play holds it (nothing of a turn later than the save); reads only (a missing DIR is a new save) |
 
 A save directory is created with mode 0700 and its files 0600 (on Windows, a DACL for the current user alone).
 
@@ -233,7 +233,7 @@ drwx------ saves/one/memory/zones/zone-001/npc-mw-ferry-girl
 | `memory/<npc_id>/` | one NPC's memory: a `COMPANION`'s or a `WORLD_UNIQUE`'s; a `VENDOR`'s is `memory/zones/<zone_id>/<npc_id>/` instead (the same files) |
 | `memory/<npc_id>/events.jsonl` | the ledger, one event per line, appended: **the source of truth** |
 | `memory/<npc_id>/core.md` | core impressions (consolidation writes it; a person may edit it) |
-| `memory/<npc_id>/consolidation.md` | what every consolidation, forget and reset changed, with a backup of what it removed |
+| `memory/<npc_id>/consolidation.md` | what every consolidation, forget, reset and return to a save changed, with a backup of what it removed |
 | `memory/<npc_id>/intents.jsonl` | empty until intents get their triggers |
 | `memory/<npc_id>/next_id` | the number of the next event id: it only grows, so a removed id is never given again; ids never come from a text (a save without it, or with one that holds no number, takes one past the highest id of its ledger, and every change that removes events writes it from the ledger first); one that is there but cannot be read stops recording and every change of that NPC until it can |
 | `memory/<npc_id>/.lock` | what every change of this NPC's files is made under (never written) |
@@ -326,8 +326,36 @@ A save that cannot be resumed stops with `the save cannot be resumed: <reason>` 
 | `world.json: turn must be an integer that is not negative` | a bad turn count |
 | `the save does not fit this zone: <rule>` | the snapshot fails a restore rule, for example `the snapshot is of another world or zone` |
 
-A write that fails during play is reported as `（存檔失敗：<category>）` and play goes on; the last save stays whole. A
+A write that fails during play is reported as `（存檔失敗：<category>）` and play goes on; the last save stays whole, and
+the memory of the turns it does not hold is discarded (see the commit point below). A
 save is read back up to 1 MiB, so one that would be larger is never written: `（存檔失敗：the save would be <n> bytes,
 and one is read back up to 1048576: it was not written (the last one stays)）`. An NPC's ledger is read back up to
 16 MiB in the same way: an event that would take it past that is refused before a byte is appended (`the ledger of
 <npc> is full (16777216 bytes): consolidate or forget before more is recorded`, a memory note of the turn).
+
+## The world save is the commit point
+
+A turn's memory is recorded while the turn is played, before `world.json` is written after it, so the memory of a save
+can run ahead of its world: a world save that failed, a process that ended between the two, an older `world.json` put
+back. The world save decides. Every event carries the turn it was recorded in (`turn`), and whatever the memory holds
+of a turn later than the save is discarded:
+
+- when a save is resumed (`seed play`, `SaveGame.resume`, `Session.resume`): back to the save's turn;
+- when a save without `world.json` is begun (`seed play` on a new save, `SaveGame.start`): back to turn 0, so a game
+  whose world was never saved leaves no memory;
+- when a world save fails (`SaveGame.write`): back to the turn of the save on disk, at once; play goes on, and the NPCs
+  do not remember the turns that were not saved.
+
+For every NPC directory of the save, whatever the policy knows of it, under the NPC's lock: the events of a later turn
+go, with every inference resting on one; the counter stays past every id they had, so no id is given twice; the core
+impressions of an NPC whose tier keeps them are rebuilt from what is left by the rules version of consolidation
+(hand-written lines stay), any other `core.md` only loses the lines resting on what went; the NPC's next consolidation
+looks at its whole ledger again; and `consolidation.md` keeps a backup first, under `## 回到存檔：第 <turn> 回合`. An NPC
+with nothing newer is not touched. A consolidation that ran after the save is not undone otherwise: an event of an
+earlier turn it merged into one of a later turn is not brought back (its backup stays in `consolidation.md`).
+
+`seed play` says what went, as `warning: （記憶：比存檔新的 4 筆記憶已丟棄：存檔是第 2 回合）` when it resumes, or as the
+same note after `（存檔失敗：…）`. An NPC that could not be brought back (a file changed meanwhile, a lock not given within
+its timeout) is left out of every turn until it can be, every access trying again
+(`（記憶：<name>本回合不帶記憶（MemoryRuleError））`). `seed preview --memory` shows the memory as the resumed play would
+hold it, computed in memory: it writes nothing.

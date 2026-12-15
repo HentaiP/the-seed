@@ -21,6 +21,9 @@ The rules version (`plan_consolidation`), in order:
    refuses a line break of any kind), and is written on one line whatever it holds; every line under the
    engine-confirmed heading rests on witnessed events alone (`confirmed_problem`), or the core is not written.
 
+Bringing an NPC back to a world save (`plan_rewind`) uses the same rules: the events of a later turn go, with what rests
+on them, and the core is rebuilt from what is left.
+
 The model version has its interface only: `model_core` answers NOT_USED, so the rules' core is the one kept. A model's
 core would have to pass `accept_model_core` (the structure above, the cap, at most half of the rules' lines deleted,
 every line citing events of the ledger, no told event under the facts) or the rules' core would be kept instead.
@@ -282,6 +285,29 @@ def plan_consolidation(npc_id: str, events: list[MemoryEvent], old_core: str, ru
     return Plan(kept, removed, core, report)
 
 
+def plan_rewind(npc_id: str, events: list[MemoryEvent], old_core: str, rule: TierRule | None, turn: int, *,
+                half_life: int) -> tuple[list[MemoryEvent], list[MemoryEvent], str | None] | None:
+    """What bringing one NPC's memory back to the world save of `turn` makes of it (the world save is the commit
+    point): None when its ledger holds nothing of a later turn; else (the events kept, the events that go, the new
+    core impressions or None when they stay as they are). The events of a later turn go, and every inference resting
+    on one (`dependents`); the ledger keeps the others as they are. For a tier that keeps core impressions (`rule`, of
+    the NPC the policy keeps there) the core is rebuilt from what is kept by the rules version (`plan_consolidation`,
+    at the newest minute kept: the hand-written lines stay); any other core only loses the lines resting on what went.
+    A function of the kept ledger and the old core alone, so a store that only reads gets the same as one that writes."""
+    later = {e.id for e in events if e.turn > turn}
+    if not later:
+        return None
+    gone = dependents(events, later)
+    kept = [e for e in events if e.id not in gone]
+    removed = [e for e in events if e.id in gone]
+    if rule is not None and rule.core:
+        newest = max((e.world_minute for e in kept), default=0)
+        core = plan_consolidation(npc_id, kept, old_core, rule, now_minute=newest, half_life=half_life).core or ""
+    else:
+        core = without_events(old_core, gone)
+    return kept, removed, (core if core != old_core else None)
+
+
 # --------------------------------------------------------------------------- the model version: its interface
 
 def model_core(models, core: str, events: list[MemoryEvent], rule: TierRule) -> str:
@@ -386,10 +412,14 @@ def log_entry(plan: Plan, old_core: str, *, now_minute: int, bad: list[str] = ()
     return _entry(lines, backups, limit)
 
 
-def reset_entry(what: str, *, removed: list[MemoryEvent], old_core: str, limit: int | None = None) -> str:
-    """The consolidation.md entry of a reset or a forget: what was cleared, and a backup of it, within `limit` bytes when
-    one is given (as `log_entry`)."""
+def reset_entry(what: str, *, removed: list[MemoryEvent], old_core: str, limit: int | None = None,
+                bad: list[str] = ()) -> str:
+    """The consolidation.md entry of a reset, a forget or a return to a save: what was cleared, and a backup of it
+    (the lines of the ledger that were no events included: the ledger is written without them), within `limit` bytes
+    when one is given (as `log_entry`)."""
     lines = [f"## {what}", "", f"- 移除事件：{len(removed)} 筆"]
     backups = [("改前備份：core.md", [old_core], "markdown")] if old_core else []
     backups.append(("改前備份：移除的事件", [e.line() for e in removed], "jsonl"))
+    if bad:
+        backups.append((f"改前備份：無法讀取、已移出事件帳的行（{len(bad)}）", [line + "\n" for line in bad], "text"))
     return _entry(lines, backups, limit)

@@ -44,6 +44,13 @@ under the lock: a save of an earlier version, without one, never gets back an id
 but cannot be read (a link, a directory, a read error) stops the change, and every id given, until it can be: it may
 hold a number past every id of the ledger.
 
+The world save is the commit point (`theseed.session.save`): `discard_after(turn)` brings every NPC of the store back to
+the world save of `turn`, the events of a later turn and the inferences resting on them discarded under the NPC's lock
+(the counter kept past their ids, the core impressions rebuilt from what is left by the rules, a backup in
+consolidation.md, `consolidation.plan_rewind`); an NPC that could not be brought back is refused (MemoryRuleError) until
+it can be, every operation on it trying again first. A read-only store writes nothing: it shows every NPC as that would
+leave it.
+
 Every directory and file is made and written through `theseed.fs.SaveRoot`: links and special files are refused, a file
 with other names (hard links) is never appended to, core.md, events.jsonl and consolidation.md are replaced atomically,
 the ledger is appended to.
@@ -75,7 +82,8 @@ from theseed.core.errors import BudgetSpent
 from theseed.core.ids import NAME_RE
 from theseed.fs.saves import SaveRoot
 
-from .consolidation import NOT_USED, dependents, log_entry, model_core, plan_consolidation, reset_entry, without_events
+from .consolidation import (NOT_USED, dependents, log_entry, model_core, plan_consolidation, plan_rewind, reset_entry,
+                            without_events)
 from .events import (ConsolidationReport, MemoryConflict, MemoryEvent, MemoryRuleError, RecallBudgetSpent, RecallQuery,
                      Recalled, Recollection, event_id, event_number)
 from .policy import TierPolicy, rule_for
@@ -104,7 +112,7 @@ COUNTER = "next_id"
 MAX_EVENT_NUMBER = 999_999_999                             # e- and nine digits
 #: The counter as it is written: a number and a line feed, from 1 to one past the last id (every id given).
 COUNTER_RE = re.compile(r"\A([1-9][0-9]{0,8}|1000000000)\n?\Z")
-LOG_ENTRY_RE = re.compile(r"(?m)^(?=## (?:整理：|忘記|區域重置：))")
+LOG_ENTRY_RE = re.compile(r"(?m)^(?=## (?:整理：|忘記|區域重置：|回到存檔：))")
 WINDOWS_DEVICE_STEMS = frozenset({"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)}
                                  | {f"LPT{i}" for i in range(1, 10)})
 ZONES_DIR = "zones"              # memory/zones/<zone_id>/<npc_id>/: the memory a zone owns (VENDOR)
@@ -119,7 +127,9 @@ class MemoryStore(Protocol):
     gave it, or None when the NPC's tier keeps nothing); `recall` ranks an NPC's memories for a query; `core` is its core
     impressions; `consolidate` runs at the end of its day (`half_life`, the world minutes after which a memory weighs
     half when the ledger is trimmed, is optional: the session passes the world's day length to a store that takes it);
-    `forget` removes events (or all of them); `reset_zone` clears the memories that live in one zone (VENDOR)."""
+    `forget` removes events (or all of them); `reset_zone` clears the memories that live in one zone (VENDOR). Not part
+    of the contract, but asked for when a store has it: `discard_after(turn, *, half_life)`, which brings the memory back
+    to the world save of `turn` (the session calls it when it is set to a saved state, and when a world save fails)."""
 
     def record(self, event: MemoryEvent): ...
 
@@ -161,6 +171,22 @@ def _is_npc_id(name: str) -> bool:
     except MemoryRuleError:
         return False
     return True
+
+
+def _is_zone_id(name: str) -> bool:
+    try:
+        check_zone_id(name)
+    except MemoryRuleError:
+        return False
+    return True
+
+
+def _check_return(turn, half_life) -> None:
+    """MemoryRuleError unless `turn` (a save's) and `half_life` are what `discard_after` takes."""
+    if isinstance(turn, bool) or not isinstance(turn, int) or turn < 0:
+        raise MemoryRuleError("a save's turn is an integer that is not negative")
+    if isinstance(half_life, bool) or not isinstance(half_life, int) or half_life < 1:
+        raise MemoryRuleError("half_life is an integer from 1")
 
 
 def _npc(place: str) -> str:
@@ -217,8 +243,9 @@ def _unique(pairs):
 
 
 class _StoreLogic:
-    """What both stores share: the rules of recording, recall, consolidation, forgetting and zone resets. A store
-    provides the persistence (`_ledger`, `_append_event`, `_core_text`, `_replace`, `_keyword`, `_vectors`, `_state`)."""
+    """What both stores share: the rules of recording, recall, consolidation, forgetting, zone resets and the return to
+    a save. A store provides the persistence (`_ledger`, `_append_event`, `_replace`, `_keyword`, `_vectors`, `_state`,
+    `_fingerprint`, `_places`, `_zone_places`) and `_behind`, its NPCs not yet brought back to a save."""
 
     policy: TierPolicy | None = None
 
@@ -226,12 +253,28 @@ class _StoreLogic:
         """Raise MemoryRuleError when this store may not be written (a read-only SqliteStore)."""
 
     def _place(self, npc_id: str) -> str:
+        """Where the NPC's memory lives (`_where`), once it is known to hold nothing newer than the save the store was
+        last brought back to (`discard_after`): every operation of a store on an NPC starts here. An NPC whose memory
+        could not be brought back then is brought back now, or MemoryRuleError: it is never read or written while it may
+        remember a turn the save does not hold."""
+        place = self._where(npc_id)
+        if place in self._behind:
+            turn, half_life = self._behind[place]
+            try:
+                self._discard_place(place, turn, half_life)
+            except Exception as failure:
+                raise MemoryRuleError(f"the memory of {npc_id} may hold turns after the save (turn {turn}) and could not "
+                                      f"be brought back to it ({_category(failure)}): it is not used until it can be") \
+                    from None
+            del self._behind[place]
+        return place
+
+    def _where(self, npc_id: str) -> str:
         """Where the NPC's memory lives, relative to the memory directory: `zones/<zone_id>/<npc_id>` for a tier whose
-        memory its zone owns (VENDOR), `<npc_id>` for every other tier. Every operation of a store on an NPC starts here,
-        so two zones' vendors of one id never meet, whatever policy a store was opened with. A VENDOR has its memory under
-        the valid zone id its policy names for it or nowhere: without one (a zone that states no id, a policy given the
-        tier alone) every operation on it raises MemoryRuleError, and it never falls back to `<npc_id>`, where a companion
-        of the same id keeps its own memory."""
+        memory its zone owns (VENDOR), `<npc_id>` for every other tier, so two zones' vendors of one id never meet,
+        whatever policy a store was opened with. A VENDOR has its memory under the valid zone id its policy names for it
+        or nowhere: without one (a zone that states no id, a policy given the tier alone) every operation on it raises
+        MemoryRuleError, and it never falls back to `<npc_id>`, where a companion of the same id keeps its own memory."""
         check_npc_id(npc_id)
         policy = self.policy
         if policy is not None and policy.rule(npc_id).zone_scoped:
@@ -405,7 +448,7 @@ class _StoreLogic:
             state = self._state(place) if present else None
             if state is None:
                 return 0
-            events, _bad, old_core, _through, fingerprint = state
+            events, bad, old_core, _through, fingerprint = state
             wanted = {e.id for e in events} if everything else dependents(events, set(event_ids or []))
             removed = [e for e in events if e.id in wanted]
             if not removed and not (everything and old_core):
@@ -413,7 +456,8 @@ class _StoreLogic:
             kept = [e for e in events if e.id not in wanted]
             core = "" if everything else without_events(old_core, wanted)
             changed = core != old_core
-            entry = reset_entry(title, removed=removed, old_core=old_core if changed else "", limit=MAX_ENTRY_BYTES)
+            entry = reset_entry(title, removed=removed, old_core=old_core if changed else "", limit=MAX_ENTRY_BYTES,
+                                bad=bad)                      # the ledger is written without them: backed up
             if self._fingerprint(place) != fingerprint:      # compared again, inside the lock, right before replacing
                 raise MemoryConflict(CONFLICT)
             self._replace(place, kept, core if changed or everything else None, entry,
@@ -428,6 +472,66 @@ class _StoreLogic:
         check_zone_id(zone_id)
         for place in self._zone_places(zone_id):
             self._forget(place, None, True, f"區域重置：{zone_id}")
+            self._behind.pop(place, None)                    # nothing of it is left to bring back
+
+    # ------------------------------------------------------------------ the world save is the commit point
+
+    def discard_after(self, turn: int, *, half_life: int = 1440) -> int:
+        """Bring the memory back to the world save of `turn`: the world save is the commit point, so what a session
+        recorded after it (a world save that failed, a process that ended before it, an older save put back) is not
+        remembered. For every NPC kept in this store, whatever its policy knows of it, under the NPC's lock: the events of
+        a later turn go, and every inference resting on one; the counter is kept past every id they had; the core
+        impressions are rebuilt from what is kept by the rules (`plan_rewind`, with `half_life`) and the next
+        consolidation of the NPC looks at its whole ledger again; a backup of what went is written to consolidation.md
+        first. An NPC with nothing newer is not touched. How many events went. An NPC that could not be brought back is
+        refused until it can be (every operation on it tries again first), and MemoryRuleError says how many there are
+        once the others are done. A read-only store writes nothing: from then on it shows every NPC as it would be
+        once brought back."""
+        _check_return(turn, half_life)
+        places, failed = self._places()
+        gone = 0
+        for place in places:
+            try:
+                gone += self._discard_place(place, turn, half_life)
+            except Exception:                     # this NPC waits, refused, until it can be brought back
+                earlier = self._behind.get(place, (turn, half_life))[0]
+                self._behind[place] = (min(turn, earlier), half_life)
+                failed += 1
+            else:
+                self._behind.pop(place, None)
+        if failed:
+            raise MemoryRuleError(f"the memory kept in {failed} place(s) could not be brought back to the save of turn "
+                                  f"{turn}: it is not used until it can be")
+        return gone
+
+    def _discard_place(self, place: str, turn: int, half_life: int) -> int:
+        """`discard_after` for the NPC kept at `place`: how many events went."""
+        with self._changing(place) as present:
+            state = self._state(place) if present else None
+            if state is None:
+                return 0
+            events, bad, old_core, _through, fingerprint = state
+            plan = plan_rewind(_npc(place), events, old_core, self._owner_rule(place), turn, half_life=half_life)
+            if plan is None:
+                return 0
+            kept, removed, core = plan
+            entry = reset_entry(f"回到存檔：第 {turn} 回合", removed=removed,
+                                old_core=old_core if core is not None else "", limit=MAX_ENTRY_BYTES, bad=bad)
+            if self._fingerprint(place) != fingerprint:      # compared again, inside the lock, right before replacing
+                raise MemoryConflict(CONFLICT)
+            self._replace(place, kept, core, entry, before=events)
+            self._through.pop(place, None)                   # its next consolidation looks at all of it again
+            return len(removed)
+
+    def _owner_rule(self, place: str):
+        """The tier rule of the NPC kept at `place` when this store's policy keeps that NPC there (None for a place it
+        would not read: another zone's vendor, an NPC its policy does not place there)."""
+        npc_id = _npc(place)
+        try:
+            mine = self._where(npc_id) == place
+        except MemoryRuleError:
+            return None
+        return rule_for(self.policy, npc_id) if mine else None
 
     # ------------------------------------------------------------------ what a store provides
 
@@ -492,6 +596,7 @@ class InMemoryStore(_StoreLogic):
 
     def __init__(self, *, policy: TierPolicy | None = None):
         self.policy = policy
+        self._behind: dict[str, tuple[int, int]] = {}    # NPCs not yet brought back to a save (`discard_after`)
         self._events: dict[str, list[MemoryEvent]] = {}
         self._cores: dict[str, str] = {}
         self._logs: dict[str, str] = {}
@@ -525,6 +630,9 @@ class InMemoryStore(_StoreLogic):
     def _zone_places(self, zone_id: str) -> list[str]:
         prefix = f"{ZONES_DIR}/{zone_id}/"
         return sorted(p for p in set(self._events) | set(self._cores) if p.startswith(prefix))
+
+    def _places(self) -> tuple[list[str], int]:
+        return sorted(set(self._events) | set(self._cores)), 0
 
     def _keyword(self, place: str, wanted: list[str], events: dict[str, MemoryEvent]) -> dict[str, float]:
         return keyword_scores(wanted, {key: e.text for key, e in events.items()})
@@ -598,6 +706,9 @@ class SqliteStore(_StoreLogic):
         self._through: dict[str, int] = {}        # the newest event each consolidation of this store looked at
         self._dirs: dict[str, str] = {}
         self._mutex = threading.RLock()           # one thread at a time uses the private indexes
+        self._behind: dict[str, tuple[int, int]] = {}    # NPCs not yet brought back to a save (`discard_after`)
+        self._shown: tuple[int, int] | None = None       # read only: the save's turn every NPC is shown as of
+        self._views: dict[str, tuple] = {}
 
     def _writable(self) -> None:
         if self.read_only:
@@ -661,6 +772,61 @@ class SqliteStore(_StoreLogic):
         return [f"{ZONES_DIR}/{zone_id}/{entry.name}" for entry in self._listing(f"memory/{ZONES_DIR}/{zone_id}")
                 if entry.kind == "dir" and _is_npc_id(entry.name)]
 
+    def _places(self) -> tuple[list[str], int]:
+        """The place of every NPC whose memory the save keeps (the directories of memory/ named by an NPC id, and those
+        of every zone below memory/zones/ named by a zone id), and how many directories of zones could not be listed
+        (more entries than a store lists: nothing in them is read either, `_listing`). MemoryRuleError when memory/
+        itself cannot be: nothing of it is read."""
+        places = [entry.name for entry in self._listing("memory") if entry.kind == "dir" and _is_npc_id(entry.name)]
+        unlisted = 0
+        try:
+            zones = [zone.name for zone in self._listing(f"memory/{ZONES_DIR}")
+                     if zone.kind == "dir" and _is_zone_id(zone.name)]
+        except MemoryRuleError:
+            zones, unlisted = [], 1
+        for zone in zones:
+            try:
+                places += self._zone_places(zone)
+            except MemoryRuleError:
+                unlisted += 1
+        return places, unlisted
+
+    def discard_after(self, turn: int, *, half_life: int = 1440) -> int:
+        """See `_StoreLogic.discard_after`. A read-only store writes nothing: from then on it shows every NPC (its
+        ledger, its index, its core impressions) as `discard_after` would leave it, computed in memory; 0."""
+        if not self.read_only:
+            return super().discard_after(turn, half_life=half_life)
+        _check_return(turn, half_life)
+        with self._mutex:
+            self._shown, self._views = (turn, half_life), {}
+            for place in list(self._indexes):                # built from what the files say: built again
+                self._discard(place)
+        return 0
+
+    def _view(self, rel: str) -> tuple[bytes, bytes]:
+        """(the ledger, the core) of the NPC directory `rel` as the store shows them: the files as they are, or, once a
+        read-only store was brought back to a save (`discard_after`), as `plan_rewind` makes them (kept by the digest of
+        what the files say)."""
+        ledger, core = self._read(rel, LEDGER, MAX_LEDGER_BYTES), self._read(rel, CORE, MAX_CORE_BYTES)
+        if self._shown is None:
+            return ledger, core
+        place = rel[len("memory/"):]
+        turn, half_life = self._shown
+        rule = self._owner_rule(place)
+        key = (hashlib.sha256(ledger).hexdigest(), hashlib.sha256(core).hexdigest(), rule)
+        with self._mutex:
+            held = self._views.get(place)
+            if held is not None and held[0] == key:
+                return held[1]
+            events, _bad = parse_ledger(_npc(place), ledger)
+            plan = plan_rewind(_npc(place), events, core.decode("utf-8", "replace"), rule, turn, half_life=half_life)
+            if plan is not None:
+                kept, _removed, new_core = plan
+                ledger = "".join(e.line() for e in kept).encode("utf-8")
+                core = new_core.encode("utf-8") if new_core is not None else core
+            self._views[place] = (key, (ledger, core))
+            return ledger, core
+
     def _listing(self, rel: str):
         """The entries of a directory of memory/, at most MAX_MEMORY_ENTRIES of them (MemoryRuleError past that: the
         listing stops there, nothing more of it is read)."""
@@ -687,7 +853,7 @@ class SqliteStore(_StoreLogic):
             return b""
 
     def _ledger_bytes(self, rel: str) -> bytes:
-        return self._read(rel, LEDGER, MAX_LEDGER_BYTES)
+        return self._view(rel)[0] if self._shown is not None else self._read(rel, LEDGER, MAX_LEDGER_BYTES)
 
     # ------------------------------------------------------------------ the index: private, in memory, from the ledger
 
@@ -885,7 +1051,10 @@ class SqliteStore(_StoreLogic):
 
     def core(self, npc_id: str) -> str:
         rel = self._dir(self._place(npc_id), create=False)
-        return self._read(rel, CORE, MAX_CORE_BYTES).decode("utf-8", "replace") if rel is not None else ""
+        if rel is None:
+            return ""
+        core = self._view(rel)[1] if self._shown is not None else self._read(rel, CORE, MAX_CORE_BYTES)
+        return core.decode("utf-8", "replace")
 
     def log(self, npc_id: str) -> str:
         rel = self._dir(self._place(npc_id), create=False)

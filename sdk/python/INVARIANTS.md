@@ -234,3 +234,26 @@ could break one must go through its choke point.
   (3 cases: memory/, a zone's directory, memory/zones/; each reopened at the threshold),
   `DirectoryRoomTests.test_a_full_directory_made_by_hand_takes_nothing_more`,
   `DirectoryRoomTests.test_two_makers_at_once_never_pass_the_limit`.
+- **The world save is the commit point of memory.** No NPC remembers a turn later than the world save its session is
+  set to: when a save is resumed (`Session.resume`, `SaveGame.resume`), when a save without `world.json` is begun
+  (`SaveGame.start`, turn 0) and when a world save fails (`SaveGame.write`, back to the save on disk), every NPC
+  directory of the store, whatever its policy knows of it, loses the events of a later turn and every inference
+  resting on one, under the NPC's lock: its counter stays past every id it gave (no id twice), its core is rebuilt
+  from what is kept by the rules version of consolidation (any other core only loses the lines resting on what went),
+  its next consolidation looks at its whole ledger again, and consolidation.md keeps a backup first (unreadable ledger
+  lines included, as for a forget); an NPC with nothing newer is not touched; an NPC that cannot be brought back is
+  refused until it can be (every operation trying again first, back to the earliest save asked for); a read-only store
+  (`seed preview --memory`) shows exactly what the return would leave and writes nothing. Enforced at:
+  `theseed.memory.stores._StoreLogic.discard_after` / `_discard_place` (the plan:
+  `theseed.memory.consolidation.plan_rewind`; the refusal: `_StoreLogic._place`; the read-only view:
+  `SqliteStore._view`), called by `theseed.session.engine.Session.rewind_memory` from `Session.resume`,
+  `theseed.session.save.SaveGame.start` and the failure path of `SaveGame.write`; the command line:
+  `theseed.cli.runtime.run`, `preview_save`, `save_now`. Held by: `sdk/python/tests/test_memory.py`
+  `DiscardAfterTests` (10 tests over both stores: later events and what rests on them, a save without a counter,
+  nothing newer changes nothing (3 turns), the core rebuilt, the next consolidation, a zone directory that cannot be
+  listed, a vendor's and an unknown NPC's place, unreadable lines backed up by a return and a forget, the read-only
+  view equal to the written result, 3 failures x 2 stores refused until caught up);
+  `sdk/python/tests/test_session_memory.py` `CommitPointTests` (resume, a failed world save then resume, a crash
+  before the world save, a save without world.json; 2 stores each); `sdk/python/tests/test_save.py`
+  `CommitPointCommandTests` (an older save resumed with `seed preview` and `seed play`, a save without world.json, a
+  world save failing during play).

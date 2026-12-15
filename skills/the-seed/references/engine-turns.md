@@ -37,7 +37,9 @@ player's line
    reply (its last 600 characters are kept for the place lookup), both histories grow, the turn counter goes up, the
    NPCs on stage that keep memory record the turn (what the engine confirmed as `witnessed`, the beat and their lines
    as `narrated`, what was said to them as `told`: [memory-and-saves.md](memory-and-saves.md)), the clock moves on,
-   and if the main cycle completed a loop every NPC that keeps memory is consolidated.
+   and if the main cycle completed a loop every NPC that keeps memory is consolidated. The world save `seed play`
+   writes after the turn is the commit point of that memory: a turn whose world save fails, or that a resumed save does
+   not hold, is not remembered (its events are discarded; see "The world save is the commit point" there).
 
 `attempts=2` is the budget of tries **for each of the two calls** (plan, then write). The cast with a planner is the
 validated `on_stage`: the writer's `present` can only narrow who speaks, and never decides a flag.

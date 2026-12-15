@@ -15,6 +15,13 @@ locks compared: any difference is listed file by file and the save is not resume
 never half of either. A save is at most MAX_SAVE_BYTES, the size it is read back to: one that would be larger is
 refused before anything is replaced (SaveError), so the last save stays readable. It is read strictly (no repeated keys,
 no NaN, the shapes above) and a save that does not fit is a SaveError, never a partial resume.
+
+The world save is the commit point of NPC memory. A turn's memory is recorded while the turn is played, before the
+world is saved; what a save's memory holds of a turn later than its world.json was never committed (the world save of
+that turn failed, or the process ended before it, or an older world.json was put back) and is discarded under each
+NPC's lock (`Session.rewind_memory`, the store's `discard_after`): when a save is resumed (`resume`), when a save without
+world.json is begun (`start`: turn 0 is all that is committed) and when a world save fails (`write`). No event id given
+before is given again.
 """
 
 from __future__ import annotations
@@ -76,9 +83,29 @@ class SaveGame:
 
     def __init__(self, root: SaveRoot):
         self.root = root
+        self.turn: int | None = None        # the turn of the save on disk, as this game last resumed, began or wrote it
 
     def exists(self) -> bool:
         return self.root.kind(WORLD_FILE) is not None
+
+    def saved_turn(self) -> int | None:
+        """The turn of the save on disk: as this game last resumed, began or wrote it, else as world.json says (0 when
+        there is none, None when it cannot be read)."""
+        if self.turn is not None:
+            return self.turn
+        if not self.exists():
+            return 0
+        try:
+            return self.read()["turn"]
+        except SaveError:
+            return None
+
+    def start(self, session) -> list[str]:
+        """Begin a new save with `session` (there is no world.json yet): turn 0 is all that is committed, so whatever the
+        save's memory holds of a later turn (a game whose world was never saved) is discarded (`Session.rewind_memory`);
+        the notes of that."""
+        self.turn = 0
+        return session.rewind_memory(0)
 
     def read(self) -> dict:
         """The save, checked (SaveError otherwise): exactly its four keys, this schema, a lock of paths and digests, a
@@ -109,7 +136,25 @@ class SaveGame:
     def write(self, session, lock: dict) -> None:
         """Write the session's state (its world's snapshot and its turn count) with `lock`, atomically. A save that would
         be larger than `read` reads back (MAX_SAVE_BYTES), or that cannot be written as UTF-8 JSON (text that is not
-        valid Unicode), raises SaveError, and the last save stays as it was."""
+        valid Unicode), raises SaveError, and the last save stays as it was. The world save is the commit point of
+        memory: when it is not written, whatever the session's memory holds of a turn later than the save on disk
+        (`saved_turn`) is discarded (`Session.rewind_memory`), and the failure is raised as it was, the notes of that
+        added to it (`add_note`)."""
+        try:
+            self._write(session, lock)
+        except Exception as failure:
+            try:
+                saved = self.saved_turn()
+            except Exception:                   # what is on disk cannot be told: the memory waits for the next resume
+                saved = None
+            rewind = getattr(session, "rewind_memory", None)
+            if saved is not None and rewind is not None:
+                for note in rewind(saved):
+                    failure.add_note(note)
+            raise
+        self.turn = session.turn
+
+    def _write(self, session, lock: dict) -> None:
         save = {"schema": SAVE_SCHEMA, "pack": lock, "world": session.world.snapshot(), "turn": session.turn}
         try:
             data = (json.dumps(save, ensure_ascii=False, indent=1, allow_nan=False) + "\n").encode("utf-8")
@@ -123,8 +168,10 @@ class SaveGame:
         self.root.write_atomic(WORLD_FILE, data)
 
     def resume(self, session, lock: dict, *, accept_pack_change: bool = False) -> list[str]:
-        """Set `session` to the saved state (`Session.resume`); the warnings of an accepted pack change. A changed pack
-        raises PackChanged unless `accept_pack_change`; a snapshot that does not fit the zone raises SaveError."""
+        """Set `session` to the saved state (`Session.resume`: its memory brought back to the save's turn); the warnings
+        of an accepted pack change, then the notes of the memory. A changed pack raises PackChanged unless
+        `accept_pack_change`; a snapshot that does not fit the zone raises SaveError (and nothing changes, the memory
+        included)."""
         save = self.read()
         changes = lock_changes(save["pack"], lock)
         snapshot = save["world"]
@@ -140,7 +187,8 @@ class SaveGame:
                     snapshot = {**snapshot, "flags": [f for f in flags if f not in gone]}
                     warnings += [f"flag {name} is no longer declared: it is dropped" for name in gone]
         try:
-            session.resume(snapshot, save["turn"])
+            notes = session.resume(snapshot, save["turn"])
         except ValueError as failure:
             raise SaveError(f"the save does not fit this zone: {failure}") from None
-        return warnings
+        self.turn = save["turn"]
+        return warnings + list(notes or [])

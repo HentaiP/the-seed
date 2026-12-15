@@ -547,6 +547,9 @@ def run(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
                 if not resume_or_report(game, session, lock, args.accept_pack_change):
                     return 2
                 resumed = True
+            else:                       # a new save: what its memory holds of a turn its world never saved goes
+                for note in game.start(session):
+                    print(f"warning: {safe_line(note)}", file=sys.stderr)
             return play(args, session, zone, game=game, lock=lock, resumed=resumed)
         finally:
             if store is not None:
@@ -575,7 +578,8 @@ def preview_save(args: argparse.Namespace, world: World, models, save_dir: Path,
                  memory: bool) -> int:
     """`seed preview --save DIR | --memory DIR`: the requests the next turn of that save would send, read only. The save
     is resumed as `seed play` resumes it (a changed pack stops it the same way), the memory is recalled through a
-    read-only store (its index built in memory), and nothing in DIR is made, written, recorded or consolidated; a DIR
+    read-only store (its index built in memory) as the resumed play holds it, nothing of a turn later than the save
+    (or than turn 0, without world.json) shown, and nothing in DIR is made, written, recorded or consolidated; a DIR
     that is not there is a new save, with nothing to resume and nothing remembered yet."""
     try:
         root = SaveRoot.open(save_dir)
@@ -591,8 +595,11 @@ def preview_save(args: argparse.Namespace, world: World, models, save_dir: Path,
         session = Session(world, models, memory=store, plan=not args.no_plan, minutes_per_turn=args.minutes_per_turn)
         if root is not None:
             game = SaveGame(root)
-            if game.exists() and not resume_or_report(game, session, lock, args.accept_pack_change):
-                return 2
+            if game.exists():
+                if not resume_or_report(game, session, lock, args.accept_pack_change):
+                    return 2
+            else:                       # shown as the new save `seed play` would begin
+                game.start(session)
         print_preview(session.preview(FIRST_ACTION))
         return 0
     finally:
@@ -603,15 +610,20 @@ def preview_save(args: argparse.Namespace, world: World, models, save_dir: Path,
 
 
 def save_now(game: SaveGame | None, session: Session, lock: dict | None) -> None:
-    """Write the save after a turn or a command; a failure is said and play goes on (the last save stays whole)."""
+    """Write the save after a turn or a command; a failure is said and play goes on (the last save stays whole, and the
+    memory of the turns it does not hold is discarded: `SaveGame.write`, whose notes are said too)."""
     if game is None:
         return
     try:
         game.write(session, lock)
     except SaveError as e:          # a save that could not be read back: its own words, which quote no content
         print(f"（存檔失敗：{safe_line(e)}）", file=sys.stderr)
+        for note in getattr(e, "__notes__", ()):
+            print(safe_line(note), file=sys.stderr)
     except OSError as e:
         print(f"（存檔失敗：{error_category(e)}）", file=sys.stderr)
+        for note in getattr(e, "__notes__", ()):
+            print(safe_line(note), file=sys.stderr)
 
 
 def play(args: argparse.Namespace, session: Session, zone, *, game: SaveGame | None = None, lock: dict | None = None,

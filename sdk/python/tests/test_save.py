@@ -379,6 +379,92 @@ class PlayCommandTests(CommandHarness):
         self.assertIn("--memory", err)
 
 
+class CommitPointCommandTests(CommandHarness):
+    """`seed play --memory` and `seed preview --memory` with the world save as the commit point of memory: a save
+    resumed from an older world.json (a crash after the memory was written, a copy put back), one without world.json,
+    and a world save that fails during play: no NPC remembers a turn the save does not hold, `seed preview` shows the
+    memory as the resumed play holds it and writes nothing, and no event id is given twice."""
+
+    def ledger(self, save: Path) -> list[dict]:
+        path = save / "memory" / "zones" / "zone-001" / "npc-mw-ferry-girl" / "events.jsonl"
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def test_an_older_save_resumed_remembers_nothing_after_it(self):
+        save = self.base / "save"
+        self.assertEqual(self.play(StubChat(self, SCRIPT[:4]), ["小芮你好。"], "--memory", str(save))[0], 0)
+        older = (save / "world.json").read_bytes()                              # the save of turn 2
+        self.assertEqual(self.play(StubChat(self, SCRIPT[4:]), ["燈桿在哪？"], "--memory", str(save))[0], 0)
+        given = [e["id"] for e in self.ledger(save)]
+        self.assertEqual(sorted({e["turn"] for e in self.ledger(save)}), [2, 3])
+        (save / "world.json").write_bytes(older)                               # turn 3's world save never came
+        before = PreviewCommandTests.snapshot(save)
+        code, shown, err = self.seed("preview", str(self.zone_dir), "--pack-root", str(self.pack), "--start-minute", "25",
+                                     "--minutes-per-turn", "10", "--memory", str(save))
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(PreviewCommandTests.snapshot(save), before)            # read only
+        self.assertIn("玩家說：「小芮你好。」", shown)                              # turn 2 is remembered
+        for later in ("燈桿在哪", "第三根燈桿那裡", "小芮指著下游"):
+            self.assertNotIn(later, shown)                                       # turn 3 is not
+        code, out, err = self.play(StubChat(self, []), [], "--memory", str(save))     # resumed, nothing played
+        self.assertEqual(code, 0)
+        self.assertIn("warning: （記憶：比存檔新的 ", err)                       # and said so
+        self.assertEqual(sorted({e["turn"] for e in self.ledger(save)}), [2])
+        log = (save / "memory" / "zones" / "zone-001" / "npc-mw-ferry-girl" / "consolidation.md").read_text(
+            encoding="utf-8")
+        self.assertIn("## 回到存檔：第 2 回合", log)
+        self.assertIn("燈桿在哪", log)                                           # backed up first
+        code, again, err = self.seed("preview", str(self.zone_dir), "--pack-root", str(self.pack), "--start-minute",
+                                     "25", "--minutes-per-turn", "10", "--memory", str(save))
+        self.assertEqual(again, shown)                                         # recalled as the resumed play holds it
+        stub = StubChat(self, SCRIPT[4:])
+        self.assertEqual(self.play(stub, ["燈桿在哪？"], "--memory", str(save))[0], 0)
+        writer = stub.requests[1]["messages"][-1]["content"]
+        self.assertIn("玩家說：「小芮你好。」", writer)
+        self.assertNotIn("第三根燈桿那裡", writer)
+        new = [e["id"] for e in self.ledger(save) if e["turn"] == 3]
+        self.assertTrue(new and not set(new) & set(given))                      # no id given twice
+
+    def test_a_save_without_world_json_remembers_nothing_of_its_turns(self):
+        save = self.base / "save"
+        self.assertEqual(self.play(StubChat(self, SCRIPT[:4]), ["小芮你好。"], "--memory", str(save))[0], 0)
+        given = [e["id"] for e in self.ledger(save)]
+        (save / "world.json").unlink()                                          # its world was never saved
+        before = PreviewCommandTests.snapshot(save)
+        code, shown, err = self.seed("preview", str(self.zone_dir), "--pack-root", str(self.pack), "--start-minute", "25",
+                                     "--minutes-per-turn", "10", "--memory", str(save))
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(PreviewCommandTests.snapshot(save), before)
+        self.assertNotIn("===== memory: npc-mw-ferry-girl =====", shown)
+        stub = StubChat(self, SCRIPT[:4])
+        self.assertEqual(self.play(stub, ["小芮你好。"], "--memory", str(save))[0], 0)    # a new game on it
+        self.assertNotIn("===== memory: npc-mw-ferry-girl =====", stub.requests[3]["messages"][-1]["content"])
+        self.assertEqual(sorted({e["turn"] for e in self.ledger(save)}), [2])
+        self.assertFalse(set(given) & {e["id"] for e in self.ledger(save)})
+
+    @unittest.skipUnless(POSIX and hasattr(os, "geteuid") and os.geteuid() != 0,
+                         "needs a save directory its owner cannot write to (POSIX, not root)")
+    def test_a_world_save_that_fails_during_play_drops_the_memory_of_its_turn(self):
+        save = self.base / "save"
+        self.assertEqual(self.play(StubChat(self, SCRIPT[:4]), ["小芮你好。"], "--memory", str(save))[0], 0)
+        given = [e["id"] for e in self.ledger(save)]
+        os.chmod(save, 0o500)                                                   # world.json cannot be replaced now
+        try:
+            code, out, err = self.play(StubChat(self, SCRIPT[4:]), ["燈桿在哪？"], "--memory", str(save))
+        finally:
+            os.chmod(save, 0o700)
+        self.assertEqual(code, 0)
+        self.assertIn("（存檔失敗：PermissionError）", err)
+        self.assertIn("（記憶：比存檔新的", err)                                      # said, and dropped
+        self.assertEqual(sorted({e["turn"] for e in self.ledger(save)}), [2])
+        counter = save / "memory" / "zones" / "zone-001" / "npc-mw-ferry-girl" / "next_id"
+        past = int(counter.read_text(encoding="utf-8"))                       # past every id the failed turn got
+        self.assertGreater(past, max(int(i[2:]) for i in given) + 1)
+        stub = StubChat(self, SCRIPT[4:])
+        self.assertEqual(self.play(stub, ["燈桿在哪？"], "--memory", str(save))[0], 0)
+        new = [int(e["id"][2:]) for e in self.ledger(save) if e["turn"] == 3]
+        self.assertTrue(new and min(new) >= past)
+
+
 class PreviewCommandTests(CommandHarness):
     """`seed preview --save DIR | --memory DIR`: the next turn of a save as it would be sent, and the save only read."""
 

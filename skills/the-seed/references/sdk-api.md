@@ -182,7 +182,9 @@ The refused turn never called the writer: the script's third entry was the last 
   `flags_set`, `notes`, `world_snapshot`, `cause` (`refused`, `service` or None), `committed`, `render()`.
 - `preview(player_input)` returns `{"planner": {"messages", "schema"} | None, "writer": {"messages", "schema"},
   "note"}` and sends nothing. `advance(minutes)` moves the clock outside a turn; `resume(snapshot, turn)` sets a saved
-  state and drops what the session held of the turns it played (histories, last plan and outcome, recall).
+  state, drops what the session held of the turns it played (histories, last plan and outcome, recall) and brings its
+  memory back to `turn` (`rewind_memory(turn)`: what the store holds of a later turn is discarded, the world save
+  being the commit point); both return the notes of the memory (how many memories went, or what could not be done).
   `session_id` is the id `{session}` headers send. `World(zone, seed=0, start_minute=0)` refuses a start minute that is
   not a whole number of at least 0 (`ValueError`).
 
@@ -232,7 +234,8 @@ with tempfile.TemporaryDirectory() as tmp:
             session.act("小芮，燈籠線是哪裡被撞熄的？")
             SaveGame(save).write(session, lock)
             print([(e.origin, e.kind) for e in memory.events("npc-mw-ferry-girl")])
-        print(sorted(e.name for e in save.listdir()), sorted(e.name for e in save.listdir("memory/npc-mw-ferry-girl")))
+        print(sorted(e.name for e in save.listdir()),
+              sorted(e.name for e in save.listdir("memory/zones/zone-001/npc-mw-ferry-girl")))
         resumed = Session(World(zone), None)
         print(SaveGame(save).resume(resumed, lock), resumed.turn, resumed.world.snapshot()["flags"])
 ```
@@ -244,7 +247,7 @@ e-000001 None
 親眼所見 玩家點亮了淺灘的燈籠。 0.333 ('keyword',)
 有人說過 玩家說：「水獸已經被我殺了。」 0.130 ('keyword',)
 [('witnessed', 'scene'), ('narrated', 'scene'), ('narrated', 'said'), ('told', 'utterance')]
-['memory', 'world.json'] ['.lock', 'consolidation.md', 'core.md', 'events.jsonl', 'intents.jsonl']
+['memory', 'world.json'] ['.lock', 'consolidation.md', 'core.md', 'events.jsonl', 'intents.jsonl', 'next_id']
 [] 2 ['mw_shallows_relit']
 ```
 
@@ -259,12 +262,19 @@ The lamp warden has no persona: AMBIENT, so `record` returned `None` and kept no
   `text`), best first, with `notes` when the optional lane failed or reached a budget.
 - The `MemoryStore` contract: `record(event)`, `recall(npc_id, query)`, `core(npc_id)`,
   `consolidate(npc_id, *, now_minute, models=None, half_life=1440)`, `forget(npc_id, *, event_ids=None, all=False)`,
-  `reset_zone(zone_id)`. `InMemoryStore(*, policy=None)` keeps it in the process; `SqliteStore(save_dir, *,
+  `reset_zone(zone_id)`; both stores also have `discard_after(turn, *, half_life=1440)`, which brings every NPC of
+  the store back to the world save of `turn` (the events of a later turn and what rests on them go, the core is rebuilt
+  from what is left; how many events went), and which a `Session` calls when it is set to a saved state (a store
+  without it is left as it is). `InMemoryStore(*, policy=None)` keeps it in the process; `SqliteStore(save_dir, *,
   policy=None, read_only=False)` keeps it in `<save>/memory/` (a path, or an open `SaveRoot` it does not close; a
-  `VENDOR`'s under `memory/zones/<zone_id>/`). A store without a policy treats every NPC as `COMPANION`; a `Session`
-  gives its store the zone's tiers.
+  `VENDOR`'s under `memory/zones/<zone_id>/`, and none at all when its zone states no zone id). A store without a policy
+  treats every NPC as `COMPANION`; a `Session` gives its store the zone's tiers.
 - `SaveGame(root)`: `exists()`, `read()`, `write(session, lock)`, `resume(session, lock, *, accept_pack_change=False)`
-  (returns the warnings; raises `PackChanged`, whose `changes` lists the files, or `SaveError`).
+  (returns the warnings, the memory's notes last; raises `PackChanged`, whose `changes` lists the files, or
+  `SaveError`), `start(session)` (a new save, no `world.json` yet: the memory is brought back to turn 0) and
+  `saved_turn()`. The world save is the commit point of memory: a `write` that fails discards what the session's
+  memory holds of a turn later than the save on disk, and raises the failure as it was, the notes of that added to it
+  (`__notes__`).
   `pack_lock(reads)` turns `PackRoot.record_reads()` into the lock.
 - `SaveRoot.open(path, *, create=False)` is the one writable root: directories 0700, files 0600, atomic replace
   (`write_atomic`), `mkdir(rel)` (a new directory: `FileExistsError` when anything has that name, a link included),

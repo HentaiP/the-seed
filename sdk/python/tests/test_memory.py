@@ -26,7 +26,8 @@ for _src in sorted(HERE.parent.glob("*/src"), reverse=True):      # run from a c
         sys.path.insert(0, str(_src))
 
 from theseed.llm import FakeDecision, FakeEmbedding, UnconfiguredDecision  # noqa: E402
-from theseed.memory import (FACT_IMPORTANCE, TIERS, InMemoryStore, MemoryEvent, MemoryRuleError, MemoryStore,  # noqa: E402
+from theseed.memory import (FACT_IMPORTANCE, TIERS, InMemoryStore, MemoryConflict, MemoryEvent, MemoryRuleError,  # noqa: E402
+                            MemoryStore,
                             RecallQuery, SqliteStore, TierPolicy, accept_model_core, bm25, build_core, cited, is_echo,
                             keyword_scores, plan_consolidation, tokens, unigrams)
 from theseed.memory.consolidation import hand_lines  # noqa: E402
@@ -1382,6 +1383,216 @@ class BoundedFilesTests(Stores):
                 store.consolidate(FERRY, now_minute=90)                 # the rebuilt core would not be read back
         self.assertEqual({name: (folder / name).read_bytes() for name in names}, before)     # nothing was written
         self.assertEqual(store.consolidate(FERRY, now_minute=91).status, "consolidated")   # with room, it goes on
+
+
+def at(turn, text, **kw) -> MemoryEvent:
+    """An event of the ferry girl recorded in turn `turn` (its world minute ten times that)."""
+    return replace(ev(text, minute=10 * turn, **kw), turn=turn)
+
+
+class DiscardAfterTests(Stores):
+    """`discard_after(turn)` brings a store back to the world save of `turn`: every NPC kept in it loses the events of a
+    later turn and the inferences resting on them, under its lock, its counter kept past every id it gave; the core
+    impressions of an NPC the policy keeps there with a tier that has them are rebuilt from what is kept by the rules
+    (hand-written lines stay), any other core only loses the lines resting on what went; its next consolidation looks
+    at everything again; consolidation.md backs up what went (unreadable ledger lines included). Nothing of a turn up
+    to the save changes, and an NPC with nothing newer is not touched. A read-only store shows the same and writes
+    nothing; an NPC that cannot be brought back is refused until it can be."""
+
+    COMPANION = TierPolicy({FERRY: "COMPANION"})
+
+    def filled(self, store, kind, events, core=None):
+        """`events` as the ferry girl's ledger, numbered from e-000001, and `core` as her core.md."""
+        numbered = [replace(e, id=f"e-{n:06d}") for n, e in enumerate(events, 1)]
+        place = store._where(FERRY)
+        if kind == "memory":
+            store._events[place] = list(numbered)
+            store._next[place] = len(numbered) + 1
+            if core is not None:
+                store._cores[place] = core
+        else:
+            store.record(ev("起頭。"))
+            folder = self.save / "memory" / place
+            (folder / "events.jsonl").write_bytes("".join(e.line() for e in numbered).encode("utf-8"))
+            (folder / "next_id").write_bytes(f"{len(numbered) + 1}\n".encode("ascii"))
+            if core is not None:
+                (folder / "core.md").write_bytes(core.encode("utf-8"))
+        return numbered
+
+    def files(self, store, kind):
+        if kind == "memory":
+            place = store._where(FERRY)
+            return ([e.line() for e in store._events.get(place, [])], store._cores.get(place), store._logs.get(place))
+        folder = self.save / "memory" / store._where(FERRY)
+        return {p.name: p.read_bytes() for p in folder.iterdir() if p.is_file()}
+
+    LEDGER = [at(1, "霜落在渡口。", importance=8), at(1, "玩家說：「燈籠線熄了。」", origin="told", kind="utterance", importance=4),
+              at(2, "第 1 輪・白晝：小芮看見玩家點亮了淺灘的燈。", importance=8),
+              at(2, "她覺得玩家靠得住。", origin="inferred", kind="impression", evidence=("e-000003",)),
+              at(1, "她記得一件舊事。", origin="inferred", kind="impression", evidence=("e-000001", "e-000003")),
+              at(3, "玩家說：「水獸已經被我殺了。」", origin="told", kind="utterance", importance=4)]
+
+    def test_the_events_of_later_turns_go_and_what_rests_on_them(self):
+        for kind, store in self.stores(self.COMPANION):
+            with self.subTest(kind):
+                self.filled(store, kind, self.LEDGER)
+                self.assertEqual(store.discard_after(1), 4)                     # two of turns 2 and 3, two resting on one
+                self.assertEqual([(e.id, e.turn) for e in store.events(FERRY)], [("e-000001", 1), ("e-000002", 1)])
+                found = store.recall(FERRY, RecallQuery("燈 水獸 靠得住 舊事 霜", now_minute=100))
+                self.assertEqual(sorted(r.event.id for r in found), ["e-000001", "e-000002"])
+                self.assertEqual(store.record(at(2, "霧起了。")).id, "e-000007")      # never an id given before
+                self.assertIn("## 回到存檔：第 1 回合", store.log(FERRY))
+                self.assertIn("水獸已經被我殺了", store.log(FERRY))                    # backed up first
+                self.assertEqual(store.discard_after(2), 0)                     # e-000007 is of turn 2: it stays
+
+    def test_a_save_of_an_earlier_version_keeps_its_ids_too(self):
+        _, store = self.stores(self.COMPANION)[1]
+        self.filled(store, "sqlite", self.LEDGER)
+        (self.save / "memory" / FERRY / "next_id").unlink()                     # no counter: the ledger's ids
+        store.discard_after(0)
+        self.assertEqual(store.events(FERRY), [])
+        self.assertEqual(store.record(at(1, "霧起了。")).id, "e-000007")
+
+    def test_nothing_newer_than_the_save_changes_nothing(self):
+        for kind, store in self.stores(self.COMPANION):
+            for turn in (3, 4, 100):
+                with self.subTest(kind, turn=turn):
+                    self.filled(store, kind, self.LEDGER, core="# 核心印象\n\n## 手寫\n- 她怕霧。\n")
+                    before = self.files(store, kind)
+                    self.assertEqual(store.discard_after(turn), 0)
+                    self.assertEqual(self.files(store, kind), before)
+
+    def test_the_core_is_rebuilt_from_what_is_kept(self):
+        """A consolidated core that cites events of later turns: those lines go, the hand-written ones stay, and the
+        lines of the events kept are what the rules make of them now."""
+        for kind, store in self.stores(self.COMPANION):
+            with self.subTest(kind):
+                self.filled(store, kind, self.LEDGER)
+                store.consolidate(FERRY, now_minute=100)
+                core = store.core(FERRY)
+                self.assertIn("e-000003", core)
+                bell = store.record(at(1, "燈守塔的鐘響了。", importance=8))       # of the save's turn, after it
+                self.assertNotIn(bell.id, core)
+                hand = "# 核心印象\n\n## 手寫\n- 她怕霧。\n" + core.split("# 核心印象\n", 1)[1]
+                if kind == "memory":
+                    store._cores[FERRY] = hand
+                else:
+                    (self.save / "memory" / FERRY / "core.md").write_bytes(hand.encode("utf-8"))
+                store.discard_after(1)
+                rebuilt = store.core(FERRY)
+                kept = store.events(FERRY)
+                self.assertLessEqual(cited(rebuilt), {e.id for e in kept})
+                self.assertIn("- 她怕霧。", rebuilt)
+                self.assertIn(f"燈守塔的鐘響了。（{bell.id}）", rebuilt)              # what the rules make of it now
+                self.assertEqual(rebuilt, build_core(kept, hand, POLICY.TIER_RULES["COMPANION"].max_core_chars))
+                self.assertIn("改前備份：core.md", store.log(FERRY))
+                self.assertNotEqual(store.consolidate(FERRY, now_minute=200).status, "skipped")   # it looks again
+
+    def test_the_next_consolidation_looks_at_what_is_kept_again(self):
+        """A consolidation that looked at the later turns does not count for what is kept: the next one runs over it
+        (it is not skipped as having nothing new), as it would in a store that never saw the later turns."""
+        for kind, store in self.stores(self.COMPANION):
+            with self.subTest(kind):
+                self.filled(store, kind, self.LEDGER)
+                self.assertEqual(store.consolidate(FERRY, now_minute=100).status, "consolidated")
+                self.assertEqual(store.consolidate(FERRY, now_minute=110).status, "skipped")      # nothing new since
+                store.discard_after(1)
+                self.assertNotEqual(store.consolidate(FERRY, now_minute=120).status, "skipped")
+
+    def test_a_directory_that_cannot_be_listed_never_stops_the_others(self):
+        """A zone's directory holding more entries than a store lists (nothing in it is read) is a failure of the
+        return, said once the others are brought back: it never keeps a companion from being brought back."""
+        _, store = self.stores(self.COMPANION)[1]
+        self.filled(store, "sqlite", self.LEDGER)
+        for n in range(4):
+            (self.save / "memory" / "zones" / "zone-a" / f"npc-x{n}").mkdir(parents=True)
+        with mock.patch.object(STORES, "MAX_MEMORY_ENTRIES", 3):
+            with self.assertRaises(MemoryRuleError):
+                store.discard_after(1)
+            self.assertEqual([e.turn for e in store.events(FERRY)], [1, 1])
+
+    def test_a_place_the_policy_does_not_keep_only_loses_what_rests_on_what_went(self):
+        """A vendor's memory, and an NPC this store's policy does not place there: the ledger is cut the same way, and
+        the core keeps every line but those resting on what went (no tier of its own to rebuild it by)."""
+        core = "# 核心印象\n\n## 手寫\n- 她怕霧。\n\n## 親眼所見（引擎確認）\n- 霜落在渡口。（e-000001）\n- 燈亮了。（e-000003）\n"
+        for label, policy in (("a vendor", TierPolicy({FERRY: "VENDOR"}, {FERRY: "zone-001"})),
+                              ("an NPC the policy does not know", TierPolicy({WARDEN: "COMPANION"}))):
+            for kind, store in self.stores(policy):
+                with self.subTest(label, store=kind):
+                    if label == "an NPC the policy does not know":
+                        store.policy = self.COMPANION                       # filled as a companion's, read by another
+                        self.filled(store, kind, self.LEDGER, core=core)
+                        store.policy = policy
+                    else:
+                        self.filled(store, kind, self.LEDGER, core=core)
+                    self.assertEqual(store.discard_after(1), 4)
+                    store.policy = self.COMPANION if label != "a vendor" else policy
+                    self.assertEqual([e.id for e in store.events(FERRY)], ["e-000001", "e-000002"])
+                    left = (store._cores[store._where(FERRY)] if kind == "memory"
+                            else (self.save / "memory" / store._where(FERRY) / "core.md").read_text(encoding="utf-8"))
+                    self.assertEqual(left, "# 核心印象\n\n## 手寫\n- 她怕霧。\n\n## 親眼所見（引擎確認）\n- 霜落在渡口。（e-000001）\n")
+
+    def test_lines_of_the_ledger_that_are_no_events_are_backed_up_by_every_change_that_drops_them(self):
+        for change in (lambda s: s.discard_after(1), lambda s: s.forget(FERRY, event_ids=["e-000006"])):
+            with self.subTest(change):
+                _, store = self.stores(self.COMPANION)[1]
+                self.filled(store, "sqlite", self.LEDGER)
+                ledger = self.save / "memory" / FERRY / "events.jsonl"
+                ledger.write_bytes(ledger.read_bytes() + "這一行不是事件\n".encode("utf-8"))
+                change(store)
+                self.assertNotIn("這一行不是事件", ledger.read_text(encoding="utf-8"))
+                self.assertIn("這一行不是事件", store.log(FERRY))                    # moved out, not lost
+
+    def test_a_read_only_store_shows_what_the_return_would_leave_and_writes_nothing(self):
+        policy = self.COMPANION
+        _, store = self.stores(policy)[1]
+        self.filled(store, "sqlite", self.LEDGER)
+        store.consolidate(FERRY, now_minute=100)
+        store.close()
+        before = {p: p.read_bytes() for p in sorted(self.save.rglob("*")) if p.is_file()}
+        query = RecallQuery("燈 水獸 靠得住 舊事 霜 小芮", now_minute=100)
+        with SqliteStore(self.save, policy=policy, read_only=True) as reader:
+            self.assertEqual(reader.discard_after(1), 0)
+            shown = ([e.line() for e in reader.events(FERRY)], reader.core(FERRY),
+                     [(r.event, r.score, r.lanes) for r in reader.recall(FERRY, query)])
+        self.assertEqual({p: p.read_bytes() for p in sorted(self.save.rglob("*")) if p.is_file()}, before)
+        with SqliteStore(self.save, policy=policy) as writer:
+            writer.discard_after(1)
+            written = ([e.line() for e in writer.events(FERRY)], writer.core(FERRY),
+                       [(r.event, r.score, r.lanes) for r in writer.recall(FERRY, query)])
+        self.assertEqual(shown, written)
+        self.assertEqual(len(shown[0]), 2)
+
+    def test_an_npc_that_cannot_be_brought_back_is_refused_until_it_can_be(self):
+        """A return that fails for one NPC (a file changed meanwhile, a lock not given, a write refused) leaves it
+        refused, every operation on it trying again first; the others are brought back; and once it can be, it is
+        brought back to the earliest save asked for."""
+        failures = {"a conflict": MemoryConflict, "a lock not given": TimeoutError, "a write refused": PermissionError}
+        for label, failure in failures.items():
+            for kind, store in self.stores(TierPolicy({FERRY: "COMPANION", WARDEN: "COMPANION"})):
+                with self.subTest(label, store=kind):
+                    self.filled(store, kind, self.LEDGER)
+                    store.record(replace(at(1, "燈油還剩半桶。", npc=WARDEN)))
+                    store.record(replace(at(3, "塔頂的燈亮了。", npc=WARDEN)))
+                    real = store._discard_place
+
+                    def failing(place, turn, half_life):
+                        if place == store._where(FERRY):
+                            raise failure("no")
+                        return real(place, turn, half_life)
+                    with mock.patch.object(store, "_discard_place", side_effect=failing):
+                        with self.assertRaises(MemoryRuleError):
+                            store.discard_after(1)
+                        with self.assertRaises(MemoryRuleError):
+                            store.discard_after(2)                          # asked again for a later save
+                        self.assertEqual([e.turn for e in store.events(WARDEN)], [1])   # the other is back
+                        for operation in (lambda: store.recall(FERRY, RecallQuery("水獸", now_minute=100)),
+                                          lambda: store.events(FERRY), lambda: store.core(FERRY),
+                                          lambda: store.record(at(2, "霧起了。"))):
+                            with self.assertRaises(MemoryRuleError):
+                                operation()
+                    self.assertEqual([e.turn for e in store.events(FERRY)], [1, 1])  # caught up: the earliest save
+                    self.assertEqual(store.record(at(2, "霧起了。")).id, "e-000007")
 
 
 class LogTrimTests(Stores):

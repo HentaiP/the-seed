@@ -364,11 +364,26 @@ class Session:
 
     def _takes_half_life(self) -> bool:
         """Whether the store's consolidate() takes `half_life` (the contract's minimum does not)."""
+        return _takes(self.memory.consolidate, "half_life")
+
+    def rewind_memory(self, turn: int) -> list[str]:
+        """Bring the session's memory back to the world save of `turn`. The world save is the commit point: whatever the
+        store holds of a later turn (recorded before a world save that failed, or by a process that ended before its
+        world save, or after an older save that was put back) is discarded, by the store's `discard_after` (with the
+        world's day length as the half life its core impressions are rebuilt with). The notes for the player: how many
+        memories went, or what could not be done (an NPC whose memory could not be brought back is left out of every
+        turn until it can be: a memory failure never blocks a turn). A store without `discard_after` is left as it is."""
+        discard = getattr(self.memory, "discard_after", None) if self.memory is not None else None
+        if discard is None:
+            return []
+        extra = {"half_life": max(1, self.world.cycle_minutes())} if _takes(discard, "half_life") else {}
         try:
-            parameters = inspect.signature(self.memory.consolidate).parameters.values()
-        except (TypeError, ValueError):
-            return False
-        return any(p.name == "half_life" or p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters)
+            gone = discard(turn, **extra)
+        except Exception as failure:              # those NPCs are refused until they can be brought back
+            return [f"（記憶：比存檔新的記憶沒有全部丟棄（{error_category(failure)}），沒丟掉的 NPC 先不帶記憶）"]
+        if isinstance(gone, int) and not isinstance(gone, bool) and gone > 0:
+            return [f"（記憶：比存檔新的 {gone} 筆記憶已丟棄：存檔是第 {turn} 回合）"]
+        return []
 
     def advance(self, minutes: int) -> list[str]:
         """Move the clock on outside a turn (a wait); the notes of the end of a day, when one ended."""
@@ -377,11 +392,12 @@ class Session:
         self._end_of_day(notes)
         return notes
 
-    def resume(self, snapshot: dict, turn: int) -> None:
-        """Set the session to a saved state: the world restored from `snapshot` (ValueError when it does not fit) and
-        `turn` turns played. What the session held of the turns it played before (both histories, the planner's last
-        text, the last plan and outcome, what was recalled) belongs to a timeline that is gone and is dropped; the day
-        the world is in counts as already looked at."""
+    def resume(self, snapshot: dict, turn: int) -> list[str]:
+        """Set the session to a saved state: the world restored from `snapshot` (ValueError when it does not fit, and
+        nothing changes) and `turn` turns played. What the session held of the turns it played before (both histories,
+        the planner's last text, the last plan and outcome, what was recalled) belongs to a timeline that is gone and is
+        dropped; the day the world is in counts as already looked at; and the memory is brought back to that save, what
+        it holds of a later turn discarded (`rewind_memory`). The notes of the memory (none when nothing went)."""
         if isinstance(turn, bool) or not isinstance(turn, int) or turn < 0:
             raise ValueError("turn must be an integer that is not negative")
         self.world.restore(snapshot)
@@ -389,6 +405,7 @@ class Session:
         self.history, self.planner_history, self.planner_recent = [], [], ""
         self.last_outcome, self.last_plan, self._recalled = None, None, []
         self._day = self.world.phase()[2]
+        return self.rewind_memory(turn)
 
     def _violation(self, text: str, prev: str) -> str | None:
         if self.world.zone.magic_system == "none":
@@ -539,3 +556,12 @@ class Session:
             self.world.advance(self.minutes_per_turn)
         self._end_of_day(notes)
         return TurnResult("committed", text, tuple(accepted), tuple(notes), self.world.snapshot())
+
+
+def _takes(method, name: str) -> bool:
+    """Whether `method` takes the keyword argument `name` (a store's own method may not)."""
+    try:
+        parameters = inspect.signature(method).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == name or p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters)

@@ -23,7 +23,7 @@ for _src in sorted(HERE.parent.glob("*/src"), reverse=True):      # run from a c
 
 from theseed.core.sections import ENGINE_SECTIONS, MEMORY_SECTIONS, PERSONA_FORBIDDEN_TAGS, SEC_MEMORY  # noqa: E402
 from theseed.llm import FakeDecision, FakeEmbedding, FakeText, ModelSet  # noqa: E402
-from theseed.memory import InMemoryStore, MemoryEvent, MemoryRuleError, SqliteStore, TierPolicy  # noqa: E402
+from theseed.memory import InMemoryStore, MemoryEvent, MemoryRuleError, RecallQuery, SqliteStore, TierPolicy  # noqa: E402
 from theseed.pack import load_zone  # noqa: E402
 from theseed.session import Session  # noqa: E402
 from theseed.session.memory import (IMPORTANCE_FLAG, IMPORTANCE_NARRATED_SPOKE, IMPORTANCE_SAID,  # noqa: E402
@@ -468,6 +468,123 @@ class ZoneWithoutAnIdTests(unittest.TestCase):
                                      (True, False, False))
                 else:
                     self.assertEqual(sorted(store._events), [WARDEN])
+
+
+class CommitPointTests(unittest.TestCase):
+    """The world save is the commit point of memory: once a session is set to a saved state (a resumed save, a new one
+    without world.json, turn 0) or a world save fails, no NPC remembers anything of a later turn, on either store, and
+    no event id it gave is given again."""
+
+    def setUp(self):
+        from theseed.fs import SaveRoot
+        from theseed.session.save import SaveGame
+        self.base = Path(tempfile.mkdtemp(prefix="theseed-commit-"))
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.SaveRoot, self.SaveGame = SaveRoot, SaveGame
+        self.lock = {"files": {}}
+
+    def stores(self):
+        """(label, a function making the store of a new session on the same memory) for both stores."""
+        shared = InMemoryStore()
+        return [("memory", lambda: shared), ("sqlite", lambda: self.opened(SqliteStore(self.root())))]
+
+    def root(self):
+        root = self.SaveRoot.open(self.base / "save", create=True)
+        self.addCleanup(root.close)
+        return root
+
+    def opened(self, store):
+        self.addCleanup(store.close)
+        return store
+
+    def turns(self, store, script, actions, *, resume=None):
+        model = FakeText(script)
+        s = Session(World(ZONE, seed=7, start_minute=25), model, memory=store, minutes_per_turn=10)
+        if resume is not None:
+            s.resume(*resume)
+        for action in actions:
+            self.assertEqual(s.act(action).status, "committed")
+        return s, model
+
+    def later(self, store, turn):
+        """The events of the ferry girl's ledger from a turn after `turn`."""
+        return [(e.id, e.turn) for e in store.events(FERRY) if e.turn > turn]
+
+    def test_resuming_an_earlier_state_forgets_the_turns_after_it(self):
+        """What the session was set back from (turn 3 recorded, then the state after turn 2 resumed) is no memory of
+        the resumed session: recall, the ledger and the next id alike."""
+        for kind, make in self.stores():
+            with self.subTest(kind):
+                store = make()
+                s, _ = self.turns(store, RELIGHT + MEET, ["點燈。", "小芮，你今天要撐船嗎？"])
+                saved, turn = s.world.snapshot(), s.turn                       # the world save of turn 2
+                s2, _ = self.turns(store, ASK, ["燈籠線是哪裡被撞熄的？"], resume=(saved, turn))
+                given = [e.id for e in store.events(FERRY)]
+                s2.resume(saved, turn)                                          # set back to it again
+                self.assertEqual(self.later(store, turn), [])
+                query = RecallQuery("撞熄 燈籠線 小芮", now_minute=s2.world.minute)
+                self.assertEqual([r for r in store.recall(FERRY, query) if r.event.turn > turn], [])
+                fresh = store.record(MemoryEvent(FERRY, s2.world.minute, turn + 1, "witnessed", "scene", "霧起了。"))
+                self.assertNotIn(fresh.id, given)                               # never an id given before
+
+    def test_a_world_save_that_fails_leaves_no_memory_of_its_turn(self):
+        """Turn 1 saved; turn 2 recorded, its world save fails: the turn-2 memory is gone at once, a session that
+        resumes the save later remembers nothing of turn 2, and the next id is one never given."""
+        from unittest import mock
+        for kind, make in self.stores():
+            with self.subTest(kind):
+                root = self.root()
+                game = self.SaveGame(root)
+                store = make()
+                s, _ = self.turns(store, RELIGHT + MEET, ["點燈。"])
+                game.write(s, self.lock)                                        # the save of turn 1
+                self.assertEqual(s.act("小芮，你今天要撐船嗎？").status, "committed")
+                given = [e.id for e in store.events(FERRY)]
+                self.assertTrue(self.later(store, 1))                          # turn 2 was recorded
+                with mock.patch.object(root, "write_atomic", side_effect=OSError(28, "No space left on device")):
+                    with self.assertRaises(OSError):
+                        game.write(s, self.lock)
+                self.assertEqual(self.later(store, 1), [])                      # discarded with the failed save
+                again = self.SaveGame(self.root())
+                s2 = Session(World(ZONE, seed=7, start_minute=25), FakeText(ASK), memory=make(), minutes_per_turn=10)
+                again.resume(s2, self.lock)
+                self.assertEqual((s2.turn, self.later(s2.memory, 1)), (1, []))
+                fresh = s2.memory.record(MemoryEvent(FERRY, s2.world.minute, 2, "witnessed", "scene", "霧起了。"))
+                self.assertNotIn(fresh.id, given)
+
+    def test_a_crash_before_the_world_save_is_undone_when_the_save_is_resumed(self):
+        """Turn 1 saved, turn 2 recorded and then nothing (the process ended before the world save, nothing said
+        so): resuming the save, here or in a session opened later, leaves no memory of turn 2."""
+        for kind, make in self.stores():
+            with self.subTest(kind):
+                game = self.SaveGame(self.root())
+                store = make()
+                s, _ = self.turns(store, RELIGHT + MEET, ["點燈。"])
+                game.write(s, self.lock)
+                self.assertEqual(s.act("小芮，你今天要撐船嗎？").status, "committed")
+                given = [e.id for e in store.events(FERRY)]
+                s2 = Session(World(ZONE, seed=7, start_minute=25), FakeText([]), memory=make(), minutes_per_turn=10)
+                self.SaveGame(self.root()).resume(s2, self.lock)
+                self.assertEqual(self.later(s2.memory, 1), [])
+                fresh = s2.memory.record(MemoryEvent(FERRY, s2.world.minute, 2, "witnessed", "scene", "霧起了。"))
+                self.assertNotIn(fresh.id, given)
+
+    def test_a_save_that_never_wrote_world_json_remembers_nothing_of_its_turns(self):
+        """A game that recorded memory and never saved its world (a new save with no world.json yet, its first world
+        save failed or never came): the save is begun again at turn 0, and nothing of turn 1 or later is remembered."""
+        for kind, make in self.stores():
+            with self.subTest(kind):
+                store = make()
+                self.turns(store, RELIGHT + MEET, ["點燈。", "小芮，你今天要撐船嗎？"])
+                given = [e.id for e in store.events(FERRY)]
+                self.assertTrue(given)
+                game = self.SaveGame(self.root())
+                self.assertFalse(game.exists())
+                s2 = Session(World(ZONE, seed=7, start_minute=25), FakeText([]), memory=make(), minutes_per_turn=10)
+                game.start(s2)
+                self.assertEqual(self.later(s2.memory, 0), [])
+                fresh = s2.memory.record(MemoryEvent(FERRY, 30, 1, "witnessed", "scene", "霧起了。"))
+                self.assertNotIn(fresh.id, given)
 
 
 class FailingMemory(InMemoryStore):
