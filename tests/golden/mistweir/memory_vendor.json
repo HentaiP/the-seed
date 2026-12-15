@@ -345,7 +345,8 @@
       "next_id"
      ],
      "intents": "",
-     "next_id": "6\n"
+     "next_id": "6\n",
+     "where": "memory/zones/zone-001/npc-mw-ferry-girl"
     },
     "npc-mw-lamp-warden": null
    },
@@ -738,7 +739,8 @@
       "next_id"
      ],
      "intents": "",
-     "next_id": "10\n"
+     "next_id": "10\n",
+     "where": "memory/zones/zone-001/npc-mw-ferry-girl"
     },
     "npc-mw-lamp-warden": null
    },
@@ -1124,7 +1126,8 @@
       "next_id"
      ],
      "intents": "",
-     "next_id": "10\n"
+     "next_id": "10\n",
+     "where": "memory/zones/zone-001/npc-mw-ferry-girl"
     },
     "npc-mw-lamp-warden": null
    },
@@ -1380,7 +1383,8 @@
       "next_id"
      ],
      "intents": "",
-     "next_id": "14\n"
+     "next_id": "14\n",
+     "where": "memory/zones/zone-001/npc-mw-ferry-girl"
     },
     "npc-mw-lamp-warden": null
    },
@@ -1646,7 +1650,8 @@
       "next_id"
      ],
      "intents": "",
-     "next_id": "14\n"
+     "next_id": "14\n",
+     "where": "memory/zones/zone-001/npc-mw-ferry-girl"
     },
     "npc-mw-lamp-warden": null
    },
@@ -1782,7 +1787,8 @@
       "next_id"
      ],
      "intents": "",
-     "next_id": "18\n"
+     "next_id": "18\n",
+     "where": "memory/zones/zone-001/npc-mw-ferry-girl"
     },
     "npc-mw-lamp-warden": null
    },

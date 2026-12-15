@@ -183,6 +183,51 @@ class TierPolicyTests(Stores):
         given.add_zone(zone("zone-b", "VENDOR"))                               # what was given stays as it was given
         self.assertEqual(given.zone_of("npc-trader"), "zone-a")
 
+    def test_a_vendors_memory_is_its_zones_own_whoever_opens_the_save(self):
+        """A VENDOR's memory lives under its zone, memory/zones/<zone_id>/<npc_id>/: two stores opened on one save with
+        policies of their own, for two zones that use the same vendor id, never see each other's memory, and a zone
+        reset clears that zone's vendors alone (every one kept there, known to the policy or not). A companion's
+        memory stays at memory/<npc_id>/ and goes along from zone to zone."""
+        from types import SimpleNamespace as NS
+
+        def zone(zone_id):
+            return NS(personas=[NS(npc_id="npc-trader", tier="VENDOR"), NS(npc_id="npc-friend", tier="COMPANION")],
+                      npcs=[NS(id="npc-trader"), NS(id="npc-friend")], env={"zone_id": zone_id}, readme_meta={})
+        base = Path(tempfile.mkdtemp(prefix="theseed-memory-"))
+        self.addCleanup(shutil.rmtree, base, True)
+        save = base / "save"
+        with SqliteStore(save, policy=TierPolicy.from_zone(zone("zone-a"))) as a:
+            a.record(ev("賣給玩家一盞燈。", npc="npc-trader"))
+            a.record(ev("和玩家一起渡河。", npc="npc-friend"))
+        with SqliteStore(save, policy=TierPolicy.from_zone(zone("zone-b"))) as b:
+            self.assertEqual(b.recall("npc-trader", RecallQuery("燈", now_minute=20)), [])        # zone-a's trader
+            self.assertEqual(b.events("npc-trader"), [])
+            b.record(ev("賣給玩家一張地圖。", npc="npc-trader"))
+            self.assertEqual([r.text for r in b.recall("npc-friend", RecallQuery("渡河", now_minute=20))],
+                             ["和玩家一起渡河。"])                                   # a companion goes along
+            b.reset_zone("zone-b")
+            self.assertEqual(b.events("npc-trader"), [])
+        memory = save / "memory"
+        self.assertTrue((memory / "zones" / "zone-a" / "npc-trader").is_dir())
+        self.assertTrue((memory / "zones" / "zone-b" / "npc-trader").is_dir())
+        self.assertTrue((memory / "npc-friend").is_dir())
+        self.assertFalse((memory / "npc-trader").exists())
+        with SqliteStore(save, policy=TierPolicy.from_zone(zone("zone-a"))) as a:
+            self.assertEqual([e.text for e in a.events("npc-trader")], ["賣給玩家一盞燈。"])   # zone-b's reset left it
+        with SqliteStore(save) as plain:                                       # no policy: what the zone keeps
+            plain.reset_zone("zone-a")
+        with SqliteStore(save, policy=TierPolicy.from_zone(zone("zone-a"))) as a:
+            self.assertEqual(a.events("npc-trader"), [])
+            self.assertEqual([e.text for e in a.events("npc-friend")], ["和玩家一起渡河。"])
+            with self.assertRaises(MemoryRuleError):
+                a.record(ev("一件事。", npc="zones"))                        # the id of the zones' directory
+        with SqliteStore(save, policy=TierPolicy.from_zone(zone("zone a/.."))) as odd, self.assertRaises(MemoryRuleError):
+            odd.record(ev("一件事。", npc="npc-trader"))                    # a zone id that cannot name a directory
+        held = InMemoryStore(policy=TierPolicy.from_zone(zone("zone-a")))
+        held.record(ev("賣給玩家一盞燈。", npc="npc-trader"))
+        held.policy = TierPolicy.from_zone(zone("zone-b"))
+        self.assertEqual(held.events("npc-trader"), [])                          # the same rule in memory
+
     def test_a_store_keeps_nothing_for_a_tier_that_remembers_nothing(self):
         policy = TierPolicy({"npc-ambient": "AMBIENT", "npc-quest": "QUEST_GIVER", FERRY: "VENDOR"})
         for label, store in self.stores(policy):

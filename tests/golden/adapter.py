@@ -93,17 +93,23 @@ def consolidations(session) -> list[dict]:
 
 
 def memory_files(save_dir: Path, npc_ids: list[str]) -> dict:
-    """What `<save>/memory/<npc>/` holds for each NPC, as a person reading the files would see it: the ledger (one object
-    per line), core.md, intents.jsonl, consolidation.md and the id counter next_id (None for an NPC that has no
-    directory; the counter None before the NPC's first event)."""
+    """What each NPC's memory directory holds, as a person reading the files would see it: where it is below the save
+    (`memory/<npc>`, or `memory/zones/<zone>/<npc>` for the memory a zone owns), the ledger (one object per line),
+    core.md, intents.jsonl, consolidation.md and the id counter next_id (None for an NPC that has no directory; the
+    counter None before the NPC's first event)."""
     out = {}
     for npc_id in npc_ids:
-        folder = save_dir / "memory" / npc_id
-        if not folder.is_dir():
+        found = [save_dir / "memory" / npc_id] + sorted((save_dir / "memory" / "zones").glob(f"*/{npc_id}"))
+        folders = [folder for folder in found if folder.is_dir()]
+        if not folders:
             out[npc_id] = None
             continue
+        if len(folders) > 1:
+            raise AssertionError(f"{npc_id} has memory in more than one place: {folders}")
+        folder = folders[0]
         ledger = (folder / "events.jsonl").read_text(encoding="utf-8").splitlines()
-        out[npc_id] = {"files": sorted(p.name for p in folder.iterdir()),
+        out[npc_id] = {"where": folder.relative_to(save_dir).as_posix(),
+                       "files": sorted(p.name for p in folder.iterdir()),
                        "events": [json.loads(line) for line in ledger if line.strip()],
                        "core": (folder / "core.md").read_text(encoding="utf-8"),
                        "intents": (folder / "intents.jsonl").read_text(encoding="utf-8"),

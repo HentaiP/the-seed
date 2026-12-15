@@ -372,8 +372,8 @@ class SecondLaneTests(unittest.TestCase):
 
     def test_a_tier_without_core_impressions_never_shows_one(self):
         store = InMemoryStore()                                          # the ferry girl is a VENDOR: no core
-        store._cores[FERRY] = "# 核心印象\n\n## 手寫\n- 她其實會一種水下的秘術。\n"     # a core.md someone wrote anyway
         s, model = session(RELIGHT + MEET, memory=store)
+        store._cores[store._place(FERRY)] = "# 核心印象\n\n## 手寫\n- 她其實會一種水下的秘術。\n"   # one written anyway
         s.act("點燈。")
         s.act("小芮，你今天要撐船嗎？")
         for call in model.calls:
@@ -382,9 +382,9 @@ class SecondLaneTests(unittest.TestCase):
 
     def test_a_dry_run_recalls_with_the_first_lane_only(self):
         store = InMemoryStore()
-        store.record(MemoryEvent(FERRY, 0, 0, "witnessed", "flag", "玩家在淺灘把燈籠重新點亮。", importance=8))
         embedding, chooser = FakeEmbedding(16), FakeDecision()
         s = Session(World(ZONE, seed=7, start_minute=25), ModelSet(embedding=embedding, decision=chooser), memory=store)
+        store.record(MemoryEvent(FERRY, 0, 0, "witnessed", "flag", "玩家在淺灘把燈籠重新點亮。", importance=8))  # its zone's
         s.world.flags.add("mw_shallows_relit")
         writer = s.preview("我去淺灘看燈籠。")["writer"]["messages"][-1]["content"]
         self.assertIn("玩家在淺灘把燈籠重新點亮。", writer)

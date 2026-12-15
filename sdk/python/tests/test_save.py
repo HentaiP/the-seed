@@ -287,10 +287,12 @@ class PlayCommandTests(CommandHarness):
         self.assertEqual((code, err), (0, ""))
         world = json.loads((save / "world.json").read_text(encoding="utf-8"))
         self.assertEqual((world["turn"], world["world"]["flags"]), (2, ["mw_shallows_relit"]))
-        ledger = (save / "memory" / "npc-mw-ferry-girl" / "events.jsonl").read_text(encoding="utf-8").splitlines()
+        vendor = save / "memory" / "zones" / "zone-001" / "npc-mw-ferry-girl"     # a VENDOR: under her zone
+        ledger = (vendor / "events.jsonl").read_text(encoding="utf-8").splitlines()
         self.assertEqual([(json.loads(l)["origin"], json.loads(l)["kind"]) for l in ledger],
                          [("witnessed", "scene"), ("narrated", "scene"), ("narrated", "said"), ("told", "utterance")])
         self.assertFalse((save / "memory" / "npc-mw-lamp-warden").exists())
+        self.assertFalse((save / "memory" / "npc-mw-ferry-girl").exists())
         stub2 = StubChat(self, SCRIPT[4:])
         code, out, err = self.play(stub2, ["燈桿在哪？"], "--memory", str(save))
         self.assertEqual((code, err), (0, ""))

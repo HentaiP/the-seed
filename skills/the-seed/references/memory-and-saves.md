@@ -39,7 +39,12 @@ An NPC's tier is its persona's `tier`; an NPC without a persona is `AMBIENT` and
 In the example pack 小芮 has a persona with `tier: "VENDOR"`: she remembers; 艾德溫 has no persona: he does not.
 A tier without core impressions never shows one in a writer request, whatever a `core.md` of it holds. One NPC id met
 in two zones must have one tier in both, and a `VENDOR` (whose memory belongs to its zone) one zone: otherwise the
-policy refuses the second zone (`ValueError`), since one zone's reset would clear, or miss, the other's memory.
+policy refuses the second zone (`ValueError`), since one zone's reset would clear, or miss, the other's memory. A
+`VENDOR`'s memory is also kept under its zone in the save, `memory/zones/<zone_id>/<npc_id>/` (every other tier's at
+`memory/<npc_id>/`), so a save opened later for another zone that uses the same vendor id never sees it, whatever
+policy the store was opened with, and a zone reset clears its own zone's directory only. A zone id that cannot name a
+directory (letters, digits, `_` and `-` only) keeps no vendor memory (`MemoryRuleError`, noted as any memory failure),
+and the NPC id `zones` keeps none at all.
 
 ## What a committed turn records
 
@@ -57,7 +62,8 @@ Only the engine writes memory; a model never does. For every NPC of the turn's v
 Importance comes from these rules, never from a model. A `witnessed` event holds nothing a model wrote: a claim a
 planner repeats while it sets an unrelated flag stays in the `narrated` beat and the `told` line, never in what the
 engine confirmed. A discarded turn records nothing. After the session above
-(`--memory saves/one`, 小芮 asked about the lantern line), `saves/one/memory/npc-mw-ferry-girl/events.jsonl` held:
+(`--memory saves/one`, 小芮 asked about the lantern line), `saves/one/memory/zones/zone-001/npc-mw-ferry-girl/events.jsonl`
+held (小芮 is a `VENDOR` of `zone-001`):
 
 ```text
 {"id":"e-000001","npc_id":"npc-mw-ferry-girl","world_minute":40,"turn":4,"origin":"witnessed","kind":"scene","text":"第 1 輪・白晝，霧堰村與燈守塔：在場的有玩家、小芮。","actors":["player","npc-mw-ferry-girl"],"flags":[],"importance":4,"supersedes":null,"recalled":false}
@@ -174,7 +180,7 @@ every line of `core.md` that cites one (a section left empty goes too; hand-writ
 names the inference itself before what it rests on (`- 她覺得玩家點燈很可靠。（e-000002；依據 e-000001）`), so forgetting
 the inference alone takes its line out too.
 `store.forget(npc_id, all=True)` removes everything including the core; `store.reset_zone(zone_id)` clears the `VENDOR`
-NPCs of that zone. What is removed is backed up in `consolidation.md` first. `seed play` never calls them: moving
+NPCs of that zone: every directory below `memory/zones/<zone_id>/`, known to the store's policy or not. What is removed is backed up in `consolidation.md` first. `seed play` never calls them: moving
 between zones is still open work.
 
 ## The save directory
@@ -184,19 +190,22 @@ After the session above, `saves/one` held (modes as listed by the file system):
 ```text
 drwx------ saves/one
 drwx------ saves/one/memory
-drwx------ saves/one/memory/npc-mw-ferry-girl
--rw------- saves/one/memory/npc-mw-ferry-girl/.lock
--rw------- saves/one/memory/npc-mw-ferry-girl/consolidation.md
--rw------- saves/one/memory/npc-mw-ferry-girl/core.md
--rw------- saves/one/memory/npc-mw-ferry-girl/events.jsonl
--rw------- saves/one/memory/npc-mw-ferry-girl/intents.jsonl
--rw------- saves/one/memory/npc-mw-ferry-girl/next_id
+drwx------ saves/one/memory/zones
+drwx------ saves/one/memory/zones/zone-001
+drwx------ saves/one/memory/zones/zone-001/npc-mw-ferry-girl
+-rw------- saves/one/memory/zones/zone-001/npc-mw-ferry-girl/.lock
+-rw------- saves/one/memory/zones/zone-001/npc-mw-ferry-girl/consolidation.md
+-rw------- saves/one/memory/zones/zone-001/npc-mw-ferry-girl/core.md
+-rw------- saves/one/memory/zones/zone-001/npc-mw-ferry-girl/events.jsonl
+-rw------- saves/one/memory/zones/zone-001/npc-mw-ferry-girl/intents.jsonl
+-rw------- saves/one/memory/zones/zone-001/npc-mw-ferry-girl/next_id
 -rw------- saves/one/world.json
 ```
 
 | File | What it is |
 | :--- | :--- |
 | `world.json` | the save: schema, pack lock, world snapshot, turn count; replaced atomically after every line |
+| `memory/<npc_id>/` | one NPC's memory: a `COMPANION`'s or a `WORLD_UNIQUE`'s; a `VENDOR`'s is `memory/zones/<zone_id>/<npc_id>/` instead (the same files) |
 | `memory/<npc_id>/events.jsonl` | the ledger, one event per line, appended: **the source of truth** |
 | `memory/<npc_id>/core.md` | core impressions (consolidation writes it; a person may edit it) |
 | `memory/<npc_id>/consolidation.md` | what every consolidation, forget and reset changed, with a backup of what it removed |

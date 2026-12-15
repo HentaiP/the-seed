@@ -11,7 +11,8 @@ An NPC's tier is its persona's `tier`; an NPC without a persona is AMBIENT and r
 the zones a session plays (`TierPolicy.from_zone`); a store without one keeps everything at the COMPANION rule and knows
 no zones, so `reset_zone` clears nothing. One NPC id learned from two zones must have one tier in both, and an NPC whose
 memory a zone owns (VENDOR) one zone: otherwise one zone's reset would clear, or miss, the other's (ValueError). What a
-policy was given explicitly stays as it was given.
+policy was given explicitly stays as it was given. A store keeps a VENDOR's memory under the zone the policy names for
+it (`theseed.memory.stores`), so the zone is part of where that memory is, not only of the policy that knows it.
 """
 
 from __future__ import annotations

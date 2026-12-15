@@ -1,7 +1,10 @@
 """Where NPC memories are kept: the MemoryStore contract and its two reference stores.
 
 `InMemoryStore()` keeps everything in the process (tests, tools). `SqliteStore(save_dir)` keeps one directory per NPC in a
-save, `<save>/memory/<npc_id>/`:
+save, `<save>/memory/<npc_id>/`, or for a tier whose memory its zone owns (VENDOR, when the policy knows the zone)
+`<save>/memory/zones/<zone_id>/<npc_id>/`: one vendor id in two zones keeps two memories, whoever opens the save and
+with whatever policy, and a zone reset clears its own zone's directory only. A zone id names a directory by the same
+rules as an NPC id, and the NPC id `zones` names none:
 
     core.md            core impressions (consolidation writes it; a person may edit it)
     events.jsonl       the ledger, one event per line: the one source of truth
@@ -83,6 +86,7 @@ MAX_EVENT_NUMBER = 999_999_999                             # e- and nine digits
 LOG_ENTRY_RE = re.compile(r"(?m)^(?=## (?:整理：|忘記|區域重置：))")
 WINDOWS_DEVICE_STEMS = frozenset({"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)}
                                  | {f"LPT{i}" for i in range(1, 10)})
+ZONES_DIR = "zones"              # memory/zones/<zone_id>/<npc_id>/: the memory a zone owns (VENDOR)
 
 
 @runtime_checkable
@@ -107,12 +111,37 @@ class MemoryStore(Protocol):
 
 
 def check_npc_id(npc_id) -> str:
-    """`npc_id` when it can name a memory directory: the Seed id rule, and not a name Windows reserves for a device."""
+    """`npc_id` when it can name a memory directory: the Seed id rule, not a name Windows reserves for a device, and not
+    `zones` (the directory of the memories zones own)."""
     if not isinstance(npc_id, str) or not NAME_RE.fullmatch(npc_id):
         raise MemoryRuleError("an NPC is named by a valid NPC id")
     if npc_id.split(".")[0].upper() in WINDOWS_DEVICE_STEMS:
         raise MemoryRuleError("an NPC id that names a device on Windows cannot name a memory directory")
+    if npc_id.casefold() == ZONES_DIR:
+        raise MemoryRuleError(f"the NPC id {ZONES_DIR!r} names the directory of the zones' memories: give the NPC another id")
     return npc_id
+
+
+def check_zone_id(zone_id) -> str:
+    """`zone_id` when it can name the directory of a zone's memories: the Seed id rule (letters, digits, `_` and `-`),
+    and not a name Windows reserves for a device."""
+    if not isinstance(zone_id, str) or not NAME_RE.fullmatch(zone_id) or zone_id.split(".")[0].upper() in WINDOWS_DEVICE_STEMS:
+        raise MemoryRuleError("a zone's memories are kept under its zone id, which must be letters, digits, _ and - "
+                              "(and not a name Windows keeps for a device)")
+    return zone_id
+
+
+def _is_npc_id(name: str) -> bool:
+    try:
+        check_npc_id(name)
+    except MemoryRuleError:
+        return False
+    return True
+
+
+def _npc(place: str) -> str:
+    """The NPC whose memory lives at `place` (its last component)."""
+    return place.rsplit("/", 1)[-1]
 
 
 def _category(failure: BaseException) -> str:
@@ -172,8 +201,20 @@ class _StoreLogic:
     def _writable(self) -> None:
         """Raise MemoryRuleError when this store may not be written (a read-only SqliteStore)."""
 
+    def _place(self, npc_id: str) -> str:
+        """Where the NPC's memory lives, relative to the memory directory: `zones/<zone_id>/<npc_id>` for a tier whose
+        memory its zone owns (VENDOR) when the policy knows its zone, else `<npc_id>`. Every store keys an NPC's memory
+        by it, so two zones' vendors of one id never meet, whatever policy a store was opened with."""
+        check_npc_id(npc_id)
+        policy = self.policy
+        if policy is not None and policy.rule(npc_id).zone_scoped:
+            zone = policy.zone_of(npc_id)
+            if zone is not None:
+                return f"{ZONES_DIR}/{check_zone_id(zone)}/{npc_id}"
+        return npc_id
+
     @contextlib.contextmanager
-    def _changing(self, npc_id: str, *, create: bool = False):
+    def _changing(self, place: str, *, create: bool = False):
         """Hold what keeps other writers of this NPC's memory out while the block changes it (a store in one process
         alone needs nothing); yields whether the NPC has memory to change."""
         yield True
@@ -199,16 +240,17 @@ class _StoreLogic:
         check_npc_id(npc_id)
         if not isinstance(query, RecallQuery):
             raise MemoryRuleError("recall takes a RecallQuery")
-        events = self._recallable(npc_id)
+        place = self._place(npc_id)
+        events = self._recallable(place)
         if not events:
             return Recollection()
         wanted = query_tokens(query.text)[:MAX_QUERY_TOKENS]
-        relevance = dict(self._keyword(npc_id, wanted, events)) if wanted else {}
+        relevance = dict(self._keyword(place, wanted, events)) if wanted else {}
         lanes = {key: ["keyword"] for key in relevance}
         notes: list[str] = []
         if _configured(query.embedding):
             try:
-                similarity = self._similarity(npc_id, query, events)
+                similarity = self._similarity(place, query, events)
             except Exception as failure:          # the second lane is optional: the first one's answer stands
                 notes.append(f"（記憶：向量召回失敗（{_category(failure)}），只用關鍵字）")
                 similarity = None
@@ -238,12 +280,12 @@ class _StoreLogic:
             out.append(Recalled(events[key], scores[key], tuple(lanes.get(key, ["keyword"]))))
         return Recollection(out, notes)
 
-    def _similarity(self, npc_id: str, query: RecallQuery, events: dict[str, MemoryEvent]) -> dict[str, float]:
+    def _similarity(self, place: str, query: RecallQuery, events: dict[str, MemoryEvent]) -> dict[str, float]:
         model = query.embedding
         (vector,) = model.embed([query.text])
         info = model.capabilities()
         version = (str(getattr(info, "model_id", "")), len(vector))
-        vectors = self._vectors(npc_id, version, events, model)
+        vectors = self._vectors(place, version, events, model)
         return {key: cosine(vector, vectors[key]) for key in events if key in vectors}
 
     @staticmethod
@@ -282,8 +324,9 @@ class _StoreLogic:
         rule = rule_for(self.policy, npc_id)
         if not rule.records:
             return ConsolidationReport(npc_id, "not_kept")
-        with self._changing(npc_id) as present:
-            state = self._state(npc_id) if present else None
+        place = self._place(npc_id)
+        with self._changing(place) as present:
+            state = self._state(place) if present else None
             if state is None:
                 return ConsolidationReport(npc_id, "skipped")
             events, bad, old_core, through, fingerprint = state
@@ -296,13 +339,13 @@ class _StoreLogic:
             plan = plan_consolidation(npc_id, events, old_core, rule, now_minute=now_minute, half_life=half_life)
             report = replace(plan.report, method=method)
             if report.status == "unchanged" and not bad:
-                self._mark_consolidated(npc_id, newest)
+                self._mark_consolidated(place, newest)
                 return report
             entry = log_entry(plan, old_core, now_minute=now_minute, bad=bad, limit=MAX_ENTRY_BYTES)
-            if self._fingerprint(npc_id) != fingerprint:      # compared again, inside the lock, right before replacing
+            if self._fingerprint(place) != fingerprint:      # compared again, inside the lock, right before replacing
                 return replace(report, status="conflict", notes=(CONFLICT,))
-            self._replace(npc_id, plan.events, plan.core, entry)
-            self._mark_consolidated(npc_id, newest)
+            self._replace(place, plan.events, plan.core, entry)
+            self._mark_consolidated(place, newest)
             return replace(report, status="consolidated")
 
     def forget(self, npc_id: str, *, event_ids: list[str] | None = None, all: bool = False) -> int:
@@ -311,12 +354,11 @@ class _StoreLogic:
         impressions that cites one of them. What is removed is backed up in consolidation.md first. A file changed
         meanwhile by something that took no lock raises MemoryConflict, and nothing is forgotten."""
         self._writable()
-        check_npc_id(npc_id)
-        return self._forget(npc_id, event_ids, all, "忘記")
+        return self._forget(self._place(npc_id), event_ids, all, "忘記")
 
-    def _forget(self, npc_id: str, event_ids, everything: bool, title: str) -> int:
-        with self._changing(npc_id) as present:
-            state = self._state(npc_id) if present else None
+    def _forget(self, place: str, event_ids, everything: bool, title: str) -> int:
+        with self._changing(place) as present:
+            state = self._state(place) if present else None
             if state is None:
                 return 0
             events, _bad, old_core, _through, fingerprint = state
@@ -328,25 +370,25 @@ class _StoreLogic:
             core = "" if everything else without_events(old_core, wanted)
             changed = core != old_core
             entry = reset_entry(title, removed=removed, old_core=old_core if changed else "", limit=MAX_ENTRY_BYTES)
-            if self._fingerprint(npc_id) != fingerprint:      # compared again, inside the lock, right before replacing
+            if self._fingerprint(place) != fingerprint:      # compared again, inside the lock, right before replacing
                 raise MemoryConflict(CONFLICT)
-            self._replace(npc_id, kept, core if changed or everything else None, entry,
+            self._replace(place, kept, core if changed or everything else None, entry,
                           intents="" if everything else None)
             return len(removed)
 
     def reset_zone(self, zone_id: str) -> None:
-        """Clear the memories that live in `zone_id` (the VENDOR tier, from the policy); others are untouched. A file
-        changed meanwhile raises MemoryConflict for that NPC (the NPCs before it are cleared)."""
+        """Clear the memories that live in `zone_id`: every NPC kept under that zone (`zones/<zone_id>/`, the VENDOR
+        tier), known to this store's policy or not; others are untouched. A file changed meanwhile raises MemoryConflict
+        for that NPC (the NPCs before it are cleared)."""
         self._writable()
-        if self.policy is None or not isinstance(zone_id, str):
-            return
-        for npc_id in self.policy.scoped_to(zone_id):
-            self._forget(npc_id, None, True, f"區域重置：{zone_id}")
+        check_zone_id(zone_id)
+        for place in self._zone_places(zone_id):
+            self._forget(place, None, True, f"區域重置：{zone_id}")
 
     # ------------------------------------------------------------------ what a store provides
 
-    def _recallable(self, npc_id: str) -> dict[str, MemoryEvent]:
-        return {e.id: e for e in self._ledger(npc_id) if e.recallable}
+    def _recallable(self, place: str) -> dict[str, MemoryEvent]:
+        return {e.id: e for e in self._ledger(place) if e.recallable}
 
 
 class InMemoryStore(_StoreLogic):
@@ -362,31 +404,34 @@ class InMemoryStore(_StoreLogic):
         self._vector_store: dict[str, tuple[tuple, dict[str, list[float]]]] = {}
 
     def _append_event(self, event: MemoryEvent) -> MemoryEvent:
-        number = self._next.get(event.npc_id, 1)
+        place = self._place(event.npc_id)
+        number = self._next.get(place, 1)
         stored = replace(event, id=event_id(number))
-        self._events.setdefault(event.npc_id, []).append(stored)
-        self._next[event.npc_id] = number + 1
+        self._events.setdefault(place, []).append(stored)
+        self._next[place] = number + 1
         return stored
 
-    def _ledger(self, npc_id: str) -> list[MemoryEvent]:
-        return list(self._events.get(npc_id, []))
+    def _ledger(self, place: str) -> list[MemoryEvent]:
+        return list(self._events.get(place, []))
 
     def events(self, npc_id: str) -> list[MemoryEvent]:
-        check_npc_id(npc_id)
-        return self._ledger(npc_id)
+        return self._ledger(self._place(npc_id))
 
     def core(self, npc_id: str) -> str:
-        check_npc_id(npc_id)
-        return self._cores.get(npc_id, "")
+        return self._cores.get(self._place(npc_id), "")
 
     def log(self, npc_id: str) -> str:
-        return self._logs.get(npc_id, "")
+        return self._logs.get(self._place(npc_id), "")
 
-    def _keyword(self, npc_id: str, wanted: list[str], events: dict[str, MemoryEvent]) -> dict[str, float]:
+    def _zone_places(self, zone_id: str) -> list[str]:
+        prefix = f"{ZONES_DIR}/{zone_id}/"
+        return sorted(p for p in set(self._events) | set(self._cores) if p.startswith(prefix))
+
+    def _keyword(self, place: str, wanted: list[str], events: dict[str, MemoryEvent]) -> dict[str, float]:
         return keyword_scores(wanted, {key: e.text for key, e in events.items()})
 
-    def _vectors(self, npc_id: str, version: tuple, events: dict[str, MemoryEvent], model) -> dict[str, list[float]]:
-        held_version, held = self._vector_store.get(npc_id, (None, {}))
+    def _vectors(self, place: str, version: tuple, events: dict[str, MemoryEvent], model) -> dict[str, list[float]]:
+        held_version, held = self._vector_store.get(place, (None, {}))
         if held_version != version:                      # another model or size: rebuilt, never mixed
             held = {}
         missing = [key for key in events if key not in held]
@@ -396,28 +441,28 @@ class InMemoryStore(_StoreLogic):
                 if len(vector) != version[1]:
                     raise ValueError("the embedding changed size between calls")
                 held[key] = list(vector)
-        self._vector_store[npc_id] = (version, held)
+        self._vector_store[place] = (version, held)
         return held
 
-    def _state(self, npc_id: str):
-        if npc_id not in self._events and npc_id not in self._cores:
+    def _state(self, place: str):
+        if place not in self._events and place not in self._cores:
             return None
-        events = self._ledger(npc_id)
-        fingerprint = self._fingerprint(npc_id)
-        return events, [], self._cores.get(npc_id, ""), self._through.get(npc_id, 0), fingerprint
+        events = self._ledger(place)
+        fingerprint = self._fingerprint(place)
+        return events, [], self._cores.get(place, ""), self._through.get(place, 0), fingerprint
 
-    def _fingerprint(self, npc_id: str):
-        return (tuple(e.line() for e in self._events.get(npc_id, [])), self._cores.get(npc_id, ""))
+    def _fingerprint(self, place: str):
+        return (tuple(e.line() for e in self._events.get(place, [])), self._cores.get(place, ""))
 
-    def _mark_consolidated(self, npc_id: str, newest: int) -> None:
-        self._through[npc_id] = max(self._through.get(npc_id, 0), newest)
+    def _mark_consolidated(self, place: str, newest: int) -> None:
+        self._through[place] = max(self._through.get(place, 0), newest)
 
-    def _replace(self, npc_id: str, events: list[MemoryEvent], core: str | None, entry: str, intents=None) -> None:
-        self._logs[npc_id] = self._logs.get(npc_id, "") + entry
-        self._events[npc_id] = list(events)
+    def _replace(self, place: str, events: list[MemoryEvent], core: str | None, entry: str, intents=None) -> None:
+        self._logs[place] = self._logs.get(place, "") + entry
+        self._events[place] = list(events)
         if core is not None:
-            self._cores[npc_id] = core
-        self._vector_store.pop(npc_id, None)
+            self._cores[place] = core
+        self._vector_store.pop(place, None)
 
 
 @dataclass
@@ -465,34 +510,46 @@ class SqliteStore(_StoreLogic):
 
     # ------------------------------------------------------------------ the directory of one NPC
 
-    def _dir(self, npc_id: str, create: bool) -> str | None:
-        """`memory/<npc_id>` once it is known to be that NPC's own directory (made, with its files, when `create`)."""
-        check_npc_id(npc_id)
-        rel = self._dirs.get(npc_id)
+    def _dir(self, place: str, create: bool) -> str | None:
+        """`memory/<place>` once it is known to be that NPC's own directory (made, with its files, when `create`): every
+        directory on the way is one (not a link, not a file), and none has a sibling whose name differs only in case
+        (some file systems would give the two one directory)."""
+        rel = self._dirs.get(place)
         if rel is not None:
             return rel
-        entries = self.root.listdir("memory")
-        if any(e.name != npc_id and e.name.casefold() == npc_id.casefold() for e in entries):
-            raise MemoryRuleError("two NPC ids that differ only in case cannot keep memories apart on every file system")
-        found = next((e for e in entries if e.name == npc_id), None)
-        rel = f"memory/{npc_id}"
-        if found is None:
-            if not create:
-                return None
+        parent, parts = "memory", place.split("/")
+        for depth, part in enumerate(parts):
+            entries = self.root.listdir(parent)
+            if any(e.name != part and e.name.casefold() == part.casefold() for e in entries):
+                raise MemoryRuleError("two ids that differ only in case cannot keep memories apart on every file system")
+            found = next((e for e in entries if e.name == part), None)
+            if found is None:
+                if not create:
+                    return None
+                break
+            if found.kind != "dir":
+                raise MemoryRuleError("an NPC's memory directory is a directory, not a link or a file")
+            parent = f"{parent}/{part}"
+        rel = f"memory/{place}"
+        if not self.root.exists(rel):
             self._writable()
             self.root.makedirs(rel)
             for name in NPC_FILES:
                 self.root.append(f"{rel}/{name}", b"")       # empty and 0600
-        elif found.kind != "dir":
-            raise MemoryRuleError("an NPC's memory directory is a directory, not a link or a file")
-        self._dirs[npc_id] = rel
+        self._dirs[place] = rel
         return rel
 
+    def _zone_places(self, zone_id: str) -> list[str]:
+        """The places of the NPCs a zone keeps memory for: the directories below `memory/zones/<zone_id>/` named by an
+        NPC id (anything else there is no NPC's memory, and is left as it is)."""
+        return [f"{ZONES_DIR}/{zone_id}/{entry.name}" for entry in self.root.listdir(f"memory/{ZONES_DIR}/{zone_id}")
+                if entry.kind == "dir" and _is_npc_id(entry.name)]
+
     @contextlib.contextmanager
-    def _changing(self, npc_id: str, *, create: bool = False):
+    def _changing(self, place: str, *, create: bool = False):
         """The NPC's lock held while the block changes its files; yields its directory (None when it has none and
         `create` is not set: nothing is made, and nothing is locked)."""
-        rel = self._dir(npc_id, create=create)
+        rel = self._dir(place, create=create)
         if rel is None:
             yield None
             return
@@ -532,30 +589,30 @@ class SqliteStore(_StoreLogic):
                           RuntimeWarning, stacklevel=3)
         return "like"
 
-    def _index(self, npc_id: str, rel: str) -> _Index:
+    def _index(self, place: str, rel: str) -> _Index:
         """The NPC's index, as of its ledger now: the one held when the ledger is what it was built from, that one with
         the new lines added when the ledger only grew, else one built again from nothing."""
         with self._mutex:
-            return self._current(npc_id, rel)
+            return self._current(place, rel)
 
-    def _current(self, npc_id: str, rel: str) -> _Index:
+    def _current(self, place: str, rel: str) -> _Index:
         data = self._ledger_bytes(rel)
         digest = hashlib.sha256(data).hexdigest()
-        held = self._indexes.get(npc_id)
+        held = self._indexes.get(place)
         if held is not None and held.digest == digest:
             return held
         if (held is not None and held.size < len(data) and (held.size == 0 or data[held.size - 1:held.size] == b"\n")
                 and hashlib.sha256(data[:held.size]).hexdigest() == held.digest):
-            self._grow(npc_id, held, data[held.size:])
+            self._grow(place, held, data[held.size:])
             held.digest, held.size, held.terminated = digest, len(data), data.endswith(b"\n")
             return held
         if held is not None:
             held.connection.close()
-        index = self._build(npc_id, rel, data, digest)
-        self._indexes[npc_id] = index
+        index = self._build(place, rel, data, digest)
+        self._indexes[place] = index
         return index
 
-    def _build(self, npc_id: str, rel: str, data: bytes, digest: str) -> _Index:
+    def _build(self, place: str, rel: str, data: bytes, digest: str) -> _Index:
         connection = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
         try:
             connection.execute("CREATE TABLE events (seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, tokens TEXT NOT "
@@ -569,14 +626,14 @@ class SqliteStore(_StoreLogic):
             connection.close()
             raise
         index = _Index(digest, 0, set(), 0, {}, connection)
-        self._grow(npc_id, index, data)
+        self._grow(place, index, data)
         index.size, index.terminated = len(data), not data or data.endswith(b"\n")
         return index
 
-    def _grow(self, npc_id: str, index: _Index, data: bytes) -> None:
+    def _grow(self, place: str, index: _Index, data: bytes) -> None:
         """Add the events of `data` (lines of the ledger) to `index`: those of this NPC, each id once (a line repeating an
         id the ledger already holds is not an event of it); the recallable ones are searchable."""
-        events, _bad = parse_ledger(npc_id, data)
+        events, _bad = parse_ledger(_npc(place), data)
         backend = self._backend()
         index.connection.execute("BEGIN")
         try:
@@ -608,30 +665,32 @@ class SqliteStore(_StoreLogic):
             found = None
         return int(found.group(1)) if found else None
 
-    def _held(self, npc_id: str, events: dict) -> _Index:
+    def _held(self, place: str, events: dict) -> _Index:
         """The index whose events `events` are (what `_recallable` just handed out), or the NPC's index as of now."""
-        held = self._indexes.get(npc_id)
+        held = self._indexes.get(place)
         if held is not None and held.events is events:
             return held
-        return self._index(npc_id, self._dir(npc_id, create=False))
+        return self._index(place, self._dir(place, create=False))
 
     def rebuild_index(self, npc_id: str) -> int:
         """Build the NPC's index again from events.jsonl; how many recallable events it holds."""
-        rel = self._dir(npc_id, create=False)
+        place = self._place(npc_id)
+        rel = self._dir(place, create=False)
         if rel is None:
             return 0
         with self._mutex:
-            held = self._indexes.pop(npc_id, None)
+            held = self._indexes.pop(place, None)
             if held is not None:
                 held.connection.close()
-            return len(self._index(npc_id, rel).events)
+            return len(self._index(place, rel).events)
 
     # ------------------------------------------------------------------ what _StoreLogic asks for
 
     def _append_event(self, event: MemoryEvent) -> MemoryEvent:
         self._writable()
-        with self._changing(event.npc_id, create=True) as rel:
-            index = self._index(event.npc_id, rel)           # the ledger as it is now, read under the lock
+        place = self._place(event.npc_id)
+        with self._changing(place, create=True) as rel:
+            index = self._index(place, rel)                  # the ledger as it is now, read under the lock
             number = max(self._counter(rel) or 1, index.top + 1)
             if number > MAX_EVENT_NUMBER:
                 raise MemoryRuleError(f"every event id of {event.npc_id} has been given: forget everything or reset "
@@ -648,35 +707,35 @@ class SqliteStore(_StoreLogic):
             self.root.append(f"{rel}/{LEDGER}", line)
         return stored
 
-    def _ledger(self, npc_id: str) -> list[MemoryEvent]:
-        rel = self._dir(npc_id, create=False)
-        return parse_ledger(npc_id, self._ledger_bytes(rel))[0] if rel is not None else []
+    def _ledger(self, place: str) -> list[MemoryEvent]:
+        rel = self._dir(place, create=False)
+        return parse_ledger(_npc(place), self._ledger_bytes(rel))[0] if rel is not None else []
 
     def events(self, npc_id: str) -> list[MemoryEvent]:
         """The NPC's ledger as it is on disk (the lines that are events of this NPC)."""
-        return self._ledger(npc_id)
+        return self._ledger(self._place(npc_id))
 
-    def _recallable(self, npc_id: str) -> dict[str, MemoryEvent]:
+    def _recallable(self, place: str) -> dict[str, MemoryEvent]:
         """The NPC's recallable events of the ledger, by id (the index's own: not to be changed)."""
-        rel = self._dir(npc_id, create=False)
+        rel = self._dir(place, create=False)
         if rel is None:
             return {}
-        return self._index(npc_id, rel).events
+        return self._index(place, rel).events
 
     def core(self, npc_id: str) -> str:
-        rel = self._dir(npc_id, create=False)
+        rel = self._dir(self._place(npc_id), create=False)
         return self._read(rel, CORE, MAX_CORE_BYTES).decode("utf-8", "replace") if rel is not None else ""
 
     def log(self, npc_id: str) -> str:
-        rel = self._dir(npc_id, create=False)
+        rel = self._dir(self._place(npc_id), create=False)
         return self._read(rel, LOG, MAX_LOG_BYTES * 2).decode("utf-8", "replace") if rel is not None else ""
 
-    def _keyword(self, npc_id: str, wanted: list[str], events: dict[str, MemoryEvent]) -> dict[str, float]:
+    def _keyword(self, place: str, wanted: list[str], events: dict[str, MemoryEvent]) -> dict[str, float]:
         """The keyword scores of `wanted`: the pairs table for most tokens, the characters table for the tokens that are
         one CJK character (`theseed.memory.ranking.keyword_scores`), summed; only for ids of `events`, and at most as
         many rows read as they are."""
         with self._mutex:
-            index = self._held(npc_id, events)
+            index = self._held(place, events)
             words, singles = split_query(wanted)
             fts5 = self._backend() == "fts5"
             bound = len(index.events) + 1
@@ -702,11 +761,11 @@ class SqliteStore(_StoreLogic):
         scores = bm25(wanted, {key: text.split() for key, text in rows})
         return {key: score for key, score in scores.items() if key in hits}
 
-    def _vectors(self, npc_id: str, version: tuple, events: dict[str, MemoryEvent], model) -> dict[str, list[float]]:
+    def _vectors(self, place: str, version: tuple, events: dict[str, MemoryEvent], model) -> dict[str, list[float]]:
         """The vectors of `events` (ids of the ledger only): the ones held for the same text and model, the others made
         now, in batches. Another model or size starts the cache afresh, never mixed."""
         with self._mutex:
-            index = self._held(npc_id, events)
+            index = self._held(place, events)
         if index.stamp != version:
             index.stamp, index.vectors = version, {}
         held = {key: vector for key, (text, vector) in index.vectors.items()
@@ -727,30 +786,30 @@ class SqliteStore(_StoreLogic):
     def _files(self, rel: str) -> tuple[bytes, bytes, bytes]:
         return (self._ledger_bytes(rel), self._read(rel, CORE, MAX_CORE_BYTES), self._read(rel, LOG, MAX_LOG_BYTES * 2))
 
-    def _state(self, npc_id: str):
-        rel = self._dir(npc_id, create=False)
+    def _state(self, place: str):
+        rel = self._dir(place, create=False)
         if rel is None:
             return None
         ledger, core, log = self._files(rel)
-        events, bad = parse_ledger(npc_id, ledger)
+        events, bad = parse_ledger(_npc(place), ledger)
         fingerprint = tuple(hashlib.sha256(part).hexdigest() for part in (ledger, core, log))
-        return events, bad, core.decode("utf-8", "replace"), self._through.get(npc_id, 0), fingerprint
+        return events, bad, core.decode("utf-8", "replace"), self._through.get(place, 0), fingerprint
 
-    def _fingerprint(self, npc_id: str):
-        rel = self._dir(npc_id, create=False)
+    def _fingerprint(self, place: str):
+        rel = self._dir(place, create=False)
         return tuple(hashlib.sha256(part).hexdigest() for part in self._files(rel)) if rel is not None else None
 
-    def _mark_consolidated(self, npc_id: str, newest: int) -> None:
-        self._through[npc_id] = max(self._through.get(npc_id, 0), newest)
+    def _mark_consolidated(self, place: str, newest: int) -> None:
+        self._through[place] = max(self._through.get(place, 0), newest)
 
-    def _replace(self, npc_id: str, events: list[MemoryEvent], core: str | None, entry: str, intents=None) -> None:
+    def _replace(self, place: str, events: list[MemoryEvent], core: str | None, entry: str, intents=None) -> None:
         """The pre-change backup goes to consolidation.md first, then the ledger and the core are replaced atomically
         (under the NPC's lock: the caller holds it). Every file is made and measured before any is written: one larger
         than it is read back with (the log past MAX_LOG_BYTES once its oldest entries are gone, the ledger past
         MAX_LEDGER_BYTES, the core past MAX_CORE_BYTES) raises MemoryRuleError and nothing is written, so the last
         readable state stays. The index follows the ledger the next time it is asked, by its digest: a ledger that came
         out the same keeps its index (and the vectors held for it)."""
-        rel = self._dir(npc_id, create=False)
+        rel = self._dir(place, create=False)
         log = self._read(rel, LOG, MAX_LOG_BYTES * 2).decode("utf-8", "replace") + entry
         if len(log.encode("utf-8")) > MAX_LOG_BYTES:            # the oldest entries go first, whole
             entries = [part for part in LOG_ENTRY_RE.split(log) if part.startswith("## ")]
@@ -765,7 +824,7 @@ class SqliteStore(_StoreLogic):
             files.append((INTENTS, intents.encode("utf-8"), MAX_LEDGER_BYTES))
         for name, data, limit in files:
             if len(data) > limit:
-                raise MemoryRuleError(f"{name} of {npc_id} would be {len(data)} bytes, more than it is read back with "
+                raise MemoryRuleError(f"{name} of {_npc(place)} would be {len(data)} bytes, more than it is read back with "
                                       f"({limit}): nothing was written")
         for name, data, _ in files:
             self.root.write_atomic(f"{rel}/{name}", data)
