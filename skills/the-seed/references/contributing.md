@@ -53,8 +53,9 @@ same bytes.
 
 ## Tests
 
-Every test file runs on its own, on Python 3.11 and on the newest Python, and must pass on both before a commit. The
-CI `tests` job runs exactly these on Ubuntu, macOS and Windows, each with Python 3.11 and the latest 3.x:
+Every test file runs on its own, on Python 3.11 and on the newest Python, and must pass on both before a commit. CI
+runs on a push to `main` or to a `feat/**` branch, on a pull request, and by hand (`workflow_dispatch`). Its `tests`
+job runs exactly these on Ubuntu, macOS and Windows, each with Python 3.11 and the latest 3.x:
 
 ```bash
 python -m pip install "pyyaml==6.0.4"
