@@ -405,25 +405,38 @@ class Scratch:
         same = (info.st_dev, info.st_ino) == self.identity and stat.S_ISDIR(info.st_mode)
         return path if same else None
 
+    def _remove_from(self, parent_fd: int, name: str) -> bool:
+        """Remove the entry `name` of the directory open as `parent_fd` when it is this directory itself, looked at as
+        itself relative to that descriptor right before the removal; whether it was."""
+        try:
+            info = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        if (info.st_dev, info.st_ino) != self.identity or not stat.S_ISDIR(info.st_mode):
+            return False
+        os.rmdir(name, dir_fd=parent_fd)
+        return True
+
     def _remove_entry(self) -> list[str]:
         """Remove the (now empty) directory itself: by its name in the pinned parent while that name still
-        is this directory, otherwise where it was moved to."""
+        is this directory, otherwise where it was moved to, by its name there relative to a descriptor of the
+        directory it is in now, once that name is found to be this directory too: never by a path, which a
+        link swapped in for a directory on the way would send elsewhere."""
+        moved_away = [f"it was moved away from {self.name!r}; its contents are removed and the empty "
+                      "directory is left where it went"]
         try:
             if os.fstat(self.fd).st_nlink == 0:
                 return []                       # somebody already removed it
-            try:
-                info = os.stat(self.name, dir_fd=self.parent_fd, follow_symlinks=False)
-            except FileNotFoundError:
-                info = None
-            if info is not None and (info.st_dev, info.st_ino) == self.identity:
-                os.rmdir(self.name, dir_fd=self.parent_fd)
+            if self._remove_from(self.parent_fd, self.name):
                 return []
             moved = self._where_now()
             if moved is None:
-                return [f"it was moved away from {self.name!r}; its contents are removed and the empty "
-                        "directory is left where it went"]
-            os.rmdir(moved)
-            return []
+                return moved_away
+            parent = os.open(os.path.dirname(moved), _DIR_FLAGS)
+            try:
+                return [] if self._remove_from(parent, os.path.basename(moved)) else moved_away
+            finally:
+                os.close(parent)
         except OSError as exc:
             return [exc.strerror or str(exc)]
 

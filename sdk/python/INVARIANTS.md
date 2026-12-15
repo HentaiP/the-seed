@@ -183,6 +183,15 @@ could break one must go through its choke point.
   and another owner), `PrivateReadTests.test_a_file_or_directory_others_may_use_is_refused` (4 cases x 2 backends)
   and, on Windows, `PrivateReadTests.test_an_access_list_that_lets_others_in_is_refused` (the save directory,
   `secrets` and the token x the grants that let others in, inherit-only ones read through).
+- **A moved scratch directory is removed only where it is, as itself.** The scratch directory is removed by its name
+  in the parent it was made in while that name still is it, and otherwise where it went (found through `/proc/self/fd`
+  or `F_GETPATH`) by its name there, relative to a descriptor of the directory it is in now, once that entry, looked
+  at as itself right before the removal, is found to be it; never by a path, so a link swapped in for its new parent
+  or another directory put at its new name between the finding and the removal loses nothing, and the scratch
+  directory is then left, emptied, and reported. Enforced at: `theseed.fs.scratch.Scratch._remove_entry` (through
+  `Scratch._remove_from`). Held by: `sdk/python/tests/test_fs.py`
+  `MovedScratchRemovalTests.test_a_moved_scratch_directory_is_removed_only_where_it_is` (3 cases: nothing swapped, the
+  new parent swapped for a link, another directory at the new name).
 
 ## Zone validity (`theseed.core`, `theseed.world`, `theseed.cli`, `theseed.probe`, `theseed.mcp`, the server)
 

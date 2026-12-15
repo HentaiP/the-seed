@@ -781,6 +781,53 @@ class RemovedScratchTests(TempTree):
         self.assertEqual(scratch.remove(), [])                                       # once only: nothing more
 
 
+@unittest.skipUnless(POSIX and SYMLINKS and os.path.isdir("/proc/self/fd"),
+                     "the posix scratch directory finds where it was moved through /proc (macOS: F_GETPATH)")
+class MovedScratchRemovalTests(TempTree):
+    """A scratch directory moved away is removed where it went relative to a descriptor of the directory it is in now,
+    after that entry was looked at as itself and found to be the scratch directory: a path swapped between finding
+    it and removing it (its new parent for a link to elsewhere, or its new name for another empty directory) loses
+    nothing that is not the scratch directory, which is then left, emptied, and reported."""
+
+    def test_a_moved_scratch_directory_is_removed_only_where_it_is(self):
+        for swap in ("nothing", "its new parent swapped for a link to elsewhere", "another directory at its new name"):
+            with self.subTest(swap):
+                case = self.base / swap.replace(" ", "-")
+                spool, away, decoy = case / "spool", case / "away", case / "decoy"
+                for folder in (spool, away, decoy / "moved"):
+                    folder.mkdir(parents=True)                 # decoy/moved: what a removal by the path would take
+                with mock.patch.dict(os.environ, {"TMPDIR": str(spool)}):
+                    scratch = fs.create_scratch()
+                scratch.write("zone/card.md", b"x")
+                moved = away / "moved"
+                os.rename(scratch.path, moved)
+                real = fs.Scratch._where_now
+
+                def found_then_swapped(made):
+                    where = real(made)
+                    if swap.startswith("its new parent"):
+                        os.rename(away, case / "away.orig")
+                        os.symlink(decoy, away, target_is_directory=True)
+                    elif swap.startswith("another"):
+                        os.rename(moved, case / "moved.orig")
+                        moved.mkdir()
+                    return where
+                with mock.patch.object(fs.Scratch, "_where_now", found_then_swapped):
+                    problems = scratch.remove()
+                self.assertTrue((decoy / "moved").is_dir(), "a directory that was not the scratch one was removed")
+                if swap == "nothing":
+                    self.assertEqual(problems, [])
+                    self.assertFalse(moved.exists())
+                else:
+                    self.assertEqual(len(problems), 1, problems)              # left where it went, emptied, and said
+                    self.assertIn("could not remove", problems[0])
+                    if swap.startswith("another"):
+                        self.assertTrue(moved.is_dir())
+                        self.assertEqual(list((case / "moved.orig").iterdir()), [])
+                    else:
+                        self.assertEqual(list((case / "away.orig" / "moved").iterdir()), [])
+
+
 class ScratchRootTests(TempTree):
     def test_what_a_scratch_directory_holds_is_read_back_through_its_descriptor(self):
         with mock.patch.dict(os.environ, {"TMPDIR": str(self.base)}):
