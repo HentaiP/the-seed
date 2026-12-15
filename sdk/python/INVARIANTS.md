@@ -120,3 +120,15 @@ could break one must go through its choke point.
   `ValidityTests` (an invalid zone validated with `max_zone_errors=0` and a valid control, through the result,
   `load_zone`, `World`, the magic system, five commands and two MCP tools) and `server/seed-server/tests/test_server.py`
   `HealthTests.test_an_error_no_message_was_kept_of_still_fails_health`.
+
+## Server and launchers (`server/`)
+
+- **Header lines are judged as they are read.** A request's header block is validated as physical lines before the
+  email-style parser sees it: a line holding a carriage return, a line that is no header (a token name, a colon, one
+  line of text; the first line too, which the parser could take for an envelope), a folded line, and a block that ends
+  at the end of the file without its empty line are refused with 400 and the connection closed, before anything is
+  routed or Expect: 100-continue is answered. Enforced at: `theseed_server.app.HeaderLines.readline`
+  (`header_line_problem`; second layer `Handler.header_problem`). Held by: `server/seed-server/tests/test_server.py`
+  `HeaderLineTests.test_a_physical_line_that_cannot_be_a_header_is_refused_before_parsing` (a table of 11 cases, each
+  with the rule its 400 names),
+  `HeaderBlockTests.test_physical_lines_the_parser_would_have_read_differently_are_refused_on_the_wire`.

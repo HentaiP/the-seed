@@ -35,7 +35,7 @@ for _src in reversed(SOURCES):
 from theseed.mcp.stdio import SeedServer  # noqa: E402
 from theseed.mcp.tools import SeedTools  # noqa: E402
 from theseed_server import token as tokens  # noqa: E402
-from theseed_server.app import start  # noqa: E402
+from theseed_server.app import Handler, start  # noqa: E402
 from theseed_server.settings import Settings, read_config  # noqa: E402
 
 EXAMPLE = REPO / "kernel" / "runtime" / "examples" / "mistweir"
@@ -418,6 +418,28 @@ class HeaderBlockTests(RawRequests):
         served = self.exchange(b"GET /health HTTP/1.1\r\nHost: x\r\nX-A: 1\r\nConnection: close\r\n\r\n")
         self.assertRegex(served[:13], rb"\AHTTP/1\.1 (200|503) ")              # the control: a sound block is served
 
+    def test_physical_lines_the_parser_would_have_read_differently_are_refused_on_the_wire(self):
+        for label, data in (
+                ("a carriage return inside a line",
+                 b"GET /health HTTP/1.1\r\nHost: x\r\nX-A: 1\rX-B: 2\r\nOrigin: http://evil.example\r\n\r\n"),
+                ("an initial non-header line read as an envelope",
+                 b"GET /health HTTP/1.1\r\nFrom seed\r\nHost: x\r\nOrigin: http://evil.example\r\n\r\n")):
+            with self.subTest(label):
+                answer = self.exchange(data)
+                self.assertTrue(answer.startswith(b"HTTP/1.1 400 "), answer[:80])
+                self.assertEqual(answer.count(b"HTTP/1.1 "), 1)
+        with socket.create_connection(("127.0.0.1", self.port), timeout=30) as s:   # a block ending at end of request
+            s.sendall(b"GET /health HTTP/1.1\r\nHost: x\r\nX-A: 1\r\n")
+            s.shutdown(socket.SHUT_WR)
+            answer = b""
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                answer += chunk
+        self.assertTrue(answer.startswith(b"HTTP/1.1 400 "), answer[:80])
+        self.assertEqual(answer.count(b"HTTP/1.1 "), 1)
+
     def test_expect_100_continue_is_never_acknowledged_for_such_a_block(self):
         answer = self.exchange(b"POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + self.app.token.encode()
                                + b"\r\nContent-Type: application/json\r\nContent-Length: 2\r\nExpect: 100-continue\r\n"
@@ -425,6 +447,115 @@ class HeaderBlockTests(RawRequests):
         self.assertTrue(answer.startswith(b"HTTP/1.1 400 "), answer[:80])
         self.assertNotIn(b" 100 ", answer)
         self.assertEqual(answer.count(b"HTTP/1.1 "), 1)
+
+
+class HeaderLineTests(Running):
+    """The header block is judged as physical lines while they are read, before the email-style parser takes them: a
+    carriage return inside a line, a line that is no header (the first one too, which the parser would read as an
+    envelope), a folded line and a block that ends at the end of the file without its empty line are refused (400, the
+    connection closed) through the real Handler.parse_request; a well-formed block still parses and its body stays in
+    the stream for the route."""
+
+    class Connection:
+        def settimeout(self, seconds):
+            pass
+
+    def parse_request(self, data: bytes):
+        """The real Handler.parse_request over in-memory streams, after what handle_one_request does first: the request
+        line is read (at most 65537 bytes) and parse_request is given the rest as its rfile."""
+        handler = Handler.__new__(Handler)
+        handler.server = type("Server", (), {"app": self.app})()
+        handler.client_address = ("127.0.0.1", 0)
+        handler.connection = self.Connection()
+        handler.rfile = io.BytesIO(data)
+        handler.wfile = io.BytesIO()
+        handler.close_connection = True
+        handler.requestline = ""
+        handler.request_version = "HTTP/1.1"
+        handler.command = None
+        handler.raw_requestline = handler.rfile.readline(65537)
+        ok = handler.parse_request()
+        return ok, handler.wfile.getvalue(), handler
+
+    CR, NOT_A_HEADER, NOT_A_TOKEN = ("a header line holds a carriage return", "a line is not a header line",
+                                     "a header name is not a token")
+    BAD_VALUE = "a header value is folded or holds a control character"
+    AT_EOF = "the header block ends at the end of the file, without its empty line"
+
+    #: label -> (the request, the reason its 400 gives): each row is refused by the physical line that breaks a rule,
+    #: as that line is read, and its answer names that rule.
+    REFUSED = {
+        "a carriage return inside a header line":
+            (b"GET /health HTTP/1.1\r\nHost: x\r\nX-A: 1\rX-B: 2\r\nOrigin: http://evil.example\r\n\r\n", CR),
+        "a second carriage return at the end of a line":
+            (b"GET /health HTTP/1.1\r\nHost: x\r\nX-A: 1\r\r\n\r\n", CR),
+        "an initial non-header line the parser would read as an envelope":
+            (b"GET /health HTTP/1.1\r\nFrom seed\r\nHost: x\r\nOrigin: http://evil.example\r\n\r\n", NOT_A_HEADER),
+        "a line that is no header, hiding the ones after it":
+            (b"GET /health HTTP/1.1\r\nHost: x\r\nno colon here\r\nOrigin: http://evil.example\r\n"
+             b"Content-Length: 5\r\n\r\nhello", NOT_A_HEADER),
+        "a space before the colon":
+            (b"GET /health HTTP/1.1\r\nHost: x\r\nContent-Length : 5\r\n\r\nhello", NOT_A_TOKEN),
+        "a name that is no token": (b"GET /health HTTP/1.1\r\nHost: x\r\nX(A): 1\r\n\r\n", NOT_A_TOKEN),
+        "obsolete folding": (b"GET /health HTTP/1.1\r\nHost: x\r\nX-A: 1\r\n folded\r\n\r\n", NOT_A_HEADER),
+        "a continuation line first": (b"GET /health HTTP/1.1\r\n X-A: 1\r\nHost: x\r\n\r\n", NOT_A_TOKEN),
+        "a control character in a value": (b"GET /health HTTP/1.1\r\nHost: x\r\nX-A: a\x01b\r\n\r\n", BAD_VALUE),
+        "a block of headers that ends at the end of the file":
+            (b"GET /health HTTP/1.1\r\nHost: x\r\nX-A: 1\r\n", AT_EOF),
+        "a request that ends right after its line, with no empty line":
+            (b"GET /health HTTP/1.1\r\n", AT_EOF),
+    }
+
+    WELL_FORMED = {
+        "a plain block": b"GET /health HTTP/1.1\r\nHost: x\r\nX-A: 1\r\nConnection: close\r\n\r\n",
+        "line feeds alone": b"GET /health HTTP/1.1\nHost: x\nX-A: 1\n\n",
+        "a value with a tab, an empty value and an 8-bit one":
+            b"GET /health HTTP/1.1\r\nHost: x\r\nX-A: a\tb\r\nX-Empty:\r\nX-Raw: \x80\xff\r\n\r\n",
+        "every token character in a name":
+            b"GET /health HTTP/1.1\r\nHost: x\r\n!#$%&'*+.^_`|~0-9A-Za-z-: 1\r\n\r\n",
+    }
+
+    def test_a_physical_line_that_cannot_be_a_header_is_refused_before_parsing(self):
+        self.start()
+        for label, (data, reason) in self.REFUSED.items():
+            with self.subTest(label):
+                ok, answer, handler = self.parse_request(data)
+                self.assertFalse(ok)
+                self.assertTrue(answer.startswith(b"HTTP/1.1 400 "), answer[:80])
+                self.assertIn(reason.encode(), answer)          # refused by the line it read, for that line's reason
+                self.assertEqual(answer.count(b"HTTP/1.1 "), 1)
+                self.assertTrue(handler.close_connection)
+
+    def test_a_well_formed_block_still_parses(self):
+        self.start()
+        for label, data in self.WELL_FORMED.items():
+            with self.subTest(label):
+                ok, answer, handler = self.parse_request(data)
+                self.assertTrue(ok, answer[:80])
+                self.assertEqual(answer, b"")
+                self.assertEqual((handler.command, handler.path), ("GET", "/health"))
+
+    def test_a_request_without_a_version_is_refused_and_never_a_traceback(self):
+        self.start()
+        ok, answer, handler = self.parse_request(b"GET /health\r\n\r\n")
+        self.assertFalse(ok)                       # a 0.9 answer has no status line: its body says why
+        self.assertEqual(answer, b"400 a request must name its HTTP version\n")
+        self.assertTrue(handler.close_connection)
+
+    def test_expect_100_continue_is_answered_only_after_a_well_formed_block(self):
+        self.start()
+        ok, answer, handler = self.parse_request(
+            b"POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\n{}")
+        self.assertTrue(ok)
+        self.assertEqual(answer, b"HTTP/1.1 100 Continue\r\n\r\n")
+        self.assertEqual(handler.rfile.read(2), b"{}")
+
+    def test_the_body_is_left_in_the_stream_for_the_route(self):
+        self.start()
+        ok, answer, handler = self.parse_request(b"POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}")
+        self.assertTrue(ok)
+        self.assertEqual(answer, b"")
+        self.assertEqual(handler.rfile.read(2), b"{}")
 
 
 class DeadlineTests(Running):

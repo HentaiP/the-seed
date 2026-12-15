@@ -18,10 +18,12 @@ answers are byte for byte what `seed-mcp` writes on stdout. A request that is no
 (400 without it, 404 for one that is unknown or ended) and, when it sends MCP-Protocol-Version, the version the session
 negotiated (400 otherwise).
 
-Framing: a request's end is never in doubt. A header block the request parser could not read whole (a line that is no
-header, which the parser would take, with every line after it, for the body; a name that is no token; a value folded or
-holding a control character) is refused (400) before anything is routed or Expect: 100-continue is answered. A
-Transfer-Encoding of any kind is refused (411), and so is more than one Content-Length or one that is not ASCII digits
+Framing: a request's end is never in doubt. The header block is judged as physical lines while they are read, before
+the email-style parser takes them: a line holding a carriage return, a line that is no header (name a token, a colon,
+one line of text, not folded), the first one included, and a block that ends at the end of the file without its empty
+line are refused (400, the connection closed) before anything is routed or Expect: 100-continue is answered, as is a
+request that names no HTTP version (0.9 has no header block). A Transfer-Encoding of any kind is refused (411), and so
+is more than one Content-Length or one that is not ASCII digits
 (400); a body is refused where a route that takes none would answer
 (GET or HEAD /health, DELETE /mcp: 400); and every answer that may leave bytes of the request unread (any error)
 closes the connection, so they are never read as another request.
@@ -301,6 +303,60 @@ class DeadlineReader:
         self.buffer.clear()
 
 
+class HeaderLineError(ValueError):
+    """A physical line of a header block is not a header line, or the block ends at the end of the file."""
+
+
+def header_line_problem(line: bytes) -> str | None:
+    """Why one physical line read from a header block cannot stand there (None when it can): the block ends at an empty
+    line, never at the end of the file; a carriage return belongs to the line's end only; every other line is a header:
+    a token name, a colon, and a value of tab and visible bytes, not folded into another line."""
+    if not line:
+        return "the header block ends at the end of the file, without its empty line"
+    if not line.endswith(b"\n"):
+        return "a header line does not end with a line feed"
+    line = line[:-1]
+    if line.endswith(b"\r"):
+        line = line[:-1]
+    if b"\r" in line:
+        return "a header line holds a carriage return"
+    if not line:
+        return None
+    name, colon, value = line.decode("iso-8859-1").partition(":")
+    if not colon:
+        return "a line is not a header line"
+    if not FIELD_NAME_RE.match(name):
+        return "a header name is not a token"
+    if not FIELD_VALUE_RE.match(value):
+        return "a header value is folded or holds a control character"
+    return None
+
+
+class HeaderLines:
+    """The reading side of one header block as http.client's parser asks of its file (`readline`), one physical line at
+    a time: a line that cannot be a header line is refused before the email-style parser sees it, and a block that
+    ends at the end of the file instead of at its empty line with it. The lines read are the lines the parser would
+    have read: one too long for it is left to it to refuse."""
+
+    def __init__(self, stream):
+        self.stream = stream
+
+    def readline(self, limit: int = -1) -> bytes:
+        line = self.stream.readline(limit)
+        if 0 <= limit == len(line):          # the parser's own line limit: LineTooLong, its refusal, not ours
+            return line
+        problem = header_line_problem(line)
+        if problem is not None:
+            raise HeaderLineError(problem)
+        return line
+
+    def read(self, size: int = -1) -> bytes:
+        return self.stream.read(size)
+
+    def close(self) -> None:
+        self.stream.close()
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "seed-server"
@@ -325,11 +381,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
     # ------------------------------------------------------------------ the header block, taken whole or refused
 
     def parse_request(self) -> bool:
-        """The request line and the headers, as the base class reads them, then refused (400, the connection closed)
-        unless the header block was read whole (`header_problem`): before anything is routed, and before Expect:
-        100-continue is answered (`handle_expect_100`)."""
+        """The request line and the headers, as the base class reads them, with the header block's physical lines judged
+        as they are read (`HeaderLines`), before the email-style parser takes them: anything that is not a header line
+        or a block without its empty line is refused (400, the connection closed) before anything is routed, and before
+        Expect: 100-continue is answered (`handle_expect_100`). A request without an HTTP version has no header block
+        and nothing that frames it: refused as well."""
         self._headers_judged = False
-        if not super().parse_request():
+        lines = HeaderLines(self.rfile)
+        self.rfile = lines
+        try:
+            if not super().parse_request():
+                return False
+        except HeaderLineError as problem:
+            self.reply(400, f"400 {problem}\n".encode())
+            return False
+        finally:
+            self.rfile = lines.stream
+        if self.request_version == "HTTP/0.9":       # no version named: no header block, nothing that frames it
+            self.reply(400, b"400 a request must name its HTTP version\n")
             return False
         return self._headers_judged or self._headers_whole()
 
@@ -338,10 +407,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self._headers_whole() and super().handle_expect_100()
 
     def header_problem(self) -> str | None:
-        """Why this request's header block cannot be taken whole (None when it can). The parser takes a line that is no
-        header (no colon, a space before it, a continuation first) and every line after it for the body: whatever
-        Content-Length or Origin stood there is unseen, so it is a defect, never a shorter block. A name must be a token
-        and a value one line of text: no folding, no control character."""
+        """Why this request's header block cannot be taken whole (None when it can). Its physical lines were already
+        judged as they were read (`HeaderLines`); this asks the same of what the email-style parser made of them. The
+        parser takes a line that is no header (no colon, a space before it, a continuation first) and every line after
+        it for the body: whatever Content-Length or Origin stood there is unseen, so it is a defect, never a shorter
+        block. A name must be a token and a value one line of text: no folding, no control character."""
         headers = self.headers
         if headers.defects or headers.get_payload():
             return "a header line is not a header"
