@@ -288,6 +288,7 @@ class TokenTests(Running):
     @unittest.skipIf(WINDOWS, "POSIX modes and owners (the Windows ACL test is below)")
     def test_a_token_others_could_read_or_change_is_refused(self):
         self.start()
+        self.server.shutdown()                  # stop the loop first: Windows fails a select on a closed socket
         self.server.server_close()
         self.app.close()
         token_file = self.base / "data" / "secrets" / "token"
@@ -343,6 +344,7 @@ class TokenTests(Running):
     @unittest.skipUnless(WINDOWS, "a Windows access list")
     def test_a_token_whose_access_list_lets_others_in_is_refused(self):
         self.start()
+        self.server.shutdown()                  # stop the loop first: Windows fails a select on a closed socket
         self.server.server_close()
         self.app.close()
         token_file = self.base / "data" / "secrets" / "token"
@@ -1160,7 +1162,11 @@ class LimitTests(Running):
         time.sleep(0.2)
         with socket.create_connection(("127.0.0.1", self.port), timeout=30) as second:
             second.sendall(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
-            self.assertEqual(second.recv(100), b"")                                 # closed, nothing answered
+            try:
+                got = second.recv(100)
+            except (ConnectionResetError, ConnectionAbortedError):          # Windows resets a socket closed unread
+                got = b""
+            self.assertEqual(got, b"")                                          # closed, nothing answered
 
     def test_the_default_address_is_the_loopback(self):
         self.assertEqual(Settings(root=EXAMPLE, data=self.base).host, "127.0.0.1")
