@@ -8,11 +8,17 @@ package in after the ones it depends on and judge pip by its exit code alone, an
   already hold the build/ and *.egg-info directories an earlier build leaves, given a work directory that already holds
   the names the check uses inside its own (editable, regular, wheels, audit.out, mcp.err) and one more. The interpreter
   it is given is a stand-in too: a shell script that is just enough of python, its venv module and pip for the check to
-  run from end to end, offline and in a moment, and that fails at the step a case names. Whatever happens (an
-  interpreter that fails, a virtual environment that cannot be made, a pip that cannot install or build, a check that
-  passes, a check interrupted by a signal), every file that was there before is there after, as it was, and nothing the
-  check made is left behind: not in the sources, not in the work directory, not in the temporary directory. Every
-  install and build is made from the check's own copy of the sources, never from the checkout.
+  run from end to end, offline and in a moment (its pip writes into a package what a build writes there), and that
+  fails at the step a case names. Whatever happens (an interpreter that fails, a virtual environment that cannot be
+  made, a pip that cannot install or build, a check that passes, a check interrupted by a signal), every file that was
+  there before is there after, as it was, and nothing the check made is left behind: not in the sources, not in the
+  work directory, not in the temporary directory. Every install and build is made from the check's own copy of the
+  sources, never from the checkout.
+* The check follows no symbolic link out of its own directory: a link anywhere in what it copies (a package, its src/,
+  anything below them, templates/, the kernel spec) is refused before anything is copied or run, a link that appears
+  in the copy all the same (a stand-in cp plants one, as a source swapped after the check looked at it would) is never
+  followed by the prune and is refused before anything is built from the copy, and whatever such a link points at,
+  outside the checkout and the work directory, stays as it was.
 * The installers (`dev-install.sh`, `dev-install.ps1`) and the install check list every package of sdk/python after the
   ones its pyproject.toml depends on; an installer passes its extra arguments to pip first, and its exit status is
   pip's: a pip that writes to stderr and succeeds is a success, also under Windows PowerShell 5.1 with the output
@@ -50,10 +56,14 @@ SESSION = HERE / "seed_mcp_session.py"
 SEED_MCP = "import sys; from theseed.cli import mcp_main; sys.exit(mcp_main(sys.argv[1:]))"
 
 #: A stand-in for python, its venv module and pip. STUB_FAIL names the step that fails ("interpreter": every call,
-#: "venv", "install", "wheel"; "hang": pip install waits, after leaving a mark, until it is stopped); every pip call is
-#: written to STUB_LOG; a virtual environment gets the stand-ins of STUB_DIR as its bin/.
+#: "venv", "install", "wheel"; "hang": pip install waits, after leaving a mark, until it is stopped). Every call is
+#: written to STUB_LOG, one line each: the path it was started as and its arguments, separated by tabs. A virtual
+#: environment gets the stand-ins of STUB_DIR as its bin/. Its pip writes into the package it is given what a build
+#: writes there (`install -e DIR`: an *.egg-info in DIR/src; `wheel ... -w WHEELS DIR`: DIR/build/, and a wheel in
+#: WHEELS named after DIR).
 STUB_PYTHON = """#!/bin/sh
 fail() { echo "stand-in python: $1 failed" >&2; exit 1; }
+{ printf '%s' "$0"; for argument in "$@"; do printf '\\t%s' "$argument"; done; echo; } >> "$STUB_LOG"
 if [ "$STUB_FAIL" = interpreter ]; then fail "the interpreter"; fi
 case "$1" in
     -c)
@@ -68,20 +78,46 @@ case "$1" in
                 if [ "$STUB_FAIL" = venv ]; then fail venv; fi
                 mkdir -p "$3/bin" && cp "$STUB_DIR"/python "$STUB_DIR"/seed "$STUB_DIR"/seed-mcp "$3/bin/" ;;
             pip)
-                printf 'pip' >> "$STUB_LOG"
-                for argument in "$@"; do printf ' %s' "$argument" >> "$STUB_LOG"; done
-                echo >> "$STUB_LOG"
+                editable= wheels= previous= source=
+                for argument in "$@"; do
+                    case "$previous" in
+                        -e) editable=$argument ;;
+                        -w) wheels=$argument ;;
+                    esac
+                    previous=$argument source=$argument
+                done
                 case "$3" in
                     install)
                         if [ "$STUB_FAIL" = install ]; then fail "pip install"; fi
-                        if [ "$STUB_FAIL" = hang ]; then : > "$STUB_LOG.hang"; sleep 60; fi ;;
+                        if [ "$STUB_FAIL" = hang ]; then : > "$STUB_LOG.hang"; sleep 60; fi
+                        if [ -n "$editable" ]; then
+                            mkdir -p "$editable/src/stand_in.egg-info" && echo built > "$editable/src/stand_in.egg-info/PKG-INFO"
+                        fi ;;
                     wheel)
-                        if [ "$STUB_FAIL" = wheel ]; then fail "pip wheel"; fi ;;
+                        if [ "$STUB_FAIL" = wheel ]; then fail "pip wheel"; fi
+                        mkdir -p "$source/build/lib" && echo built > "$source/build/lib/built.txt"
+                        name=$(basename "$source" | tr - _)
+                        echo wheel > "$wheels/$name-0.1.0-py3-none-any.whl" ;;
                 esac ;;
         esac ;;
     -) cat > /dev/null ;;
 esac
 exit 0
+"""
+#: A stand-in for cp: the real one (STUB_REAL_CP), and then, when what it copied to ends with STUB_PLANT_UNDER, the
+#: path STUB_PLANT_PATH below it (or that copy itself, when it is empty) replaced by a symbolic link to STUB_PLANT_TO:
+#: the copy a source swapped for a link between the check's look at it and the copy would give.
+STUB_CP = """#!/bin/sh
+"$STUB_REAL_CP" "$@" || exit
+for last in "$@"; do :; done
+if [ -n "${STUB_PLANT_UNDER:-}" ]; then
+    case "$last" in
+        */"$STUB_PLANT_UNDER")
+            planted="$last${STUB_PLANT_PATH:+/$STUB_PLANT_PATH}"
+            rm -rf "$planted"
+            ln -s "$STUB_PLANT_TO" "$planted" ;;
+    esac
+fi
 """
 STUB_SEED = "#!/bin/sh\nif [ \"$1\" = audit ]; then echo '## ✓ zones/zone-001'; fi\nexit 0\n"
 STUB_SEED_MCP = "#!/bin/sh\nexit 0\n"
@@ -100,10 +136,22 @@ def signals_as_from_a_terminal() -> None:
         signal.signal(signum, signal.SIG_DFL)
 
 
-def snapshot(top: Path) -> dict[str, bytes | None]:
-    """Every path below `top` (relative, with `/`) and the bytes of each file (None for a directory)."""
-    return {path.relative_to(top).as_posix(): None if path.is_dir() else path.read_bytes()
-            for path in sorted(top.rglob("*"))}
+def snapshot(top: Path) -> dict[str, bytes | tuple[str, str] | None]:
+    """Every path below `top` (relative, with `/`): the bytes of each file, None for a directory, and ("link", its
+    target) for a symbolic link, which is not followed."""
+    return {path.relative_to(top).as_posix(): ("link", os.readlink(path)) if path.is_symlink()
+            else None if path.is_dir() else path.read_bytes() for path in sorted(top.rglob("*"))}
+
+
+#: What a sentinel directory holds: a package as the checkout has one, with every name the check prunes from its copy
+#: and every name a build writes, and a file. A link the check refused or never followed leaves all of it as it was.
+SENTINEL = {"package/pyproject.toml": b"[project]\nname = \"elsewhere\"\n", "package/src/theseed/stand_in.py": b"VALUE = 2\n",
+            "package/src/theseed/__pycache__/stand_in.cpython-311.pyc": b"kept", "package/build/lib/kept.txt": b"kept",
+            "package/dist/kept-0.1.0-py3-none-any.whl": b"kept", "package/kept.egg-info/PKG-INFO": b"kept",
+            "package/src/kept.egg-info/PKG-INFO": b"kept", "package/src/stand_in.egg-info/PKG-INFO": b"kept",
+            "file.md": b"kept\n"}
+#: What a link of each kind points at, below the sentinel directory.
+SENTINEL_TARGETS = {"package": "package", "src": "package/src", "dir": "package", "file": "file.md", "nothing": "missing"}
 
 
 @unittest.skipIf(os.name == "nt" or shutil.which("sh") is None, "the install check is a POSIX shell script")
@@ -138,7 +186,23 @@ class InstallCheckTests(unittest.TestCase):
         for name, text in (("python", STUB_PYTHON), ("seed", STUB_SEED), ("seed-mcp", STUB_SEED_MCP)):
             (self.stubs / name).write_text(text, encoding="utf-8")
             (self.stubs / name).chmod(0o755)
-        self.before = snapshot(self.tree), snapshot(self.work)
+        self.sentinel = self.root / "sentinel"         # outside the checkout, the work directory and TMPDIR
+        for relative, content in SENTINEL.items():
+            path = self.sentinel / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        self.before = snapshot(self.tree), snapshot(self.work), snapshot(self.sentinel)
+
+    def link(self, path: Path, kind: str) -> None:
+        """`path` (whatever it was) made a symbolic link to the sentinel's target of `kind`; what is there before the
+        check runs is looked at again."""
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        elif path.is_symlink() or path.exists():
+            path.unlink()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.symlink_to(self.sentinel / SENTINEL_TARGETS[kind], target_is_directory=kind not in ("file", "nothing"))
+        self.before = snapshot(self.tree), snapshot(self.work), snapshot(self.sentinel)
 
     def command(self, work: Path | None, relative: bool = False) -> list[str]:
         """The check, given the stand-in interpreter and `work`; with `relative`, both as paths relative to the root (the
@@ -149,18 +213,27 @@ class InstallCheckTests(unittest.TestCase):
             named = [p.relative_to(self.root) for p in named]
         return ["sh", str(self.tree / "sdk" / "python" / "check_install.sh"), *(str(p) for p in named)]
 
-    def environment(self, fail: str) -> dict:
+    def environment(self, fail: str, **extra: str) -> dict:
         env = {k: v for k, v in os.environ.items() if k not in ("SEED_WHEELHOUSE", "PIP_FIND_LINKS", "PIP_NO_INDEX")}
-        env.update(TMPDIR=str(self.tmp), STUB_FAIL=fail, STUB_LOG=str(self.log), STUB_DIR=str(self.stubs))
+        env.update(TMPDIR=str(self.tmp), STUB_FAIL=fail, STUB_LOG=str(self.log), STUB_DIR=str(self.stubs), **extra)
         return env
 
-    def assert_nothing_changed_and_nothing_left(self, label: str):
+    def run_check(self, work: Path | None, fail: str = "", relative: bool = False, **extra: str):
+        return subprocess.run(self.command(work, relative), cwd=self.root, env=self.environment(fail, **extra),
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+
+    def assert_nothing_changed_and_nothing_left(self, label: str) -> list[list[str]]:
+        """The checkout, the work directory and the sentinel as they were, nothing in the temporary directory, and no
+        pip call given the checkout's sources; the calls of the stand-in interpreter (each: the path it was started as,
+        then its arguments)."""
         self.assertEqual(snapshot(self.tree), self.before[0], f"{label}: the checkout changed")
         self.assertEqual(snapshot(self.work), self.before[1], f"{label}: the work directory changed")
+        self.assertEqual(snapshot(self.sentinel), self.before[2], f"{label}: what a link points at changed")
         self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), [], f"{label}: left in the temporary directory")
         sources = str(self.tree / "sdk" / "python")
-        calls = self.log.read_text(encoding="utf-8").splitlines() if self.log.exists() else []
-        from_sources = [call for call in calls if sources + os.sep in call + os.sep]
+        calls = [line.split("\t") for line in self.log.read_text(encoding="utf-8").splitlines()] if self.log.exists() else []
+        from_sources = [call for call in calls if call[1:3] == ["-m", "pip"]
+                        and any(a == sources or a.startswith(sources + os.sep) for a in call)]
         self.assertEqual(from_sources, [], f"{label}: pip was given the checkout's sources")
         return calls
 
@@ -178,26 +251,103 @@ class InstallCheckTests(unittest.TestCase):
             ("a work directory that does not exist", "", "missing", 2),
             ("a check that passes, given relative paths", "", "relative", 0),
             ("pip that cannot build a wheel, given relative paths", "wheel", "relative", 1),
+            ("a check that passes, the work directory a link to one that holds a link outside", "", "link", 0),
+            ("pip that cannot install, the work directory a link to one that holds a link outside", "install", "link", 1),
+            ("a check that passes, given relative paths, with a CDPATH that holds the same names", "", "cdpath", 0),
         )
         for label, fail, where, status in cases:
             with self.subTest(label):
                 self.fresh()
-                work = {"given": self.work, "relative": self.work, "default": None,
-                        "missing": self.root / "no-such-directory"}[where]
-                done = subprocess.run(self.command(work, where == "relative"), cwd=self.root, env=self.environment(fail),
-                                      capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+                work = {"given": self.work, "relative": self.work, "default": None, "link": self.root / "work-link",
+                        "cdpath": self.work, "missing": self.root / "no-such-directory"}[where]
+                extra = {}
+                if where == "link":
+                    work.symlink_to(self.work, target_is_directory=True)
+                    self.link(self.work / "elsewhere", "package")
+                if where == "cdpath":          # cd would take a relative path from there, and say so on stdout
+                    for name in ("work", "stubs"):
+                        (self.root / "decoy" / name).mkdir(parents=True)
+                    extra["CDPATH"] = str(self.root / "decoy")
+                done = self.run_check(work, fail, relative=where in ("relative", "cdpath"), **extra)
                 self.assertEqual(done.returncode, status, f"{label}:\n{done.stdout}\n{done.stderr}")
                 calls = self.assert_nothing_changed_and_nothing_left(label)
                 if where == "missing":
                     self.assertFalse((self.root / "no-such-directory").exists())
                     self.assertIn("is not a directory", done.stderr)
+                if where == "link":
+                    self.assertEqual(os.readlink(work), str(self.work))
+                if where == "cdpath":
+                    self.assertEqual(sorted(p.name for p in (self.root / "decoy").rglob("*")), ["stubs", "work"])
                 if status == 0:
                     self.assertIn("install check passed", done.stdout)
-                    self.assertTrue(any(" install " in c for c in calls) and any(" wheel " in c for c in calls), calls)
-                    own = str(self.work if work is not None else self.tmp) + os.sep
-                    editable = [c for c in calls if " -e " in c]
+                    pip = [c[3:] for c in calls if c[1:3] == ["-m", "pip"]]
+                    self.assertTrue(any(c[0] == "install" for c in pip) and any(c[0] == "wheel" for c in pip), calls)
+                    own = str(work if work is not None else self.tmp) + os.sep     # the work directory as given
+                    editable = [c[c.index("-e") + 1] for c in pip if "-e" in c]
                     self.assertEqual(len(editable), len(PACKAGES), editable)    # every package, from the check's copy
-                    self.assertTrue(all(own in c for c in editable), editable)
+                    self.assertTrue(all(e.startswith(own) for e in editable), editable)
+
+    def test_a_symbolic_link_in_what_the_check_copies_is_refused_before_anything_is_copied(self):
+        """Copied as it is, a link would be a link in the copy, and what the check prunes or a build writes below it would
+        lie outside the check's own directory: it is refused (exit 2, the link named) before the interpreter is run or
+        anything is made, and what it points at stays as it was."""
+        cases = (
+            # (where the link is, in the checkout; what it points at)
+            ("sdk/python/theseed-core", "package"),
+            ("sdk/python/the-seed", "package"),
+            ("sdk/python/theseed-pack/src", "src"),
+            ("sdk/python/theseed-pack/src/theseed", "dir"),
+            ("sdk/python/theseed-world/build", "dir"),
+            ("sdk/python/theseed-llm/src/theseed_llm.egg-info", "dir"),
+            ("sdk/python/theseed-mcp/pyproject.toml", "file"),
+            ("sdk/python/theseed-core/src/theseed/gone.py", "nothing"),
+            ("templates", "dir"),
+            ("templates/persona.md", "file"),
+            ("kernel/KERNEL_SPEC.md", "file"),
+        )
+        for relative, kind in cases:
+            with self.subTest(relative):
+                self.fresh()
+                self.link(self.tree / relative, kind)
+                done = self.run_check(self.work)
+                self.assertEqual(done.returncode, 2, f"{relative}:\n{done.stdout}\n{done.stderr}")
+                self.assertIn("symbolic link", done.stderr)
+                self.assertIn(str(self.tree / relative), done.stderr)     # the checkout's link, not one in a copy
+                calls = self.assert_nothing_changed_and_nothing_left(relative)
+                self.assertEqual(calls, [], f"{relative}: the interpreter was run")
+
+    def test_a_link_that_appears_in_the_copy_is_not_followed_and_nothing_is_built_from_it(self):
+        """A source swapped for a link after the check looked at it (a stand-in cp plants the link in the copy): the prune
+        follows no link, so nothing below it is removed; a link left in the copy is refused (exit 2) before anything is
+        built from it, so no build writes below it; a link with the name of an artifact is pruned as itself."""
+        real_cp = shutil.which("cp")
+        cases = (
+            # (what cp copied, the path below it the link replaces ("" = the copy itself), it points at, exit status)
+            ("sdk/python/theseed-core", "", "package", 2),
+            ("sdk/python/theseed-pack", "src", "src", 2),
+            ("templates", "", "dir", 2),
+            ("sdk/python/theseed-world", "build", "dir", 0),
+            ("sdk/python/theseed-llm", "src/theseed_llm.egg-info", "dir", 0),
+        )
+        for under, below, kind, status in cases:
+            label = f"{under}/{below}".rstrip("/")
+            with self.subTest(label):
+                self.fresh()
+                bin_dir = self.root / "cp-bin"
+                bin_dir.mkdir()
+                (bin_dir / "cp").write_text(STUB_CP, encoding="utf-8")
+                (bin_dir / "cp").chmod(0o755)
+                done = self.run_check(self.work, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}", STUB_REAL_CP=real_cp,
+                                      STUB_PLANT_UNDER=under, STUB_PLANT_PATH=below,
+                                      STUB_PLANT_TO=str(self.sentinel / SENTINEL_TARGETS[kind]))
+                self.assertEqual(done.returncode, status, f"{label}:\n{done.stdout}\n{done.stderr}")
+                calls = self.assert_nothing_changed_and_nothing_left(label)
+                pip = [c for c in calls if c[1:3] == ["-m", "pip"]]
+                if status == 2:
+                    self.assertIn("symbolic link", done.stderr)
+                    self.assertEqual(pip, [], f"{label}: something was built from a copy that holds a link")
+                else:
+                    self.assertIn("install check passed", done.stdout)
 
     @unittest.skipUnless(hasattr(os, "killpg"), "process groups")
     def test_an_interrupted_check_removes_its_own_directory_and_nothing_else(self):

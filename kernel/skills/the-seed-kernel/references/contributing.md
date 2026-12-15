@@ -134,10 +134,14 @@ start without `--checkout`. It ends with `install check passed`. `SEED_WHEELHOUS
 
 It writes and removes nothing but a directory of its own: a new one (`mktemp -d`) inside the work directory given as
 its second argument (it must exist; by default the temporary directory). It copies the sources there first (the
-packages without any `build/`, `dist/` or `*.egg-info` left next to them, and `templates/` with the kernel spec, so an
-editable install of the copy serves the copy as its checkout) and installs and builds only from that copy. On every exit,
-a failure or Ctrl+C included, it removes that directory and nothing else: the checkout's own `build/` and `*.egg-info`
-and whatever the work directory held stay as they were.
+packages, and `templates/` with the kernel spec, so an editable install of the copy serves the copy as its checkout),
+prunes from the copy any `build/`, `dist/` or `*.egg-info` an earlier build left next to them, and installs and builds
+only from that copy. It follows no symbolic link out of that directory: a link anywhere in what it copies (a package,
+its `src/` or anything below, `templates/`, the kernel spec) stops it with exit 2, naming the link, before anything
+runs (remove the link, or run the check from a checkout without one); the prune walks the copy without following a
+link, and the copy is looked at again before anything is built from it. On every exit, a failure or Ctrl+C included,
+it removes that directory and nothing else: the checkout's own `build/` and `*.egg-info` and whatever the work
+directory held stay as they were.
 
 ## Hygiene
 

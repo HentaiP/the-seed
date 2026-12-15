@@ -651,16 +651,34 @@ could break one must go through its choke point.
 
 - **The install check writes and removes only a directory of its own.** `check_install.sh` makes one new directory
   (`mktemp -d`) inside the work directory it is given (which must exist; by default the temporary directory), copies
-  the sources into it (the packages without the build/, dist/ and *.egg-info a build may have left next to them, with
-  templates/ and the kernel spec) and makes every install and build from that copy; every path it keeps is absolute,
-  so changing to the checkout to run the commands never makes one of them name another place; on every exit (a pass, a
-  failure at any step, SIGHUP, SIGINT, SIGTERM) it removes that directory and nothing else, so the checkout's build/
-  and *.egg-info and whatever the work directory held survive. Enforced at: `sdk/python/check_install.sh`
-  (`WORK=$(mktemp -d …)`, the copy, `cleanup` and its traps). Held by: `sdk/python/tests/test_install.py`
-  `InstallCheckTests.test_files_that_were_there_survive_and_nothing_the_check_made_is_left` (11 cases: a stand-in
-  interpreter failing at each step or passing, with a given, default, missing or relative work directory) and
+  the sources into it (the packages, with templates/ and the kernel spec), prunes from the copy the build/, dist/ and
+  *.egg-info a build may have left next to them, and makes every install and build from that copy; every path it
+  keeps is absolute and taken as given (a CDPATH of the environment is not used), so changing to the checkout to run
+  the commands never makes one of them name another place; on every exit (a pass, a failure at any step, SIGHUP,
+  SIGINT, SIGTERM) it removes that directory and nothing else, so the checkout's build/ and *.egg-info and whatever
+  the work directory held survive. Enforced at: `sdk/python/check_install.sh` (`WORK=$(mktemp -d …)`, the copy,
+  `cleanup` and its traps). Held by: `sdk/python/tests/test_install.py`
+  `InstallCheckTests.test_files_that_were_there_survive_and_nothing_the_check_made_is_left` (14 cases: a stand-in
+  interpreter failing at each step or passing, with a given, default, missing or relative work directory, relative
+  paths with a CDPATH holding the same names, or a work directory given as a link to one that holds a link outside)
+  and
   `InstallCheckTests.test_an_interrupted_check_removes_its_own_directory_and_nothing_else` (3 signals x 2 work
   directories).
+- **The install check follows no symbolic link out of its own directory.** Copied as it is, a link among the sources
+  would be a link in the copy, and what the check prunes from the copy or a build writes into it would land wherever
+  the link points. So a link anywhere in what `check_install.sh` copies (a package, its `src/`, anything below them,
+  `templates/`, `kernel/KERNEL_SPEC.md`) is refused (exit 2, every link named) before the interpreter is run or
+  anything is made; the build artifacts are pruned from the copy only, by a walk below it that follows no link (a link
+  with an artifact's name is removed as itself); and the copy is looked at again before anything is built from it, so
+  a source swapped for a link after the first look is refused too. Whatever such a link points at, outside the
+  checkout and the work directory, stays as it was. Enforced at: `sdk/python/check_install.sh` `refuse_links` (on the
+  sources, then on the copy) and `prune_artifacts`. Held by: `sdk/python/tests/test_install.py`
+  `InstallCheckTests.test_a_symbolic_link_in_what_the_check_copies_is_refused_before_anything_is_copied` (11 links,
+  each to a sentinel directory outside: a package, the meta package, a `src/`, a directory below it, a `build/`, an
+  `*.egg-info`, a package's file, a link to nothing, `templates/`, a template, the kernel spec) and
+  `InstallCheckTests.test_a_link_that_appears_in_the_copy_is_not_followed_and_nothing_is_built_from_it` (5 links a
+  stand-in cp plants in the copy: a package, a `src/` and `templates/` refused, a `build/` and an `*.egg-info` pruned
+  as themselves).
 - **CI runs the SDK as it is installed, not only from its sources.** On every system of the `tests` matrix the
   packages are installed with that system's installer (`dev-install.sh`; on Windows `dev-install.ps1` under Windows
   PowerShell) into a fresh virtual environment, and the installed `seed --help`, `seed validate`, `seed audit
