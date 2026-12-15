@@ -39,9 +39,12 @@ user_agent=None, headers=None, session_id=None)` posts to `<base_url>/chat/compl
   for its judge and for decisions answered by the text model;
 - `max_tokens`: 1200 unless `--extra-body` sets another value.
 
-The answer's `choices[0].message.content` is parsed strictly: a leading `<think>…</think>` block and a ` ```json `
-fence are removed, then it must be one JSON object (duplicate keys, more than 16 levels, invalid Unicode are handled
-failures). The engine checks the object against the same schema itself, because an endpoint need not enforce it.
+The whole response is read by one strict decoder, and so is the reply inside it: a key repeated anywhere (the
+response repeating `content`, `message` or `choices` as much as the reply repeating a field) refuses the turn as it is,
+without a retry, and an integer of more than 64 digits is a value no field takes. The answer's
+`choices[0].message.content` is then parsed: a leading `<think>…</think>` block and a ` ```json ` fence are removed,
+then it must be one JSON object (more than 16 levels and invalid Unicode are handled failures). The engine checks the
+object against the same schema itself, because an endpoint need not enforce it.
 
 **The endpoint must accept `response_format` of type `json_schema`.** There is no fallback to another response format
 in this version: an endpoint that refuses the request answers with an error status, and the turn reports a service
@@ -105,9 +108,10 @@ Every adapter talks through one client, `theseed.llm.client.Endpoint`:
 - A response is read up to 8 MiB (audio: 32 MiB); JSON is checked for depth and Unicode before anything walks it.
 - A failure is reported by its category and HTTP status only (`HTTPError, HTTP 401`, `URLError (ConnectionRefusedError)`,
   `TimeoutError`, `BadStatusLine`, `IncompleteRead`): never its message, URL or body, which could carry a credential.
-  What the client raises carries nothing more either: an `HTTPError` with its status, or a `TransportFailure` (a
-  `URLError`) with its category, no other error chained to it. A report shows an endpoint as scheme, host, port and
-  path only.
+  What the client raises carries nothing more either: an `HTTPError` with its status and no URL, a `TransportFailure`
+  (a `URLError`) with its category, or a decoding failure that quotes nothing of the response (no key it repeated; a
+  `JSONDecodeError` whose `doc` is empty), no other error chained to it. A report shows an endpoint as scheme, host,
+  port and path only.
 - A key or a URL that a request could not carry is refused when the endpoint is configured, without being quoted: a key
   with a space, a line break or a non-ASCII character (`the key holds a space, a line break or a character a request
   header cannot carry (it is not shown): the variable must hold the key alone`), a URL with a space or a control

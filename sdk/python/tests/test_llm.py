@@ -7,10 +7,13 @@ ModelSet (the client's network rules: tests/test_llm_http.py, against local stub
 
 from __future__ import annotations
 
+import email.message
 import io
 import json
 import sys
 import unittest
+import urllib.error
+import urllib.request
 import wave
 from pathlib import Path
 from unittest import mock
@@ -26,7 +29,9 @@ from theseed.llm import (CAPABILITIES, MAX_DECISION_BYTES, Capability, CloneSpee
                          TextBackedDecision, TextGeneration, Transcription, UnconfiguredDecision, UnconfiguredEmbedding,
                          UnconfiguredSpeech, UnconfiguredText, UnconfiguredTranscription, check_request, check_result,
                          criteria_keys, decision_schema, is_configured, parse_config)
-from theseed.core.errors import MalformedResponse, UnusableResponse  # noqa: E402
+from theseed.core.errors import DuplicateKeyError, MalformedResponse, UnusableResponse  # noqa: E402
+from theseed.core.numeric import INVALID_NUMBER  # noqa: E402
+from theseed.llm.client import _NoRedirect, _QuietErrors, decode_json_response  # noqa: E402
 
 QUESTIONS = {"who": {"type": "choice", "instructions": "誰先開口？", "criteria": {"warden": "燈守", "ferry": "擺渡人"}},
              "fog": {"type": "yes_no", "instructions": "起霧了嗎？", "criteria": {}},
@@ -44,6 +49,133 @@ class Scripted:
         if isinstance(self.answer, BaseException):
             raise self.answer
         return self.answer
+
+
+class Answer(io.BytesIO):
+    """One HTTP 200 JSON response, in memory."""
+
+    def __init__(self, body: bytes):
+        super().__init__(body)
+        self.headers = email.message.Message()
+        self.headers["Content-Type"] = "application/json"
+        self.length = None
+
+
+class InMemory:
+    """The opener of a real adapter's endpoint, in memory: every request is answered with `body`."""
+
+    def __init__(self, body: str):
+        self.body = body.encode("utf-8", "surrogatepass")
+
+    def open(self, req, timeout=None):
+        return Answer(self.body)
+
+
+def over_the_wire(adapter, body: str):
+    adapter.endpoint.opener = InMemory(body)
+    if hasattr(adapter, "opener"):
+        adapter.opener = adapter.endpoint.opener
+    return adapter
+
+
+def everything_shown(e: BaseException) -> str:
+    """What a caller that logs or serialises an exception could write: its text, its repr, its arguments and every
+    attribute (but `candidate`, the object kept for the gatekeeper alone)."""
+    parts = [str(e), repr(e), repr(e.args)]
+    parts += [f"{name}={value!r}" for name, value in vars(e).items() if name not in ("candidate", "fp", "file")]
+    parts += [repr(getattr(e, name, None)) for name in ("doc", "msg", "url", "filename", "reason", "name")]
+    return " ".join(parts)
+
+
+class ResponseTests(unittest.TestCase):
+    """A response is read whole by one strict decoder, its envelope as much as the reply inside it: a repeated key
+    anywhere is DuplicateKeyError (never a format failure that a retry would answer), an integer too long to read is
+    INVALID_NUMBER in its own field; and what is raised carries nothing of the response or of the endpoint."""
+
+    SENTINEL = "SENTINEL-7f3a"
+    REPLY = json.dumps('{"a": 1}')
+
+    def chat(self, body: str, url: str = "http://127.0.0.1:9/v1"):
+        model = over_the_wire(OpenAICompatible(url, "m"), body)
+        return model.chat_json([{"role": "user", "content": "x"}], {"type": "object"}, "t")
+
+    def test_one_strict_decoder_reads_the_envelope_and_the_reply(self):
+        reply, long = self.REPLY, "9" * 5000
+        cases = [("content twice", '{"choices": [{"message": {"content": %s, "content": %s}}]}' % (reply, reply),
+                  DuplicateKeyError),
+                 ("message twice", '{"choices": [{"message": {"content": %s}, "message": {"content": %s}}]}'
+                  % (reply, reply), DuplicateKeyError),
+                 ("choices twice", '{"choices": [], "choices": [{"message": {"content": %s}}]}' % reply, DuplicateKeyError),
+                 ("another key twice", '{"id": "x", "id": "x", "choices": [{"message": {"content": %s}}]}' % reply,
+                  DuplicateKeyError),
+                 ("a key twice deep in the envelope", '{"usage": {"n": 1, "n": 1}, "choices": [{"message": {"content": '
+                  '%s}}]}' % reply, DuplicateKeyError),
+                 ("a key twice in the reply", '{"choices": [{"message": {"content": %s}}]}' % json.dumps('{"a": 1, "a": 2}'),
+                  DuplicateKeyError),
+                 ("a long integer in the envelope", '{"usage": {"n": %s}, "choices": [{"message": {"content": %s}}]}'
+                  % (long, reply), {"a": 1}),
+                 ("a long integer in the reply", '{"choices": [{"message": {"content": %s}}]}'
+                  % json.dumps('{"a": %s}' % long), {"a": INVALID_NUMBER}),
+                 ("nothing repeated", '{"choices": [{"message": {"content": %s}}]}' % reply, {"a": 1})]
+        for label, body, expected in cases:
+            with self.subTest(label):
+                if isinstance(expected, dict):
+                    self.assertEqual(self.chat(body), expected)
+                else:
+                    with self.assertRaises(expected):
+                        self.chat(body)
+        with self.assertRaises(DuplicateKeyError):                     # the decoder itself, as every adapter uses it
+            decode_json_response(b'{"data": [], "data": []}')
+        with self.assertRaises(DuplicateKeyError):
+            over_the_wire(OpenAIEmbedding("http://127.0.0.1:9/v1", "e"),
+                          '{"data": [], "data": [{"index": 0, "embedding": [0.5]}]}').embed(["x"])
+        decision = over_the_wire(DecisionHTTP("http://127.0.0.1:9/v1", "d"),
+                                 '{"answers": {}, "answers": {"fog": {"yes": true}}}')
+        self.assertEqual(decision.evaluate({"s": 1}, {"fog": QUESTIONS["fog"]})["status"], "error")
+
+    def test_a_public_exception_carries_nothing_of_the_response_or_the_endpoint(self):
+        s = self.SENTINEL
+        cases = [("a key repeated in the envelope", '{"%s": 1, "%s": 2, "choices": []}' % (s, s), DuplicateKeyError),
+                 ("a key repeated in the reply", '{"choices": [{"message": {"content": %s}}]}'
+                  % json.dumps('{"%s": 1, "%s": 2}' % (s, s)), DuplicateKeyError),
+                 ("a key repeated after a complete value", '{"choices": [{"message": {"content": %s}}]}'
+                  % json.dumps('{"a": 1} {"%s": 1, "%s": 2}' % (s, s)), MalformedResponse),
+                 ("a reply that is not JSON", '{"choices": [{"message": {"content": "%s and more"}}]}' % s,
+                  json.JSONDecodeError),
+                 ("a reply cut short", '{"choices": [{"message": {"content": %s}}]}' % json.dumps('{"%s": ' % s),
+                  json.JSONDecodeError),
+                 ("an envelope that is not JSON", "%s {" % s, ValueError),
+                 ("an object, then other text", '{"choices": [{"message": {"content": %s}}]}'
+                  % json.dumps('{"a": 1} %s' % s), MalformedResponse),
+                 ("text that is not valid Unicode, then other text", '{"choices": [{"message": {"content": %s}}]}'
+                  % json.dumps('{"a": "\\ud800"} %s' % s), UnusableResponse)]
+        for label, body, kind in cases:
+            with self.subTest(label):
+                with self.assertRaises(kind) as caught:
+                    self.chat(body, url=f"http://127.0.0.1:9/v1/{s}")
+                e = caught.exception
+                self.assertNotIn(s, everything_shown(e))
+                self.assertEqual((e.__context__, e.__cause__), (None, None))         # nothing chained to it either
+                if isinstance(e, json.JSONDecodeError):
+                    self.assertEqual(e.doc, "")
+
+    def test_an_error_status_holds_its_status_alone(self):
+        s = self.SENTINEL
+        request = urllib.request.Request(f"https://u:{s}@h.invalid/v1/{s}/chat/completions?key={s}")
+        headers = email.message.Message()
+        headers["X-Echo"] = s
+        raises = [("an error status", 500, lambda: _QuietErrors().http_error_default(request, io.BytesIO(s.encode()), 500,
+                                                                                    s, headers)),
+                  ("a redirect", 302, lambda: _NoRedirect().redirect_request(request, io.BytesIO(s.encode()), 302, s,
+                                                                             headers, f"http://evil.invalid/{s}"))]
+        for label, code, raise_it in raises:
+            with self.subTest(label):
+                with self.assertRaises(urllib.error.HTTPError) as caught:
+                    raise_it()
+                e = caught.exception
+                self.assertEqual((e.code, e.url), (code, ""))
+                for leak in (s, "h.invalid", "evil.invalid"):
+                    self.assertNotIn(leak, everything_shown(e))
 
 
 class ContractTests(unittest.TestCase):

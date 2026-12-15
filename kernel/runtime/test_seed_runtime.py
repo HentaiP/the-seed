@@ -2242,7 +2242,7 @@ class ErrorPathTests(unittest.TestCase):
             for bad in LEAKS + ("u:pw", "key="):
                 self.assertNotIn(bad, text)
         self.assertEqual(e.code, 302)
-        self.assertEqual(str(e.url), "http://127.0.0.1:9/v1/chat/completions")
+        self.assertEqual(e.url, "")                     # a status alone: not even the endpoint's path
 
     def test_the_players_screen_never_shows_a_transport_message(self):
         w = world(20)
@@ -2718,13 +2718,13 @@ class EndpointRedactionTests(unittest.TestCase):
             llm.chat_json([{"role": "user", "content": "x"}], {"type": "object"}, "t")
         self.assertEqual(seen, ["http://127.0.0.1:9/v1/chat/completions?api-version=1"])
 
-    def test_a_refused_redirect_names_a_sanitised_url_only(self):
+    def test_a_refused_redirect_keeps_no_url_at_all(self):
         s = self.SECRET
         req = urllib.request.Request(f"https://u:{s}@host/v1;token={s}/chat/completions?k={s}")
         with self.assertRaises(urllib.error.HTTPError) as cm:
             S._NoRedirect().redirect_request(req, io.BytesIO(), 302, "Found", {}, f"http://evil.example/{s}")
         cm.exception.close()
-        self.assertEqual(cm.exception.url, "https://host/v1/chat/completions")
+        self.assertEqual(cm.exception.url, "")
         for text in (str(cm.exception), repr(cm.exception), str(cm.exception.url)):
             self.assertNotIn(s, text)
 

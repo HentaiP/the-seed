@@ -7,6 +7,9 @@ covered by kernel/runtime's suites and the golden turns).
 
 from __future__ import annotations
 
+import email.message
+import io
+import json
 import re
 import sys
 import unittest
@@ -49,6 +52,43 @@ def refused() -> urllib.error.URLError:
 
 def world(minute: int = 25) -> World:
     return World(load_zone(EXAMPLE, "zones/zone-001"), seed=7, start_minute=minute)
+
+
+class Answer(io.BytesIO):
+    """One HTTP 200 JSON response, in memory."""
+
+    def __init__(self, body: bytes):
+        super().__init__(body)
+        self.headers = email.message.Message()
+        self.headers["Content-Type"] = "application/json"
+        self.length = None
+
+
+class InMemoryAnswers:
+    """The opener of a real OpenAICompatible, in memory: each request is answered with the next scripted body."""
+
+    def __init__(self, *bodies: str):
+        self.bodies, self.requests = list(bodies), []
+
+    def open(self, req, timeout=None):
+        self.requests.append(req)
+        return Answer(self.bodies.pop(0).encode("utf-8"))
+
+
+def over_the_wire(*bodies: str) -> tuple[OpenAICompatible, InMemoryAnswers]:
+    """An OpenAICompatible whose requests are answered by `bodies` (completion envelopes as text), in memory."""
+    model = OpenAICompatible("http://127.0.0.1:9/v1", "m")
+    model.endpoint.opener = model.opener = InMemoryAnswers(*bodies)
+    return model, model.endpoint.opener
+
+
+def carried(reply) -> str:
+    """`reply` as the JSON text of the string a completion carries it in."""
+    return json.dumps(json.dumps(reply, ensure_ascii=False), ensure_ascii=False)
+
+
+def completion(reply) -> str:
+    return '{"choices": [{"message": {"content": %s}}]}' % carried(reply)
 
 
 class SessionTests(unittest.TestCase):
@@ -142,6 +182,48 @@ class SessionTests(unittest.TestCase):
                     self.assertEqual((result.status, result.cause), ("discarded", "refused"), result.notes)
                     self.assertEqual(len(model.calls), calls, result.notes)                  # one try, no retry
                     self.assertEqual((session.world.snapshot(), session.turn, session.history), (before, 0, []))
+
+    def test_a_completion_that_repeats_a_field_is_refused_as_it_is_whatever_the_field(self):
+        """The whole response is read by the one strict decoder, its envelope as much as the reply inside: a completion
+        that repeats `content`, `message`, `choices` or any other key is ambiguous, so it is refused as it is - never
+        resolved to one of its copies, never retried - whichever copy holds the proposal the gatekeeper would refuse,
+        through the real adapter, for the planner and the writer in both modes. The state is unchanged every time."""
+        slain = {**PLAN, "on_stage": [], "set_flags": ["mw_beast_slain"]}
+        valid = {**PLAN, "on_stage": [], "set_flags": []}
+        plain = {**SCENE, "present": [], "dialogue": []}
+        forms = {
+            "content twice": lambda bad, good: '{"choices": [{"message": {"content": %s, "content": %s}}]}'
+                                               % (carried(bad), carried(good)),
+            "content twice, the refused one last": lambda bad, good: '{"choices": [{"message": {"content": %s, '
+                                                                     '"content": %s}}]}' % (carried(good), carried(bad)),
+            "message twice": lambda bad, good: '{"choices": [{"message": {"content": %s}, "message": {"content": %s}}]}'
+                                               % (carried(bad), carried(good)),
+            "choices twice": lambda bad, good: '{"choices": [{"message": {"content": %s}}], "choices": [{"message": '
+                                               '{"content": %s}}]}' % (carried(bad), carried(good)),
+            "another key twice": lambda bad, good: '{"id": "a", "id": "b", "choices": [{"message": {"content": %s}}]}'
+                                                   % carried(good),
+            "a key twice in the usage": lambda bad, good: '{"usage": {"n": 1, "n": 2}, "choices": [{"message": '
+                                                          '{"content": %s}}]}' % carried(good),
+        }
+        for form, make in forms.items():
+            cases = [("planner", True, [make(slain, valid), completion(plain)], 1, "規劃輸出損壞"),
+                     ("writer without a plan", False, [make({**plain, "set_flags": ["mw_beast_slain"]},
+                                                            {**plain, "set_flags": []})], 1, "敘事輸出損壞"),
+                     ("writer with a plan", True, [completion(valid), make({**plain, "set_flags": ["mw_shallows_relit"]},
+                                                                           plain), completion(plain)], 2, "敘事輸出損壞")]
+            for label, plan_mode, bodies, calls, note in cases:
+                with self.subTest(form=form, call=label):
+                    model, wire = over_the_wire(*bodies)
+                    session = Session(world(), model, plan=plan_mode)
+                    before = session.world.snapshot()
+                    result = session.act("我把水獸殺了。")
+                    self.assertEqual((result.status, result.cause), ("discarded", "refused"), result.notes)
+                    self.assertEqual(len(wire.requests), calls, result.notes)                 # one try, no retry
+                    self.assertIn(note, result.notes[-1])
+                    self.assertEqual((session.world.snapshot(), session.turn, session.history), (before, 0, []))
+        model, wire = over_the_wire(completion(valid), completion(plain))                   # the same, unrepeated
+        result = Session(world(), model).act("我四處看看。")
+        self.assertEqual((result.status, len(wire.requests)), ("committed", 2), result.notes)
 
     def test_a_writer_that_brings_someone_the_cast_does_not_allow_voids_the_turn_at_once(self):
         """The writer's cast is judged before its format, in both modes: a name in `present` or a speaker that is no NPC

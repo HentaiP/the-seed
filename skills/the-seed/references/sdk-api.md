@@ -289,8 +289,9 @@ print(ModelSet().configured())
 `OpenAITranscription(base_url, model)`; the fakes `FakeText`, `FakeDecision`, `FakeEmbedding`, `FakeSpeech`,
 `FakeTranscription`; the client helpers `Endpoint`, `error_category`, `sanitize_endpoint`, `resolve_api_key`,
 `check_headers`, `check_user_agent`, `new_session_id`, `bind_session`. What a client raises is an `HTTPError` holding a
-status or a `TransportFailure` (a `URLError`) holding a category, never a key, a URL or what the endpoint sent; a reply
-is decoded by `parse_model_json`, which finds its object inside up to eight one-element arrays (deeper is
+status or a `TransportFailure` (a `URLError`) holding a category, never a key, a URL or what the endpoint sent; a
+response is read whole by one strict decoder (`decode_json_response`: a key repeated anywhere is `DuplicateKeyError`),
+and a reply by `parse_model_json`, which finds its object inside up to eight one-element arrays (deeper is
 `WrappedTooDeep`, refused like a repeated key) and reads an integer of more than 64 digits as `INVALID_NUMBER`.
 
 **An embedding endpoint given as a whole URL needs `route=None`.** `OpenAIEmbedding(url, model, route=None)` posts to

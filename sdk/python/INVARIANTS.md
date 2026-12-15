@@ -28,3 +28,22 @@ could break one must go through its choke point.
   above is applied to where the requests end up after this. Enforced at: `theseed.cli.runtime._put_together`. Held
   by: `DestinationTests.test_an_option_replaces_the_files_destination_of_its_capability` (7 cases) and
   `DestinationTests.test_options_that_contradict_each_other_stop_seed_play` (5 cases).
+
+## Model replies (`theseed.llm`, `theseed.session`)
+
+- **A response is read whole by one strict decoder.** Every model response, the HTTP body and the reply text inside a
+  completion alike, goes through one decoder that refuses a key repeated anywhere and reads an integer of more than 64
+  digits as a value no field takes. A repeated key reaches the engine as DuplicateKeyError, which voids the turn
+  without a retry, so no copy of a repeated field can hide a proposal the gatekeeper would refuse. Enforced at:
+  `theseed.llm.replies.decode_strict` (through `theseed.llm.client.decode_json_response` for the body and
+  `parse_model_json` for the reply). Held by: `sdk/python/tests/test_session.py`
+  `SessionTests.test_a_completion_that_repeats_a_field_is_refused_as_it_is_whatever_the_field` (6 forms for the planner
+  and the writer with and without a plan: 18 cases, through the real adapter) and `sdk/python/tests/test_llm.py`
+  `ResponseTests.test_one_strict_decoder_reads_the_envelope_and_the_reply` (9 completions, plus the embedding and
+  decision adapters).
+- **What the model client raises quotes nothing of the response or the endpoint.** No key the response repeated, no
+  text it could not decode (a JSONDecodeError's `doc` is empty), no URL (an HTTPError holds its status alone), and no
+  exception chained to it; only the gatekeeper's `candidate` object is kept, for judging. Enforced at: the one place
+  each is made: `theseed.llm.replies._pairs_hook` and `_not_json`, `theseed.llm.client.decode_json_response` and
+  `_settled_error`. Held by: `ResponseTests.test_a_public_exception_carries_nothing_of_the_response_or_the_endpoint`
+  (8 cases) and `ResponseTests.test_an_error_status_holds_its_status_alone` (2 cases).

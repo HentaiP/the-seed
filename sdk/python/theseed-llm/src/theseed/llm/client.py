@@ -31,12 +31,11 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from theseed.core.errors import UnusableResponse
-from theseed.core.numeric import parse_int
+from theseed.core.errors import DuplicateKeyError, UnusableResponse
 from theseed.core.text import _short, decoded_nodes
 
 from .contracts import Capability
-from .replies import MAX_RESPONSE_DEPTH, _pairs_hook, check_decoded_json, parse_model_json
+from .replies import MAX_RESPONSE_DEPTH, REPEATED_KEY, _pairs_hook, check_decoded_json, decode_strict, parse_model_json
 
 #: The SDK's version: every package of it has this one (a test holds it to their pyproject.toml files).
 VERSION = "0.1.0"
@@ -297,10 +296,12 @@ def sanitize_endpoint(url: str) -> str:
     return f"{parts.scheme}://{shown}{':' + str(port) if port else ''}{path}"
 
 
-def _settled_error(url: str, code: int, reason: str) -> urllib.error.HTTPError:
-    """An HTTPError that holds a status code and nothing else: no headers, an empty body, and already closed, so a handler
-    that only reports its category (all a handler may do with it) leaves nothing to clean up."""
-    error = urllib.error.HTTPError(sanitize_endpoint(url), code, reason, email.message.Message(), io.BytesIO(b""))
+def _settled_error(code: int, reason: str) -> urllib.error.HTTPError:
+    """An HTTPError that holds a status code and nothing else: no URL (not even the endpoint's sanitised path: a status
+    is the whole story, and an exception is logged), no headers, an empty body, and already closed, so a handler that
+    only reports its category (all a handler may do with it) leaves nothing to clean up. `reason` is the caller's own
+    constant, never the server's reason phrase."""
+    error = urllib.error.HTTPError("", code, reason, email.message.Message(), io.BytesIO(b""))
     error.close()
     return error
 
@@ -317,7 +318,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def _refuse(self, req, fp, code, msg, headers):
         if fp is not None:
             fp.close()
-        raise _settled_error(req.full_url, code, "redirect refused")
+        raise _settled_error(code, "redirect refused")
 
     http_error_301 = http_error_302 = http_error_303 = http_error_307 = http_error_308 = _refuse
 
@@ -333,7 +334,7 @@ class _QuietErrors(urllib.request.HTTPDefaultErrorHandler):
     def http_error_default(self, req, fp, code, msg, hdrs):
         if fp is not None:
             fp.close()
-        raise _settled_error(req.full_url, code, "HTTP error")
+        raise _settled_error(code, "HTTP error")
 
 
 #: The variable the key is read from unless another is named; a named one must be SEED_<NAME> too.
@@ -353,22 +354,29 @@ def resolve_api_key(variable: str = KEY_VARIABLE) -> str | None:
 
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024        # one JSON response: a completion envelope, embeddings, an answer
 MAX_AUDIO_BYTES = 32 * 1024 * 1024          # one synthesised clip
-_NOT_JSON = object()
 
 
 def decode_json_response(data: bytes, *, check: bool = True):
-    """The JSON value of a response body. Not JSON (or not UTF-8) is a ValueError that quotes nothing; nesting past the
-    parser's limit is an UnusableResponse, never a RecursionError; an integer too long to read is INVALID_NUMBER in its
-    own field (`parse_int`), never the end of the whole body; with `check`, nesting past MAX_RESPONSE_DEPTH and text
-    that is not valid Unicode are UnusableResponse too (`check_decoded_json`)."""
+    """The JSON value of a response body, read whole by the one strict decoder of every model response
+    (`theseed.llm.replies.decode_strict`, which reads a completion's reply too). A key repeated anywhere in it is a
+    DuplicateKeyError: the response is ambiguous, refused as it is, never a format failure a retry would answer (an
+    envelope that repeats `content` could otherwise hide the copy a gatekeeper would refuse). Not JSON (or not text) is
+    a ValueError that quotes nothing; nesting past the parser's limit is an UnusableResponse, never a RecursionError; an
+    integer too long to read is INVALID_NUMBER in its own field (`parse_int`), never the end of the whole body; with
+    `check`, nesting past MAX_RESPONSE_DEPTH and text that is not valid Unicode are UnusableResponse too
+    (`check_decoded_json`). Every one of them is raised after the decoder's own error is gone: nothing of the body is
+    kept in a message, an attribute or a chained exception."""
+    value = failed = None
     try:
-        value = json.loads(data, parse_int=parse_int)
+        value = decode_strict(data)
+    except DuplicateKeyError:
+        failed = DuplicateKeyError(REPEATED_KEY)
     except RecursionError:
-        raise UnusableResponse("nesting is too deep") from None
-    except ValueError:          # the decoder's message is not carried on: the error is raised after the block
-        value = _NOT_JSON
-    if value is _NOT_JSON:
-        raise ValueError("the response is not JSON")
+        failed = UnusableResponse("nesting is too deep")
+    except ValueError:
+        failed = ValueError("the response is not JSON")
+    if failed is not None:      # raised here, outside the handler: the decoder's error (which holds the body) is gone
+        raise failed
     if check:
         check_decoded_json(value)
     return value

@@ -1,8 +1,13 @@
 """A model's reply is untrusted input: decoded strictly, so that every failure is a handled one.
 
-Invalid JSON, duplicate keys, a complete object followed by other text or wrapped in one-element arrays, an integer too
-long to read, nesting past what any code that walks the result can follow, and text that is not valid Unicode all come
-out as classes the engine handles (and judges, when an object can be identified), never as an error that ends a run.
+Every response is read by one decoder, `decode_strict`: the HTTP response as a whole (`theseed.llm.client.
+decode_json_response`, a completion's envelope included) and the reply text inside it (`parse_model_json`). Invalid JSON,
+duplicate keys (anywhere: an envelope that repeats `content`, `message` or `choices` is as ambiguous as a reply that
+repeats a field), a complete object followed by other text or wrapped in one-element arrays, an integer too long to
+read, nesting past what any code that walks the result can follow, and text that is not valid Unicode all come out as
+classes the engine handles (and judges, when an object can be identified), never as an error that ends a run. What is
+raised carries nothing of the response: no key it repeated, no text it could not decode (a JSONDecodeError's `doc` is
+empty), nothing chained to it.
 
 The object of a reply is found by one helper, `reply_object`, wherever a reply is decoded: the reply's text
 (`parse_model_json`) and a value a model hands back already decoded (`unwrap`). It looks through at most MAX_WRAPPING
@@ -17,7 +22,7 @@ import json
 
 from theseed.core.errors import DuplicateKeyError, MalformedResponse, UnusableResponse, WrappedTooDeep
 from theseed.core.numeric import parse_int
-from theseed.core.text import _show, has_unpaired_surrogate
+from theseed.core.text import has_unpaired_surrogate
 
 
 MAX_RESPONSE_DEPTH = 16      # nesting a decoded response may have; the schemas the engine sends are four levels deep at most
@@ -47,11 +52,15 @@ def check_decoded_json(obj) -> None:
             stack.extend((item, depth + 1) for item in node)
 
 
+#: What a repeated key is said to be: never which key (a response chooses its keys, and an exception is logged).
+REPEATED_KEY = "a JSON object repeats a key"
+
+
 def _pairs_hook(pairs):
     out = {}
     for k, v in pairs:
         if k in out:
-            raise DuplicateKeyError(f"duplicate key {_show(k)} in model output")
+            raise DuplicateKeyError(REPEATED_KEY)
         out[k] = v
     return out
 
@@ -75,6 +84,25 @@ def _decoder() -> json.JSONDecoder:
     return json.JSONDecoder(object_pairs_hook=_pairs_hook, parse_int=parse_int)
 
 
+def decode_strict(data):
+    """The JSON value of `data` (text, or bytes in a JSON encoding), as every model response is read, its envelope and
+    its reply alike: a repeated key is DuplicateKeyError, an integer too long to read INVALID_NUMBER in its own field.
+    Invalid JSON is the decoder's JSONDecodeError (or a UnicodeDecodeError); nesting past the parser's limit a
+    RecursionError: the callers turn both into failures that carry nothing of `data`."""
+    if isinstance(data, (bytes, bytearray)):
+        data = bytes(data).decode(json.detect_encoding(data), "surrogatepass")
+    return _decoder().decode(data)
+
+
+def _not_json(failure: json.JSONDecodeError) -> json.JSONDecodeError:
+    """`failure` without the text it was decoding: the same class and position, a message of its own and an empty `doc`
+    (the decoder keeps the whole reply there, which a caller that logs the error would write out)."""
+    quiet = json.JSONDecodeError("the reply is not JSON", "", 0)
+    quiet.pos, quiet.lineno, quiet.colno = failure.pos, failure.lineno, failure.colno
+    quiet.args = (f"the reply is not JSON: line {failure.lineno} column {failure.colno} (char {failure.pos})",)
+    return quiet
+
+
 def parse_model_json(text: str):
     """The JSON value in a model's reply text. The failures of untrusted input are all handled ones: invalid JSON,
     duplicate keys and a complete object followed by other text keep their classes (`MalformedResponse` carries the
@@ -83,23 +111,29 @@ def parse_model_json(text: str):
     defects may come together: an object inside one-element arrays (up to MAX_WRAPPING of them) *and* followed by other
     text is still that object, judged the same way, and an integer too long to read is INVALID_NUMBER in its own field,
     so no combination of wrappers or numbers turns a proposal the gatekeeper would refuse into a decoding failure that
-    earns a retry. An object wrapped deeper is WrappedTooDeep."""
+    earns a retry. An object wrapped deeper is WrappedTooDeep. Nothing raised here holds the text (`_not_json`), and
+    every second step runs outside the handler of the first, so no exception is chained to another."""
     decoder = _decoder()
     failure = obj = None
+    deep = False
     try:
+        obj = decoder.decode(text)
+    except json.JSONDecodeError as caught:          # perhaps a complete value, then other text: what is that value?
+        failure = caught
+    except RecursionError:                          # nothing was decoded: there is no object to judge
+        deep = True
+    if failure is not None:
         try:
-            obj = decoder.decode(text)
-        except json.JSONDecodeError as caught:      # perhaps a complete value, then other text: what is that value?
-            failure = caught
-            try:
-                obj, _ = decoder.raw_decode(text, json.decoder.WHITESPACE.match(text, 0).end())
-            except json.JSONDecodeError:
-                obj = None
-    except RecursionError:      # nothing was decoded: there is no object to judge
-        raise UnusableResponse("nesting is too deep") from None
+            obj, _ = decoder.raw_decode(text, json.decoder.WHITESPACE.match(text, 0).end())
+        except json.JSONDecodeError:
+            obj = None
+        except RecursionError:
+            deep = True
+    if deep:
+        raise UnusableResponse("nesting is too deep")
     candidate, layers = reply_object(obj)            # outside every handler: WrappedTooDeep carries no other error
     if failure is not None and candidate is None:   # nothing to judge in what was found: the plain decoding failure
-        raise failure
+        raise _not_json(failure)
     try:
         check_decoded_json(obj)
     except UnusableResponse as e:
