@@ -96,6 +96,38 @@ def shape_schema(schema: dict) -> dict:
     return {**schema, "properties": props}
 
 
+def proposed_names(obj, fields: tuple[str, ...]) -> list[str]:
+    """Every name a reply (the planner's or the writer's) puts on the stage in `fields`, whatever container a malformed
+    reply brings it in: an entry of `on_stage` or `present` (in a list, on its own, in a list inside the list) and the
+    speaker of a `dialogue` line (in a list of lines, one line object on its own, lines inside a list inside the list,
+    a speaker given as a list). The gatekeeper judges these names before the reply's shape, so a container that breaks
+    the schema can never turn a name it would refuse into a format problem that earns a retry. Strings only: anything
+    else in those places is the shape check's."""
+    if not isinstance(obj, dict):
+        return []
+    names: list[str] = []
+    for field in fields:
+        if field == "dialogue":
+            for line in _nested(obj.get(field), dict):
+                names += _nested(line.get("speaker"), str)
+        else:
+            names += _nested(obj.get(field), str)
+    return names
+
+
+def _nested(value, kind: type) -> list:
+    """The items of type `kind` in `value`: `value` itself, or those inside lists nested in it, in order (iterative: a
+    decoded reply is bounded in depth and size before it gets here, and this walk cannot overflow either)."""
+    found, stack = [], [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, kind):
+            found.append(item)
+        elif isinstance(item, list):
+            stack.extend(reversed(item))
+    return found
+
+
 def normalize_names(world: World, obj, fields: tuple[str, ...]):
     """Map known ids/aliases to canonical display names before schema validation."""
     if not isinstance(obj, dict):

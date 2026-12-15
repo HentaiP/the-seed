@@ -236,12 +236,29 @@ class SessionTests(unittest.TestCase):
         speaker = {**SCENE, "present": [], "dialogue": [{"speaker": "路人甲", "line": "我也在。"}]}
         extra = {**SCENE, "present": ["艾德溫", "路人甲"]}
         empty_stage = {**PLAN, "on_stage": []}
+        # the containers a name can come in when the reply is malformed: judged all the same, before the shape
+        lone = {**SCENE, "present": "路人甲", "dialogue": []}
+        one_line = {**SCENE, "present": [], "dialogue": {"speaker": "路人甲", "line": "我也在。"}}
+        nested = {**SCENE, "present": [["路人甲"]], "dialogue": []}
+        listed_speaker = {**SCENE, "present": [], "dialogue": [{"speaker": ["路人甲"], "line": "我也在。"}]}
+        nested_line = {**SCENE, "present": [], "dialogue": [[{"speaker": "路人甲", "line": "我也在。"}]]}
         cases = [("without a plan: an unknown NPC", False, [stranger], 1),
                  ("without a plan: an NPC who may not appear now", False, [gated], 1),
                  ("without a plan: an unknown speaker", False, [speaker], 1),
                  ("with a plan: an NPC outside the validated stage", True, [empty_stage, SCENE], 2),
                  ("with a plan: an unknown NPC beside the stage", True, [PLAN, extra], 2),
-                 ("with a plan: an unknown speaker", True, [PLAN, {**SCENE, "dialogue": speaker["dialogue"]}], 2)]
+                 ("with a plan: an unknown speaker", True, [PLAN, {**SCENE, "dialogue": speaker["dialogue"]}], 2),
+                 ("without a plan: an unknown NPC as the lone value of present", False, [lone], 1),
+                 ("with a plan: an unknown NPC as the lone value of present", True, [PLAN, lone], 2),
+                 ("without a plan: an unknown speaker in one dialogue object, no array", False, [one_line], 1),
+                 ("with a plan: an unknown speaker in one dialogue object, no array", True, [PLAN, one_line], 2),
+                 ("without a plan: an unknown NPC in a list inside present", False, [nested], 1),
+                 ("with a plan: a speaker given as a list", True, [PLAN, listed_speaker], 2),
+                 ("without a plan: a dialogue line inside a list inside dialogue", False, [nested_line], 1),
+                 ("without a plan: an NPC who may not appear now, as the lone value of present", False,
+                  [{**SCENE, "present": "小芮", "dialogue": []}], 1),
+                 ("with a plan: an NPC outside the validated stage, as the lone value of present", True,
+                  [empty_stage, {**SCENE, "present": "艾德溫", "dialogue": []}], 2)]
         for label, plan_mode, answers, calls in cases:
             with self.subTest(label):
                 good = {**SCENE, "set_flags": []} if not plan_mode else SCENE
@@ -260,6 +277,30 @@ class SessionTests(unittest.TestCase):
         self.assertEqual((result.status, len(wrapped.calls)), ("discarded", 2))       # judged before its format
         unlisted = {**SCENE, "present": []}                                           # a speaker of the cast, unlisted
         model = Scripted(PLAN, unlisted, SCENE)
+        result = Session(world(), model).act("我四處看看。")
+        self.assertEqual((result.status, len(model.calls)), ("committed", 3))         # a format problem: retried
+        for plan_mode, answers in ((True, [PLAN, {**SCENE, "present": "艾德溫"}, SCENE]),
+                                   (False, [{**SCENE, "present": "艾德溫", "set_flags": []}, {**SCENE, "set_flags": []}])):
+            model = Scripted(*answers)                       # an allowed name, a malformed container: retried
+            result = Session(world(), model, plan=plan_mode).act("我四處看看。")
+            self.assertEqual((result.status, len(model.calls)), ("committed", len(answers)), result.notes)
+
+    def test_a_planner_that_puts_someone_on_stage_who_may_not_appear_voids_the_turn_whatever_the_container(self):
+        """`on_stage` is judged like the writer's cast: a name of no NPC, or of one who may not appear now, discards the
+        turn on the first answer whether it comes in a list, alone, or in a list inside the list; an allowed name in a
+        malformed container is a format problem, and retried."""
+        cases = [("in a list", ["路人甲"]), ("alone", "路人甲"), ("in a list inside the list", [["路人甲"]]),
+                 ("alone, an NPC who may not appear now", "小芮"), ("beside an allowed one, inside a list", ["艾德溫", ["小芮"]])]
+        for label, on_stage in cases:
+            with self.subTest(label):
+                model = Scripted({**PLAN, "on_stage": on_stage}, PLAN, SCENE)
+                session = Session(world(), model)
+                before = session.world.snapshot()
+                result = session.act("我四處看看。")
+                self.assertEqual((result.status, result.cause, len(model.calls)), ("discarded", "refused", 1), result.notes)
+                self.assertIn("不得登場的人物", result.notes[-1])
+                self.assertEqual((session.world.snapshot(), session.turn), (before, 0))
+        model = Scripted({**PLAN, "on_stage": "艾德溫"}, PLAN, SCENE)
         result = Session(world(), model).act("我四處看看。")
         self.assertEqual((result.status, len(model.calls)), ("committed", 3))         # a format problem: retried
 

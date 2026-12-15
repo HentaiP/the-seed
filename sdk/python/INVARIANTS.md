@@ -47,3 +47,17 @@ could break one must go through its choke point.
   each is made: `theseed.llm.replies._pairs_hook` and `_not_json`, `theseed.llm.client.decode_json_response` and
   `_settled_error`. Held by: `ResponseTests.test_a_public_exception_carries_nothing_of_the_response_or_the_endpoint`
   (8 cases) and `ResponseTests.test_an_error_status_holds_its_status_alone` (2 cases).
+
+## Engine turns (`theseed.session`)
+
+- **A name the gatekeeper would refuse voids the turn in any container.** Every name the planner's `on_stage` or the
+  writer's `present` and dialogue speakers put on the stage is judged before the reply's shape, whatever container a
+  malformed reply brings it in (a list, one value alone, one line object instead of an array, a list inside the list,
+  a speaker given as a list): an unknown NPC, one who may not appear now, or (with a plan) one outside the validated
+  stage voids the turn without a retry; an allowed name in a malformed container, like an NPC of the cast missing from
+  `present`, is a format problem and retried. Enforced at: `theseed.session.gate.proposed_names`, which
+  `Session._plan` and `Session._writer_cast_problem` read the names through. Held by: `sdk/python/tests/test_session.py`
+  `SessionTests.test_a_writer_that_brings_someone_the_cast_does_not_allow_voids_the_turn_at_once` (15 cases, both
+  modes, and the retried controls) and
+  `SessionTests.test_a_planner_that_puts_someone_on_stage_who_may_not_appear_voids_the_turn_whatever_the_container`
+  (5 cases and a retried control).

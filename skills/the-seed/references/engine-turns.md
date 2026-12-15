@@ -49,14 +49,14 @@ validated `on_stage`: the writer's `present` can only narrow who speaks, and nev
 | the planner proposes a flag that cannot be set now | void, no retry | `⛔ 守門拒絕規劃（mw_beast_slain（條件不符）），本回合作廢` |
 | the planner proposes an undeclared flag | void, no retry | `⛔ 守門拒絕規劃（dragon_slain（未宣告）），本回合作廢` |
 | the planner proposes two flags | void, no retry | `⛔ 守門拒絕規劃（set_flags（每回合最多一個）），本回合作廢` |
-| the planner puts someone on stage who may not appear | void, no retry | `⛔ 守門拒絕規劃（安排了不得登場的人物），本回合作廢` |
+| the planner puts someone on stage who may not appear (in the `on_stage` list, or a malformed one: one name alone, a list inside the list) | void, no retry | `⛔ 守門拒絕規劃（安排了不得登場的人物），本回合作廢` |
 | the writer proposes a flag in plan mode | void, no retry | `⛔ 守門拒絕（set_flags（計畫模式下敘事者不得提案旗標）），本回合作廢` |
-| the writer puts someone in the scene who may not appear: an unknown name, an NPC not appearing yet, or (with a plan) one outside the validated `on_stage`; in `present` or as a speaker, with or without a plan | void, no retry | `⛔ 守門拒絕（敘事者安排了不得登場的人物），本回合作廢` |
+| the writer puts someone in the scene who may not appear: an unknown name, an NPC not appearing yet, or (with a plan) one outside the validated `on_stage`; in `present` or as a speaker, with or without a plan, whatever container a malformed reply uses (`present` as one name instead of a list, one dialogue object instead of an array, a list inside the list, a speaker given as a list) | void, no retry | `⛔ 守門拒絕（敘事者安排了不得登場的人物），本回合作廢` |
 | a reply repeats a JSON key, in its object or anywhere in the response around it (the completion's `content`, `message`, `choices` or any other field twice) | void, no retry | `（敘事輸出損壞：JSON 物件含重複的鍵）` (planner: `（規劃輸出損壞：JSON 物件含重複的鍵）`) |
 | a reply's object sits inside more than eight one-element arrays | void, no retry | `（敘事輸出損壞：JSON 物件包在太多層陣列裡，無法判讀）` (planner: `（規劃輸出損壞：JSON 物件包在太多層陣列裡，無法判讀）`) |
 | the plan breaks the schema | retried | `（規劃格式不符 schema，要求重寫）` |
 | the writer's reply is not one JSON object | retried | `（引擎退回：上一段輸出格式不正確，請照 schema 重新輸出）` |
-| the writer's reply breaks the schema (a speaker of the cast missing from `present` included) | retried | `（引擎退回：上一段輸出不符合 schema（必填欄位、未知欄位、人物名單或選項數），請重新輸出）` |
+| the writer's reply breaks the schema (a speaker of the cast missing from `present`, or an allowed name in a malformed container, included) | retried | `（引擎退回：上一段輸出不符合 schema（必填欄位、未知欄位、人物名單或選項數），請重新輸出）` |
 | the flag needs an NPC the writer left out of `present` | retried | `（引擎退回：上一段沒有把本回合旗標需要在場的人物寫進場景）` |
 | the endpoint fails (HTTP error status, timeout, refused connection) | retried | `（模型服務錯誤：HTTPError, HTTP 503）`, `（模型服務錯誤：TimeoutError）`, `（模型服務錯誤：URLError (ConnectionRefusedError)）` |
 

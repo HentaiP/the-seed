@@ -26,8 +26,8 @@ from theseed.llm.replies import unwrap
 from theseed.memory import RecallBudget, RecallQuery, TierPolicy, cited
 from theseed.world.state import LAST_REPLY_CHARS, World, canonical_speaker, speakable
 
-from .gate import (clean_line, magic_violations, normalize_names, plan_schema, render_turn, shape_schema, too_similar,
-                   turn_schema, valid_plan, valid_turn)
+from .gate import (clean_line, magic_violations, normalize_names, plan_schema, proposed_names, render_turn, shape_schema,
+                   too_similar, turn_schema, valid_plan, valid_turn)
 from .memory import core_in_prompt, memory_block, recall_text, turn_events
 from .prompts import (MAGIC_RULES, MEMORY_RULE, PERSONA_RULE, PLANNER_PROMPT, SYSTEM_RULES, WRITER_FLAG_RULE,
                       build_turn_message, persona_prompt_block)
@@ -186,14 +186,13 @@ class Session:
     def _writer_cast_problem(self, obj, stage: set[str] | None) -> list[str]:
         """The writer's cast, judged like the planner's and before any format check: a name in `present` or a speaker of
         `dialogue` that is no NPC who may appear now (unknown, or gated), or, with a plan, one outside the validated stage,
-        discards the whole turn. An NPC of the cast missing from `present` is not judged here: the shape check retries it
-        (and a flag's NPC left out is `_left_out`'s retry). Entries that are not strings are the shape check's too."""
+        discards the whole turn, whatever container a malformed reply brings it in (`proposed_names`). An NPC of the cast
+        missing from `present` is not judged here: the shape check retries it (and a flag's NPC left out is
+        `_left_out`'s retry), as it retries an allowed name in a malformed container. Entries that are not strings are
+        the shape check's too."""
         if not isinstance(obj, dict):
             return []
-        names = list(obj["present"]) if isinstance(obj.get("present"), list) else []
-        if isinstance(obj.get("dialogue"), list):
-            names += [entry.get("speaker") for entry in obj["dialogue"] if isinstance(entry, dict)]
-        ids, dropped = self._ids(names)
+        ids, dropped = self._ids(proposed_names(obj, ("present", "dialogue")))
         if dropped or (stage is not None and ids - stage):
             return ["敘事者安排了不得登場的人物"]
         return []
@@ -244,7 +243,7 @@ class Session:
                 failed = "service"
                 continue
             if isinstance(plan, dict):
-                stage, dropped = self._ids(plan.get("on_stage", []))
+                stage, dropped = self._ids(proposed_names(plan, ("on_stage",)))   # whatever container holds them
                 problems = self._flag_problem(plan, stage, None) + (["安排了不得登場的人物"] if dropped else [])
                 if problems:
                     notes.append("⛔ 守門拒絕規劃（" + "、".join(problems) + "），本回合作廢")
@@ -474,8 +473,8 @@ class Session:
                 # With a plan the validated stage is the cast; the writer's `present` can only narrow who speaks (a flag
                 # that needs someone on stage still needs him in it: `_left_out`). Without a plan the writer's `present`
                 # is the only cast there is.
-                flag_problems = self._flag_problem(raw, stage if stage is not None else self._ids(raw.get("present", []))[0],
-                                                   plan_flags) + self._writer_cast_problem(raw, stage)
+                cast_now = stage if stage is not None else self._ids(proposed_names(raw, ("present",)))[0]
+                flag_problems = self._flag_problem(raw, cast_now, plan_flags) + self._writer_cast_problem(raw, stage)
                 if flag_problems:  # never retried: the rejected outcome (a flag, the cast) gets no second attempt this turn
                     notes.append("⛔ 守門拒絕（" + "、".join(flag_problems) + "），本回合作廢")
                     return self._discard(notes)
