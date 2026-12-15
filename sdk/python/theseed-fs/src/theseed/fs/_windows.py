@@ -342,6 +342,16 @@ if _LOADED:        # pragma: no cover - exercised on Windows only
                 raise _last_error() from None
             return info.dwVolumeSerialNumber, (info.nFileIndexHigh << 32) | info.nFileIndexLow
 
+    def fstat(handle: Handle) -> os.stat_result:
+        """os.fstat of what `handle` is open on, through a C runtime descriptor of a new handle on it (closed again):
+        its device and inode exactly as os.stat reports them for its path (what a report's walk compares with), read
+        from the handle, never by a name."""
+        fd = as_fd(reopen(handle, FILE_READ_ATTRIBUTES), os.O_RDONLY)
+        try:
+            return os.fstat(fd)
+        finally:
+            os.close(fd)
+
     def link_count(handle: Handle) -> int:
         """How many names (hard links) the file behind an open handle has."""
         return int(_information(handle, FileStandardInfo, FILE_STANDARD_INFO).NumberOfLinks)

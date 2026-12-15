@@ -62,10 +62,12 @@ def _chain(path: Path) -> list:
 class Boundary:
     """The trusted pack root a report is fenced against, known by identity.
 
-    Captured once, when the pack is opened (`Boundary.of(pack)`): the directory's device and inode. Every report check
-    of a run is fenced by that identity, never by looking the root up by name again, so an alias that is retargeted or
-    removed while the run is under way cannot turn the fence off. `verify()` refuses when the path the root was opened
-    from no longer names that directory: a run whose trust declaration changed does not publish."""
+    Captured once, when the pack is opened (`Boundary.of(pack)`): the device and inode of the directory the open root
+    holds, read from what it holds (`PackRoot.identity`: its descriptor, its handle, or on the fallback what it was when
+    it was opened), never from what its path names by then. Every report check of a run is fenced by that identity,
+    never by looking the root up by name again, so an alias that is retargeted or removed while the run is under way
+    cannot turn the fence off. `verify()` refuses when the path the root was opened from no longer names that
+    directory: a run whose trust declaration changed does not publish."""
 
     __slots__ = ("identity", "path")
 
@@ -74,15 +76,15 @@ class Boundary:
 
     @classmethod
     def of(cls, root) -> "Boundary":
-        """The identity of `root`, a PackRoot that is open (from its descriptor where there is one) or a path."""
+        """The identity of `root`: a PackRoot that is open, the directory it holds (`PackRoot.identity`; ValueError for a
+        closed one), or a path, looked up now."""
         from .access import PackRoot
         if isinstance(root, PackRoot):
             given = root.given
-            if root.fd is not None:
-                info = os.fstat(root.fd)
-                identity = (info.st_dev, info.st_ino) if stat.S_ISDIR(info.st_mode) else None
-            else:
-                identity = _identity(root.path)
+            try:
+                identity = root.identity()
+            except OSError:
+                identity = None
         else:
             given = Path(root)
             identity = _identity(given)

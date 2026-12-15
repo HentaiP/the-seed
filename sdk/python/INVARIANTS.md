@@ -116,16 +116,22 @@ could break one must go through its choke point.
   under a bounded filesystem) and `sdk/python/tests/test_fs_windows.py`
   `ReportTests.test_report_identity_ends_at_an_unavailable_drive_or_share` (a real unavailable drive and share).
 - **A report is fenced by the pack root's identity from when the pack was opened.** The trusted pack-root identity is
-  captured from the open root and kept for the run; every report path check is fenced by it, a failed lookup is a
-  refusal (never no fence), and a write is refused when the path the root was opened from no longer names that
-  directory. Enforced at: `theseed.fs.reports.report_target` (`_fence`) and `theseed.fs.reports.write_report`
-  (`Boundary.verify`); captured for the probe at `theseed.probe.boundary._run` (`_reports.Boundary.of(pack)`). Held
-  by: `kernel/runtime/test_boundary_probe.py`
+  captured from the open root and kept for the run: it is read from what the root holds (its descriptor, its handle on
+  Windows, or on the fallback, which holds nothing, the identity it had when it was opened), never from what its path
+  names when the fence is taken, and a closed root gives none (ValueError); every report path check is fenced by it, a
+  failed lookup is a refusal (never no fence), and a write is refused when the path the root was opened from no longer
+  names that directory. Enforced at: `theseed.fs.access.PackRoot.identity` (through `theseed.fs.reports.Boundary.of`),
+  `theseed.fs.reports.report_target` (`_fence`) and `theseed.fs.reports.write_report` (`Boundary.verify`); captured
+  for the probe at `theseed.probe.boundary._run` (`_reports.Boundary.of(pack)`). Held by:
+  `kernel/runtime/test_boundary_probe.py`
   `ReportBoundaryTests.test_the_fence_is_the_identity_captured_at_open_not_the_alias_looked_up_again`,
   `test_a_root_alias_retargeted_between_preflight_and_publication_refuses_to_publish`,
   `test_a_boundary_that_disappears_or_is_replaced_refuses_publication`,
   `test_a_boundary_that_cannot_be_looked_up_is_a_refusal_never_no_fence`,
-  `test_the_probe_publishes_only_while_the_root_alias_still_names_the_pack` (a table of alias states).
+  `test_the_probe_publishes_only_while_the_root_alias_still_names_the_pack` (a table of alias states),
+  `test_the_fence_is_the_directory_the_root_holds_whatever_its_path_names_by_then` (this platform's backend, the
+  handle's on Windows, and the fallback x a root replaced by another directory or by a link: 4 cases),
+  `test_a_closed_root_gives_no_fence` (2 backends).
 - **A scratch failure tells the caller only that the scratch directory is unavailable.** When the private scratch
   directory cannot be made, the tool result is one stable message with no host path in it, and the bounded diagnostic
   (which candidate was tried, why it was refused) goes only to the operator's stderr. Enforced at:

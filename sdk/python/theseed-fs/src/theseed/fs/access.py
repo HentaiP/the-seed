@@ -87,7 +87,8 @@ class PackRoot:
     it was opened cannot send anything elsewhere. `path` is where the root was when it was opened (for messages and
     labels); `given` is that path as it was spelled, before links were resolved. Close it when done (it is a context
     manager); one that is never closed gives its descriptor back when it is collected. `record_reads()` makes it keep
-    the SHA-256 of every file read through it from then on (`reads`): what a save's pack lock is made of.
+    the SHA-256 of every file read through it from then on (`reads`): what a save's pack lock is made of. `identity()`
+    is what the directory it holds is (device and inode), read from what it holds, never looked up by its name again.
     """
 
     def __init__(self, path: Path, given: Path, fd: int | None, backend: str, handle=None):
@@ -95,6 +96,22 @@ class PackRoot:
         self.handle = handle                       # the windows backend's pinned directory handle
         self.reads: dict[str, str] | None = None
         self.closed = False                        # once closed, every operation raises (never a look by path)
+        # The fallback holds nothing open: what the directory was when it was opened is all it can be known by later.
+        self._opened_as = _directory_identity(path) if fd is None and handle is None else None
+
+    def identity(self) -> tuple | None:
+        """(device, inode) of the directory this root holds, as os.stat reports them for a path: from its descriptor
+        (posix) or its handle (windows), or on the fallback, which holds nothing, the identity it had when it was
+        opened; never what its path names now. None when it is no directory (any more). ValueError once it is closed:
+        its descriptor is gone, and the directory its path names is no stand-in for it."""
+        self._live()
+        if self.fd is not None:
+            info = os.fstat(self.fd)
+        elif self.handle is not None:
+            info = _windows.fstat(self.handle)
+        else:
+            return self._opened_as
+        return (info.st_dev, info.st_ino) if stat.S_ISDIR(info.st_mode) else None
 
     def _live(self) -> None:
         """Raise ValueError when this root was closed: its descriptor is gone, and a path is no stand-in for it."""

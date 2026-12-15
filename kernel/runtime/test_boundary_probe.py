@@ -3159,6 +3159,58 @@ class ReportBoundaryTests(unittest.TestCase):
                 self.assertFalse((folder / "pack.moved" / "r.md").exists())
                 self.assertUntouched()
 
+    @staticmethod
+    def backend(name: str):
+        """The patches that make PackRoot.open choose `name`: this platform's own backend, or the fallback."""
+        stack = contextlib.ExitStack()
+        if name == "fallback":
+            stack.enter_context(mock.patch.object(FS_POSIX, "HAVE_DIR_FD", False))
+            stack.enter_context(mock.patch.object(FS_WINDOWS, "available", lambda: False))
+        return stack
+
+    def test_the_fence_is_the_directory_the_root_holds_whatever_its_path_names_by_then(self):
+        """Boundary.of reads the identity of the directory the open root holds: from its descriptor, from its handle on
+        Windows, or on the fallback the identity it had when it was opened; never what its path names when the fence
+        is taken. A root renamed away and replaced by another directory, or by a link to one, between the open and the
+        fence is still fenced as the directory that was opened, so a link planted inside that one is still refused."""
+        for backend in ("this system", "fallback"):
+            for change in ("another directory at its name", "a link to another directory at its name"):
+                with self.subTest(backend=backend, change=change):
+                    folder = self.base / f"{backend} {change}".replace(" ", "-")
+                    pack, moved = folder / "pack", folder / "pack.moved"
+                    pack.mkdir(parents=True)
+                    link_directory(self.outside, pack / "reports")             # planted by the pack
+                    with self.backend(backend):
+                        opened = FS_PACKROOT.open(pack)
+                    try:
+                        os.rename(pack, moved)
+                        if change.startswith("another"):
+                            pack.mkdir()
+                        else:
+                            link_directory(self.other, pack)
+                        with self.backend(backend):
+                            fence = FS_REPORTS.Boundary.of(opened)
+                    finally:
+                        opened.close()
+                    info = os.stat(moved)
+                    self.assertEqual(fence.identity, (info.st_dev, info.st_ino))   # what was opened, as os.stat says it
+                    with self.assertRaises(B.UnsafeReportPath) as caught:
+                        B.report_target(moved / "reports" / "r.md", fence)
+                    self.assertIn("inside the pack root", str(caught.exception))
+                    with self.assertRaises(B.UnsafeReportPath):
+                        B.write_report(moved / "reports" / "r.md", "OVERWRITTEN", fence)
+                    self.assertUntouched()
+
+    def test_a_closed_root_gives_no_fence(self):
+        """A root that was closed refuses to be a fence (ValueError, as every operation of a closed root refuses): its
+        descriptor is gone, and the directory its path names now is no stand-in for it."""
+        for backend in ("this system", "fallback"):
+            with self.subTest(backend=backend), self.backend(backend):
+                opened = FS_PACKROOT.open(self.pack)
+                opened.close()
+                with self.assertRaises(ValueError):
+                    FS_REPORTS.Boundary.of(opened)
+
     def test_a_boundary_that_cannot_be_looked_up_is_a_refusal_never_no_fence(self):
         """A boundary path that does not exist (or a working directory that cannot be looked up) is refused: a fence
         of None would let every link pass for the user's own."""
