@@ -4211,9 +4211,13 @@ class EntryBudgetTests(unittest.TestCase):
 
     def test_a_real_directory_with_thousands_of_entries_is_cut_off_early(self):
         files = {"z/npcs/a.md": npc()} | {f"z/npcs/n{i}.txt": "" for i in range(5000)}
-        started = time.monotonic()
-        zone = zone_of(files, S.ValidationLimits(max_entries=100))
-        self.assertLess(time.monotonic() - started, 5.0)
+        limits = S.ValidationLimits(max_entries=100)
+        session = S.ValidationSession(limits)
+        with TempPack(files) as root:
+            zone = S.load_zone(root / "z", root, limits=limits, session=session)
+        examined = session.meter.entries
+        self.assertGreater(examined, limits.max_entries)             # the entry that spent the budget was looked at
+        self.assertLessEqual(examined, limits.max_entries + 1)      # ... and the listing stopped right there
         self.assertTrue(zone.stopped)
         self.assertIn("more than 100 entries", zone.errors[0])
 
