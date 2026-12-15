@@ -666,14 +666,23 @@ class SqliteStore(_StoreLogic):
             return held
         if (held is not None and held.size < len(data) and (held.size == 0 or data[held.size - 1:held.size] == b"\n")
                 and hashlib.sha256(data[:held.size]).hexdigest() == held.digest):
-            self._grow(place, held, data[held.size:])
+            try:
+                self._grow(place, held, data[held.size:])
+            except BaseException:               # an update that failed: the index is not kept, the next one is built
+                self._discard(place)
+                raise
             held.digest, held.size, held.terminated = digest, len(data), data.endswith(b"\n")
             return held
-        if held is not None:
-            held.connection.close()
+        self._discard(place)
         index = self._build(place, rel, data, digest)
         self._indexes[place] = index
         return index
+
+    def _discard(self, place: str) -> None:
+        """Close and forget the NPC's index (the next search builds it from the ledger)."""
+        held = self._indexes.pop(place, None)
+        if held is not None:
+            held.connection.close()
 
     def _build(self, place: str, rel: str, data: bytes, digest: str) -> _Index:
         connection = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
@@ -685,39 +694,47 @@ class SqliteStore(_StoreLogic):
                                    "remove_diacritics 0')")
                 connection.execute("CREATE VIRTUAL TABLE events_chars USING fts5(chars, tokenize = 'unicode61 "
                                    "remove_diacritics 0')")
-        except BaseException:
+            index = _Index(digest, 0, set(), 0, {}, connection)
+            self._grow(place, index, data)
+        except BaseException:                       # no index, and no connection left open
             connection.close()
             raise
-        index = _Index(digest, 0, set(), 0, {}, connection)
-        self._grow(place, index, data)
         index.size, index.terminated = len(data), not data or data.endswith(b"\n")
         return index
 
     def _grow(self, place: str, index: _Index, data: bytes) -> None:
         """Add the events of `data` (lines of the ledger) to `index`: those of this NPC, each id once (a line repeating an
-        id the ledger already holds is not an event of it); the recallable ones are searchable."""
+        id the ledger already holds is not an event of it); the recallable ones are searchable. The index takes them only
+        once the SQL transaction that adds their rows has committed: an update that fails part way raises and leaves the
+        index as it was (its rows rolled back, its events, ids and highest number untouched)."""
         events, _bad = parse_ledger(_npc(place), data)
         backend = self._backend()
-        index.connection.execute("BEGIN")
+        ids, top, searchable = set(), index.top, {}
+        for event in events:
+            if event.id in index.ids or event.id in ids:
+                continue
+            ids.add(event.id)
+            top = max(top, event_number(event.id))
+            if event.recallable:
+                searchable[event.id] = event
+        connection = index.connection
+        connection.execute("BEGIN")
         try:
-            for event in events:
-                if event.id in index.ids:
-                    continue
-                index.ids.add(event.id)
-                index.top = max(index.top, event_number(event.id))
-                if not event.recallable:
-                    continue
-                index.events[event.id] = event
+            for event in searchable.values():
                 seq, text, chars = event_number(event.id), " ".join(tokens(event.text)), " ".join(unigrams(event.text))
-                index.connection.execute("INSERT INTO events (seq, id, tokens, chars) VALUES (?, ?, ?, ?)",
-                                         (seq, event.id, text, chars))
+                connection.execute("INSERT INTO events (seq, id, tokens, chars) VALUES (?, ?, ?, ?)",
+                                   (seq, event.id, text, chars))
                 if backend == "fts5":
-                    index.connection.execute("INSERT INTO events_fts (rowid, tokens) VALUES (?, ?)", (seq, text))
-                    index.connection.execute("INSERT INTO events_chars (rowid, chars) VALUES (?, ?)", (seq, chars))
-            index.connection.execute("COMMIT")
+                    connection.execute("INSERT INTO events_fts (rowid, tokens) VALUES (?, ?)", (seq, text))
+                    connection.execute("INSERT INTO events_chars (rowid, chars) VALUES (?, ?)", (seq, chars))
+            connection.execute("COMMIT")
         except BaseException:
-            index.connection.execute("ROLLBACK")
+            with contextlib.suppress(sqlite3.Error):     # a rollback that fails too: the caller discards the index
+                connection.execute("ROLLBACK")
             raise
+        index.ids |= ids                                 # published once the rows are committed, never before
+        index.top = top
+        index.events.update(searchable)
 
     def _counter(self, rel: str) -> int | None:
         """The number the NPC's counter says the next id has, or None when there is no counter or it is not one (a
@@ -742,9 +759,7 @@ class SqliteStore(_StoreLogic):
         if rel is None:
             return 0
         with self._mutex:
-            held = self._indexes.pop(place, None)
-            if held is not None:
-                held.connection.close()
+            self._discard(place)
             return len(self._index(place, rel).events)
 
     # ------------------------------------------------------------------ what _StoreLogic asks for

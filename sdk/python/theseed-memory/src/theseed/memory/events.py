@@ -29,7 +29,11 @@ from theseed.core.text import has_unpaired_surrogate, has_visible_text
 ORIGINS = ("witnessed", "narrated", "told", "inferred", "authored")
 ORIGIN_LABELS = {"witnessed": "親眼所見", "narrated": "敘事", "told": "有人說過", "inferred": "推論", "authored": "作者設定"}
 NARRATED_MAX_IMPORTANCE = 4     # model prose weighs little, whatever flags the turn established
-EVENT_ID_RE = re.compile(r"\Ae-\d{6,9}\Z")
+#: An event id as `event_id` writes it, and no other spelling of its number: `e-`, then ASCII digits, a number from 1 to
+#: 999,999,999, zero-padded to six digits below a million and never padded above (e-000001, e-1000000), so one number
+#: has one id wherever it is written (an event, its evidence, what it supersedes, a line of the core impressions).
+EVENT_ID = r"e-(?:(?!0{6}(?![0-9]))[0-9]{6}|[1-9][0-9]{6,8})(?![0-9])"
+EVENT_ID_RE = re.compile(r"\A" + EVENT_ID + r"\Z")
 KIND_RE = re.compile(r"\A[a-z][a-z_]{0,31}\Z")
 ACTOR_RE = re.compile(r"\A[A-Za-z][A-Za-z0-9_\-]{0,63}\Z")
 MAX_TEXT_CHARS = 500
@@ -86,10 +90,12 @@ def _int(value, label: str, low: int, high: int | None = None) -> int:
 
 
 def event_id(number: int) -> str:
+    """The id of the event numbered `number` (1 to 999,999,999), the one spelling EVENT_ID_RE accepts."""
     return f"e-{number:06d}"
 
 
 def event_number(identifier: str) -> int:
+    """The number of an id that EVENT_ID_RE accepted."""
     return int(identifier[2:])
 
 
@@ -114,7 +120,8 @@ class MemoryEvent:
 
     def __post_init__(self):
         if self.id is not None and (not isinstance(self.id, str) or not EVENT_ID_RE.match(self.id)):
-            raise MemoryRuleError("an event id is e- and six to nine digits")
+            raise MemoryRuleError("an event id is e- and the number written as event_id() writes it (six to nine ASCII "
+                                  "digits, from e-000001; no other spelling of a number)")
         if not isinstance(self.npc_id, str) or not NAME_RE.fullmatch(self.npc_id):
             raise MemoryRuleError("npc_id must be a valid NPC id")
         _int(self.world_minute, "world_minute", 0)

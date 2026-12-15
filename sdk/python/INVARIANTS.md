@@ -175,3 +175,18 @@ could break one must go through its choke point.
   `ZoneScopedStorageTests.test_a_vendor_with_a_zone_id_keeps_its_memory_there_and_a_reset_clears_it` (2 stores);
   `sdk/python/tests/test_session_memory.py`
   `ZoneWithoutAnIdTests.test_a_vendor_of_a_zone_without_an_id_is_noted_and_the_others_remember` (2 stores).
+- **One number, one event id; the index only holds what it committed.** An event id is exactly the spelling
+  `event_id()` writes (`e-`, ASCII digits, a number from 1 to 999,999,999, zero-padded to six below a million and
+  never padded above), wherever an id is read: an event's id, its evidence, what it supersedes, a ledger line and a
+  citation of the core impressions; every other spelling of a number (a leading zero, `e-000000`, digits of another
+  script) is refused, so the ledger (deduplicated by id) and the SQLite index (keyed by number) never disagree. A
+  store's index takes the events of a ledger update only after the SQL transaction that adds their rows commits; an
+  update that fails leaves the index as it was, the store discards an index whose update failed, and a first build
+  that fails leaves no index and no open connection. Enforced at: `theseed.memory.events.EVENT_ID_RE` / `EVENT_ID`
+  (used by `MemoryEvent` and `theseed.memory.consolidation.SOURCE_RE`) and `theseed.memory.stores.SqliteStore._grow`
+  (with `_current` and `_build`). Held by: `sdk/python/tests/test_memory.py`
+  `EventIdTests.test_only_the_spelling_event_id_writes_is_an_id` (a table of 6 canonical and 19 other spellings x id,
+  supersedes, evidence, core citation), `EventIdTests.test_a_ledger_line_that_spells_a_number_another_way_is_no_event`
+  (19 cases), `IndexUpdateTests.test_an_update_that_fails_part_way_leaves_the_index_as_it_was` (4 cases),
+  `IndexUpdateTests.test_a_store_discards_an_index_whose_update_failed_and_builds_it_again` (2 cases),
+  `IndexUpdateTests.test_a_first_build_that_fails_leaves_no_index_and_no_connection`.

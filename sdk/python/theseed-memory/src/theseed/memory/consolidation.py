@@ -28,7 +28,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 
-from .events import LINE_BREAKS, MAX_FLAGS, ConsolidationReport, MemoryEvent, MemoryRuleError, event_number
+from .events import EVENT_ID, LINE_BREAKS, MAX_FLAGS, ConsolidationReport, MemoryEvent, MemoryRuleError, event_number
 from .policy import TierRule
 from .ranking import compact, decay
 
@@ -43,8 +43,9 @@ SECTION_AUTHORED = "## 作者設定"
 SECTION_INFERRED = "## 推論（附證據）"
 CORE_HEADINGS = (CORE_TITLE, SECTION_HAND, SECTION_FACTS, SECTION_SAID, SECTION_AUTHORED, SECTION_INFERRED)
 #: The ids a generated line ends with: the events it rests on, in full-width parentheses, joined by 、; an inference's
-#: line names itself first, then what it rests on after ；依據 (`- 她信任玩家。（e-000010；依據 e-000003、e-000004）`).
-SOURCE_RE = re.compile(r"（(e-\d{6,9}(?:、e-\d{6,9})*)(?:；依據 (e-\d{6,9}(?:、e-\d{6,9})*))?）\s*$")
+#: line names itself first, then what it rests on after ；依據 (`- 她信任玩家。（e-000010；依據 e-000003、e-000004）`). An id
+#: is read only as `event_id` writes it (EVENT_ID): a line that spells a number another way cites nothing.
+SOURCE_RE = re.compile(rf"（({EVENT_ID}(?:、{EVENT_ID})*)(?:；依據 ({EVENT_ID}(?:、{EVENT_ID})*))?）\s*$")
 EVIDENCE_MARK = "；依據 "
 MAX_DELETED_RATIO = 0.5
 

@@ -144,6 +144,63 @@ class EventRuleTests(unittest.TestCase):
                 MemoryEvent.from_json(broken)
 
 
+CANONICAL_IDS = ("e-000001", "e-000042", "e-999999", "e-1000000", "e-1234567", "e-999999999")
+ALIASED_IDS = ("e-000000",                    # no event has the number 0
+               "e-0000001", "e-00000042",    # a leading zero past six digits: e-000001 and e-000042 again
+               "e-01000000", "e-001234567",  # the same past a million
+               "e-00001", "e-1000000000",    # too short, too long
+               "e-١٢٣٤٥٦",            # Arabic-Indic digits: int() reads 123456
+               "e-１２３４５６",            # fullwidth digits
+               "e-12345٦", "e-१२३४५६",   # one of them, Devanagari
+               "e-000001\n", " e-000001", "E-000001", "e_000001", "e-+00001", "e-1_000000")
+
+
+class EventIdTests(Stores):
+    """One number has one id: the spelling `event_id()` writes (ASCII digits, a number from 1, six of them zero-padded
+    below a million, none padded above), as an event's id, its evidence, what it supersedes, a ledger line and a
+    citation of the core impressions alike; every other spelling of a number is refused, so the ledger (deduplicated by
+    id) and the index (keyed by number) never disagree."""
+
+    def test_only_the_spelling_event_id_writes_is_an_id(self):
+        from theseed.memory.events import event_id, event_number
+        for good in CANONICAL_IDS:
+            with self.subTest(good=good):
+                self.assertEqual(event_id(event_number(good)), good)
+                ev("燈亮了。", id=good)
+                ev("燈亮了。", supersedes=good)
+                ev("她信任玩家。", origin="inferred", evidence=(good,))
+                self.assertEqual(cited(f"- 燈亮了。（{good}）\n"), {good})
+        for bad in ALIASED_IDS:
+            for field, make in (("id", lambda b: ev("燈亮了。", id=b)),
+                                ("supersedes", lambda b: ev("燈亮了。", supersedes=b)),
+                                ("evidence", lambda b: ev("她信任玩家。", origin="inferred", evidence=(b,)))):
+                with self.subTest(bad=bad, field=field), self.assertRaises(MemoryRuleError):
+                    make(bad)
+            if bad != bad.strip():
+                continue                                  # spaces around an id: a citation is read stripped
+            with self.subTest(bad=bad, field="a citation of the core"):
+                self.assertEqual(cited(f"- 燈亮了。（{bad}）\n"), set())
+                self.assertEqual(cited(f"- 她信任玩家。（e-000002；依據 {bad}）\n"), set())
+
+    def test_a_ledger_line_that_spells_a_number_another_way_is_no_event(self):
+        """A ledger holding e-000001 and another spelling of the number 1 (or of any number) keeps the canonical line
+        alone: the other is a line that is not an event (backed up and moved out at the next consolidation). Both stores'
+        recall and the SQLite index (keyed by the number) read it without an error."""
+        line = json.loads(replace(ev("霜落在渡口。", minute=10), id="e-000001").line())
+        for bad in ALIASED_IDS:
+            with self.subTest(bad=bad):
+                aliased = json.dumps({**line, "id": bad, "text": "霜落在渡口又一次。"}, ensure_ascii=False) + "\n"
+                data = (json.dumps(line, ensure_ascii=False) + "\n" + aliased).encode("utf-8")
+                events, bad_lines = STORES.parse_ledger(FERRY, data)
+                self.assertEqual(([e.id for e in events], len(bad_lines)), (["e-000001"], 1))
+                _, store = self.stores()[1]
+                store.record(ev("起頭。"))
+                (self.save / "memory" / FERRY / "events.jsonl").write_bytes(data)
+                self.assertEqual([r.event.id for r in store.recall(FERRY, RecallQuery("霜 渡口", now_minute=20))],
+                                 ["e-000001"])
+                self.assertEqual(store.rebuild_index(FERRY), 1)
+
+
 class TierPolicyTests(Stores):
     def test_the_tiers_are_the_persona_tiers_and_no_persona_remembers_nothing(self):
         self.assertEqual(TIERS, PERSONA_TIERS)
@@ -1133,6 +1190,99 @@ class ConcurrentStoresTests(Stores):
         self.assertEqual(type(caught.exception).__name__, "MemoryConflict")
         self.assertIn("有人手動加的一行。", ledger.read_text(encoding="utf-8"))
         self.assertIn(kept.id, [e.id for e in first.events(FERRY)])          # nothing was forgotten
+
+
+class FailingConnection:
+    """An SQLite connection that passes everything on to `real` but fails the `fail_at`-th INSERT into the events table
+    (and then its ROLLBACK too, with `rollback_fails`); `closed` says whether it was closed."""
+
+    def __init__(self, real, fail_at: int, rollback_fails: bool = False):
+        self.real, self.fail_at, self.rollback_fails, self.inserts, self.closed = real, fail_at, rollback_fails, 0, False
+
+    def execute(self, sql, *args):
+        if sql.startswith("INSERT INTO events "):
+            self.inserts += 1
+            if self.inserts == self.fail_at:
+                raise sqlite3.OperationalError("disk I/O error")
+        if sql == "ROLLBACK" and self.rollback_fails:
+            raise sqlite3.OperationalError("cannot rollback")
+        return self.real.execute(sql, *args)
+
+    def close(self):
+        self.closed = True
+        self.real.close()
+
+
+class IndexUpdateTests(Stores):
+    """The private index takes the events of a ledger update only once the SQL transaction that adds them has
+    committed: an update that fails part way leaves the index exactly as it was (every event it holds has its row, and
+    no other), a store discards an index whose update failed (the next search builds it again from the ledger), and a
+    first build that fails leaves no index and no open connection behind."""
+
+    def grown(self, store, texts):
+        ledger = self.save / "memory" / FERRY / "events.jsonl"
+        top = max(int(e.id[2:]) for e in store.events(FERRY))
+        lines = "".join(replace(ev(t, minute=20 + n), id=f"e-{top + 1 + n:06d}").line() for n, t in enumerate(texts))
+        ledger.write_bytes(ledger.read_bytes() + lines.encode("utf-8"))
+        return lines.encode("utf-8")
+
+    @staticmethod
+    def rows(index) -> set:
+        return {key for (key,) in index.connection.execute("SELECT id FROM events").fetchall()}
+
+    def test_an_update_that_fails_part_way_leaves_the_index_as_it_was(self):
+        for fail_at, rollback_fails in ((1, False), (2, False), (3, False), (2, True)):
+            with self.subTest(fail_at=fail_at, rollback_fails=rollback_fails):
+                _, store = self.stores()[1]
+                store.record(ev("霜落在渡口。"))
+                store.recall(FERRY, RecallQuery("霜", now_minute=20))               # the index of the first line
+                index = store._indexes[FERRY]
+                before = (set(index.ids), index.top, dict(index.events), index.digest, index.size)
+                data = self.grown(store, ["燈籠線熄了。", "霜又落了。", "渡船靠岸。"])
+                real = index.connection
+                index.connection = FailingConnection(real, fail_at, rollback_fails)
+                with self.assertRaises(sqlite3.OperationalError):
+                    store._grow(FERRY, index, data)
+                index.connection = real
+                self.assertEqual((set(index.ids), index.top, dict(index.events), index.digest, index.size), before)
+                if not rollback_fails:
+                    self.assertEqual(self.rows(index), set(index.events))   # the rows and the events agree
+
+    def test_a_store_discards_an_index_whose_update_failed_and_builds_it_again(self):
+        for rollback_fails in (False, True):
+            with self.subTest(rollback_fails=rollback_fails):
+                _, store = self.stores()[1]
+                store.record(ev("霜落在渡口。"))
+                store.recall(FERRY, RecallQuery("霜", now_minute=20))
+                index = store._indexes[FERRY]
+                self.grown(store, ["燈籠線熄了。", "霜又落了。"])
+                failing = FailingConnection(index.connection, 2, rollback_fails)
+                index.connection = failing
+                with self.assertRaises(sqlite3.OperationalError):
+                    store.recall(FERRY, RecallQuery("霜", now_minute=30))
+                self.assertNotIn(FERRY, store._indexes)                      # discarded, not half kept
+                self.assertTrue(failing.closed)
+                found = store.recall(FERRY, RecallQuery("霜 燈籠線", now_minute=30))
+                self.assertEqual(sorted(r.event.id for r in found), ["e-000001", "e-000002", "e-000003"])
+
+    def test_a_first_build_that_fails_leaves_no_index_and_no_connection(self):
+        _, writer = self.stores()[1]
+        writer.record(ev("霜落在渡口。"))
+        writer.record(ev("燈籠線熄了。"))
+        store = SqliteStore(self.save)                                 # no index yet: the first search builds one
+        self.addCleanup(store.close)
+        SqliteStore.fts5_available()                                   # asked once, before connect fails
+        made, connect = [], sqlite3.connect
+
+        def failing(*args, **kwargs):
+            made.append(FailingConnection(connect(*args, **kwargs), 2))
+            return made[-1]
+        with mock.patch.object(STORES.sqlite3, "connect", side_effect=failing):
+            with self.assertRaises(sqlite3.OperationalError):
+                store.recall(FERRY, RecallQuery("霜", now_minute=20))
+        self.assertNotIn(FERRY, store._indexes)
+        self.assertTrue(made and all(c.closed for c in made))
+        self.assertEqual([r.event.id for r in store.recall(FERRY, RecallQuery("霜", now_minute=20))], ["e-000001"])
 
 
 class SqliteIndexTests(Stores):

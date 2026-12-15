@@ -85,7 +85,10 @@ fact the NPC holds), `inferred` (a conclusion of consolidation; it must cite the
 them `親眼所見`, `敘事`, `有人說過`, `推論`, `作者設定`. An event's text is 1-500 visible characters on one line: a line
 feed, a carriage return or any other line or paragraph break is refused when an event is made and when a ledger line is
 read (the line is then no event: it is backed up and dropped at the next consolidation), so no text can start a line, a
-heading included, of the core impressions. Ids are `e-` and six to nine digits, per NPC.
+heading included, of the core impressions. Ids are `e-` and a number from 1, per NPC, written one way only: six ASCII
+digits zero-padded below a million (`e-000001`), never padded above (`e-1000000`), up to `e-999999999`. Any other
+spelling of a number (`e-0000001`, `e-000000`, digits of another script) is refused as an id, as evidence and as what
+an event supersedes, a ledger line that holds one is no event, and a line of `core.md` that ends in one cites nothing.
 
 ## Recall: what the writer is shown
 
