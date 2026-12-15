@@ -14,6 +14,10 @@ import stat
 
 HAVE_DIR_FD = (hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
                and all(f in os.supports_dir_fd for f in (os.open, os.stat, os.mkdir, os.unlink, os.rename)))
+#: Every open that may meet something other than a directory says O_NOCTTY: a terminal device where a file was
+#: expected must not become the controlling terminal of a process that has none (a server, a daemon). 0 where the
+#: platform has no such flag (Windows has no controlling terminal).
+NOCTTY = getattr(os, "O_NOCTTY", 0)
 
 
 def unspellable(text) -> bool:
@@ -61,8 +65,8 @@ def open_beneath(root, parts, directory: bool = False, create: bool = False, dir
     """A read-only descriptor for `root/parts[0]/parts[1]/...`, reached by walking down from an opened `root`: each component
     is opened relative to the descriptor of the one before it with O_NOFOLLOW, so no link is ever followed and a path that
     is swapped for a link after it was checked cannot redirect the open. A file (the default) is checked with fstat before
-    anyone reads it, and only a regular file is returned; O_NONBLOCK keeps a FIFO swapped in from blocking the open. With
-    `directory` the last component is a directory too; with `create` a missing directory is made relative to its parent's
+    anyone reads it, and only a regular file is returned; O_NONBLOCK keeps a FIFO swapped in from blocking the open, and
+    O_NOCTTY a terminal from becoming the controlling one. With `directory` the last component is a directory too; with `create` a missing directory is made relative to its parent's
     descriptor, so a new directory is never made through a link (with `dir_mode`, before the umask). A component is a plain
     name: `..`, `.`, an empty one or one holding a separator would walk out of `root` or past a check, and one no file
     can have (`unspellable`) would make os.open raise ValueError; each is refused (OSError EINVAL). `root` is a path,
@@ -76,7 +80,7 @@ def open_beneath(root, parts, directory: bool = False, create: bool = False, dir
     try:
         for i, part in enumerate(parts):
             want_dir = directory or i < len(parts) - 1
-            flags = base | os.O_NOFOLLOW | (os.O_DIRECTORY if want_dir else getattr(os, "O_NONBLOCK", 0))
+            flags = base | os.O_NOFOLLOW | (os.O_DIRECTORY if want_dir else getattr(os, "O_NONBLOCK", 0) | NOCTTY)
             try:
                 nxt = os.open(part, flags, dir_fd=fd)
             except FileNotFoundError:

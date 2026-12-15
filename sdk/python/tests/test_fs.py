@@ -7,8 +7,10 @@
 from __future__ import annotations
 
 import errno
+import gc
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -585,6 +587,152 @@ class UnspellableNameTests(TempTree):
         self.assertEqual(save.read_bytes(name, limit=10), b"S")
 
 
+#: Run in a session of its own (no controlling terminal): opens a terminal (a pty's other end) through the operation
+#: argv[1] names, then says whether this process got a controlling terminal from it. argv[2]: the SDK's sources.
+CTTY_PROBE = r"""
+import os, sys
+sys.path[:0] = sys.argv[2].split(os.pathsep)
+from pathlib import Path
+from theseed import fs
+from theseed.fs import saves
+master, slave = os.openpty()
+name = os.ttyname(slave)
+os.close(slave)
+pts, tty = os.path.split(name)
+how = sys.argv[1]
+saves._posix_privacy = lambda info: None             # /dev/pts is root's: the private read is let through to its open
+try:
+    if how == "a plain open":
+        os.close(os.open(name, os.O_RDONLY | os.O_NONBLOCK))
+    elif how == "PackRoot.read_bytes":
+        with fs.PackRoot.open(pts) as root:
+            root.read_bytes(tty, limit=10)
+    elif how == "read_limited below a root":
+        with fs.PackRoot.open(pts) as root:
+            fs.read_limited(Path(name), 10, root)
+    elif how == "read_limited below a path":
+        fs.read_limited(Path(name), 10, Path(pts))
+    elif how == "read_limited, the caller's own file":
+        fs.read_limited(Path(name), 10)
+    elif how == "read_named":
+        fs.read_named(name, limit=10)
+    elif how == "SaveRoot.read_bytes":
+        with fs.SaveRoot.open(pts) as save:
+            save.read_bytes(tty, limit=10)
+    elif how == "SaveRoot.read_private":
+        with fs.SaveRoot.open(pts) as save:
+            save.read_private(tty, limit=10)
+    elif how == "SaveRoot.append":
+        with fs.SaveRoot.open(pts) as save:
+            save.append(tty, b"")
+    elif how == "SaveRoot.lock":
+        with fs.SaveRoot.open(pts) as save, save.lock(tty, timeout=1):
+            pass
+    else:
+        raise SystemExit("unknown operation " + how)
+except OSError:
+    pass                                              # refused: a terminal is no regular file
+try:
+    os.close(os.open("/dev/tty", os.O_RDONLY))      # opens only for a process that has a controlling terminal
+    print("a controlling terminal")
+except OSError:
+    print("none")
+"""
+
+
+@unittest.skipUnless(POSIX and hasattr(os, "openpty") and os.path.isdir("/dev/pts") and os.path.exists("/dev/tty"),
+                     "needs pseudo-terminals in /dev/pts and sessions")
+class ControllingTerminalTests(unittest.TestCase):
+    """No open of the SDK can make a terminal the controlling terminal of the process: a process without one (a
+    server, a daemon) that opens a terminal device where a file was expected, without O_NOCTTY, gets it as its own.
+    Every open that may meet something other than a directory says O_NOCTTY."""
+
+    def probe(self, how: str) -> str:
+        sources = os.pathsep.join(str(p) for p in sorted(HERE.parent.glob("*/src")))
+        done = subprocess.run([sys.executable, "-c", CTTY_PROBE, how, sources], capture_output=True, text=True,
+                              start_new_session=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout.strip()
+
+    def test_no_open_makes_a_terminal_the_controlling_terminal(self):
+        if self.probe("a plain open") != "a controlling terminal":
+            self.skipTest("opening a terminal gives no controlling terminal here")
+        for how in ("PackRoot.read_bytes", "read_limited below a root", "read_limited below a path",
+                    "read_limited, the caller's own file", "read_named", "SaveRoot.read_bytes", "SaveRoot.read_private",
+                    "SaveRoot.append", "SaveRoot.lock"):
+            with self.subTest(how):
+                self.assertEqual(self.probe(how), "none")
+
+
+def open_descriptors() -> int:
+    gc.collect()
+    return len(os.listdir("/proc/self/fd"))
+
+
+class Interrupted(BaseException):
+    """What a signal's exception is to the code it surfaces in: anything at any bytecode boundary."""
+
+
+@unittest.skipUnless(os.path.isdir("/proc/self/fd"), "counts this process's descriptors in /proc")
+class DescriptorTests(TempTree):
+    """A descriptor opened for a read or a write is given back exactly once, however the read or the write ends: never
+    left open when what was opened is refused, never closed a second time (the number may be another file's by then)
+    when a file object made from it fails half-way."""
+
+    def test_a_refused_read_gives_its_descriptor_back(self):
+        directory = self.base / "dir"
+        directory.mkdir()
+        (self.base / "file").write_bytes(b"x")
+        cases = {"read_limited of a directory": lambda: fs.read_limited(directory, 10),
+                 "read_named of a directory": lambda: fs.read_named(directory, limit=10),
+                 "read_limited of a device": lambda: fs.read_limited(Path(os.devnull), 10),
+                 "read_limited of a file": lambda: fs.read_limited(self.base / "file", 10)}
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(self.base / "fifo")
+            cases["read_limited of a FIFO"] = lambda: fs.read_limited(self.base / "fifo", 10)
+
+        def fallback_race():                  # the fallback looked at a file; a directory is there when it opens
+            from theseed.fs import access
+            with mock.patch.object(_posix, "HAVE_DIR_FD", False), mock.patch.object(_windows, "available", lambda: False), \
+                    mock.patch.object(access, "_fallback_kind", lambda base, parts: "file"):
+                fs.read_limited(directory, 10, self.base)
+        cases["the fallback's read of a directory swapped in after its look"] = fallback_race
+        for label, act in cases.items():
+            with self.subTest(label):
+                before = open_descriptors()
+                for _ in range(3):
+                    try:
+                        act()
+                    except OSError:
+                        pass
+                self.assertEqual(open_descriptors(), before)
+
+    @unittest.skipUnless(POSIX, "the posix writes and reads below a descriptor")
+    def test_a_file_object_that_fails_half_way_never_closes_its_descriptor_twice(self):
+        """os.fdopen fails after the file object it made took the descriptor (its exception surfacing in it, as a
+        signal's does): the exception that ended the call is the one the caller gets, not the EBADF of a second close,
+        and no descriptor is left open."""
+        from theseed.fs import reports
+        (self.base / "pack" / "d").mkdir(parents=True)
+        (self.base / "pack" / "d" / "b.txt").write_bytes(b"B")
+        pack = self.opened(self.base / "pack")
+        real = os.fdopen
+
+        def fdopen_then_fail(fd, *args, **kwargs):
+            made = real(fd, *args, **kwargs)
+            made.close()                                  # what is left of the half-built object, and of what it owned
+            raise Interrupted()
+        for label, act in (("write_report", lambda: reports.write_report(self.base / "r.md", "r", self.base / "pack")),
+                           ("read_limited below a root", lambda: fs.read_limited(pack.path / "d" / "b.txt", 10, pack)),
+                           ("read_limited, the caller's own file",
+                            lambda: fs.read_limited(self.base / "pack" / "d" / "b.txt", 10))):
+            with self.subTest(label):
+                before = open_descriptors()
+                with mock.patch.object(os, "fdopen", fdopen_then_fail), self.assertRaises(Interrupted):
+                    act()
+                self.assertEqual(open_descriptors(), before)
+
+
 class ReadNamedTests(TempTree):
     """`read_named` reads a file the user named (a models file, an avatar, a script): bounded, a regular file only,
     never waiting on a FIFO."""
@@ -785,9 +933,9 @@ class RemovedScratchTests(TempTree):
                      "the posix scratch directory finds where it was moved through /proc (macOS: F_GETPATH)")
 class MovedScratchRemovalTests(TempTree):
     """A scratch directory moved away is removed where it went relative to a descriptor of the directory it is in now,
-    after that entry was looked at as itself and found to be the scratch directory: a path swapped between finding
-    it and removing it (its new parent for a link to elsewhere, or its new name for another empty directory) loses
-    nothing that is not the scratch directory, which is then left, emptied, and reported."""
+    after that entry was looked at as itself and found to be the scratch directory: a path swapped after it was
+    found and before it was removed (its new parent for a link to elsewhere, or its new name for another empty
+    directory) loses nothing that is not the scratch directory, which is then left, emptied, and reported."""
 
     def test_a_moved_scratch_directory_is_removed_only_where_it_is(self):
         for swap in ("nothing", "its new parent swapped for a link to elsewhere", "another directory at its new name"):

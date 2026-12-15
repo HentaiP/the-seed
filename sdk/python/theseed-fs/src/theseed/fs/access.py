@@ -27,7 +27,7 @@ from typing import NamedTuple
 from theseed.core.limits import Meter, ValidationLimits
 
 from . import _posix, _windows
-from ._posix import _kind, check_spelling, open_beneath, stat_kind, unspellable
+from ._posix import NOCTTY, _kind, check_spelling, open_beneath, stat_kind, unspellable
 
 
 class Entry(NamedTuple):
@@ -477,8 +477,7 @@ def read_limited(path: Path, limit: int, root=None) -> bytes:
         with _windows.open_root(root) as handle:
             data = _windows.read(handle, parts, limit)
     elif _descriptors(root):
-        with os.fdopen(open_beneath(root, parts), "rb") as f:
-            data = f.read(limit + 1)
+        data = _read_open(open_beneath(root, parts), limit)
     else:
         kind = _fallback_kind(_base(root), parts)
         if kind != "file":
@@ -490,26 +489,43 @@ def read_limited(path: Path, limit: int, root=None) -> bytes:
     return data
 
 
+def _read_open(fd: int, limit: int) -> bytes:
+    """At most `limit + 1` bytes of the file open as `fd`, which is closed here, exactly once, however the read ends:
+    the file object never owns the descriptor (one that failed half-way would close it, and a second close could hit
+    a number another file has by then, or raise in place of the exception that ended the read)."""
+    try:
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            return f.read(limit + 1)
+    finally:
+        os.close(fd)
+
+
 def _read_regular(path, limit: int) -> bytes:
     """At most `limit + 1` bytes of the regular file at `path`, opened without blocking (a FIFO swapped in does not hold
-    the read), without following a link at the end where the platform can say so, and checked with fstat before a byte
-    is read (OSError EINVAL for anything but a regular file)."""
+    the read), never as a controlling terminal, without following a link at the end where the platform can say so, and
+    checked with fstat before a byte is read (OSError EINVAL for anything but a regular file; the descriptor is given
+    back either way)."""
     flags = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-             | getattr(os, "O_BINARY", 0))
+             | getattr(os, "O_BINARY", 0) | NOCTTY)
     fd = os.open(check_spelling(os.fspath(path)), flags)
-    with os.fdopen(fd, "rb") as f:
-        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(errno.EINVAL, "not a regular file", os.fspath(path))
-        return f.read(limit + 1)
+    except BaseException:
+        os.close(fd)
+        raise
+    return _read_open(fd, limit)
 
 
 def read_named(path, *, limit: int) -> bytes:
     """The bytes of the regular file at `path`, a file the user named (on the command line, like a pack root: its
     owner's word, so a link in the path is followed), at most `limit` of them: OSError EFBIG when it is larger, of which
     no more than `limit + 1` bytes are read. A directory, a FIFO, a device or a socket is refused (OSError EINVAL)
-    without waiting on it: the open does not block, and the file is checked with fstat before a byte is read. So is a
-    path no file can have (`_posix.unspellable`), before anything is opened."""
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+    without waiting on it: the open does not block (nor makes a terminal the controlling one), and the file is checked
+    with fstat before a byte is read. So is a path no file can have (`_posix.unspellable`), before anything is
+    opened."""
+    flags = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+             | NOCTTY)
     fd = os.open(check_spelling(os.fspath(path)), flags)
     chunks, size = [], 0
     try:

@@ -48,7 +48,7 @@ import time
 from pathlib import Path
 
 from . import _posix, _windows
-from ._posix import check_spelling, open_beneath, stat_kind
+from ._posix import NOCTTY, check_spelling, open_beneath, stat_kind
 from .access import Entry, PackRoot, _plain_parts, backend_name, single_root
 
 DIR_MODE = 0o700
@@ -59,8 +59,9 @@ _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _BINARY = getattr(os, "O_BINARY", 0)
 _CREATE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW | _CLOEXEC | _BINARY
-_APPEND = os.O_WRONLY | os.O_APPEND | os.O_CREAT | _NOFOLLOW | _CLOEXEC | _NONBLOCK | _BINARY
-_LOCK = os.O_RDWR | os.O_CREAT | _NOFOLLOW | _CLOEXEC | _NONBLOCK | _BINARY
+# What is already there is opened as found: never blocking on it, never as a controlling terminal (NOCTTY).
+_APPEND = os.O_WRONLY | os.O_APPEND | os.O_CREAT | _NOFOLLOW | _CLOEXEC | _NONBLOCK | _BINARY | NOCTTY
+_LOCK = os.O_RDWR | os.O_CREAT | _NOFOLLOW | _CLOEXEC | _NONBLOCK | _BINARY | NOCTTY
 LOCK_TIMEOUT = 10.0          # seconds a lock is waited for before TimeoutError
 _LOCK_POLL = 0.02
 #: os.link never follows a link at its source where the platform can say so (linkat without AT_SYMLINK_FOLLOW).
@@ -590,7 +591,7 @@ class SaveRoot(PackRoot):
                     os.close(dfd)
                     dfd = below
                     refuse(depth, _posix_privacy(os.fstat(dfd)))
-                fd = os.open(parts[-1], base | getattr(os, "O_NONBLOCK", 0), dir_fd=dfd)
+                fd = os.open(parts[-1], base | _NONBLOCK | NOCTTY, dir_fd=dfd)
             finally:
                 os.close(dfd)
             try:

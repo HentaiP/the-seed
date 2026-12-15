@@ -187,11 +187,31 @@ could break one must go through its choke point.
   in the parent it was made in while that name still is it, and otherwise where it went (found through `/proc/self/fd`
   or `F_GETPATH`) by its name there, relative to a descriptor of the directory it is in now, once that entry, looked
   at as itself right before the removal, is found to be it; never by a path, so a link swapped in for its new parent
-  or another directory put at its new name between the finding and the removal loses nothing, and the scratch
+  or another directory put at its new name after it was found and before it was removed loses nothing, and the scratch
   directory is then left, emptied, and reported. Enforced at: `theseed.fs.scratch.Scratch._remove_entry` (through
   `Scratch._remove_from`). Held by: `sdk/python/tests/test_fs.py`
   `MovedScratchRemovalTests.test_a_moved_scratch_directory_is_removed_only_where_it_is` (3 cases: nothing swapped, the
   new parent swapped for a link, another directory at the new name).
+- **No open makes a terminal the controlling terminal.** Every open of the SDK that may meet something other than a
+  directory (a read below a root, a named file's read, the fallback's read, a save's append, lock and private read)
+  says O_NOCTTY, so a terminal device found where a file was expected is refused as no regular file without having
+  become the controlling terminal of a process that had none (a server, a daemon). Enforced at:
+  `theseed.fs._posix.NOCTTY`, in the last open of `_posix.open_beneath`, `access._read_regular`, `access.read_named`,
+  `saves._APPEND`, `saves._LOCK` and the last open of `SaveRoot.read_private` (the scratch directory's opens:
+  `scratch._FD_FLAGS` and `_CREATE_FLAGS`). Held by: `sdk/python/tests/test_fs.py`
+  `ControllingTerminalTests.test_no_open_makes_a_terminal_the_controlling_terminal` (9 operations, each in a session
+  of its own on a pseudo-terminal, a plain open as the control; Linux gives no controlling terminal to a write-only
+  open, so `append` holds there either way).
+- **A descriptor is given back exactly once, however its read or its write ends.** A descriptor opened for a read or a
+  write is closed by the code that opened it, once: never left open when what was opened is refused (a directory where
+  a file was expected), and never owned by a file object made from it (`os.fdopen(..., closefd=False)`), so a file
+  object failing half-way, as a signal's exception does, neither raises EBADF in place of that exception nor closes a
+  number another file has by then. Enforced at: `theseed.fs.access._read_open` (after `_read_regular` checked the
+  type, the descriptor in hand) and `theseed.fs.reports.write_report`; already so in `SaveRoot.read_private`,
+  `scratch.write_file_at` and the windows writes. Held by: `sdk/python/tests/test_fs.py`
+  `DescriptorTests.test_a_refused_read_gives_its_descriptor_back` (6 cases: a directory, by `read_limited` and by
+  `read_named`, a device, a FIFO, a file, and the fallback's directory swapped in after its look) and
+  `DescriptorTests.test_a_file_object_that_fails_half_way_never_closes_its_descriptor_twice` (3 cases).
 
 ## Zone validity (`theseed.core`, `theseed.world`, `theseed.cli`, `theseed.probe`, `theseed.mcp`, the server)
 

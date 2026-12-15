@@ -272,15 +272,13 @@ def write_report(path, text: str, boundary: "Boundary | Path | None" = None, *, 
             break
         else:
             raise OSError("cannot create a temporary file next to the report")
-        try:
-            f = os.fdopen(fd, "wb")
-        except BaseException:
+        try:                    # the file object never owns the descriptor: it is closed here, once, however this ends
+            with os.fdopen(fd, "wb", closefd=False) as f:
+                f.write(data)
+                f.flush()
+                os.fsync(fd)
+        finally:
             os.close(fd)
-            raise
-        with f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
         try:                                    # looked at again at the last moment, right before the swap
             planted = stat.S_ISLNK(os.lstat(at(name), dir_fd=dfd).st_mode)
         except FileNotFoundError:
