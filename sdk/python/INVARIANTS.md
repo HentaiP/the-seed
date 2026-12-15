@@ -679,6 +679,25 @@ could break one must go through its choke point.
   `InstallCheckTests.test_a_link_that_appears_in_the_copy_is_not_followed_and_nothing_is_built_from_it` (5 links a
   stand-in cp plants in the copy: a package, a `src/` and `templates/` refused, a `build/` and an `*.egg-info` pruned
   as themselves).
+- **The wheel install takes the SDK from the wheels the check built, and shows it.** In its regular environment
+  `check_install.sh` gives pip every SDK wheel it built (one per package, each in a directory of its own) as a file,
+  never an SDK name: pip could resolve a name from the package index (or from a directory of wheels to look in) to a
+  distribution the check did not build, so only the third-party dependencies (PyYAML) are left to be resolved by name,
+  from the index or, with `SEED_WHEELHOUSE`, from there; a package pip made no single wheel for stops the check before
+  anything is installed from the wheels. Then, in each environment, `sdk/python/tests/installed_from.py` holds what
+  pip recorded as each SDK distribution's origin (its `direct_url.json`) to what the check made: the very wheel file
+  (its URL, its hash when one is recorded, the version in its name) in the regular environment, the very package
+  directory of the copy, installed editable, in the other; an SDK distribution with no recorded origin (taken by
+  name), with one anywhere else, or one the check did not make fails it. Enforced at: `sdk/python/check_install.sh`
+  `install_built_wheels` and `installed_from`, and `sdk/python/tests/installed_from.py` `problem`. Held by:
+  `sdk/python/tests/test_install.py`
+  `InstallCheckTests.test_the_regular_install_is_given_each_sdk_wheel_built_as_a_file_and_shown_to_come_from_it` (4
+  cases: from the index, offline from a wheelhouse, relative paths, a package pip made no wheel for) and
+  `InstalledFromTests.test_an_sdk_distribution_passes_only_when_pip_recorded_what_the_check_made_as_its_origin` (15
+  environments: from the wheels, with and without a recorded hash, or editable from the copy, and one distribution
+  taken by name, from a file of the same name elsewhere, with another hash, from an index URL, editable instead, of
+  another version, missing, from the checkout, not editable, from its wheel instead; an SDK distribution not made; a
+  third-party one by name).
 - **CI runs the SDK as it is installed, not only from its sources.** On every system of the `tests` matrix the
   packages are installed with that system's installer (`dev-install.sh`; on Windows `dev-install.ps1` under Windows
   PowerShell) into a fresh virtual environment, and the installed `seed --help`, `seed validate`, `seed audit

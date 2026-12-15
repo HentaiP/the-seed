@@ -19,6 +19,12 @@ package in after the ones it depends on and judge pip by its exit code alone, an
   in the copy all the same (a stand-in cp plants one, as a source swapped after the check looked at it would) is never
   followed by the prune and is refused before anything is built from the copy, and whatever such a link points at,
   outside the checkout and the work directory, stays as it was.
+* The regular install takes the SDK from the wheels the check built and from nowhere else: pip is given each of them
+  as a file, never an SDK name it could resolve from a package index (only the third-party dependencies are left to
+  it); then `installed_from.py` is run in each environment over what the check made, and it passes only when pip's
+  record of where each SDK distribution came from (its direct_url.json) names that very wheel (its hash, when
+  recorded, and its version too) or, installed editable, that very package directory of the copy, and no other SDK
+  distribution is installed.
 * The installers (`dev-install.sh`, `dev-install.ps1`) and the install check list every package of sdk/python after the
   ones its pyproject.toml depends on; an installer passes its extra arguments to pip first, and its exit status is
   pip's: a pip that writes to stderr and succeeds is a success, also under Windows PowerShell 5.1 with the output
@@ -32,6 +38,8 @@ package in after the ones it depends on and judge pip by its exit code alone, an
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -56,7 +64,8 @@ SESSION = HERE / "seed_mcp_session.py"
 SEED_MCP = "import sys; from theseed.cli import mcp_main; sys.exit(mcp_main(sys.argv[1:]))"
 
 #: A stand-in for python, its venv module and pip. STUB_FAIL names the step that fails ("interpreter": every call,
-#: "venv", "install", "wheel"; "hang": pip install waits, after leaving a mark, until it is stopped). Every call is
+#: "venv", "install", "wheel"; "hang": pip install waits, after leaving a mark, until it is stopped; "nowheel": pip
+#: wheel succeeds for the meta package without making its wheel). Every call is
 #: written to STUB_LOG, one line each: the path it was started as and its arguments, separated by tabs. A virtual
 #: environment gets the stand-ins of STUB_DIR as its bin/. Its pip writes into the package it is given what a build
 #: writes there (`install -e DIR`: an *.egg-info in DIR/src; `wheel ... -w WHEELS DIR`: DIR/build/, and a wheel in
@@ -97,7 +106,9 @@ case "$1" in
                         if [ "$STUB_FAIL" = wheel ]; then fail "pip wheel"; fi
                         mkdir -p "$source/build/lib" && echo built > "$source/build/lib/built.txt"
                         name=$(basename "$source" | tr - _)
-                        echo wheel > "$wheels/$name-0.1.0-py3-none-any.whl" ;;
+                        if [ "$STUB_FAIL" != nowheel ] || [ "$name" != the_seed ]; then
+                            echo wheel > "$wheels/$name-0.1.0-py3-none-any.whl"
+                        fi ;;
                 esac ;;
         esac ;;
     -) cat > /dev/null ;;
@@ -316,6 +327,51 @@ class InstallCheckTests(unittest.TestCase):
                 calls = self.assert_nothing_changed_and_nothing_left(relative)
                 self.assertEqual(calls, [], f"{relative}: the interpreter was run")
 
+    def test_the_regular_install_is_given_each_sdk_wheel_built_as_a_file_and_shown_to_come_from_it(self):
+        """The regular environment's one install names every wheel built (one per package, below the check's own
+        directory) as a file and no SDK name, with the index options of the check and nothing else; the origin of what
+        each environment holds is then checked over exactly what the check made; a package pip made no wheel for stops
+        the check before anything is installed from the wheels."""
+        cases = (
+            # (label, offline from a wheelhouse, relative paths, the stand-in fails at, exit status)
+            ("from the package index", False, False, "", 0),
+            ("offline, from a wheelhouse", True, False, "", 0),
+            ("given relative paths", False, True, "", 0),
+            ("pip wheel that makes no wheel for a package", False, False, "nowheel", 1),
+        )
+        wheels = sorted(f"{p.replace('-', '_')}-0.1.0-py3-none-any.whl" for p in PACKAGES)
+        proof = os.path.join("sdk", "python", "tests", "installed_from.py")
+        for label, offline, relative, fail, status in cases:
+            with self.subTest(label):
+                self.fresh()
+                extra = {}
+                if offline:
+                    (self.root / "wheelhouse").mkdir()
+                    extra["SEED_WHEELHOUSE"] = str(self.root / "wheelhouse")
+                done = self.run_check(self.work, fail, relative=relative, **extra)
+                self.assertEqual(done.returncode, status, f"{label}:\n{done.stdout}\n{done.stderr}")
+                calls = self.assert_nothing_changed_and_nothing_left(label)
+                regular = [c for c in calls if c[0].endswith(os.path.join("regular", "bin", "python"))]
+                installs = [c[4:] for c in regular if c[1:4] == ["-m", "pip", "install"]]
+                proofs = {c[0].split(os.sep)[-3]: c[2:] for c in calls if c[1:2] and c[1].endswith(proof)}
+                if status:
+                    self.assertIn("the-seed", done.stderr)
+                    self.assertEqual((installs, sorted(proofs)), ([], ["editable"]), calls)
+                    continue
+                self.assertEqual(len(installs), 1, regular)
+                given = [a for a in installs[0] if a.endswith(".whl")]
+                self.assertEqual(sorted(os.path.basename(w) for w in given), wheels)
+                own = str(self.work) + os.sep
+                self.assertTrue(all(w.startswith(own) for w in given), given)
+                index = ["--no-index", "--find-links", str(self.root / "wheelhouse")] if offline else []
+                self.assertEqual([a for a in installs[0] if not a.endswith(".whl")],
+                                 ["--quiet", "--disable-pip-version-check", *index])      # nothing by name
+                self.assertEqual(sorted(proofs), ["editable", "regular"])
+                self.assertEqual(sorted(proofs["regular"]), sorted(given))
+                check_dir = Path(given[0]).parents[2]                   # <its own directory>/wheels/<package>/<wheel>
+                self.assertEqual(sorted(proofs["editable"]),
+                                 sorted(str(check_dir / "checkout" / "sdk" / "python" / p) for p in PACKAGES))
+
     def test_a_link_that_appears_in_the_copy_is_not_followed_and_nothing_is_built_from_it(self):
         """A source swapped for a link after the check looked at it (a stand-in cp plants the link in the copy): the prune
         follows no link, so nothing below it is removed; a link left in the copy is refused (exit 2) before anything is
@@ -374,6 +430,114 @@ class InstallCheckTests(unittest.TestCase):
                     self.assertEqual(code, 128 + signum)
                     mark.unlink()
                     self.assert_nothing_changed_and_nothing_left(f"{signal.Signals(signum).name}, {where}")
+
+
+INSTALLED_FROM = HERE / "installed_from.py"
+
+
+class InstalledFromTests(unittest.TestCase):
+    """`installed_from.py`, run as the install check runs it, over environments made here: a directory of *.dist-info
+    (the only one on the path of an interpreter started with -S) beside the wheels and the package directories of a
+    stand-in check."""
+
+    PACKAGES = ("theseed-core", "theseed-fs", "the-seed")
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="seed-installed-from-test-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.site = self.root / "site"
+        self.site.mkdir()
+        self.wheels, self.dirs = {}, {}
+        for package in self.PACKAGES:
+            wheel = self.root / "wheels" / package / f"{package.replace('-', '_')}-0.1.0-py3-none-any.whl"
+            wheel.parent.mkdir(parents=True)
+            wheel.write_bytes(f"the wheel of {package}".encode())
+            self.wheels[package] = wheel
+            directory = self.root / "copy" / package
+            directory.mkdir(parents=True)
+            (directory / "pyproject.toml").write_text(f"[project]\nname = \"{package}\"\n", encoding="utf-8")
+            self.dirs[package] = directory
+
+    def install(self, name: str, version: str = "0.1.0", origin: dict | None = None) -> None:
+        """A distribution in the environment, with `origin` as its direct_url.json (none: installed by name)."""
+        info = self.site / f"{name.replace('-', '_')}-{version}.dist-info"
+        info.mkdir()
+        (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n", encoding="utf-8")
+        if origin is not None:
+            (info / "direct_url.json").write_text(json.dumps(origin), encoding="utf-8")
+
+    def from_wheel(self, package: str, *, path: Path | None = None, digest: str | None = "its own") -> dict:
+        wheel = path or self.wheels[package]
+        archive = {}
+        if digest is not None:
+            value = hashlib.sha256(wheel.read_bytes()).hexdigest() if digest == "its own" else digest
+            archive = {"hash": f"sha256={value}", "hashes": {"sha256": value}}
+        return {"archive_info": archive, "url": wheel.as_uri()}
+
+    def editable(self, package: str, *, path: Path | None = None, flag: bool | None = True) -> dict:
+        return {"dir_info": {} if flag is None else {"editable": flag}, "url": (path or self.dirs[package]).as_uri()}
+
+    def check(self, *arguments: Path) -> subprocess.CompletedProcess:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+        env.update(PYTHONPATH=str(self.site), PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8")
+        return subprocess.run([sys.executable, "-S", str(INSTALLED_FROM), *map(str, arguments)], env=env,
+                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+
+    def test_an_sdk_distribution_passes_only_when_pip_recorded_what_the_check_made_as_its_origin(self):
+        other = self.root / "elsewhere" / self.wheels["theseed-fs"].name     # a file of the same name, elsewhere
+        other.parent.mkdir()
+        other.write_bytes(b"another wheel")
+        checkout = self.root / "checkout" / "theseed-fs"
+        checkout.mkdir(parents=True)
+        cases = (
+            # (label, the mode, what is installed for theseed-fs (None: nothing), more installed, passes)
+            ("every one from its wheel, its hash recorded", "wheels", lambda: self.from_wheel("theseed-fs"), (), True),
+            ("every one from its wheel, no hash recorded", "wheels",
+             lambda: self.from_wheel("theseed-fs", digest=None), (), True),
+            ("one installed by name (no origin recorded)", "wheels", lambda: "by name", (), False),
+            ("one from a file of the same name elsewhere", "wheels",
+             lambda: self.from_wheel("theseed-fs", path=other), (), False),
+            ("one whose recorded hash is not its wheel's", "wheels",
+             lambda: self.from_wheel("theseed-fs", digest="0" * 64), (), False),
+            ("one from a package index's URL", "wheels",
+             lambda: {"archive_info": {}, "url": "https://index.invalid/theseed_fs-0.1.0-py3-none-any.whl"}, (), False),
+            ("one installed editable instead", "wheels", lambda: self.editable("theseed-fs"), (), False),
+            ("one of another version", "wheels", lambda: ("0.2.0", self.from_wheel("theseed-fs")), (), False),
+            ("one not installed", "wheels", lambda: None, (), False),
+            ("an SDK distribution the check did not make", "wheels", lambda: self.from_wheel("theseed-fs"),
+             ("theseed-extra",), False),
+            ("a third-party one besides, by name", "wheels", lambda: self.from_wheel("theseed-fs"), ("PyYAML",), True),
+            ("every one editable from the copy", "dirs", lambda: self.editable("theseed-fs"), (), True),
+            ("one editable from the checkout, not the copy", "dirs",
+             lambda: self.editable("theseed-fs", path=checkout), (), False),
+            ("one from the copy's directory, not editable", "dirs", lambda: self.editable("theseed-fs", flag=None), (),
+             False),
+            ("one from its wheel instead", "dirs", lambda: self.from_wheel("theseed-fs"), (), False),
+        )
+        for label, mode, fs, more, passes in cases:
+            with self.subTest(label):
+                shutil.rmtree(self.site)
+                self.site.mkdir()
+                for package in self.PACKAGES:
+                    if package != "theseed-fs":
+                        self.install(package, origin=self.from_wheel(package) if mode == "wheels"
+                                     else self.editable(package))
+                    else:
+                        made = fs()
+                        version, made = made if isinstance(made, tuple) else ("0.1.0", made)
+                        if made is not None:
+                            self.install(package, version, None if made == "by name" else made)
+                for name in more:
+                    self.install(name, "6.0.4" if name == "PyYAML" else "0.1.0",
+                                 None if name == "PyYAML" else self.from_wheel("theseed-fs", path=other))
+                given = [(self.wheels if mode == "wheels" else self.dirs)[p] for p in self.PACKAGES]
+                done = self.check(*given)
+                self.assertEqual(done.returncode, 0 if passes else 1, f"{label}:\n{done.stdout}\n{done.stderr}")
+                self.assertNotIn("Traceback", done.stderr)
+                if not passes:
+                    problem = "theseed-extra" if more and more[0] == "theseed-extra" else "theseed-fs"
+                    self.assertIn(problem, done.stderr)
+                    self.assertEqual(len(done.stderr.strip().splitlines()), 1, done.stderr)
 
 
 #: Where each installer (and the install check) lists the packages, in the order it installs them.

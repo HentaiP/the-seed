@@ -1,11 +1,14 @@
 #!/usr/bin/env sh
 # Install check for The Seed SDK, in two fresh virtual environments:
 #   1. every package installed editable, one by one in dependency order, then the meta package `the-seed`;
-#   2. the meta package installed normally (not editable) from wheels built from these local paths.
+#   2. every package installed normally (not editable) from the wheels built from these local paths, each wheel given to
+#      pip as a file: pip is never given an SDK name it could resolve from a package index, only the third-party
+#      dependencies (PyYAML) are left to it.
 # In each: `seed --help`, `python -m theseed.cli --help`, `seed-mcp --help`, `seed audit kernel/runtime/examples/mistweir --strict` and
-# `seed nexus --test`, and the packages must come from where that kind of install puts them. `seed-mcp` must start: from
-# the checkout it runs from (editable), or, installed outside any checkout, only with `--checkout` (without it, it exits 2
-# with one line naming the option).
+# `seed nexus --test`, and the packages must come from where that kind of install puts them: pip's record of where each
+# SDK distribution came from must name the package directory or the wheel the check made (tests/installed_from.py).
+# `seed-mcp` must start: from the checkout it runs from (editable), or, installed outside any checkout, only with
+# `--checkout` (without it, it exits 2 with one line naming the option).
 #
 #   sdk/python/check_install.sh [python] [work directory]
 #   SEED_WHEELHOUSE=/path/to/wheels sdk/python/check_install.sh python3.11    # offline: setuptools and PyYAML from there
@@ -115,6 +118,34 @@ pip_in() {        # pip_in <venv> <arguments...>
     "$venv/bin/python" -m pip install --quiet --disable-pip-version-check $INDEX "$@"
 }
 
+installed_from() {   # installed_from <venv> <wheel or package directory...>: pip's record of each SDK distribution
+    venv=$1
+    shift
+    "$venv/bin/python" "$HERE/tests/installed_from.py" "$@"
+}
+
+# install_built_wheels <venv>: the one wheel built for each package, every one given to pip as a file (an SDK name is
+# never given: pip could resolve it from a package index), then shown to be what the environment holds.
+install_built_wheels() {
+    venv=$1
+    set --
+    for package in $PACKAGES the-seed; do
+        count=0
+        for wheel in "$WORK/wheels/$package"/*.whl; do
+            if [ -f "$wheel" ]; then
+                count=$((count + 1))
+                set -- "$@" "$wheel"
+            fi
+        done
+        if [ "$count" -ne 1 ]; then
+            echo "check_install.sh: pip built $count wheels for $package, not one" >&2
+            exit 1
+        fi
+    done
+    pip_in "$venv" "$@"
+    installed_from "$venv" "$@"
+}
+
 commands_in() {   # commands_in <venv> <label>
     venv=$1
     label=$2
@@ -160,16 +191,22 @@ for module in (theseed.core, theseed.mcp):
     assert copy / "sdk" / "python" in Path(module.__file__).resolve().parents, (module.__name__, module.__file__)
 assert tools.REPO_DIR == copy, ("the checkout an editable install serves", tools.REPO_DIR, copy)
 EOF
+set --
+for package in $PACKAGES the-seed; do
+    set -- "$@" "$SOURCES/$package"
+done
+installed_from "$WORK/editable" "$@"
 
-# 2. not editable: wheels built from the copy, then the meta package installed from them
+# 2. not editable: a wheel built from the copy for each package, in a directory of its own, then all of them installed
 "$PYTHON" -m venv "$WORK/regular"
 mkdir "$WORK/wheels"
 for package in $PACKAGES the-seed; do
+    mkdir "$WORK/wheels/$package"
     # shellcheck disable=SC2086
-    "$WORK/regular/bin/python" -m pip wheel --quiet --disable-pip-version-check --no-deps $INDEX -w "$WORK/wheels" \
-        "$SOURCES/$package"
+    "$WORK/regular/bin/python" -m pip wheel --quiet --disable-pip-version-check --no-deps $INDEX \
+        -w "$WORK/wheels/$package" "$SOURCES/$package"
 done
-pip_in "$WORK/regular" --find-links "$WORK/wheels" the-seed
+install_built_wheels "$WORK/regular"
 commands_in "$WORK/regular" "regular"
 "$WORK/regular/bin/python" - "$COPY" "$HERE" <<'EOF'
 import sys

@@ -76,8 +76,9 @@ sdk/python/check_install.sh python3            # the install check, in fresh env
   python -m pip install -e sdk/python/theseed-core -e sdk/python/theseed-fs -e sdk/python/theseed-pack
   ```
 - The meta package `the-seed` depends on every package at `==0.1.0`. A regular (non-editable) install builds wheels
-  from the local paths first, as `sdk/python/check_install.sh` does; such an install, outside a checkout, has no
-  templates to serve, so start `seed-mcp` with `--checkout /path/to/the-seed`.
+  from the local paths first and gives pip those files, as `sdk/python/check_install.sh` does (asked for `the-seed` by
+  name, pip may take a distribution of that name from the package index instead); such an install, outside a
+  checkout, has no templates to serve, so start `seed-mcp` with `--checkout /path/to/the-seed`.
 - Without installing anything: `python kernel/runtime/seed_runtime.py`, `python kernel/runtime/boundary_probe.py`,
   `python scripts/seed_mcp.py` and `python scripts/nexus_convert.py` put the SDK on the path themselves.
 

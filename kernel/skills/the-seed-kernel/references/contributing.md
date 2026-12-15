@@ -126,11 +126,14 @@ sdk/python/check_install.sh python3
 sdk/python/check_install.sh python3.11
 ```
 
-It builds two fresh virtual environments: every package installed editable one by one in dependency order, then the
-meta package installed normally from wheels built from the local paths. In each it runs `seed --help`,
+It builds two fresh virtual environments: every package installed editable one by one in dependency order, and every
+package installed normally from the wheels built from the local paths, each wheel given to pip as a file (pip resolves
+only PyYAML by name, never an SDK name it could take from the package index instead). In each it runs `seed --help`,
 `python -m theseed.cli --help`, `seed-mcp --help`, `seed audit kernel/runtime/examples/mistweir --strict` and
-`seed nexus --test`, checks where the packages were imported from, and that `seed-mcp` outside a checkout refuses to
-start without `--checkout`. It ends with `install check passed`. `SEED_WHEELHOUSE=/path/to/wheels` makes it offline.
+`seed nexus --test`, checks where the packages were imported from and, with `sdk/python/tests/installed_from.py`, that
+pip's record of where each SDK distribution came from names what the check made (the copy's package directory, or the
+wheel it built), and that `seed-mcp` outside a checkout refuses to start without `--checkout`. It ends with
+`install check passed`. `SEED_WHEELHOUSE=/path/to/wheels` makes it offline.
 
 It writes and removes nothing but a directory of its own: a new one (`mktemp -d`) inside the work directory given as
 its second argument (it must exist; by default the temporary directory). It copies the sources there first (the
