@@ -166,7 +166,10 @@ The image (`server/Dockerfile`, built from the repository root) holds the server
 `/opt/the-seed/checkout`:
 
 - base `python:3.11-slim`, pinned by the digest of its multi-platform index; a multi-stage build that installs wheels
-  only;
+  only; from PyPI only the build backend and PyYAML, each pinned by version and SHA-256
+  (`server/requirements-build.txt`, `server/requirements.txt`, fetched with `pip --require-hashes`; PyYAML with a
+  hash for amd64 and one for arm64), the packages built without build isolation so nothing else is fetched;
+  `compose.yaml` never pulls the image (`pull_policy: never`): the run scripts build it from this checkout;
 - runs as `10001:10001` (the Linux and macOS scripts run it as your own uid and gid, so the token is yours, or as
   `SEED_UID:SEED_GID`; the scripts never run it as root);
 - read-only root file system, `/tmp` a tmpfs, every capability dropped, `no-new-privileges`, memory capped at 512 MiB

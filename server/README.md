@@ -8,6 +8,7 @@ server/
 │   ├── src/theseed_server/   app.py（路由、認證、限制）、settings.py、token.py
 │   └── tests/test_server.py
 ├── Dockerfile  Dockerfile.dockerignore  compose.yaml
+├── requirements.txt  requirements-build.txt   映像建置時從 PyPI 拿的東西，以版本與 SHA-256 釘住
 ├── run_linux.sh  run_mac.sh  run_windows.ps1
 ├── tests/test_run_scripts.py     三支啟動腳本對假的 docker 的測試
 └── README.md
@@ -68,7 +69,7 @@ seed-server --root kernel/runtime/examples/mistweir --data ./seed-data
 
 ## Docker
 
-映像只包伺服器與它用到的 SDK 套件（`theseed-core`、`-fs`、`-pack`、`-nexus`、`-mcp`），外加 MCP 工具要提供的範本與規格檔（放在映像裡的 `/opt/the-seed/checkout`）。自己的程式碼只從建置環境（這個倉庫）來，`server/Dockerfile.dockerignore` 只放行這些檔案；PyYAML 與建置工具從 PyPI 取得。
+映像只包伺服器與它用到的 SDK 套件（`theseed-core`、`-fs`、`-pack`、`-nexus`、`-mcp`），外加 MCP 工具要提供的範本與規格檔（放在映像裡的 `/opt/the-seed/checkout`）。自己的程式碼只從建置環境（這個倉庫）來，`server/Dockerfile.dockerignore` 只放行這些檔案。從 PyPI 只拿兩樣東西：建置後端 setuptools（`server/requirements-build.txt`）與 PyYAML（`server/requirements.txt`），都以版本與 SHA-256 釘住、用 `pip --require-hashes` 取得（PyYAML 列了 amd64 與 arm64 兩個 wheel 的雜湊）；套件不經建置隔離建置，所以不會另外抓任何東西，映像只從這些 wheel 安裝（`--no-index`）。`compose.yaml` 設了 `pull_policy: never`：映像由啟動腳本從這個 checkout 建置，compose 絕不從 registry 拉一個同名的映像來跑。
 
 - **基底**：`python:3.11-slim`，以多平台索引的 digest 釘住（amd64 與 arm64 同一個 digest）。
 - **多階段**：第一階段把套件建成 wheel，第二階段只裝 wheel（`--no-index`），不留建置工具與原始碼。

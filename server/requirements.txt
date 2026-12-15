@@ -1,0 +1,5 @@
+# The one third-party package the server installs, pinned by version and SHA-256 (pip --require-hashes): the CPython
+# 3.11 wheels for the two platforms of the base image, linux/amd64 (x86_64) and linux/arm64 (aarch64).
+pyyaml==6.0.4 \
+    --hash=sha256:622aa875fa6533f25fedcffe23079357d65a690d462200afed5d8e9d0e01ebee \
+    --hash=sha256:71bb5b87465d88d1dfc577115af6d435bff9b26f2512936f610c26aa55966028

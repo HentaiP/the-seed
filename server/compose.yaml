@@ -3,7 +3,8 @@
 # every missing or refused one and starting nothing otherwise) and that the data directory neither lies inside nor holds
 # the other two (compared by what each directory is, not by how it is spelled), never run the container as root
 # (SEED_UID and SEED_GID are set, never 0), set the variables below to absolute paths, and hand docker compose the
-# bundle's compose.env as its env file (--env-file), so no .env beside this file is ever read.
+# bundle's compose.env as its env file (--env-file), so no .env beside this file is ever read. The image is never pulled
+# (pull_policy: never): the run scripts build it from this checkout, so no image of that name from a registry is run.
 #
 #   SEED_PACKS   the world-pack root        -> /packs   (read only)
 #   SEED_CONFIG  may hold server.json       -> /config  (read only)
@@ -17,6 +18,7 @@ name: the-seed
 services:
   seed-server:
     image: ${SEED_IMAGE:-the-seed/seed-server:0.1.0}
+    pull_policy: never
     user: "${SEED_UID:-10001}:${SEED_GID:-10001}"
     read_only: true
     mem_limit: 512m

@@ -337,6 +337,15 @@ could break one must go through its choke point.
   `BundleFiles.test_the_health_check_asks_the_server_itself_never_a_proxy` (a table of 30 cases: a server down,
   failing or healthy, five proxy variables or none, a proxy that says ok or fail; the check run as the Dockerfile
   writes it).
+- **The image is built from pinned inputs only.** The base images are pinned by digest; from PyPI the build takes only
+  what a requirements file pins by one version and its SHA-256 hashes, fetched with pip --require-hashes (PyYAML with
+  a hash for each platform of the base image, amd64 and arm64); the packages are built without build isolation, so
+  nothing else is fetched for them, and installed from those wheels alone; and compose never pulls an image of that
+  name (`pull_policy: never`): the run scripts build it from the checkout. Enforced at: `server/Dockerfile` (the build
+  stage), `server/requirements-build.txt`, `server/requirements.txt`, `server/compose.yaml` (`pull_policy`). Held by:
+  `server/tests/test_run_scripts.py` `BundleFiles.test_everything_the_build_takes_from_outside_is_pinned_by_hash` (the
+  bundle's files, and a table of 10 ways of breaking it, each caught),
+  `BundleFiles.test_compose_never_pulls_the_image`.
 
 ## NPC memory and saves (`theseed.memory`, `theseed.session`, `seed play`)
 

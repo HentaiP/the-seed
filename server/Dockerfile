@@ -3,11 +3,15 @@
 #   docker build -f server/Dockerfile -t the-seed/seed-server:0.1.0 .          (from the repository root)
 #
 # The base is pinned by the digest of the multi-platform index of python:3.11-slim (amd64 and arm64 alike). Our own
-# code comes from the build context only (server/Dockerfile.dockerignore lets in nothing else); PyYAML and the build
-# tools come from PyPI. The server runs as an unprivileged user, the root file system can be read only, and the health
-# check asks /health, which is ok only while the mounted pack root audits cleanly: it asks the server itself on the
-# container's loopback (http.client), never through a proxy the container's environment names (docker passes its
-# client's proxy settings on), which could answer for a server that is down or hide one that is healthy.
+# code comes from the build context only (server/Dockerfile.dockerignore lets in nothing else). From PyPI come only
+# the build backend (server/requirements-build.txt) and PyYAML (server/requirements.txt), each pinned by version and
+# SHA-256 and fetched with pip --require-hashes: the packages are built without build isolation, so nothing else is
+# fetched for them, and the image installs from those wheels alone (--no-index). compose.yaml never pulls the image
+# either (pull_policy: never): the run scripts build it from this checkout. The server runs as an unprivileged user,
+# the root file system can be read only, and the health check asks /health, which is ok only while the mounted pack
+# root audits cleanly: it asks the server itself on the container's loopback (http.client), never through a proxy the
+# container's environment names (docker passes its client's proxy settings on), which could answer for a server that
+# is down or hide one that is healthy.
 
 FROM python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34 AS build
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_CACHE_DIR=1 PYTHONDONTWRITEBYTECODE=1
@@ -18,10 +22,12 @@ COPY sdk/python/theseed-pack/ sdk/python/theseed-pack/
 COPY sdk/python/theseed-nexus/ sdk/python/theseed-nexus/
 COPY sdk/python/theseed-mcp/ sdk/python/theseed-mcp/
 COPY server/seed-server/ server/seed-server/
-RUN python -m pip wheel --no-deps --wheel-dir /wheels \
+COPY server/requirements-build.txt server/requirements.txt server/
+RUN python -m pip install --require-hashes --no-deps --root-user-action=ignore -r server/requirements-build.txt \
+ && python -m pip wheel --no-deps --no-build-isolation --wheel-dir /wheels \
         sdk/python/theseed-core sdk/python/theseed-fs sdk/python/theseed-pack sdk/python/theseed-nexus \
         sdk/python/theseed-mcp server/seed-server \
- && python -m pip download --only-binary=:all: --dest /wheels "pyyaml==6.0.4"
+ && python -m pip download --require-hashes --no-deps --only-binary=:all: --dest /wheels -r server/requirements.txt
 # The checkout the MCP tools serve templates and specs from: those files of the repository and nothing else.
 COPY templates/ /checkout/templates/
 COPY kernel/KERNEL_SPEC.md kernel/world-pack.schema.yaml kernel/sensory-bus.schema.yaml \

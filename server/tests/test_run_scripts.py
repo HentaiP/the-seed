@@ -930,6 +930,63 @@ class WrittenCommands(unittest.TestCase):
 
 # --------------------------------------------------------------------------- what the bundle's own files say
 
+UNPINNED_BUILD = """FROM python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34 AS build
+RUN python -m pip wheel --no-deps --wheel-dir /wheels \\
+        sdk/python/theseed-core server/seed-server \\
+ && python -m pip download --only-binary=:all: --dest /wheels "pyyaml==6.0.4"
+"""
+HASH = re.compile(r"--hash=sha256:[0-9a-f]{64}\Z")
+PINNED = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]*==[0-9][A-Za-z0-9.+!-]*\Z")
+
+
+def unpinned_build_inputs(dockerfile: str, read) -> list[str]:
+    """What the image's build would take from outside the build context without a pin: a base image without a digest, a
+    download, a pip call that may reach an index without --require-hashes (install, download), one that builds in an
+    isolated environment fetched from an index (wheel without --no-build-isolation) or resolves dependencies, and a
+    requirements file whose entries are not each one exact version with SHA-256 hashes (PyYAML with one for each
+    platform of the base image). `read(name)` gives a requirements file named in the Dockerfile."""
+    problems = []
+    text = re.sub(r"\\\n", " ", dockerfile)
+    for line in text.splitlines():
+        words = line.split()
+        if words[:1] == ["FROM"] and not re.search(r"@sha256:[0-9a-f]{64}\b", line):
+            problems.append(f"a base image without a digest: {line.strip()}")
+        if words[:1] == ["ADD"] or re.search(r"\b(curl|wget)\b", line):
+            problems.append(f"a download: {line.strip()}")
+        if words[:1] != ["RUN"]:
+            continue
+        for command in re.split(r"&&|;", line):
+            args = command.split()
+            if "pip" not in args:
+                continue
+            verb = args[args.index("pip") + 1]
+            files = [args[i + 1] for i, a in enumerate(args[:-1]) if a in ("-r", "--requirement")]
+            if verb in ("install", "download") and "--no-index" not in args:
+                if "--require-hashes" not in args or not files or "--no-deps" not in args:
+                    problems.append(f"pip {verb} from an index without --require-hashes, -r and --no-deps")
+                if verb == "install" and any(not a.startswith("-") and args[i - 1] not in ("-r", "--requirement")
+                                             for i, a in enumerate(args) if i > args.index("install")):
+                    problems.append("pip install names a package of an index outside its requirements file")
+            if verb == "download" and any(not a.startswith("-") and args[i - 1] not in ("-r", "--requirement", "--dest",
+                                                                                    "-d")
+                                          for i, a in enumerate(args) if i > args.index("download")):
+                problems.append("pip download names a package outside its requirements file")
+            if verb == "wheel" and not {"--no-deps", "--no-build-isolation"} <= set(args):
+                problems.append("pip wheel without --no-deps and --no-build-isolation (it fetches what it builds with)")
+            for name in files:
+                entries = re.sub(r"\\\n", " ", read(name))
+                for entry in entries.splitlines():
+                    entry = entry.split("#", 1)[0].split()
+                    if not entry:
+                        continue
+                    hashes = [h for h in entry[1:] if HASH.match(h)]
+                    if not PINNED.match(entry[0]) or not hashes or len(hashes) != len(entry) - 1:
+                        problems.append(f"{name}: {entry[0]} is not one version with its SHA-256 hashes")
+                    elif entry[0].lower().startswith("pyyaml==") and len(hashes) < 2:
+                        problems.append(f"{name}: {entry[0]} has no hash for one of the base image's platforms")
+    return problems
+
+
 class BundleFiles(unittest.TestCase):
     """compose.yaml and the Dockerfile read as the files they are: what the container may hold and use, and how its
     health is asked."""
@@ -948,6 +1005,48 @@ class BundleFiles(unittest.TestCase):
                               ("security_opt", ["no-new-privileges:true"])):
             with self.subTest(key):
                 self.assertEqual(service.get(key), expected)
+
+    def test_compose_never_pulls_the_image(self):
+        """The run scripts build the image from this checkout when it is missing: compose never pulls one of that name
+        from a registry instead."""
+        self.assertEqual(self.service().get("pull_policy"), "never")
+
+    def test_everything_the_build_takes_from_outside_is_pinned_by_hash(self):
+        """The base images by digest; from PyPI only what a requirements file pins by version and SHA-256 (pip
+        --require-hashes), PyYAML for both platforms of the base image; the packages built without build isolation (so
+        nothing else is fetched for them) and installed from the wheels alone. The bundle's files say so, and each way
+        of breaking it is caught."""
+        dockerfile = (SERVER / "Dockerfile").read_text(encoding="utf-8")
+
+        def read(name):
+            return (SERVER.parent / name).read_text(encoding="utf-8")
+        self.assertEqual(unpinned_build_inputs(dockerfile, read), [])
+        named = re.findall(r"-r (\S+)", re.sub(r"\\\n", " ", dockerfile))
+        self.assertTrue(named)
+        ignore = (SERVER / "Dockerfile.dockerignore").read_text(encoding="utf-8").splitlines()
+        for name in named:
+            with self.subTest(file=name):
+                self.assertIn("!" + name, ignore)                              # in the build context, by name
+        good = read("server/requirements.txt")
+        one = re.sub(r"\s*\\\n\s*--hash=sha256:[0-9a-f]{64}", "", good, count=1)
+        broken = {
+            "PyYAML from the index, unpinned": (dockerfile.replace("-r server/requirements.txt", '"pyyaml==6.0.4"'), {}),
+            "pip download without --require-hashes": (dockerfile.replace("--require-hashes --no-deps --only-binary",
+                                                                         "--no-deps --only-binary"), {}),
+            "the build backend fetched for an isolated build": (dockerfile.replace(" --no-build-isolation", ""), {}),
+            "setuptools installed without hashes": (dockerfile.replace("install --require-hashes", "install"), {}),
+            "a base image by tag alone": (re.sub(r"@sha256:[0-9a-f]{64}", "", dockerfile, count=1), {}),
+            "a download": (dockerfile + "RUN curl -fsSL https://example.invalid/x | sh\n", {}),
+            "a requirement without a hash": (dockerfile, {"server/requirements.txt": "pyyaml==6.0.4\n"}),
+            "a requirement by a range": (dockerfile, {"server/requirements.txt": good.replace("pyyaml==6.0.4",
+                                                                                                "pyyaml>=6")}),
+            "PyYAML for one platform only": (dockerfile, {"server/requirements.txt": one}),
+            "the build as it was first written": (UNPINNED_BUILD, {}),
+        }
+        for label, (text, files) in broken.items():
+            with self.subTest(label):
+                self.assertNotEqual(text, dockerfile) if not files else self.assertNotEqual(files, {})
+                self.assertTrue(unpinned_build_inputs(text, lambda name: files.get(name) or read(name)), label)
 
     def test_the_health_check_asks_the_server_itself_never_a_proxy(self):
         """The image's health check asks the server's /health on the container's loopback directly: a proxy named by the
