@@ -603,30 +603,31 @@ could break one must go through its choke point.
 - **A core is never believed as read.** What a store hands out as an NPC's core impressions is laid out as the rules
   lay out a core: the title, the hand-written lines under their heading, then each section the rules write. Under the
   engine-confirmed heading it shows only the line the rules write for a witnessed event of the NPC's ledger (one id,
-  the event's own text); under the other sections of the rules only lines whose cited ids the ledger holds; a line the
-  rules did not write, under a section they write, is not shown at all; and every hand-written line standing outside
-  those sections as one line (every line break in it a space) that no reader takes for a heading (the # marks it
-  starts with go, a line of only = and - goes). A heading behind any character a reader skips (`visible_form`: a
-  format character, the combining grapheme joiner, a variation selector, a filler) is read as the heading it looks
-  like, so what a forged one holds is checked as such. No line but a heading names a section the rules write (the
-  facts, the impressions of people, the author's settings, the inferences), in any spelling a reader reads as that
-  name (compatibility forms folded, combining and enclosing marks, spaces and what a reader skips left out: behind a
-  skipped character, after a quote mark, at the end of a line of ids, as a bold label), and no line outside the
-  engine-confirmed section says what the engine says of what it confirmed (`引擎確認`); such a line is dropped, and an
-  event whose line would be one gets no line of a rebuilt core (it stays a memory to recall). The title and the
-  hand-written heading are left out of that rule on purpose: what a forged one would head is trusted no more than any
-  hand-written line, and 手寫 is an everyday word. A core the rules wrote comes back as it is. A rebuilt core keeps
-  hand-written lines the same way, so a forged heading never survives a consolidation either. Enforced at:
-  `theseed.memory.consolidation.shown_core` (called by `InMemoryStore.core` and `SqliteStore.core`),
-  `theseed.memory.consolidation._claims` (through `_letters`; used by `shown_core`, `_hand` and `build_core`), `_hand`
-  and `_heading` (used by `hand_lines`, `shown_core` and `confirmed_problem`). Held by:
-  `sdk/python/tests/test_memory.py` `CoreAsReadTests.test_a_core_is_shown_only_as_far_as_its_ledger_holds_it` (33
-  forged cores x 2 stores, and a core the rules wrote),
-  `CoreAsReadTests.test_a_hand_line_that_reads_as_a_heading_never_survives_a_rebuild_as_one` (33 x 2 stores), each
-  read the way any reader may split it, with what a reader skips left out,
-  `CoreAsReadTests.test_a_line_the_rules_did_not_write_under_one_of_their_sections_is_not_shown` (4 sections x 5
-  spellings x 2 stores) and `CoreAsReadTests.test_an_event_whose_text_names_a_section_gets_no_line_of_the_core` (2
-  stores); `sdk/python/tests/test_session_memory.py`
+  the event's own text); a line the engine did not write there is not shown at all; under the other sections of the
+  rules only lines whose cited ids the ledger holds; and every hand-written line, wherever else it stood (a note a
+  person appended under the last section included), under the hand-written heading, where a rebuild keeps it too, as
+  one line (every line break in it a space) that no reader takes for a heading (the # marks it starts with go, a line
+  of only = and - goes). A heading behind any character a reader skips (`visible_form`: a format character, the
+  combining grapheme joiner, a variation selector, a filler) is read as the heading it looks like, so what a forged
+  one holds is checked as such. No line but a heading names a section the rules write (the facts, the impressions of
+  people, the author's settings, the inferences), in any spelling a reader reads as that name (compatibility forms
+  folded, combining and enclosing marks, spaces and what a reader skips left out: behind a skipped character, after a
+  quote mark, at the end of a line of ids, as a bold label), and no line outside the engine-confirmed section says
+  what the engine says of what it confirmed (`引擎確認`); such a line is dropped, and an event whose line would be one
+  gets no line of a rebuilt core (it stays a memory to recall). The title and the hand-written heading are left out of
+  that rule on purpose: what a forged one would head is trusted no more than any hand-written line, and 手寫 is an
+  everyday word. A core the rules wrote comes back as it is. A rebuilt core keeps hand-written lines the same way, so
+  a forged heading never survives a consolidation either. Enforced at: `theseed.memory.consolidation.shown_core`
+  (called by `InMemoryStore.core` and `SqliteStore.core`), `theseed.memory.consolidation._claims` (through `_letters`;
+  used by `shown_core`, `_hand` and `build_core`), `_hand` and `_heading` (used by `hand_lines`, `shown_core` and
+  `confirmed_problem`). Held by: `sdk/python/tests/test_memory.py`
+  `CoreAsReadTests.test_a_core_is_shown_only_as_far_as_its_ledger_holds_it` (33 forged cores x 2 stores, and a core
+  the rules wrote), `CoreAsReadTests.test_a_hand_line_that_reads_as_a_heading_never_survives_a_rebuild_as_one` (33 x 2
+  stores), each read the way any reader may split it, with what a reader skips left out,
+  `CoreAsReadTests.test_a_line_the_rules_did_not_write_is_never_shown_under_one_of_their_sections` (4 sections x 5
+  spellings x 2 stores), `CoreAsReadTests.test_a_note_appended_to_a_core_the_rules_wrote_is_shown_and_kept_as_a_note`
+  (2 stores) and `CoreAsReadTests.test_an_event_whose_text_names_a_section_gets_no_line_of_the_core` (2 stores);
+  `sdk/python/tests/test_session_memory.py`
   `WhatTheModelsSeeTests.test_a_core_forged_in_a_save_never_brings_an_unconfirmed_fact_into_a_request`.
 - **A day is consolidated only after the world save of what ended it.** When the world's main cycle completes a loop
   in a turn or a wait, every NPC that keeps memory is consolidated at the start of the next `act()` or `advance()`,

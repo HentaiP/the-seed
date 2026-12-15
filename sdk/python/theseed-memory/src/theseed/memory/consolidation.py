@@ -182,10 +182,11 @@ def shown_core(core: str, events: dict, ids: set) -> str:
     out a core (`build_core`): the title, the hand-written lines, then each section the rules write, a blank line before
     each heading, a section left empty left out. Under the engine-confirmed heading only the line the rules write for
     a witnessed event of the ledger (`events`, the recallable events by id: one id, the event's own text, nothing
-    else); under the other sections of the rules only lines ending in event ids, every id one of the ledger's (`ids`):
-    a line the rules did not write, under a section they write, goes; every hand-written line that stands outside
-    those sections under the hand-written heading, as `_hand` makes it (one line, never a heading), with any line
-    ending in ids that stood there; and no line but a heading that names a section the rules write, nor one outside the
+    else: a line the engine did not write there is not shown at all); under the other sections of the rules only lines
+    ending in event ids, every id one of the ledger's (`ids`); every hand-written line, wherever else it stood (a note
+    a person appended under the last section included), under the hand-written heading, as `_hand` makes it (one line,
+    never a heading), where a rebuild keeps it too (`hand_lines`), with any line ending in ids that stood outside the
+    sections of the rules; and no line but a heading that names a section the rules write, nor one outside the
     engine-confirmed section that says what the engine says of what it confirmed (`_claims`). A heading written twice
     is one section. A core the rules wrote comes back as it is."""
     kept: dict[str, list[str]] = {heading: [] for heading in (SECTION_HAND,) + RULE_SECTIONS}
@@ -199,7 +200,7 @@ def shown_core(core: str, events: dict, ids: set) -> str:
             continue
         sources = _sources(line.strip())
         if sources is None:                           # a person's line: shown as one, under the heading that says so,
-            hand = None if section in RULE_SECTIONS else _hand(line)    # never under a section the rules write
+            hand = None if section == SECTION_FACTS else _hand(line)    # never as what the engine confirmed
             if hand is not None:
                 kept[SECTION_HAND].append(hand)
             continue

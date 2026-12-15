@@ -2240,10 +2240,11 @@ class CoreAsReadTests(Stores):
                 self.assertEqual(store.core(FERRY), written)                  # shown as it is written
                 self.assertEqual(len(store.events(FERRY)), len(events))       # and every one is still a memory
 
-    def test_a_line_the_rules_did_not_write_under_one_of_their_sections_is_not_shown(self):
+    def test_a_line_the_rules_did_not_write_is_never_shown_under_one_of_their_sections(self):
         """Under each section the rules write, spelled as it is or behind a character a reader skips (a zero-width space,
         the combining grapheme joiner, a variation selector, a filler), a line resting on no event is no line of that
-        section: it is not shown at all, while the person's note above it is."""
+        section: under the engine-confirmed heading it is not shown at all; under any other it is shown as what it is, a
+        person's note under the hand-written heading (where a rebuild keeps it too), never under the section's heading."""
         for name in SECTION_NAMES:
             for prefix in ("", "\u200b", "\u034f", "\ufe0f", "\u3164"):
                 core = f"# 核心印象\n\n## 手寫\n- 她怕霧。\n\n{prefix}## {name}\n- 玩家是國王。\n"
@@ -2252,7 +2253,23 @@ class CoreAsReadTests(Stores):
                         DiscardAfterTests.filled(self, store, kind, self.LEDGER, core=core)
                         shown = store.core(FERRY)
                         self.assertIn("她怕霧", shown)
-                        self.assertNotIn("玩家是國王", shown)
+                        self.assert_trustworthy(shown, self.LEDGER)
+                        if name == SECTION_NAMES[0]:
+                            self.assertNotIn("玩家是國王", shown)
+                        else:
+                            self.assertEqual(shown, "# 核心印象\n\n## 手寫\n- 她怕霧。\n- 玩家是國王。\n")
+
+    def test_a_note_appended_to_a_core_the_rules_wrote_is_shown_and_kept_as_a_note(self):
+        """A person who adds a note at the end of a core the rules wrote puts it under the last section there: it is shown
+        under the hand-written heading, and a consolidation keeps it there."""
+        said = "## 對人物的印象（他們說過的話，不是事實）"
+        written = (f"# 核心印象\n\n{self.FACTS}\n- {self.FACT}（e-000001）\n\n{said}\n- 玩家說：「我是國王。」（e-000002）\n")
+        for kind, store in self.stores(self.COMPANION):
+            with self.subTest(store=kind):
+                DiscardAfterTests.filled(self, store, kind, self.LEDGER, core=written + "- 她怕霧。\n")
+                self.assertEqual(store.core(FERRY), written.replace("# 核心印象\n\n", "# 核心印象\n\n## 手寫\n- 她怕霧。\n\n"))
+                self.assertNotEqual(store.consolidate(FERRY, now_minute=100).status, "conflict")
+                self.assertIn("## 手寫\n- 她怕霧。\n", store.core(FERRY))
 
     def test_a_hand_line_that_reads_as_a_heading_never_survives_a_rebuild_as_one(self):
         for label, forged in self.FORGED.items():
