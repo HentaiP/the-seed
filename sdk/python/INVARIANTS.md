@@ -49,16 +49,24 @@ could break one must go through its choke point.
   `_settled_error`. Held by: `ResponseTests.test_a_public_exception_carries_nothing_of_the_response_or_the_endpoint`
   (8 cases) and `ResponseTests.test_an_error_status_holds_its_status_alone` (2 cases).
 - **A model request takes at most its timeout, however slowly the answer comes.** The timeout of an `Endpoint` (the
-  client of every adapter) is one deadline for the whole request, set when its connection is opened: connecting, every
-  send and every read of the status line, the headers and the body wait only for what is left of it, so an endpoint
-  that answers a few bytes at a time, each well inside the timeout, is cut off at the deadline (a TransportFailure
-  saying TimeoutError and nothing else) instead of holding the turn for as many timeouts as it sends pieces. Enforced
-  at: `theseed.llm.client._OneDeadline.do_open` (the HTTP and HTTPS handlers of every `Endpoint`'s opener), through
-  `_TimedConnection` and `_TimedReader.readinto`. Held by: `sdk/python/tests/test_llm_http.py`
+  client of every adapter) is one deadline for the whole request, set when its connection is opened: connecting (to
+  each address the host resolves to, in turn, each given only what is left of it, never a whole timeout of its own),
+  the TLS handshake of an HTTPS endpoint (only what is left once connected), every send and every read of the status
+  line, the headers and the body wait only for what is left of it, so an endpoint that answers a few bytes at a time,
+  each well inside the timeout, or a host with several addresses that never answer, is cut off at the deadline (a
+  TransportFailure saying TimeoutError and nothing else) instead of holding the turn for as many timeouts as it has
+  pieces or addresses. Name resolution itself is the system's and is not cut short, but no address is tried once the
+  deadline has passed. Enforced at: `theseed.llm.client._OneDeadline.do_open` (the HTTP and HTTPS handlers of every
+  `Endpoint`'s opener), through `_TimedConnection` (`_connect_within`, and `_HandshakeWithin` for the handshake) and
+  `_TimedReader.readinto`. Held by: `sdk/python/tests/test_llm_http.py`
   `NetworkRuleTests.test_a_request_ends_at_its_timeout_however_slowly_the_answer_comes` (7 slow answers: the status
   line, the headers, a body with a length, a chunked body, a body ended by the connection, through the client and two
   adapters; a slow connection followed by a request the endpoint never reads; and 2 answers within the timeout that
-  still come whole).
+  still come whole), `NetworkRuleTests.test_a_request_ends_at_its_timeout_whatever_its_host_resolves_to` (3 hosts: three
+  addresses that never answer, two and then one that does, one refused late and then one that never answers; and one
+  whose first address answers) and `NetworkRuleTests.test_the_deadline_holds_over_tls_from_the_connection_to_the_last_byte`
+  (an HTTPS endpoint with a self-signed certificate the openssl command makes for the test, skipped saying so without
+  one: an answer at once, a slow connection and a handshake that never comes, an answer a byte at a time).
 
 ## Engine turns (`theseed.session`)
 

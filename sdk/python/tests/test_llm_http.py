@@ -206,6 +206,113 @@ def bytewise(data: bytes) -> list[bytes]:
     return [data[i:i + 1] for i in range(len(data))]
 
 
+#: Addresses of TEST-NET-1 (RFC 5737): a host the stand-in resolver below names by them is one that never answers, or
+#: (SLOW_REFUSAL) one that refuses the connection, but only after 0.8 seconds.
+UNREACHABLE = ("192.0.2.1", "192.0.2.2", "192.0.2.3")
+SLOW_REFUSAL = "192.0.2.9"
+
+
+@contextlib.contextmanager
+def resolving(name: str, addresses: list[str]):
+    """`name` resolved to `addresses` (in that order) and every other name as it is; a connection to an address of
+    UNREACHABLE waits as long as its socket's timeout lets it (at most five seconds), then fails as an unanswered one
+    does; one to SLOW_REFUSAL is refused after 0.8 seconds. Nothing leaves this machine: those addresses are never
+    really connected to."""
+    import socket
+    real_resolve, real_connect = socket.getaddrinfo, socket.socket.connect
+
+    def resolve(host, port, *args, **kwargs):
+        if host != name:
+            return real_resolve(host, port, *args, **kwargs)
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (address, port)) for address in addresses]
+
+    def connect(sock, address):
+        if address[0] in UNREACHABLE:
+            time.sleep(min(sock.gettimeout() or 5, 5))
+            raise TimeoutError("timed out")
+        if address[0] == SLOW_REFUSAL:
+            time.sleep(0.8)
+            raise ConnectionRefusedError("refused")
+        return real_connect(sock, address)
+    with mock.patch("socket.getaddrinfo", resolve), mock.patch.object(socket.socket, "connect", connect):
+        yield
+
+
+def self_signed(case: unittest.TestCase) -> Path:
+    """A directory holding cert.pem and key.pem: a self-signed certificate for 127.0.0.1 made now with the openssl
+    command (the test is skipped, saying why, when there is none or it cannot make one), removed after the test."""
+    import shutil
+    import subprocess
+    import tempfile
+    openssl = shutil.which("openssl")
+    if openssl is None:
+        case.skipTest("no openssl command to make a self-signed certificate with")
+    where = Path(tempfile.mkdtemp(prefix="seed-tls-"))
+    case.addCleanup(shutil.rmtree, where, True)
+    done = subprocess.run([openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                           "-keyout", str(where / "key.pem"), "-out", str(where / "cert.pem"), "-subj", "/CN=127.0.0.1",
+                           "-addext", "subjectAltName=IP:127.0.0.1"], capture_output=True, timeout=120)
+    if done.returncode != 0:
+        case.skipTest("openssl could not make a self-signed certificate: "
+                      + done.stderr.decode("utf-8", "replace").strip()[-160:])
+    return where
+
+
+def tls_server(case: unittest.TestCase, certificate: Path, pieces: list[bytes] | None, pause: float = 0.0) -> int:
+    """A local TLS server (127.0.0.1) for one connection, with the certificate of `certificate`: with `pieces` None it
+    takes the connection and never says a word (the handshake never comes); otherwise it completes the handshake, reads
+    one request whole and sends `pieces` with `pause` seconds before each, then closes. Its port."""
+    import socket
+    import ssl
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(str(certificate / "cert.pem"), str(certificate / "key.pem"))
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(4)
+    case.addCleanup(server.close)
+    held = []
+
+    def serve():
+        try:
+            connection, _ = server.accept()
+        except OSError:
+            return
+        if pieces is None:
+            held.append(connection)
+            return
+        with connection:
+            connection.settimeout(10)
+            try:
+                tls = context.wrap_socket(connection, server_side=True)
+            except OSError:                          # the client gave up during the handshake
+                return
+            with tls:
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    chunk = tls.recv(65536)
+                    if not chunk:
+                        return
+                    data += chunk
+                head, _, body = data.partition(b"\r\n\r\n")
+                length = re.search(rb"(?im)^content-length:\s*(\d+)", head)
+                while length and len(body) < int(length.group(1)):
+                    chunk = tls.recv(65536)
+                    if not chunk:
+                        return
+                    body += chunk
+                for piece in pieces:
+                    time.sleep(pause)
+                    try:
+                        tls.sendall(piece)
+                    except OSError:
+                        return
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    case.addCleanup(thread.join, 30)
+    case.addCleanup(lambda: [connection.close() for connection in held])
+    return server.getsockname()[1]
+
+
 class NetworkRuleTests(unittest.TestCase):
     """Every rule of the shared client, as one adapter or another meets it."""
 
@@ -467,13 +574,13 @@ class NetworkRuleTests(unittest.TestCase):
             accepting = threading.Thread(target=lambda: held.append(server.accept()[0]), daemon=True)
             accepting.start()
             self.addCleanup(lambda: [connection.close() for connection in held])
-            real = socket.create_connection
+            real = socket.socket.connect
 
-            def slow_connect(*args, **kwargs):
+            def slow_connect(sock, address):
                 time.sleep(0.8)                                  # most of the time goes in connecting
-                return real(*args, **kwargs)
+                return real(sock, address)
             started = time.monotonic()
-            with mock.patch("socket.create_connection", slow_connect), \
+            with mock.patch.object(socket.socket, "connect", slow_connect), \
                     self.assertRaises(urllib.error.URLError) as caught:
                 Endpoint(f"http://127.0.0.1:{server.getsockname()[1]}/v1", timeout=1.0).post(
                     "x", b"x" * (64 << 20), "application/octet-stream")
@@ -485,6 +592,66 @@ class NetworkRuleTests(unittest.TestCase):
             with self.subTest(label):
                 port = slow_server(self, pieces, 0.05 if len(pieces) > 1 else 0)
                 self.assertEqual(Endpoint(f"http://127.0.0.1:{port}/v1", timeout=limit).post_json("x", {}), {})
+
+    def test_a_request_ends_at_its_timeout_whatever_its_host_resolves_to(self):
+        """The one deadline covers every address the host resolves to: an address that never answers takes what is left
+        of the request's time, never a whole timeout of its own, so a host with several of them, or with a working one
+        after them, is given up at the deadline (a TransportFailure saying TimeoutError)."""
+        import socket
+        answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+        timeout = 1.0
+        for label, addresses in (("three addresses that never answer", list(UNREACHABLE)),
+                                 ("two that never answer, then one that does", [*UNREACHABLE[:2], "127.0.0.1"]),
+                                 ("one refused after most of the time, then one that never answers",
+                                  [SLOW_REFUSAL, UNREACHABLE[0]])):
+            with self.subTest(label), resolving("seed-model.invalid", addresses):
+                listener = socket.socket()                   # connected to, if it is reached in time at all
+                listener.bind(("127.0.0.1", 0))
+                listener.listen(4)
+                self.addCleanup(listener.close)
+                port = listener.getsockname()[1]
+                started = time.monotonic()
+                with self.assertRaises(urllib.error.URLError) as caught:
+                    Endpoint(f"http://seed-model.invalid:{port}/v1", timeout=timeout).post_json("x", {})
+                self.assertLess(time.monotonic() - started, timeout + 0.6, "an address got a whole timeout of its own")
+                self.assertIn("TimeoutError", error_category(caught.exception))
+        with self.subTest("one that answers, first"), resolving("seed-model.invalid", ["127.0.0.1", *UNREACHABLE]):
+            port = raw_server(self, answer)
+            self.assertEqual(Endpoint(f"http://seed-model.invalid:{port}/v1", timeout=timeout).post_json("x", {}), {})
+
+    def test_the_deadline_holds_over_tls_from_the_connection_to_the_last_byte(self):
+        """Over HTTPS (a local endpoint with a self-signed certificate made for the test), the handshake waits only for
+        what is left of the request's time after connecting, and the answer is read within the same deadline: a slow
+        connection followed by a handshake that never comes, and an answer sent a byte at a time, each end at the
+        deadline; an answer that comes at once is read as it is."""
+        import socket
+        import ssl
+        certificate = self_signed(self)
+        trusted = lambda *args, **kwargs: ssl.create_default_context(cafile=str(certificate / "cert.pem"))
+        answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+        timeout = 1.0
+        with mock.patch("ssl._create_default_https_context", trusted):
+            with self.subTest("an answer at once"):
+                port = tls_server(self, certificate, [answer])
+                self.assertEqual(Endpoint(f"https://127.0.0.1:{port}/v1", timeout=timeout).post_json("x", {}), {})
+            real_connect = socket.socket.connect
+
+            def slow_connect(sock, address):
+                time.sleep(0.9)                               # most of the time goes in connecting
+                return real_connect(sock, address)
+            for label, pieces, slow in (("a slow connection, then a handshake that never comes", None, True),
+                                        ("an answer a byte at a time", bytewise(answer), False)):
+                with self.subTest(label):
+                    port = tls_server(self, certificate, pieces, pause=0.1)
+                    endpoint = Endpoint(f"https://127.0.0.1:{port}/v1", timeout=timeout)
+                    started = time.monotonic()
+                    with contextlib.ExitStack() as stack:
+                        if slow:
+                            stack.enter_context(mock.patch.object(socket.socket, "connect", slow_connect))
+                        with self.assertRaises(urllib.error.URLError) as caught:
+                            endpoint.post_json("x", {})
+                    self.assertLess(time.monotonic() - started, timeout + 0.6, "waited past the deadline")
+                    self.assertIn("TimeoutError", error_category(caught.exception))
 
     def test_the_key_comes_from_a_seed_variable_only(self):
         with mock.patch.dict(os.environ, {"SEED_LLM_API_KEY": "a", "SEED_VOICE_KEY": "b", "OPENAI_API_KEY": "c"}, clear=True):

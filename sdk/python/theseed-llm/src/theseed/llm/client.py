@@ -4,9 +4,10 @@ Every adapter that talks to a model service (`OpenAICompatible` here, the embedd
 adapters elsewhere in this package) sends its requests through an `Endpoint`, and these are its rules: requests go to the
 configured endpoint only, built from its parsed parts (scheme, authority, path and query; userinfo and a fragment are
 refused when the endpoint is configured); redirects are refused; proxies from the environment are ignored; the timeout is
-one deadline for the whole request (connecting, sending, the status line, the headers and every byte of the body each
-wait only for what is left of it), never a limit on each read that an answer dripped a few bytes at a time would
-stretch without end; the key comes
+one deadline for the whole request (connecting to every address the host resolves to in turn, the TLS handshake,
+sending, the status line, the headers and every byte of the body each wait only for what is left of it), never a
+limit on each read, or on each address, that an answer dripped a few bytes at a time, or a host with several
+addresses that never answer, would stretch without end; the key comes
 from SEED_LLM_API_KEY or another variable named SEED_<NAME> (`resolve_api_key`), and is sent as a bearer token and never
 shown; every request says `User-Agent: the-seed/<version>` (`USER_AGENT`) unless a `user_agent` replaces it, never the
 library's own; extra headers (`check_headers`) are sent as configured, never shown, and `{session}` in one of their
@@ -31,6 +32,7 @@ import math
 import os
 import re
 import secrets
+import socket
 import time
 import urllib.error
 import urllib.parse
@@ -385,17 +387,64 @@ class _TimedResponse(http.client.HTTPResponse):
         self.fp = io.BufferedReader(_TimedReader(self.fp.detach(), sock, deadline))
 
 
+class _HandshakeWithin:
+    """The SSL context of an HTTPS connection made with one deadline: right before the handshake the socket is given
+    only what is left of the request's time, so connecting and the handshake together never take longer than it (the
+    library would let the handshake wait for the timeout left when connecting began). Everything else is the context's
+    own."""
+
+    def __init__(self, context, deadline: float):
+        self._context, self._deadline = context, deadline
+
+    def wrap_socket(self, sock, *args, **kwargs):
+        sock.settimeout(_time_left(self._deadline))
+        return self._context.wrap_socket(sock, *args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._context, name)
+
+
 class _TimedConnection:
-    """An HTTP(S) connection made for one request with one deadline: connecting and every send wait only for what is
-    left of the request's time, and the answer is read through a `_TimedResponse` (mixed into the library's classes)."""
+    """An HTTP(S) connection made for one request with one deadline: connecting (to every address the host resolves to,
+    in turn), the TLS handshake and every send wait only for what is left of the request's time, and the answer is read
+    through a `_TimedResponse` (mixed into the library's classes)."""
 
     def __init__(self, *args, deadline: float, **kwargs):
         super().__init__(*args, **kwargs)
         self._deadline = deadline
         self.response_class = functools.partial(_TimedResponse, deadline=deadline)
+        self._create_connection = self._connect_within
+        context = getattr(self, "_context", None)
+        if context is not None:                          # HTTPS: its handshake waits only for what is left
+            self._context = _HandshakeWithin(context, deadline)
+
+    def _connect_within(self, address, timeout=None, source_address=None, *args, **kwargs):
+        """What `socket.create_connection` does, within the deadline: the host is resolved once and its addresses are
+        tried in turn, each with only what is left of the request's time (the library gives each one a whole timeout,
+        so a host with several addresses that never answer would hold a request for a multiple of it). Name resolution
+        is the system's own and is not cut short, but nothing is tried once the deadline has passed. The last failure
+        is raised when no address could be connected to."""
+        host, port = address[0], address[1]
+        failure = None
+        for family, kind, protocol, _name, where in socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM):
+            left = _time_left(self._deadline)
+            sock = socket.socket(family, kind, protocol)
+            try:
+                sock.settimeout(left)
+                if source_address:
+                    sock.bind(source_address)
+                sock.connect(where)
+            except OSError as error:
+                sock.close()
+                failure = error
+                continue
+            return sock
+        if failure is not None:
+            raise failure
+        raise OSError("the host resolves to no address")
 
     def connect(self) -> None:
-        self.timeout = _time_left(self._deadline)
+        self.timeout = _time_left(self._deadline)   # what the library's own code may still read; the deadline decides
         super().connect()
 
     def send(self, data) -> None:
