@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -733,6 +734,47 @@ RunWindows_powershell = powershell_case("powershell.exe")      # Windows PowerSh
 RunWindows_pwsh = powershell_case("pwsh")                      # PowerShell 7, when installed
 
 del ShellScript, PowerShellScript, ScriptCase     # bases only: the cases above run them
+
+
+# --------------------------------------------------------------------------- commands written out for someone to run
+
+REPO = SERVER.parent
+NOT_SOURCES = {"__pycache__", "node_modules", "build"}   # and hidden directories but .github (tool caches, history)
+WRITTEN_COMPOSE = re.compile(r"docker compose\b[^`\n|;&]*")
+
+
+def written_compose_calls(line: str) -> list[str]:
+    """Each docker compose command written out in `line` that names its compose file, up to the end of its code span,
+    of the line or to the next shell operator."""
+    return [m.group(0).strip() for m in WRITTEN_COMPOSE.finditer(line)
+            if re.search(r"\s(-f|--file)\s", m.group(0))]
+
+
+class WrittenCommands(unittest.TestCase):
+
+    def test_every_written_compose_call_names_the_bundles_env_file(self):
+        """The run scripts never let compose read a .env beside compose.yaml; a compose command the docs or the workflow
+        write out for someone to run (to stop the server, to read its logs) names server/compose.env as well."""
+        wanting = []
+        for directory, dirs, files in os.walk(REPO):
+            dirs[:] = sorted(d for d in dirs if d not in NOT_SOURCES and not d.endswith(".egg-info")
+                             and (d == ".github" or not d.startswith(".")))
+            for name in sorted(files):
+                if not name.endswith((".md", ".yml", ".yaml")):
+                    continue
+                path = Path(directory, name)
+                for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                    wanting += [f"{path.relative_to(REPO).as_posix()}:{number}: {call}" for call in
+                                written_compose_calls(line) if not re.search(r"--env-file\s+\S*compose\.env\b", call)]
+        self.assertEqual(wanting, [])
+
+    def test_what_counts_as_a_written_compose_call(self):
+        self.assertEqual(written_compose_calls("see `docker compose -f server/compose.yaml logs` for more"),
+                         ["docker compose -f server/compose.yaml logs"])
+        self.assertEqual(written_compose_calls("docker compose -f server/compose.yaml logs || true"),
+                         ["docker compose -f server/compose.yaml logs"])
+        self.assertEqual(written_compose_calls("a bare `docker compose down` fails; every docker compose call names it"),
+                         [])
 
 
 if __name__ == "__main__":

@@ -242,10 +242,10 @@ the token itself is in /path/to/data/secrets/token: read it there and send it as
 ```
 
 It exits 0 only when the container became healthy. **To stop:** `run_linux.sh down`, `run_mac.sh down` or
-`run_windows.ps1 -Down` runs `docker compose -f server/compose.yaml down --remove-orphans` and prints
-`seed-server: stopped and removed (docker compose down)`. The compose file's three mount variables are required, so a
-bare `docker compose down` fails without them; the stop mode sets placeholders, and works even after the directories
-were deleted. `--protect-data` (or `-ProtectData`) does not go with the stop mode. A wrong option:
+`run_windows.ps1 -Down` runs `docker compose -f server/compose.yaml --env-file server/compose.env down --remove-orphans`
+and prints `seed-server: stopped and removed (docker compose down)`. The compose file's three mount variables are
+required, so a bare `docker compose down` fails without them; the stop mode sets placeholders, and works even after the
+directories were deleted. `--protect-data` (or `-ProtectData`) does not go with the stop mode. A wrong option:
 
 ```text
 run_linux.sh: unknown option

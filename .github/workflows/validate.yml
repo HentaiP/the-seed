@@ -109,7 +109,7 @@ jobs:
           SEED_PACKS: ${{ github.workspace }}/kernel/runtime/examples/mistweir
         run: |
           export SEED_CONFIG="$RUNNER_TEMP/seed/config" SEED_DATA="$RUNNER_TEMP/seed/data"
-          docker compose -f server/compose.yaml logs || true
+          docker compose -f server/compose.yaml --env-file server/compose.env logs || true
       - name: Stop, with the mount directories gone
         if: always()
         run: |
