@@ -843,6 +843,27 @@ class ShellScript(ScriptCase):
         self.assertNotIn("not there yet", err)
         self.assertNotIn("token fingerprint", out + err)
 
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0,
+                     "root can enter a directory its mode keeps others from")
+    def test_a_secrets_directory_that_cannot_be_entered_is_not_reported_as_changed(self):
+        """The token is 0600 inside a 0700 secrets directory owned by the container's user; a caller who is not that
+        user cannot enter the directory (here its mode is 000): the token gets the line that it is there but cannot
+        be read, not the line that it changed while it was read."""
+        secrets = self.dirs["data"] / "secrets"
+        secrets.mkdir(mode=0o700)
+        token = secrets / "token"
+        token.write_bytes(TOKEN)
+        token.chmod(0o600)
+        secrets.chmod(0o000)
+        try:
+            code, out, err, calls = self.run_script(self.start_args(), image="present", token=None)
+        finally:
+            secrets.chmod(0o700)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("the token is there but belongs to the container's user; read it as that user or with sudo", err)
+        self.assertNotIn("changed while the token was read", err)
+        self.assertNotIn("token fingerprint", out + err)
+
     # ------------------------------------------------------------------ macOS access control lists
 
     def acls(self) -> str:

@@ -416,7 +416,7 @@ done
 read_token() {     # read_token DIR: "token:" and what was read of DIR/token, or absent, unreadable, odd or changed
     seen_dir=$(itself "$1" 2>/dev/null) || { echo changed; return 0; }
     (
-        cd "$1" 2>/dev/null || { echo changed; exit 0; }
+        cd "$1" 2>/dev/null || { if [ ! -x "$1" ]; then echo unreadable; else echo changed; fi; exit 0; }
         [ "$(identity . 2>/dev/null)" = "$seen_dir" ] || { echo changed; exit 0; }
         if [ ! -e token ] && [ ! -L token ]; then echo absent; exit 0; fi
         if [ -L token ] || [ ! -f token ]; then echo odd; exit 0; fi
