@@ -109,7 +109,9 @@ class TempPack:
 
     def __enter__(self):
         self.dir = tempfile.TemporaryDirectory()
-        root = Path(self.dir.name)
+        # the long, resolved spelling (a temp directory may be named through a short alias, e.g. a Windows 8.3 name):
+        # the loader works on resolved paths, and the tests compare with what it reports
+        root = Path(os.path.realpath(self.dir.name))
         for rel, text in self.files.items():
             if text is None:
                 continue
