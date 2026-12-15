@@ -299,6 +299,15 @@ could break one must go through its choke point.
   `HeaderLineTests.test_a_header_block_past_its_cap_is_refused_as_it_is_read` (a table of 11 cases, nothing read past
   the cap), `HeaderBlockTests.test_a_header_block_past_its_cap_is_refused_on_the_wire` (5 cases and a control), and
   `server/tests/test_run_scripts.py` `BundleFiles.test_the_container_is_bounded` (6 keys).
+- **100 Continue asks only for a body that will be read.** Expect: 100-continue is noted while the headers are parsed
+  and answered only when the body is about to be read: after the framing, the origin, the token, the route and its
+  method, the content type, Accept and the length all let the request through, and only when there is a body to send;
+  a request refused by any of them gets its final answer and no 100, and the body it has not sent is never waited for.
+  Enforced at: `theseed_server.app.Handler.read_body` (the only place a body is read; `Handler.handle_expect_100` only
+  notes the expectation). Held by: `server/seed-server/tests/test_server.py`
+  `ContinueTests.test_a_request_refused_before_its_body_is_read_gets_no_100` (a table of 15 cases),
+  `ContinueTests.test_a_request_whose_body_is_wanted_gets_its_100_then_its_answer`,
+  `HeaderLineTests.test_expect_100_continue_is_never_answered_while_the_headers_are_parsed`.
 
 ## NPC memory and saves (`theseed.memory`, `theseed.session`, `seed play`)
 

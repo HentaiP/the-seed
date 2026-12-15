@@ -23,7 +23,10 @@ the email-style parser takes them: a line holding a carriage return, a line that
 one line of text, not folded), the first one included, and a block that ends at the end of the file without its empty
 line are refused (400, the connection closed) before anything is routed or Expect: 100-continue is answered, as is a
 request that names no HTTP version (0.9 has no header block); the block is read up to `MAX_HEADER_BYTES` in all (its
-empty line too) and never a byte past that: the line that would take it further is refused the same way (431). A Transfer-Encoding of any kind is refused (411), and so
+empty line too) and never a byte past that: the line that would take it further is refused the same way (431).
+Expect: 100-continue is answered only when a body is about to be read, after everything that could refuse the request
+(the framing, the origin, the token, the route and its method, the content type, Accept and the length) was judged: a
+request refused before then gets its final answer and no 100. A Transfer-Encoding of any kind is refused (411), and so
 is more than one Content-Length or one that is not ASCII digits
 (400); a body is refused where a route that takes none would answer
 (GET or HEAD /health, DELETE /mcp: 400); and every answer that may leave bytes of the request unread (any error)
@@ -402,10 +405,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         """The request line and the headers, as the base class reads them, with the header block's physical lines judged
         as they are read (`HeaderLines`), before the email-style parser takes them: anything that is not a header line
         or a block without its empty line is refused (400, the connection closed), and so is a block larger than
-        `MAX_HEADER_BYTES` (431), before anything is routed, and before Expect: 100-continue is answered
-        (`handle_expect_100`). A request without an HTTP version has no header block and nothing that frames it:
-        refused as well."""
-        self._headers_judged = False
+        `MAX_HEADER_BYTES` (431), before anything is routed. A request without an HTTP version has no header block and
+        nothing that frames it: refused as well. Expect: 100-continue is only noted here (`handle_expect_100`); the
+        route answers it when it reads the body (`read_body`)."""
+        self.expects_continue = False
         lines = HeaderLines(self.rfile)
         self.rfile = lines
         try:
@@ -419,11 +422,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.request_version == "HTTP/0.9":       # no version named: no header block, nothing that frames it
             self.reply(400, b"400 a request must name its HTTP version\n")
             return False
-        return self._headers_judged or self._headers_whole()
+        return self._headers_whole()
 
     def handle_expect_100(self) -> bool:
-        self._headers_judged = True
-        return self._headers_whole() and super().handle_expect_100()
+        """Noted, never answered here: 100 Continue would ask for a body before anything that could refuse the request
+        was judged. `read_body` sends it when the body is about to be read."""
+        self.expects_continue = True
+        return True
 
     def header_problem(self) -> str | None:
         """Why this request's header block cannot be taken whole (None when it can). Its physical lines were already
@@ -579,7 +584,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def read_body(self, size: int) -> bytes | None:
         """The request body (`size` bytes, as `framing` read its length) within the limit; None when an answer has
-        already been sent instead."""
+        already been sent instead. The only place a body is read, so the only place Expect: 100-continue is answered:
+        after the framing, the origin, the token and the route (`route`), and the content type, Accept and the length
+        (here) let the request through, and only when there is a body to send."""
         if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != JSON:
             self.reply(415, b"415 the body must be application/json\n")
             return None
@@ -592,6 +599,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if size > self.app.settings.max_body_bytes:
             self.reply(413, f"413 a request may be at most {self.app.settings.max_body_bytes} bytes\n".encode())
             return None
+        if size and self.expects_continue:     # everything that could refuse it let it through: the body may come
+            self.connection.settimeout(self.app.settings.read_timeout_seconds)
+            self.send_response_only(100)
+            self.end_headers()
         body = self.rfile.read(size)
         if len(body) < size:
             self.close_connection = True

@@ -78,7 +78,10 @@ most 64 KiB in all, and the line that takes it past that is `431 the header bloc
 past the cap read. Any `Transfer-Encoding` is `411 a Content-Length is required: transfer codings are not accepted`;
 more than one `Content-Length`, or one that is not ASCII digits, is `400 a request has at most one Content-Length, of
 ASCII digits`; a body sent to `GET`/`HEAD /health` or `DELETE /mcp` is `400 this route takes no request body`. Every
-error answer closes the connection, so bytes left unread are never taken for another request.
+error answer closes the connection, so bytes left unread are never taken for another request. `Expect: 100-continue`
+is answered only when the body is about to be read: after the framing, the origin, the token, the route and its
+method, the content type, `Accept` and the length all let the request through, and only when there is a body to send;
+a request refused before then gets its final answer and no `100`.
 
 ## The token
 

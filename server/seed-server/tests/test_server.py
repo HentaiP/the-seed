@@ -493,6 +493,62 @@ class HeaderBlockTests(RawRequests):
         self.assertRegex(served[:13], rb"\AHTTP/1\.1 (200|503) ")              # the control: exactly the cap is served
 
 
+class ContinueTests(RawRequests):
+    """Expect: 100-continue is answered only when the body is about to be read: after the framing, the origin, the
+    token, the route and its method, the content type, Accept and the length were all judged. A request any of them
+    refuses gets its final answer and no 100, and the body it has not sent is never waited for."""
+
+    @staticmethod
+    def head(line: bytes, *headers: bytes) -> bytes:
+        return line + b"\r\nHost: x\r\n" + b"".join(h + b"\r\n" for h in headers) + b"Expect: 100-continue\r\n\r\n"
+
+    def test_a_request_refused_before_its_body_is_read_gets_no_100(self):
+        auth, kind, two = b"Authorization: Bearer " + self.app.token.encode(), b"Content-Type: application/json", b"Content-Length: 2"
+        post = b"POST /mcp HTTP/1.1"
+        cases = {
+            "no token": (self.head(post, kind, two), 401),
+            "a wrong token": (self.head(post, b"Authorization: Bearer " + b"x" * 43, kind, two), 401),
+            "an origin that was not allowed": (self.head(post, auth, kind, two, b"Origin: http://evil.example"), 403),
+            "a transfer coding": (self.head(post, auth, kind, b"Transfer-Encoding: chunked"), 411),
+            "two lengths": (self.head(post, auth, kind, two, b"Content-Length: 3"), 400),
+            "a length that is not ASCII digits": (self.head(post, auth, kind, b"Content-Length: +2"), 400),
+            "a length past max_body_bytes": (self.head(post, auth, kind, b"Content-Length: 4097"), 413),
+            "a body that is not JSON": (self.head(post, auth, b"Content-Type: text/plain", two), 415),
+            "an Accept without JSON": (self.head(post, auth, kind, two, b"Accept: text/html"), 406),
+            "a method the route does not take": (self.head(b"PUT /mcp HTTP/1.1", auth, kind, two), 405),
+            "an unknown route": (self.head(b"POST /nope HTTP/1.1", auth, kind, two), 404),
+            "a reserved route": (self.head(b"POST /play/turn HTTP/1.1", auth, kind, two), 501),
+            "a body for a route that takes none": (self.head(b"DELETE /mcp HTTP/1.1", auth, b"Mcp-Session-Id: s", two), 400),
+            "a body for /health": (self.head(b"GET /health HTTP/1.1", two), 400),
+            "no body to send at all": (self.head(post, auth, kind, b"Content-Length: 0", b"Connection: close"), 400),
+        }
+        for label, (data, status) in cases.items():
+            with self.subTest(label):
+                answer = self.exchange(data)                     # the headers alone: the body is never sent
+                self.assertTrue(answer.startswith(b"HTTP/1.1 %d " % status), answer[:80])
+                self.assertNotIn(b"100 Continue", answer)
+                self.assertEqual(answer.count(b"HTTP/1.1 "), 1)
+
+    def test_a_request_whose_body_is_wanted_gets_its_100_then_its_answer(self):
+        body = json.dumps(initialize()).encode()
+        head = self.head(b"POST /mcp HTTP/1.1", b"Authorization: Bearer " + self.app.token.encode(),
+                         b"Content-Type: application/json", b"Content-Length: %d" % len(body), b"Connection: close")
+        with socket.create_connection(("127.0.0.1", self.port), timeout=30) as s:
+            s.sendall(head)
+            interim = b""
+            while not interim.endswith(b"\r\n\r\n"):
+                chunk = s.recv(1)
+                self.assertTrue(chunk, interim)
+                interim += chunk
+            self.assertEqual(interim, b"HTTP/1.1 100 Continue\r\n\r\n")
+            s.sendall(body)
+            answer = b""
+            while chunk := s.recv(65536):
+                answer += chunk
+        self.assertTrue(answer.startswith(b"HTTP/1.1 200 "), answer[:80])
+        self.assertEqual(answer.count(b"HTTP/1.1 "), 1)
+
+
 class HeaderLineTests(Running):
     """The header block is judged as physical lines while they are read, before the email-style parser takes them: a
     carriage return inside a line, a line that is no header (the first one too, which the parser would read as an
@@ -625,12 +681,12 @@ class HeaderLineTests(Running):
         self.assertEqual(answer, b"400 a request must name its HTTP version\n")
         self.assertTrue(handler.close_connection)
 
-    def test_expect_100_continue_is_answered_only_after_a_well_formed_block(self):
+    def test_expect_100_continue_is_never_answered_while_the_headers_are_parsed(self):
         self.start()
         ok, answer, handler = self.parse_request(
             b"POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\n{}")
         self.assertTrue(ok)
-        self.assertEqual(answer, b"HTTP/1.1 100 Continue\r\n\r\n")
+        self.assertEqual(answer, b"")                   # nothing yet: the route answers it when it reads the body
         self.assertEqual(handler.rfile.read(2), b"{}")
 
     def test_the_body_is_left_in_the_stream_for_the_route(self):
