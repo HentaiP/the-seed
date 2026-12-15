@@ -68,6 +68,9 @@ Two more prose checks retry the same way; their notes are built by `Session._vio
 repeat). A reply wrapped in one-element arrays (up to eight), followed by other text, too deeply nested or holding
 invalid Unicode (one of these or several at once) is a format failure, but the object found inside it is judged for
 flags and cast first: a wrapper cannot hide a rejected proposal, nor turn it into a decoding failure that earns a retry.
+A reply with text before its object (prose, a code fence, a list number) is read once more from its first brace, and
+the object found there is judged the same way: refused at once when it proposes what the gatekeeper refuses, retried as
+a format problem when it is legal.
 An integer of more than 64 digits is read as a value no field takes, so it is a format problem of its own field and
 never a reason to lose the object around it. An object inside more than eight one-element arrays is not looked for:
 the reply is refused as one that repeats a key is (above).

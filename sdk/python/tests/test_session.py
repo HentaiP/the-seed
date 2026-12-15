@@ -183,6 +183,44 @@ class SessionTests(unittest.TestCase):
                     self.assertEqual(len(model.calls), calls, result.notes)                  # one try, no retry
                     self.assertEqual((session.world.snapshot(), session.turn, session.history), (before, 0, []))
 
+    def test_a_reply_with_text_before_its_object_is_judged_and_never_retried_for_what_it_proposes(self):
+        """Text before the object (prose, a code fence, a list number) leaves no object at the start of the reply: it is
+        read from its first brace for the gatekeeper, so an illegal flag or a name the cast does not allow discards the
+        turn on the first answer, for the planner and the writer in both modes, and the valid answer after it is never
+        asked for. A legal object after text is still a format problem: retried."""
+        from theseed.llm import FakeText
+        slain = {**PLAN, "on_stage": [], "set_flags": ["mw_beast_slain"]}
+        valid = {**PLAN, "on_stage": [], "set_flags": []}
+        plain = {**SCENE, "present": [], "dialogue": []}
+        stranger = {**SCENE, "present": ["\u8def\u4eba\u7532"], "dialogue": []}
+        forms = {"prose": lambda o: "\u4ee5\u4e0b\u662f\u5b89\u6392\uff1a" + json.dumps(o, ensure_ascii=False),
+                 "a code fence": lambda o: "```json\n" + json.dumps(o, ensure_ascii=False) + "\n```",
+                 "a list number": lambda o: "1. " + json.dumps(o, ensure_ascii=False),
+                 "prose on both sides": lambda o: "Here: " + json.dumps(o, ensure_ascii=False) + " done."}
+        for form, make in forms.items():
+            cases = [("planner: an illegal flag", True, [{"reply": make(slain)}, {"reply": valid}, {"reply": plain}], 1),
+                     ("planner: someone who may not appear", True,
+                      [{"reply": make({**valid, "on_stage": ["\u8def\u4eba\u7532"]})}, {"reply": valid},
+                       {"reply": plain}], 1),
+                     ("writer without a plan: an illegal flag", False,
+                      [{"reply": make({**plain, "set_flags": ["mw_beast_slain"]})}, {"reply": {**plain, "set_flags": []}}], 1),
+                     ("writer with a plan: a flag of its own", True,
+                      [{"reply": valid}, {"reply": make({**plain, "set_flags": ["mw_shallows_relit"]})}, {"reply": plain}], 2),
+                     ("writer with a plan: an unknown NPC", True,
+                      [{"reply": valid}, {"reply": make(stranger)}, {"reply": plain}], 2)]
+            for label, plan_mode, script, calls in cases:
+                with self.subTest(form=form, call=label):
+                    model = FakeText(script)
+                    session = Session(world(), model, plan=plan_mode)
+                    before = session.world.snapshot()
+                    result = session.act("\u6211\u628a\u6c34\u7378\u6bba\u4e86\u3002")
+                    self.assertEqual((result.status, result.cause), ("discarded", "refused"), result.notes)
+                    self.assertEqual(len(model.calls), calls, result.notes)                  # one try, no retry
+                    self.assertEqual((session.world.snapshot(), session.turn, session.history), (before, 0, []))
+            model = FakeText([{"reply": make(valid)}, {"reply": valid}, {"reply": plain}])   # legal: a format problem
+            result = Session(world(), model).act("\u6211\u56db\u8655\u770b\u770b\u3002")
+            self.assertEqual((result.status, len(model.calls)), ("committed", 3), result.notes)
+
     def test_a_completion_that_repeats_a_field_is_refused_as_it_is_whatever_the_field(self):
         """The whole response is read by the one strict decoder, its envelope as much as the reply inside: a completion
         that repeats `content`, `message`, `choices` or any other key is ambiguous, so it is refused as it is - never

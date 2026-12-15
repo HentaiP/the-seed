@@ -62,6 +62,16 @@ could break one must go through its choke point.
   modes, and the retried controls) and
   `SessionTests.test_a_planner_that_puts_someone_on_stage_who_may_not_appear_voids_the_turn_whatever_the_container`
   (5 cases and a retried control).
+- **A proposal after text is judged too.** A reply whose start decodes to no object (text before it: prose, a code
+  fence, a list number) is read once more from its first brace, for the gatekeeper only: the object found there is the
+  candidate, judged before the reply's shape, so an illegal flag or a name the cast does not allow in it voids the turn
+  without a retry (the planner, the writer with and without a plan), and the reply is still malformed, retried when the
+  candidate is legal. Enforced at: `theseed.llm.replies.parse_model_json` (through `_after_text`). Held by:
+  `sdk/python/tests/test_session.py`
+  `SessionTests.test_a_reply_with_text_before_its_object_is_judged_and_never_retried_for_what_it_proposes` (4 forms x
+  5 calls, and the legal control of each form) and `sdk/python/tests/test_llm.py`
+  `FakeTests.test_an_object_after_text_is_found_from_the_first_brace_and_judged` (7 forms, 4 replies with no object,
+  one too deep).
 
 ## Filesystem and reports (`theseed.fs`, `theseed.probe`, `theseed.mcp`)
 

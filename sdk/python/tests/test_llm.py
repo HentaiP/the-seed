@@ -285,6 +285,33 @@ class FakeTests(unittest.TestCase):
                 parse_model_json(text)
             self.assertNotIsInstance(caught.exception, MalformedResponse)
 
+    def test_an_object_after_text_is_found_from_the_first_brace_and_judged(self):
+        """A reply whose start decodes to no object (prose, a code fence, a list number before it) is read once more from
+        its first brace, for the gatekeeper only: the object found there is the candidate and the reply is still
+        malformed. Without an object at the first brace it is the plain decoding failure, quoting nothing."""
+        from theseed.llm.replies import parse_model_json
+        found = {"set_flags": ["mw_beast_slain"]}
+        body = '{"set_flags": ["mw_beast_slain"]}'
+        for label, text in {"prose": "\u4ee5\u4e0b\u662f\u5b89\u6392\uff1a" + body,
+                            "an English lead-in": "Here is the plan: " + body,
+                            "a code fence": "```json\n" + body + "\n```",
+                            "a list number": "1. " + body,
+                            "prose on both sides": "\u5b89\u6392\uff1a" + body + " \u4ee5\u4e0a\u3002",
+                            "prose, then the object in an array": "\u5b89\u6392\uff1a[" + body + "]",
+                            "a heading": "## plan\n" + body}.items():
+            with self.subTest(label), self.assertRaises(MalformedResponse) as caught:
+                parse_model_json(text)
+            self.assertEqual(caught.exception.candidate, found)
+        for text in ("Use {curly} braces.", "no object at all", "1. {", "text {\"a\": [1, }"):
+            with self.subTest(text), self.assertRaises(ValueError) as caught:
+                parse_model_json(text)
+            self.assertNotIsInstance(caught.exception, MalformedResponse)
+            self.assertEqual(getattr(caught.exception, "doc", ""), "")
+        deep = "Plan: " + '{"set_flags": ["mw_beast_slain"], "x": ' + "[" * 40 + "]" * 40 + "}"
+        with self.assertRaises(UnusableResponse) as caught:                 # found after text, and too deep
+            parse_model_json(deep)
+        self.assertEqual(caught.exception.candidate["set_flags"], ["mw_beast_slain"])
+
     def test_up_to_eight_arrays_are_unwrapped_and_deeper_is_refused_whatever_follows(self):
         """One shared helper finds the object of a reply inside one to MAX_WRAPPING one-element arrays, in the reply text
         and in a value a model hands back already decoded: it is judged, the reply refused as malformed. An object wrapped
