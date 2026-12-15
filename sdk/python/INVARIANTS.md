@@ -133,14 +133,19 @@ could break one must go through its choke point.
   handle's on Windows, and the fallback x a root replaced by another directory or by a link: 4 cases),
   `test_a_closed_root_gives_no_fence` (2 backends).
 - **A scratch failure tells the caller only that the scratch directory is unavailable.** When the private scratch
-  directory cannot be made, the tool result is one stable message with no host path in it, and the bounded diagnostic
-  (which candidate was tried, why it was refused) goes only to the operator's stderr. Enforced at:
-  `theseed.mcp.tools.private_scratch` (`SCRATCH_UNAVAILABLE`). Held by: `scripts/test_seed_mcp.py`
+  directory cannot be made, or fails once it was made (a write that finds the disk full or too many files open, the
+  directory moved or replaced during the call, a read-back that cannot reopen it, the directory gone), the tool result
+  is one stable message with no host path in it, the bounded diagnostic (which candidate was tried, why it was
+  refused, what stopped the directory) goes only to the operator's stderr, and the directory is still removed.
+  Enforced at: `theseed.mcp.tools.private_scratch` (creation, `SCRATCH_UNAVAILABLE`) and
+  `theseed.mcp.tools.SeedTools.run_tool` (every ScratchError of a call). Held by: `scripts/test_seed_mcp.py`
   `TestSigtermDeferral.test_an_unusable_temporary_directory_is_a_tool_error_without_the_host_path`,
   `TestTempDirSelection.test_an_unusable_tmpdir_is_a_tool_error_and_never_falls_back_to_somewhere_else`,
   `test_a_relative_tmpdir_is_refused`, `test_a_tmpdir_that_is_a_file_is_refused`,
   `test_a_world_writable_tmpdir_without_the_sticky_bit_is_refused`,
-  `test_a_tmpdir_the_server_cannot_write_to_is_refused`.
+  `test_a_tmpdir_the_server_cannot_write_to_is_refused`,
+  `TestScratchFailureAfterCreation.test_every_failure_after_creation_is_the_one_stable_message` (5 failures after
+  creation) and `TestScratchWritesAreAnchored` (the directory, or an ancestor, renamed during the call: 2 cases).
 - **The MCP upload tool takes no persona file.** `validate_zone_files` writes and validates a zone's README,
   environment, NPC cards and quests only; a `personas/` path is refused (personas are validated where they lie, by
   `validate_zone` and `audit_pack` on the root), and the documentation says so. Enforced at:

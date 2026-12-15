@@ -3883,11 +3883,12 @@ class TestScratchWritesAreAnchored(unittest.TestCase):
             os.symlink(self.escape, self.spool / name)               # the old name now leads somewhere else
 
         patch, state = self.hostile(2, attack)
-        with patch:
+        with patch, mock.patch.object(sys, "stderr", io.StringIO()) as err:
             result = call(self.server, "validate_zone_files", files=self.FILES, world_pack=MINIMAL_WORLD)
         self.assertTrue(state["attacked"])
         self.assertTrue(result["isError"], result)
-        self.assertEqual(result["content"][0]["text"], M.MOVED_SCRATCH)
+        self.assertEqual(result["content"][0]["text"], M.SCRATCH_UNAVAILABLE)     # the one stable message
+        self.assertIn(M.MOVED_SCRATCH, err.getvalue())                             # what happened: the operator's
         self.assertEqual(self.files_below(self.escape), [], "a write was redirected")
         # cleanup went through the descriptor: the original (now somewhere else) is gone, not left behind
         if os.path.isdir("/proc/self/fd"):
@@ -3911,11 +3912,13 @@ class TestScratchWritesAreAnchored(unittest.TestCase):
             os.symlink(self.escape, self.base / "outer")
 
         patch, state = self.hostile(2, attack)
-        with mock.patch.dict(os.environ, {"TMPDIR": str(nested)}), patch:
+        with mock.patch.dict(os.environ, {"TMPDIR": str(nested)}), patch, \
+                mock.patch.object(sys, "stderr", io.StringIO()) as err:
             result = call(self.server, "validate_zone_files", files=self.FILES, world_pack=MINIMAL_WORLD)
         self.assertTrue(state["attacked"])
         self.assertTrue(result["isError"], result)
-        self.assertEqual(result["content"][0]["text"], M.MOVED_SCRATCH)
+        self.assertEqual(result["content"][0]["text"], M.SCRATCH_UNAVAILABLE)
+        self.assertIn(M.MOVED_SCRATCH, err.getvalue())
         (decoy_dir,) = list(decoy.iterdir())
         self.assertEqual(self.files_below(decoy_dir), [], "a write followed the renamed ancestor")
         # the pinned parent still names the original directory, so the original is removed where it now is
@@ -4212,6 +4215,88 @@ class TestTempDirSelection(unittest.TestCase):
 
     def test_the_documented_candidates_are_the_ones_in_the_code(self):
         self.assertEqual(M.TEMP_PARENT_DEFAULTS, ("/tmp", "/var/tmp", "/usr/tmp"))
+
+
+class TestScratchFailureAfterCreation(unittest.TestCase):
+    """Whatever stops the private scratch directory after it was made (a write that finds the disk full or too many
+    files open, the directory moved or replaced during the call, a read-back that cannot reopen it, the directory gone)
+    is the same one stable message to the caller as a directory that could not be made: what happened is written to
+    the operator's stderr only, no host path reaches the result, and the directory is still removed."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="seed-mcp-after-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.spool = Path(self.tmp) / "spool-on-this-host"
+        self.spool.mkdir()
+        self.root = Path(self.tmp) / "root"
+        self.root.mkdir()
+        patcher = mock.patch.dict(os.environ, {"TMPDIR": str(self.spool)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.server = local_server(self, self.root)
+
+    def failing(self, where: str, message: str):
+        """create_scratch, whose scratch directory fails in `where` with `message` once it is made."""
+        real = TOOLS.create_scratch
+
+        def create():
+            made = real()
+
+            def fail(*_args, **_kwargs):
+                raise SCRATCH.ScratchError(message)
+            setattr(made, where, fail)
+            return made
+        return mock.patch.object(TOOLS, "create_scratch", create)
+
+    @staticmethod
+    def disk_full():
+        """Writing a file of the scratch directory finds the disk full (ENOSPC), as the real write would."""
+        if SCRATCH._windows_scratch():
+            return mock.patch.object(FS_WINDOWS, "write_all", side_effect=OSError(errno.ENOSPC, "No space left on device"))
+        real = os.fdopen
+
+        class Full:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def write(self, data):
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+        def fdopen(fd, mode="r", *args, **kwargs):
+            return Full() if "w" in mode else real(fd, mode, *args, **kwargs)
+        return mock.patch.object(os, "fdopen", fdopen)
+
+    def test_every_failure_after_creation_is_the_one_stable_message(self):
+        host = str(self.spool)
+        cases = [("a write that finds the disk full", self.disk_full, "No space left on device"),
+                 ("too many files open", lambda: self.failing(
+                     "dir", f"cannot write the private scratch directory: Too many open files ({host})"),
+                  "Too many open files"),
+                 ("the directory moved or replaced during the call", lambda: self.failing("verify", SCRATCH.MOVED_SCRATCH),
+                  SCRATCH.MOVED_SCRATCH),
+                 ("a read-back that cannot reopen it", lambda: self.failing(
+                     "root", f"the private scratch directory: cannot be opened (Permission denied) {host}"),
+                  "cannot be opened (Permission denied)"),
+                 ("the directory gone", lambda: self.failing("write", SCRATCH.REMOVED_SCRATCH), SCRATCH.REMOVED_SCRATCH)]
+        for label, failure, said in cases:
+            with self.subTest(label):
+                with failure(), mock.patch.object(sys, "stderr", io.StringIO()) as err:
+                    result = call(self.server, "validate_zone_files", files=MINIMAL_FILES, world_pack=MINIMAL_WORLD)
+                self.assertTrue(result["isError"], result)
+                self.assertEqual(result["content"][0]["text"], M.SCRATCH_UNAVAILABLE)
+                self.assertEqual(result["structuredContent"]["error"], M.SCRATCH_UNAVAILABLE)
+                self.assertNotIn(host, json.dumps(result, ensure_ascii=False))
+                self.assertIn(said, err.getvalue())                   # the operator is told what happened
+                self.assertEqual(list(self.spool.iterdir()), [], "the scratch directory was left behind")
+
+    def test_the_tools_that_do_not_write_are_not_affected(self):
+        zone_on_disk(self.root)
+        with self.failing("write", "never reached"):
+            self.assertFalse(call(self.server, "validate_zone", path="zones/zone-a")["isError"])
+            self.assertFalse(call(self.server, "audit_pack", path=".")["isError"])
 
 
 # --------------------------------------------------------------------------- case-insensitive lookups

@@ -157,7 +157,10 @@ unknown tool; `-32601` an unknown method; `-32700` invalid JSON; `-32600` an inv
 If no trusted temporary directory can be made for `validate_zone_files` (`TMPDIR` absent, unusable or untrusted, or
 the system defaults all refuse), the tool result is that same stable message every time — the private scratch
 directory is unavailable — and it names no host path; which candidate was tried and why it was refused (bounded) is
-written to the server's stderr for its operator. The other tools, which do not write, are not affected.
+written to the server's stderr for its operator. A scratch directory that fails after it was made (a write that
+finds the disk full or too many files open, the directory moved or replaced during the call, a read-back that
+cannot reopen it) is answered with the same message, what happened going to stderr, and is still removed. The
+other tools, which do not write, are not affected.
 
 ## Limits
 

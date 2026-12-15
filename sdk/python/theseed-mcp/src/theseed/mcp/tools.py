@@ -94,10 +94,11 @@ TRUNCATION_MARKER = "\n…（內容超過上限，已截斷）"
 OMISSION_PREFIX = "…另有 "           # starts the last errors[] entry when some errors are not listed
 RESULT_TOO_LARGE = ("the result would exceed the 256 KiB response budget; "
                     "narrow the request and call the tool again")
-#: What a caller is told when the private scratch directory cannot be made: one stable message, with no host
-#: path in it. Which candidate was tried and why it was refused is written to the server operator's stderr.
-SCRATCH_UNAVAILABLE = ("the private scratch directory is unavailable: no trusted temporary directory could "
-                       "be created; the server operator's stderr says which")
+#: What a caller is told when the private scratch directory cannot be made, or fails after it was made (written,
+#: checked, read back): one stable message, with no host path in it. What happened (which candidate was tried and why
+#: it was refused, or what stopped the directory) is written to the server operator's stderr.
+SCRATCH_UNAVAILABLE = ("the private scratch directory is unavailable: it could not be made, written or read back; "
+                       "the server operator's stderr says why")
 
 #: YAML, file and reference-analysis budgets handed to the runtime: the same defaults its own command line uses.
 LIMITS = ValidationLimits()
@@ -449,7 +450,9 @@ def private_scratch():
     a filesystem that refuses the removal: that is reported on stderr and the directory stays.
 
     A directory that cannot be made is a tool error with one stable message (`SCRATCH_UNAVAILABLE`), no host path in
-    it; which candidate was tried and why it was refused is written to the operator's stderr, bounded.
+    it; which candidate was tried and why it was refused is written to the operator's stderr, bounded. A ScratchError
+    once the directory exists (a write, a check, the read-back) goes through the block to `SeedTools.run_tool`, which
+    answers it with the same message.
     """
     termination._hold()
     try:
@@ -1113,7 +1116,11 @@ class SeedTools:
                                 + f"; allowed arguments: {sorted(known)}")
         try:
             structured, text = tool.handler(arguments)
-        except (ToolError, ScratchError) as exc:     # the scratch directory's refusals are tool errors too
+        except ToolError as exc:
             return tool_failure(tool, str(exc))
+        except ScratchError as exc:     # the scratch directory failed once it was made: the caller gets the one message
+            print(f"seed_mcp: private scratch directory unavailable: {clip_chars(str(exc), MAX_ECHO_CHARS * 4)}",
+                  file=sys.stderr)
+            return tool_failure(tool, SCRATCH_UNAVAILABLE)
         # ok: false is a tool-level failure (bad input or a failed validation), reported as a result
         return build_result(tool, structured, text)
