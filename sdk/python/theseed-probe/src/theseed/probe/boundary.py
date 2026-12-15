@@ -760,10 +760,14 @@ def _run(args: argparse.Namespace, ap: argparse.ArgumentParser, pack: PackRoot, 
     except SystemExit as e:     # a missing zone, or one outside the pack root: a usage error (2), not a --strict failure (1)
         print(safe_line(e.code), file=sys.stderr)
         return 2
-    if zone.errors:
+    if not zone.valid:              # errors were found, whether or not a message of them was kept
         print("zone does not match the Seed formats; nothing will be probed:", file=sys.stderr)
         for err in zone.errors:
             print(f"  - {safe_line(err)}", file=sys.stderr)
+        unlisted = zone.error_total - len(zone.errors)
+        if unlisted > 0:
+            more = " more" if zone.errors else ""
+            print(f"  - … {unlisted}{more} {'error is' if unlisted == 1 else 'errors are'} not listed", file=sys.stderr)
         return 2
     by_id = {n.id: n for n in zone.npcs}
     for wanted in args.npc or []:

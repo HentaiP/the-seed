@@ -383,7 +383,7 @@ def zone_summary(zone) -> dict:
         zone_id = clip_chars(sanitize_text(zone_id), MAX_PATH_LENGTH)     # a text field has no length of its own
     flags = {flag for quest in zone.quests for flag in quest.flags}
     return {
-        "ok": zone.error_total == 0,
+        "ok": zone.valid,
         "errors": cap_errors(list(zone.errors), total=zone.error_total),
         "zone_id": zone_id if isinstance(zone_id, str) and zone_id.strip() else None,
         "npcs": sorted({sanitize_text(npc.id) for npc in zone.npcs}),

@@ -785,6 +785,23 @@ class HealthTests(Running):
         self.start(root=self.base / "empty")
         self.assertEqual(self.request("GET", "/health", auth=None)[:3:2], (503, b"fail\n"))
 
+    def test_an_error_no_message_was_kept_of_still_fails_health(self):
+        """Health is the audit's verdict, and the audit counts every error it finds, kept or not: audited with no room
+        for a message (max_zone_errors=0), a zone with an error still fails, and the same pack without it is ok."""
+        import theseed_server.app as served
+        from theseed.core.limits import ValidationLimits
+        from theseed.pack import audit as audited
+        zero = ValidationLimits(max_zone_errors=0)
+        for error, expected in (("", (200, b"ok\n")), ("mood: grim\n", (503, b"fail\n"))):
+            with self.subTest(with_an_error=bool(error)):
+                pack = self.base / ("with-an-error" if error else "clean")
+                shutil.copytree(EXAMPLE, pack, ignore=shutil.ignore_patterns("__pycache__"))
+                env = pack / "zones" / "zone-001" / "environment.yaml"
+                env.write_text(env.read_text(encoding="utf-8") + error, encoding="utf-8")
+                with mock.patch.object(served, "audit", lambda root, **kw: audited(root, **{**kw, "limits": zero})):
+                    self.start(root=pack)
+                    self.assertEqual(self.request("GET", "/health", auth=None)[:3:2], expected)
+
 
 class LogTests(Running):
     def test_the_log_names_the_route_and_the_status_and_never_the_request_target(self):

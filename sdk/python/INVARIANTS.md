@@ -101,3 +101,15 @@ could break one must go through its choke point.
   `test_a_relative_tmpdir_is_refused`, `test_a_tmpdir_that_is_a_file_is_refused`,
   `test_a_world_writable_tmpdir_without_the_sticky_bit_is_refused`,
   `test_a_tmpdir_the_server_cannot_write_to_is_refused`.
+
+## Zone validity (`theseed.core`, `theseed.world`, `theseed.cli`, `theseed.probe`, `theseed.mcp`, the server)
+
+- **A zone is valid when no error was found, whatever was kept.** Every verdict on a zone (the validation result,
+  `load_zone`, `World`, its magic system, `seed validate`, `seed play`, `seed preview`, `seed_runtime.py --zone`, the
+  probe, the MCP tools, the server's health) asks whether `error_total` is zero, never whether `errors` holds a message:
+  a bounded validation keeps at most `max_zone_errors` messages and counts every error, so keeping none cannot turn an
+  invalid zone into a playable one. Enforced at: `theseed.core.types.Zone.valid` (the audit, behind `audit_pack` and the
+  server's health, counts `error_total` the same way). Held by: `sdk/python/tests/test_world.py`
+  `ValidityTests` (an invalid zone validated with `max_zone_errors=0` and a valid control, through the result,
+  `load_zone`, `World`, the magic system, five commands and two MCP tools) and `server/seed-server/tests/test_server.py`
+  `HealthTests.test_an_error_no_message_was_kept_of_still_fails_health`.

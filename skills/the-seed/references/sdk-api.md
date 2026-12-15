@@ -112,7 +112,10 @@ PackError 10 | world-pack.yaml: unknown key 'theme' (and 9 more errors)
 - `load_zone(root, zone_rel, *, limits=ValidationLimits(), session=None)` returns a `Zone` or raises `PackError`
   (`errors`: the kept messages, `total`: all that were found). `validate_zone` is the same without raising
   (`ValidationResult`: `ok`, `errors`, `error_total`, `stopped`, `zone`). `root` may be a `PackRoot` or a path.
-  `limits=None` turns every budget off: only do that for trusted input.
+  `limits=None` turns every budget off: only do that for trusted input. A zone is valid when no error was found at
+  all (`Zone.valid`, `error_total == 0`), never when `errors` merely holds no message: a bounded validation keeps at
+  most `max_zone_errors` messages and counts every error. `ok`, `load_zone`, `World`, the command line, the probe, the
+  MCP tools and the server's health all ask that one question.
 - `audit(root, rel=".", *, strict=False, limits=ValidationLimits(), max_zones=None)` returns an `AuditReport`
   (`text`, `code`, `zones`, `failed`, `errors`, `truncated`, `stopped`). `code` is 0, 1 (with `strict`: a failure, or
   no zone) or 2 (could not run).

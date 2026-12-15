@@ -205,9 +205,19 @@ def main(argv: list[str] | None = None) -> int:
 # --------------------------------------------------------------------------- what the options do
 
 def print_zone_errors(zone, consequence: str | None = "nothing will run") -> None:
+    """The errors a zone kept, and how many more were found than kept (a bounded validation counts every one)."""
     print("zone does not match the Seed formats" + (f"; {consequence}" if consequence else "") + ":", file=sys.stderr)
     for err in zone.errors:
         print(f"  - {safe_line(err)}", file=sys.stderr)
+    print_unlisted(zone)
+
+
+def print_unlisted(zone) -> None:
+    """One line for the errors a zone counted but kept no message of, when there are any."""
+    unlisted = zone.error_total - len(zone.errors)
+    if unlisted > 0:
+        more = " more" if zone.errors else ""
+        print(f"  - … {unlisted}{more} {'error is' if unlisted == 1 else 'errors are'} not listed", file=sys.stderr)
 
 
 def print_preview(preview: dict) -> None:
@@ -485,7 +495,7 @@ def run(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
             pack.record_reads()
             zone = load_zone_at(args.zone, pack, limits=ValidationLimits())
             lock = pack_lock(pack.reads)
-    if zone.errors:
+    if not zone.valid:
         print_zone_errors(zone)
         return 2
     try:
@@ -668,7 +678,7 @@ def play(args: argparse.Namespace, session: Session, zone, *, game: SaveGame | N
 def validate(args: argparse.Namespace) -> int:
     """`seed validate`: the zone's errors as the runtime lists them (status 2), or one line that it validates."""
     zone = load_zone_at(args.zone, args.pack_root, limits=ValidationLimits())
-    if zone.errors:
+    if not zone.valid:
         print_zone_errors(zone, None)
         return 2
     root = Path(os.path.realpath(args.pack_root if args.pack_root is not None else os.getcwd()))

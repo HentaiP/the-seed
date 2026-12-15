@@ -7,11 +7,16 @@ follows from it (phase, cycles, weather, temperature, cast) comes back the same.
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import io
 import json
+import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
@@ -19,8 +24,10 @@ for _src in sorted(HERE.parent.glob("*/src"), reverse=True):      # run from a c
     if str(_src) not in sys.path:
         sys.path.insert(0, str(_src))
 
+from theseed.core.errors import PackError  # noqa: E402
+from theseed.core.limits import ValidationLimits  # noqa: E402
 from theseed.llm import FakeText  # noqa: E402
-from theseed.pack import load_zone  # noqa: E402
+from theseed.pack import load_zone, validate_zone  # noqa: E402
 from theseed.session import Session  # noqa: E402
 from theseed.world import SNAPSHOT_KEYS, World, speakable  # noqa: E402
 
@@ -44,6 +51,101 @@ def everything(world: World) -> dict:
             "extra": world.extra_cycle_state(), "weather": world.weather(), "temperature": world.temperature(),
             "flags": sorted(world.flags), "settable": sorted(world.settable_flags()),
             "cast": [n.id for n in speakable(world)], "last_reply": world.last_reply}
+
+
+class ValidityTests(unittest.TestCase):
+    """Whether a zone is valid is whether any error was found (`error_total`), never whether a message was kept: a zone
+    validated with no room for messages (max_zone_errors=0) is invalid wherever a verdict is made - the result,
+    load_zone, World, the zone's magic system, seed validate, seed play and seed preview, the runtime's --zone, the probe
+    and the MCP tools (the server's health: server/seed-server/tests/test_server.py). A copy without the error is the
+    control: the same verdicts say valid."""
+
+    ZERO = ValidationLimits(max_zone_errors=0)
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.packs = {}
+        for name, error in (("valid", ""), ("invalid", "mood: grim\n")):
+            pack = Path(tmp.name) / name
+            shutil.copytree(EXAMPLE, pack)
+            manifest = pack / "world-pack.yaml"
+            manifest.write_text(manifest.read_text(encoding="utf-8").replace('magic_system: "none"',
+                                                                             'magic_system: "elemental"'), encoding="utf-8")
+            env = pack / "zones" / "zone-001" / "environment.yaml"
+            env.write_text(env.read_text(encoding="utf-8") + error, encoding="utf-8")     # an unknown key: one error
+            cls.packs[name] = pack
+        cls.script = Path(tmp.name) / "actions.txt"
+        cls.script.write_text("", encoding="utf-8")
+
+    def test_the_result_load_zone_world_and_the_magic_system(self):
+        for name, valid in (("valid", True), ("invalid", False)):
+            with self.subTest(name):
+                result = validate_zone(self.packs[name], "zones/zone-001", limits=self.ZERO)
+                self.assertEqual((result.zone.errors, result.error_total > 0, result.ok, result.zone.valid),
+                                 ([], not valid, valid, valid))
+                self.assertEqual(result.zone.magic_system, "elemental" if valid else "none")
+                if valid:
+                    World(result.zone)
+                    load_zone(self.packs[name], "zones/zone-001", limits=self.ZERO)
+                    continue
+                with self.assertRaises(ValueError):
+                    World(result.zone)
+                with self.assertRaises(PackError) as caught:
+                    load_zone(self.packs[name], "zones/zone-001", limits=self.ZERO)
+                self.assertEqual((caught.exception.errors, caught.exception.total > 0), ([], True))
+
+    def command(self, module, *argv: str) -> tuple[int, str, str]:
+        """`seed ARGV` in process (its parser and handler), every validation it makes under ZERO."""
+        from theseed.cli import commands, runtime
+        from theseed.probe import boundary
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(runtime, "ValidationLimits", lambda: self.ZERO), \
+                mock.patch.object(boundary, "ValidationLimits", lambda: self.ZERO), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            if module == "runtime":
+                code = runtime.main(list(argv))
+            else:
+                ap = commands.build_parser()
+                args = ap.parse_args(list(argv))
+                code = args.handler(args, args.parser)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_the_command_line_and_the_probe(self):
+        for name, valid in (("valid", True), ("invalid", False)):
+            pack = self.packs[name]
+            zone = str(pack / "zones" / "zone-001")
+            runs = {"seed validate": ("seed", "validate", zone, "--pack-root", str(pack)),
+                    "seed play": ("seed", "play", zone, "--pack-root", str(pack), "--script", str(self.script),
+                                  "--base-url", "http://127.0.0.1:9/v1", "--model", "m"),
+                    "seed preview": ("seed", "preview", zone, "--pack-root", str(pack)),
+                    "seed_runtime.py --zone": ("runtime", "--zone", zone, "--pack-root", str(pack), "--dry-run"),
+                    "seed probe": ("seed", "probe", zone, "--pack-root", str(pack), "--dry-run")}
+            for label, (module, *argv) in runs.items():
+                with self.subTest(pack=name, command=label):
+                    code, out, err = self.command(module, *argv)
+                    if valid:
+                        self.assertNotIn("does not match the Seed formats", err)
+                        continue
+                    self.assertEqual(code, 2, out + err)
+                    self.assertIn("does not match the Seed formats", err)
+                    self.assertIn("1 error is not listed", err)                    # the count, when no message was kept
+                    self.assertNotIn("⚡", out)                                      # nothing was played or probed
+
+    def test_the_mcp_tools(self):
+        from theseed.mcp import tools
+        for name, valid in (("valid", True), ("invalid", False)):
+            with self.subTest(name), mock.patch.object(tools, "LIMITS", self.ZERO):
+                served = tools.SeedTools(self.packs[name])
+                try:
+                    summary, _ = served.tool_validate_zone({"path": "zones/zone-001"})
+                    audited, _ = served.tool_audit_pack({"path": "."})
+                finally:
+                    served.close()
+                self.assertEqual((summary["ok"], audited["ok"]), (valid, valid))
+                if not valid:
+                    self.assertEqual(audited["exit_status"], 1)
 
 
 class ClockTests(unittest.TestCase):

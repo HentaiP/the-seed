@@ -83,6 +83,13 @@ class Zone:
         return _nerr(self.errors)
 
     @property
+    def valid(self) -> bool:
+        """Whether the zone matches the Seed formats: no error was found at all. The one verdict every consumer asks
+        (the validation result, load_zone, World, the command line, the probe, the MCP tools): never whether `errors`
+        holds a message, since a bounded validation can count errors it keeps no message of."""
+        return self.error_total == 0
+
+    @property
     def name(self) -> str:
         return str(self.readme_meta.get("name") or self.env.get("zone_name") or self.path.name)
 
@@ -92,7 +99,7 @@ class Zone:
 
     @property
     def magic_system(self) -> str:
-        return self.world["ruleset"]["magic_system"] if not self.errors else "none"
+        return self.world["ruleset"]["magic_system"] if self.valid else "none"
 
 
 @dataclass(frozen=True)
@@ -104,7 +111,7 @@ class ValidationResult:
 
     @property
     def ok(self) -> bool:
-        return self.zone.error_total == 0
+        return self.zone.valid
 
     @property
     def errors(self) -> list[str]:
