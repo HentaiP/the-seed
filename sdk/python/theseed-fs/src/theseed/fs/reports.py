@@ -56,6 +56,44 @@ def _chain(path: Path) -> list:
     return [_identity(p) for p in reversed((path, *path.parents))]
 
 
+class Boundary:
+    """The trusted pack root a report is fenced against, known by identity.
+
+    Captured once, when the pack is opened (`Boundary.of(pack)`): the directory's device and inode. Every report check
+    of a run is fenced by that identity, never by looking the root up by name again, so an alias that is retargeted or
+    removed while the run is under way cannot turn the fence off. `verify()` refuses when the path the root was opened
+    from no longer names that directory: a run whose trust declaration changed does not publish."""
+
+    __slots__ = ("identity", "path")
+
+    def __init__(self, identity: tuple[int, int], path):
+        self.identity, self.path = identity, path
+
+    @classmethod
+    def of(cls, root) -> "Boundary":
+        """The identity of `root`, a PackRoot that is open (from its descriptor where there is one) or a path."""
+        from .access import PackRoot
+        if isinstance(root, PackRoot):
+            given = root.given
+            if root.fd is not None:
+                info = os.fstat(root.fd)
+                identity = (info.st_dev, info.st_ino) if stat.S_ISDIR(info.st_mode) else None
+            else:
+                identity = _identity(root.path)
+        else:
+            given = Path(root)
+            identity = _identity(given)
+        if identity is None:
+            raise UnsafeReportPath("the pack root cannot be verified")
+        return cls(identity, given)
+
+    def verify(self) -> None:
+        """Raise UnsafeReportPath when the path the root was opened from no longer names that directory: it is gone
+        or now names another one."""
+        if _identity(self.path) != self.identity:
+            raise UnsafeReportPath("the pack root changed or cannot be verified since the pack was opened")
+
+
 def _link_target(link: Path, here: Path) -> Path:
     """Where the link `link` (in the directory `here`) points, one hop: its target as written, a relative one taken from
     `here`. On Windows the target a symlink or junction stores (a drive path or a UNC path behind the long-path prefix)
@@ -81,17 +119,31 @@ def _link_target(link: Path, here: Path) -> Path:
     return found
 
 
-def report_target(path, boundary: Path | None = None) -> tuple[str, str]:
+def _fence(boundary) -> tuple[int, int]:
+    """The identity of the trusted pack root the walk is fenced against. A captured `Boundary` is its identity from
+    when the pack was opened; a path (or none: the working directory) is looked up now. A root that cannot be looked
+    up is a refusal, never a fence of None: with no fence every link would pass for the user's own."""
+    if isinstance(boundary, Boundary):
+        return boundary.identity
+    fence = _identity(boundary if boundary is not None else os.getcwd())
+    if fence is None:
+        raise UnsafeReportPath("the pack root cannot be verified")
+    return fence
+
+
+def report_target(path, boundary: "Boundary | Path | None" = None) -> tuple[str, str]:
     """(directory, file name) that a report may be written to, or `UnsafeReportPath`. Nothing on disk changes.
 
     A pack is untrusted input and a report is written to a path the user typed, so a link planted in the pack must not
     redirect that write. Walking the path from its root, a link (a symlink, or on Windows any reparse point) below the
     pack root (`boundary`: `--pack-root`, else the working directory, as for the zone) is refused; one outside it is the
     user's own and is followed. Below the pack root means: the pack root itself, known by its device and inode, is one of
-    the directories the walk has reached, however they were spelled. `..` means the physical parent. The destination
-    itself may not be a link anywhere, and must be absent or a regular file. The root is spelled once (`//x` is `/x`),
-    and `report_identity` compares destinations by the directory they name, not by how it was typed."""
-    fence = _identity(boundary if boundary is not None else os.getcwd())
+    the directories the walk has reached, however they were spelled. `boundary` is a captured `Boundary` (its identity
+    from when the pack was opened, which never changes) or a path looked up now; a root that cannot be looked up is
+    refused, never taken for no fence. `..` means the physical parent. The destination itself may not be a link
+    anywhere, and must be absent or a regular file. The root is spelled once (`//x` is `/x`), and `report_identity`
+    compares destinations by the directory they name, not by how it was typed."""
+    fence = _fence(boundary)
     raw = Path(os.fspath(path))
     absolute = single_root(raw if raw.is_absolute() else Path(os.getcwd()) / raw)
     parts = absolute.parts
@@ -167,8 +219,9 @@ def report_identity(directory: str, name: str) -> tuple:
     return "new", found.st_dev, found.st_ino, tuple(_folded(part) for part in missing), _folded(name)
 
 
-def write_report(path, text: str, boundary: Path | None = None, *, temp_prefix: str = ".seed-report-") -> None:
-    """Write `text` to `path` as UTF-8, safely: the destination is validated (`report_target`), its directory is opened once
+def write_report(path, text: str, boundary: "Boundary | Path | None" = None, *, temp_prefix: str = ".seed-report-") -> None:
+    """Write `text` to `path` as UTF-8, safely: a captured `boundary` is first verified (the path the pack was opened
+    from still names the same directory; UnsafeReportPath otherwise), the destination is validated (`report_target`), its directory is opened once
     (missing ones made) from the root without following a link and held open, and the bytes go to a new file in it
     (created exclusively, so never through a link) and replace the destination in one atomic step, all relative to that
     descriptor: a directory swapped for something else after the check cannot redirect the write. A link or hard link
@@ -177,6 +230,8 @@ def write_report(path, text: str, boundary: Path | None = None, *, temp_prefix: 
     descriptor-relative calls (HAVE_DIR_FD) the same steps are made by pathname. The temporary file is named
     `<temp_prefix><random>.tmp`. The report is private whatever the umask (0600; a directory made for it 0700; on Windows
     the owner-only DACL), so replacing one never leaves it readable by others."""
+    if isinstance(boundary, Boundary):
+        boundary.verify()
     directory, name = report_target(path, boundary)
     data = text.encode("utf-8")
     if backend_name() == _windows.NAME:

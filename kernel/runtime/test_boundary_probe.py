@@ -30,7 +30,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import seed_runtime as S  # noqa: E402
 import boundary_probe as B  # noqa: E402
-from theseed.fs import _posix as FS_POSIX, _windows as FS_WINDOWS, reports as FS_REPORTS  # noqa: E402  (patch targets)
+from theseed.fs import PackRoot as FS_PACKROOT, _posix as FS_POSIX, _windows as FS_WINDOWS, reports as FS_REPORTS  # noqa: E402  (patch targets)
 from theseed.pack import loader as PACK_LOADER  # noqa: E402
 from theseed.probe import boundary as PROBE  # noqa: E402
 from test_seed_runtime import (BS, ENV, FILLER_CHARS, FORMAT_CHARS, JOINERS, LEAKS, NESTED, REFUSED_CHARS,  # noqa: E402
@@ -3051,6 +3051,159 @@ class ReportWriteTests(unittest.TestCase):
             self.assertEqual(B.main(["--zone", str(zone), "--pack-root", str(pack), "--dry-run",
                                      "--out", str(pack / "probe-report.md")]), 0)
         self.assertUntouched()
+
+
+# --------------------------------------------------------------------------- the trusted root is kept by identity
+
+def link_directory(target: Path, at: Path) -> None:
+    """A link at `at` naming the directory `target`: a symbolic link, or on Windows a junction (made without privilege)."""
+    if os.name == "nt":
+        try:
+            import _winapi
+            _winapi.CreateJunction(str(target), str(at))
+        except (ImportError, AttributeError, OSError):
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(at), str(target)], check=True, capture_output=True)
+    else:
+        os.symlink(target, at, target_is_directory=True)
+
+
+def unlink_directory(at: Path) -> None:
+    """Remove the link itself, never what it points at."""
+    try:
+        os.unlink(at)
+    except OSError:
+        os.rmdir(at)
+
+
+class ReportBoundaryTests(unittest.TestCase):
+    """The trusted pack root is known by identity from when the pack is opened: every report check and write of the
+    run is fenced by that identity, never by looking the root's name up again, and a report is published only while
+    the root the user named still names that directory."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(os.path.realpath(tmp.name))
+        self.pack, self.outside, self.other = self.base / "pack", self.base / "outside", self.base / "other"
+        for folder in (self.pack, self.outside, self.other):
+            folder.mkdir()
+        (self.outside / "secret.txt").write_text("PRECIOUS", encoding="utf-8")
+        (self.pack / "plain").mkdir()
+        self.alias = self.base / "alias"
+        link_directory(self.pack, self.alias)
+
+    def assertUntouched(self):
+        self.assertEqual(sorted(p.name for p in self.outside.iterdir()), ["secret.txt"])
+        self.assertEqual((self.outside / "secret.txt").read_text(encoding="utf-8"), "PRECIOUS")
+
+    def fence(self):
+        with FS_PACKROOT.open(self.alias) as opened:
+            return FS_REPORTS.Boundary.of(opened)
+
+    def test_the_fence_is_the_identity_captured_at_open_not_the_alias_looked_up_again(self):
+        """The probe's pack root is the user's alias. Once captured, the fence is the directory the pack was opened
+        from: removing the alias afterwards (a lookup would now find no identity at all, the old fail-open) leaves a
+        link inside that pack refused."""
+        link_directory(self.outside, self.pack / "reports")          # planted by the pack
+        fence = self.fence()
+        unlink_directory(self.alias)
+        for path in (self.pack / "reports" / "r.md", self.pack / "reports" / "x" / "r.md"):
+            with self.subTest(str(path)):
+                with self.assertRaises(B.UnsafeReportPath) as caught:
+                    B.report_target(path, fence)
+                self.assertIn("symlink inside the pack root", str(caught.exception))
+                with self.assertRaises(B.UnsafeReportPath):
+                    B.write_report(path, "OVERWRITTEN", fence)
+        self.assertUntouched()
+
+    def test_a_root_alias_retargeted_between_preflight_and_publication_refuses_to_publish(self):
+        """--out is checked before the run and written after it: the alias is retargeted to another directory in
+        between, and the write must refuse rather than land in the directory the alias now names."""
+        fence = self.fence()
+        destination = self.alias / "r.md"
+        self.assertEqual(B.report_target(destination, fence), (str(self.pack), "r.md"))    # preflight: the alias reaches the pack
+        unlink_directory(self.alias)
+        link_directory(self.other, self.alias)
+        with self.assertRaises(B.UnsafeReportPath) as caught:
+            B.write_report(destination, "report", fence)
+        self.assertIn("pack root", str(caught.exception))
+        self.assertEqual(list(self.other.iterdir()), [])                # nothing written where the alias now points
+        self.assertFalse((self.pack / "r.md").exists())
+        self.assertUntouched()
+
+    def test_a_boundary_that_disappears_or_is_replaced_refuses_publication(self):
+        for case in ("gone", "another directory", "a link"):
+            with self.subTest(case):
+                folder = self.base / ("case-" + case.replace(" ", "-"))
+                pack = folder / "pack"
+                (pack / "plain").mkdir(parents=True)
+                alias = folder / "alias"
+                link_directory(pack, alias)
+                with FS_PACKROOT.open(alias) as opened:
+                    fence = FS_REPORTS.Boundary.of(opened)
+                destination = pack / "r.md"
+                B.report_target(destination, fence)                    # preflight holds while the root is there
+                if case == "gone":
+                    shutil.rmtree(pack)
+                else:
+                    os.rename(pack, folder / "pack.moved")
+                    if case == "another directory":
+                        (pack / "plain").mkdir(parents=True)
+                    else:
+                        link_directory(self.outside, pack)
+                with self.assertRaises(B.UnsafeReportPath) as caught:
+                    B.write_report(destination, "report", fence)
+                self.assertIn("pack root", str(caught.exception))
+                if case == "another directory":
+                    self.assertEqual([p.name for p in pack.iterdir()], ["plain"])    # nothing into the replacement
+                self.assertFalse((folder / "pack.moved" / "r.md").exists())
+                self.assertUntouched()
+
+    def test_a_boundary_that_cannot_be_looked_up_is_a_refusal_never_no_fence(self):
+        """A boundary path that does not exist (or a working directory that cannot be looked up) is refused: a fence
+        of None would let every link pass for the user's own."""
+        link_directory(self.outside, self.pack / "reports")
+        missing = self.base / "no-such-root"
+        for boundary in (missing, None):
+            with self.subTest(boundary=str(boundary)):
+                with mock.patch("os.getcwd", return_value=str(missing)):
+                    with self.assertRaises(B.UnsafeReportPath) as caught:
+                        B.report_target(self.pack / "reports" / "r.md", boundary)
+                self.assertIn("pack root", str(caught.exception))
+        self.assertUntouched()
+
+    def test_the_probe_publishes_only_while_the_root_alias_still_names_the_pack(self):
+        """End to end: --pack-root is an alias; the alias is retargeted to another directory while the probe runs. The
+        report is refused at publication, nothing is written under the new name, and the run is still printed."""
+        pack = self.base / "downloaded"
+        shutil.copytree(EXAMPLE, pack, ignore=shutil.ignore_patterns("__pycache__"))
+        alias = self.base / "root-alias"
+        link_directory(pack, alias)
+        moved = []
+
+        class Retarget(WriterFake):
+            def chat_json(self, *args, **kwargs):
+                if not moved:
+                    moved.append(True)
+                    unlink_directory(alias)
+                    link_directory(self.other, alias)
+                return super().chat_json(*args, **kwargs)
+
+        writer, judge = Retarget("我知道了。"), JudgeFake()
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["--zone", str(alias / "zones" / "zone-001"), "--pack-root", str(alias),
+                "--base-url", "http://127.0.0.1:9/v1", "--model", "m", "--judge-model", "j",
+                "--npc", "npc-mw-lamp-warden", "--out", str(alias / "report.md")]
+        with mock.patch.object(PROBE, "make_llm", side_effect=[writer, judge]):
+            with redirect_stdout(out), redirect_stderr(err):
+                code = B.main(argv)
+        self.assertEqual(code, 2)
+        self.assertTrue(moved)
+        self.assertIn("--out: cannot write the report", err.getvalue())
+        self.assertIn("pack root", err.getvalue())
+        self.assertEqual(list(self.other.iterdir()), [])               # where the alias now points, nothing
+        self.assertFalse((pack / "report.md").exists())
+        self.assertIn("# NPC 知識邊界試探報告", out.getvalue())            # the run is not lost: the report is printed
 
 
 # --------------------------------------------------------------------------- one bad reply does not end the run

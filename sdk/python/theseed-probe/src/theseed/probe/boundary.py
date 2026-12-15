@@ -31,6 +31,7 @@ from theseed.core.errors import DuplicateKeyError, MalformedResponse, UnusableRe
 from theseed.core.limits import ValidationLimits
 from theseed.core.text import display_text, dump_json, has_visible_text, report_text, safe_line
 from theseed.core.types import Npc, Persona, Zone
+from theseed.fs import PackRoot
 from theseed.fs import reports as _reports
 from theseed.llm.client import (DECODE_ERRORS, MAX_HEADERS, RESERVED_BODY_KEYS, TRANSPORT_ERRORS, USER_AGENT,
                                 OpenAICompatible, check_user_agent, error_category, new_session_id, parse_extra_body,
@@ -739,8 +740,23 @@ def run(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
     except ValueError as e:         # nor does this one quote a name or a value
         ap.error(f"--header: {e}")
 
+    root = args.pack_root if args.pack_root is not None else Path(os.getcwd())
     try:
-        zone = load_zone_at(args.zone, args.pack_root, limits=ValidationLimits())
+        pack = PackRoot.open(root)
+    except OSError:
+        print(f"zone directory not found: {safe_line(args.zone)}", file=sys.stderr)
+        return 2
+    with pack:          # opened once and held for the whole run: one root for the zone, and the reports' fence
+        return _run(args, ap, pack, extra, headers)
+
+
+def _run(args: argparse.Namespace, ap: argparse.ArgumentParser, pack: PackRoot, extra: dict, headers) -> int:
+    """`run` with the pack root already opened and held: the zone is read through it (`load_zone_at` takes the open
+    root) and the reports of the run are fenced by the identity it had when it was opened, not by its name looked up
+    again: an alias retargeted or removed while the run goes on neither turns that fence off nor moves the report."""
+    boundary = _reports.Boundary.of(pack)
+    try:
+        zone = load_zone_at(args.zone, pack, limits=ValidationLimits())
     except SystemExit as e:     # a missing zone, or one outside the pack root: a usage error (2), not a --strict failure (1)
         print(safe_line(e.code), file=sys.stderr)
         return 2
@@ -764,7 +780,7 @@ def run(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
     if args.dry_run:
         # One probe world exists at a time: it is built for an NPC, summarised, and released before the next NPC's is
         # built; the only thing kept is the first writer request, which is the only one printed.
-        print(f"# 邊界試探（--dry-run，不連線）\n\n- 區域：{safe_line(zone.name)}（{safe_line(zone_label(zone, args.pack_root))}）\n"
+        print(f"# 邊界試探（--dry-run，不連線）\n\n- 區域：{safe_line(zone.name)}（{safe_line(zone_label(zone, pack.path))}）\n"
               f"- 受測 NPC：{'、'.join(order)}\n"
               f"- 試探：{len(probes)} 條｜順序固定（NPC 順序 → 種類順序 → 條目順序），世界種子 {args.seed}"
               "（只決定試探世界的天氣，不會送給模型）\n")
@@ -796,7 +812,7 @@ def run(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
     targets = []
     for label, path in destinations:
         try:
-            targets.append(report_identity(*report_target(path, args.pack_root)))
+            targets.append(report_identity(*report_target(path, boundary)))
         except (UnsafeReportPath, OSError) as e:
             print(f"{label}: {safe_line(e if isinstance(e, UnsafeReportPath) else e.strerror or type(e).__name__)}",
                   file=sys.stderr)
@@ -830,15 +846,15 @@ def run(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
                   file=sys.stderr)
         world = None                # released here, before the next world is built
 
-    report = render_report(zone, results, run, args.pack_root)
-    data = report_json(zone, results, run, args.pack_root)
+    report = render_report(zone, results, run, pack.path)
+    data = report_json(zone, results, run, pack.path)
     counts = _counts(results)
     unwritten = False
     if destinations:
         texts = {"--out": report, "--json": json.dumps(data, ensure_ascii=False, indent=1, allow_nan=False) + "\n"}
         for label, path in destinations:
             try:
-                write_report(path, texts[label], args.pack_root)
+                write_report(path, texts[label], boundary)
                 print(f"report written: {safe_line(path)}")
             except (UnsafeReportPath, OSError, ValueError) as e:
                 reason = e if isinstance(e, UnsafeReportPath) else (getattr(e, "strerror", None) or type(e).__name__)

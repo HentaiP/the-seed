@@ -16,11 +16,11 @@ refused and what is made given an owner-only DACL (`theseed.fs._windows`, which 
 from ._posix import HAVE_DIR_FD, open_beneath
 from .access import (Entry, PackRoot, backend_name, is_dir_beneath, is_link_beneath, kind_beneath, lexists_beneath,
                      read_limited, read_named, safe_file, scan_beneath, single_root)
-from .reports import UnsafeReportPath, report_identity, report_target, write_report
+from .reports import Boundary, UnsafeReportPath, report_identity, report_target, write_report
 from .saves import SaveRoot
 from .scratch import Scratch, ScratchError, create_scratch, fs_support_problem
 
-__all__ = ["Entry", "HAVE_DIR_FD", "PackRoot", "SaveRoot", "Scratch", "ScratchError", "UnsafeReportPath", "backend_name",
+__all__ = ["Boundary", "Entry", "HAVE_DIR_FD", "PackRoot", "SaveRoot", "Scratch", "ScratchError", "UnsafeReportPath", "backend_name",
            "create_scratch", "fs_support_problem", "is_dir_beneath", "is_link_beneath", "kind_beneath",
            "lexists_beneath", "open_beneath", "read_limited", "read_named", "report_identity", "report_target",
            "safe_file", "scan_beneath", "single_root", "write_report"]

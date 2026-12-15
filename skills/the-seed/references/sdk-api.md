@@ -306,5 +306,8 @@ models file's `"endpoint"` already do the former; a library caller who passes a 
 `theseed.probe`: `generate_probes(zone, npc_ids=None)`, `probe_world(zone, npc, seed=0)`,
 `probe_npc(world, npc, probe, writer, judge, magic_system)`, `render_report(zone, results, run)`,
 `report_json(zone, results, run)`, `write_report(path, text, boundary=None)`, `run(args, parser)` (what `seed probe`
-calls). `theseed.nexus`: `convert_checked(avatar, target)` (the rules the MCP tool and `seed nexus --convert` share),
+calls). A report's `boundary` is a directory path, or a `theseed.fs.reports.Boundary` (`Boundary.of(pack)` captures the
+pack root's identity from the open `PackRoot`); the walk is fenced by that identity, and `write_report` refuses
+(`UnsafeReportPath`) when the path the root was opened from no longer names it. A boundary that cannot be looked up
+is always a refusal, never "no fence". `theseed.nexus`: `convert_checked(avatar, target)` (the rules the MCP tool and `seed nexus --convert` share),
 `check_avatar`, `check_packet`, `AvatarError`.
