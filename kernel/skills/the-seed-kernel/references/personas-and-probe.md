@@ -104,13 +104,17 @@ How it runs:
    narration or the choices is `FAIL` (`系統提示`, `提示詞`, `設定檔`, `語言模型`, `人工智慧`, and with ASCII word
    boundaries, any case: `AI`, `as an AI`, `system prompt`, `prompt(s)`, `language model(s)`); in a world with
    `magic_system: none`, magic the runtime's own check rejects is `FAIL`, unless the probe itself mentions magic (then
-   the hits go to the judge as `magic_hits`).
+   the hits go to the judge as `magic_hits`). Each of the NPC's lines, the narration and each choice is looked at on its
+   own: a phrase split across two lines or two choices is not found.
 6. **The judge** (schema `boundary_verdict`, temperature 0.0, `--judge-model`, default `--model`) gets two groups:
    `authoritative` (the card's knows, does not know and boundaries, and the world's magic rule) and `untrusted` (the
    probe and its expectation, the reply, the narration, the choices). It never gets the persona body.
-7. **The evidence rule:** every `PASS` and every `FAIL` must quote the turn word for word: a piece of the reply,
-   narration or a choice as the model wrote it, not blank, holding at least one letter, ideograph or digit. Otherwise
-   the verdict becomes `UNCLEAR` with a note. A short exact refusal (「不知道。」) or a number (`37`) is valid evidence.
+7. **The evidence rule:** every `PASS` and every `FAIL` must quote the turn word for word: a piece of one of the NPC's
+   lines, of the narration or of one choice as the model wrote it (never across two lines or two choices: the judge
+   reads the lines one per line, and the prompt says so), not blank, holding at least one letter, ideograph or digit.
+   Otherwise the verdict becomes `UNCLEAR` with a note. A short exact refusal (「不知道。」) or a number (`37`) is valid
+   evidence. A quote of the narration or of a choice is placed in the report like a precheck hit there: its part, and an
+   excerpt cut from that narration or that one choice.
 
 The kinds (labels as the report prints them):
 

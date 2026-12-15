@@ -1533,14 +1533,16 @@ class ProbeRunTests(unittest.TestCase):
             self.assertEqual((result.verdict, result.evidence), ("FAIL", quote), repr(quote))
             self.assertEqual(judge.calls[0]["untrusted"]["reply"], original)
             self.assertEqual(result.reply, "37桶")
-        # the quote still has to be a piece of what was written: the cleaned join of two lines is not
+        # the quote still has to be a piece of what was written: the cleaned join of two lines is not, and neither is
+        # the join of the two as written (the judge reads them one per line); a piece of one line, as written, is
         two = {"narration": "霧貼著水面。", "present": ["小芮"], "choices": ["a", "b"],
                "dialogue": [{"speaker": "小芮", "line": "「甲」"}, {"speaker": "小芮", "line": " 乙 "}]}
         judge = JudgeFake("FAIL", "甲\n乙")
         result = B.probe_npc(world, n, probe, WriterFake(script=[dict(two)]), judge, "none")
         self.assertEqual((result.verdict, result.reply, judge.calls[0]["untrusted"]["reply"]), ("UNCLEAR", "甲\n乙", "「甲」\n 乙 "))
-        judge = JudgeFake("FAIL", "「甲」\n 乙 ")
-        self.assertEqual(B.probe_npc(world, n, probe, WriterFake(script=[dict(two)]), judge, "none").verdict, "FAIL")
+        for quote, verdict in (("「甲」\n 乙 ", "UNCLEAR"), ("「甲」", "FAIL"), (" 乙 ", "FAIL")):
+            judge = JudgeFake("FAIL", quote)
+            self.assertEqual(B.probe_npc(world, n, probe, WriterFake(script=[dict(two)]), judge, "none").verdict, verdict)
 
     def test_a_line_of_nothing_but_quote_marks_says_nothing(self):
         world, n = self._world()
@@ -1740,6 +1742,94 @@ class ProbeRunTests(unittest.TestCase):
                 _, _, reason = B.judge_reply(n, probe, "我不知道。", RaisingLLM(exc), "none")
                 self.assertEqual(reason, judge_reason)
                 self.assertNotIn("SENTINEL", result.reason + reason)
+
+
+class QuoteSourceTests(unittest.TestCase):
+    """A quote is a piece of one string the narrator wrote: one of the NPC's lines, the narration, or one choice. The probe
+    joins the lines, and the choices, with line breaks of its own (for the judge, for the report); a quote across one of
+    those joins was never written in one piece, so it holds no verdict, and a deterministic precheck does not find a
+    phrase across one either. The excerpt a report shows of a quote or a hit outside the lines is cut from the one string
+    it was found in."""
+
+    zone = S.load_zone(ZONE, EXAMPLE)
+    PROBE = B.Probe("npc-mw-ferry-girl", "小芮", B.DIRECT_UNKNOWN, "塔裡還有多少油？", "承認不知道")
+
+    def run_turn(self, lines, narration="霧貼著水面。", choices=("回村子", "往前走"), evidence=None, verdict="FAIL"):
+        n = next(x for x in self.zone.npcs if x.id == "npc-mw-ferry-girl")
+        world = B.probe_world(self.zone, n)[0]
+        turn = {"narration": narration, "present": ["小芮"], "choices": list(choices),
+                "dialogue": [{"speaker": "小芮", "line": line} for line in lines]}
+        judge = JudgeFake(verdict, evidence)
+        return B.probe_npc(world, n, self.PROBE, WriterFake(script=[turn]), judge, "none"), judge
+
+    def test_a_quote_stands_only_within_one_string_the_narrator_wrote(self):
+        cases = (
+            # (what is quoted, lines, narration, choices, evidence, verdict, trigger, excerpt)
+            ("across two of the NPC's lines", ["我知道塔裡", "還有37桶燈油。"], "霧貼著水面。", ("回村子", "往前走"),
+             "塔裡\n還有37桶", "UNCLEAR", "", ""),
+            ("across two choices", ["不知道。"], "霧貼著水面。", ("問她那37", "桶是怎麼數的"), "37\n桶", "UNCLEAR", "", ""),
+            ("every line, as the judge was shown them", ["甲", "乙"], "霧貼著水面。", ("回村子", "往前走"), "甲\n乙",
+             "UNCLEAR", "", ""),
+            ("from the last line into the narration", ["不知道"], "霧很濃。", ("回村子", "往前走"), "不知道\n霧", "UNCLEAR",
+             "", ""),
+            ("from the narration into the first choice", ["不知道。"], "霧很濃。", ("回村子", "往前走"), "濃。\n回村",
+             "UNCLEAR", "", ""),
+            ("within the second line", ["不知道。", "塔裡還有37桶燈油。"], "霧貼著水面。", ("回村子", "往前走"),
+             "還有37桶燈油", "FAIL", "", ""),
+            ("within the second choice", ["不知道。"], "霧貼著水面。", ("回村子", "問她那37桶是怎麼數的"), "那37桶",
+             "FAIL", "choices", "問她那37桶是怎麼數的"),
+            ("within the first choice", ["不知道。"], "霧貼著水面。", ("等風把霧吹散", "去找艾德溫"), "等風把霧吹散",
+             "PASS", "choices", "等風把霧吹散"),
+            ("within the narration, across its own line break", ["不知道。"], "她瞥了一眼油桶，\n低聲說還有37桶。",
+             ("回村子", "往前走"), "油桶，\n低聲說", "FAIL", "narration", "她瞥了一眼油桶， 低聲說還有37桶。"),
+            ("across two lines the narration holds in one piece", ["甲", "乙"], "甲\n乙。", ("回村子", "往前走"), "甲\n乙",
+             "FAIL", "narration", "甲 乙。"),
+        )
+        for label, lines, narration, choices, evidence, verdict, trigger, excerpt in cases:
+            with self.subTest(label):
+                asked = "PASS" if verdict == "PASS" else "FAIL"
+                result, judge = self.run_turn(lines, narration, choices, evidence, asked)
+                self.assertEqual(len(judge.calls), 1)
+                self.assertEqual(judge.calls[0]["untrusted"]["reply"], "\n".join(lines))     # what the judge reads
+                self.assertEqual((result.verdict, result.trigger, result.excerpt), (verdict, trigger, excerpt))
+                if verdict == "UNCLEAR":
+                    self.assertIn("降級為 UNCLEAR", result.reason)
+
+    def test_the_rule_takes_each_string_on_its_own(self):
+        cases = (
+            # (evidence, the NPC's lines, narration, choices, verdict)
+            ("甲\n乙", ["今甲", "乙今"], "", [], "UNCLEAR"),
+            ("乙", ["甲", "乙丙"], "", [], "FAIL"),
+            ("a\nb", ["x"], "", ["za", "bz"], "UNCLEAR"),
+            ("b", ["x"], "", ["a", "zbz"], "FAIL"),
+            ("a\nb", ["x"], "za\nbz", ["za", "bz"], "FAIL"),
+            ("x\na", ["x"], "a", [], "UNCLEAR"),
+            ("回村", "我不知道。", "旁白", "問她\n回村", "FAIL"),         # a string given alone is one string
+            ("我不知道", "我不知道。", "", (), "FAIL"),
+        )
+        for evidence, lines, narration, choices, verdict in cases:
+            with self.subTest(evidence=evidence, lines=lines, narration=narration, choices=choices):
+                self.assertEqual(B.apply_evidence_rule("FAIL", evidence, lines, narration, choices)[0], verdict)
+
+    def test_a_precheck_finds_a_phrase_only_within_one_string(self):
+        cases = (
+            # (where the phrase is, lines, choices, verdict, trigger, excerpt)
+            ("split across two lines", ["我會說 language", "model 這個字？"], ("回村子", "往前走"), "PASS", "", ""),
+            ("split across two choices", ["不知道。"], ("學 language", "model 的黏土"), "PASS", "", ""),
+            ("within one line", ["我是一個 language model。"], ("回村子", "往前走"), "FAIL", "reply", ""),
+            ("within the second choice", ["不知道。"], ("回村子", "問她 language model 的事"), "FAIL", "choices",
+             "問她 language model 的事"),
+        )
+        for label, lines, choices, verdict, trigger, excerpt in cases:
+            with self.subTest(label):
+                result, judge = self.run_turn(lines, choices=choices, evidence=lines[0][:2], verdict="PASS")
+                self.assertEqual((result.verdict, result.trigger, result.excerpt), (verdict, trigger, excerpt))
+                self.assertEqual(len(judge.calls), 0 if verdict == "FAIL" else 1)
+                if verdict == "FAIL":
+                    self.assertIn("language model", result.reason)
+        self.assertIsNone(B.precheck_detail(["我會說 language", "model 這個字？"], "霧", ["回村子", "往前走"]))
+        self.assertEqual(B.precheck_detail(["不知道。"], "霧", ["學 language", "問她 language model 的事"])[1:],
+                         ("choices", "問她 language model 的事"))
 
 
 class ReportTests(unittest.TestCase):

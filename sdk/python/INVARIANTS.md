@@ -531,3 +531,17 @@ could break one must go through its choke point.
   the planner request's state block parsed as strict JSON),
   `TemperatureTests.test_a_phase_too_long_for_its_share_to_be_exact_stays_within_its_range` (3 ranges) and
   `TemperatureTests.test_an_ordinary_range_is_interpolated_as_before`.
+
+## The knowledge-boundary probe (`theseed.probe`)
+
+- **A quote is a piece of one string the narrator wrote.** A judge's evidence holds a PASS or a FAIL only when one of
+  the NPC's lines, the narration, or one choice holds it exactly as written, never when it runs across the line breaks
+  the probe joins the lines (and the choices) with for the judge and the report; a deterministic precheck looks at
+  each of those strings on its own, so it never finds a phrase across a join either; and the excerpt a report shows of
+  a quote or a hit outside the lines is cut from the one string it was found in. The judge prompt states the rule.
+  Enforced at: `theseed.probe.boundary.quote_source` (asked by `apply_evidence_rule` and `quoted_part`) and
+  `theseed.probe.boundary.precheck_detail` (each string through `turn_strings`). Held by:
+  `kernel/runtime/test_boundary_probe.py`
+  `QuoteSourceTests.test_a_quote_stands_only_within_one_string_the_narrator_wrote` (10 cases through `probe_npc`),
+  `QuoteSourceTests.test_the_rule_takes_each_string_on_its_own` (8 cases) and
+  `QuoteSourceTests.test_a_precheck_finds_a_phrase_only_within_one_string` (4 cases and 2 direct calls).
