@@ -276,7 +276,11 @@ The directories can also come from `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` (
    showing it, `run_mac.sh` also refuses a data directory whose list has an allow entry (`ls -le`; deny entries alone,
    such as the `everyone deny delete` of a home folder's own folders, let no one in), with `chmod -N '<data>' && chmod
    700 '<data>'`, which `--protect-data` runs the same careful way; a `secrets` folder or token with such a list is
-   never repaired, only refused with `rm -rf '<data>/secrets'`. On Linux an access control list can give others no
+   never repaired, only refused with `rm -rf '<data>/secrets'`. Before any list is looked at, the Linux and macOS
+   scripts require `secrets` to be a directory and its token a regular file, neither a link: a link (to anywhere, or
+   to nothing), a FIFO, a device or a directory there is refused with the same `rm -rf '<data>/secrets'`,
+   `--protect-data` included, so what a link leads to is never judged, opened or repaired, and a FIFO is never
+   opened. On Linux an access control list can give others no
    more than the mode's group letters show. On Windows (Docker Desktop, where a file the container writes takes the folder's access list),
    `run_windows.ps1` first refuses a Data folder, `secrets` folder or token that is a junction or a link (any reparse
    point, the data directory itself included: it could send the look, or the repair, anywhere; nothing it leads to is

@@ -179,13 +179,13 @@ class ScriptCase(unittest.TestCase):
         raise NotImplementedError
 
     def run_script(self, args: list[str], extra: dict | None = None, command: list[str] | None = None,
-                   **plan) -> tuple[int, str, str, list[dict]]:
+                   cwd: Path | None = None, timeout: float = 300, **plan) -> tuple[int, str, str, list[dict]]:
         self.plan(**plan)
         log = self.state / "calls.jsonl"
         if log.exists():
             log.unlink()
-        done = subprocess.run(command or self.command(args), capture_output=True, timeout=300,
-                              env=self.environment(extra), cwd=str(self.root))
+        done = subprocess.run(command or self.command(args), capture_output=True, timeout=timeout,
+                              env=self.environment(extra), cwd=str(cwd or self.root))
         decode = (lambda b: b.decode("utf-8", "replace")) if not WINDOWS else (lambda b: b.decode("mbcs", "replace"))
         out, err = decode(done.stdout), decode(done.stderr)
         self.assertNotIn("RemoteException", out + err)              # never an error record shown by its type name
@@ -878,6 +878,113 @@ class ShellScript(ScriptCase):
                 self.assertIn(f"the {other} directory", err)
                 self.assertIn("overlap: the writable mount may neither lie inside a read-only one nor hold one", err)
                 self.assertEqual(calls_of(self.state), [])
+
+    def test_the_bundle_is_the_one_beside_the_script_whatever_cdpath_says(self):
+        """The script takes its bundle (compose.yaml, compose.env, the Dockerfile) from where it is itself: a CDPATH in
+        the environment, which would send the relative cd that finds it elsewhere and print where it went, changes
+        nothing, whether it names a decoy bundle of the same name, the bundle's own directory, or both."""
+        server = self.bundle()
+        decoy = self.root / "decoy" / "server"
+        decoy.mkdir(parents=True)
+        for name in BUNDLE:
+            shutil.copy2(SERVER / name, decoy / name)
+        for label, cdpath in (("a decoy bundle", str(decoy.parent)), ("the bundle's own directory", str(server.parent)),
+                              ("both", f"{decoy.parent}:{server.parent}")):
+            with self.subTest(label):
+                code, out, err, calls = self.run_script([], extra={"CDPATH": cdpath}, cwd=server.parent,
+                                                        command=["sh", f"server/{self.script}", *self.start_args()])
+                self.check_started(code, out, err, calls)
+                self.assertEqual(calls[1]["argv"][:3], ["build", "-f", str(server / "Dockerfile")])
+                self.assertNotIn(str(decoy), out + err)
+
+    #: label -> what is put at DATA/secrets ("secrets") or at DATA/secrets/token ("token") before the start
+    NOT_ITSELF = {
+        "the secrets directory is a link to a directory elsewhere": ("secrets", "link"),
+        "the secrets directory is a link that leads nowhere": ("secrets", "dangling"),
+        "the secrets directory is a file": ("secrets", "file"),
+        "the token is a link to a file elsewhere": ("token", "link"),
+        "the token is a link to a file beside it": ("token", "beside"),
+        "the token is a FIFO": ("token", "fifo"),
+        "the token is a directory": ("token", "directory"),
+    }
+
+    def put_in_place(self, where: str, what: str, outside: Path) -> None:
+        """Put `what` at DATA/secrets or DATA/secrets/token (the secrets directory itself made private when it is not
+        the one replaced); `outside` is a directory elsewhere holding a token-shaped file named token."""
+        secrets = self.dirs["data"] / "secrets"
+        if where == "token":
+            secrets.mkdir(mode=0o700)
+            secrets.chmod(0o700)
+        place = secrets if where == "secrets" else secrets / "token"
+        if what == "link":
+            place.symlink_to(outside if where == "secrets" else outside / "token")
+        elif what == "dangling":
+            place.symlink_to(self.root / "nowhere")
+        elif what == "file":
+            place.write_bytes(TOKEN)
+        elif what == "beside":
+            (secrets / "real").write_bytes(TOKEN)
+            place.symlink_to("real")
+        elif what == "fifo":
+            os.mkfifo(place)
+        elif what == "directory":
+            place.mkdir()
+
+    @staticmethod
+    def release(fifo: Path) -> None:
+        """Let go of a reader that may wait on the FIFO `fifo` (one a script left behind): open it for writing, then
+        close it, so the reader sees its end."""
+        try:
+            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        except OSError:
+            pass                                    # no one is reading it
+
+    def clear_secrets(self) -> None:
+        secrets = self.dirs["data"] / "secrets"
+        if secrets.is_dir() and not secrets.is_symlink():
+            for path in secrets.iterdir():
+                if stat.S_ISFIFO(path.lstat().st_mode):
+                    self.release(path)
+        if secrets.is_symlink() or secrets.is_file():
+            secrets.unlink()
+        elif secrets.exists():
+            shutil.rmtree(secrets)
+
+    def test_a_secrets_directory_or_token_that_is_not_itself_is_refused_before_anything_is_looked_at(self):
+        """Before the start, the secrets directory and its token are looked at as themselves: one that is a link (to
+        anywhere), or that is no directory, no regular file (a FIFO, a directory), is refused with the command that
+        deletes the secrets directory, --protect-data included, before any access control list is looked at (what a
+        link leads to is never judged: here it has a list that lets everyone read it) and before anything is changed
+        or started. A FIFO is never opened."""
+        kind = self.acls() if self.script == "run_mac.sh" else None
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "token").write_bytes(b"t" * 40)
+        if kind:
+            self.give_acl(kind, outside)
+            self.give_acl(kind, outside / "token")
+        secrets = os.path.realpath(self.dirs["data"]) + "/secrets"
+        for label, (where, what) in self.NOT_ITSELF.items():
+            for protect in (False, True):
+                with self.subTest(label, protect=protect):
+                    self.open_up(self.dirs["data"])
+                    self.put_in_place(where, what, outside)
+                    try:
+                        args = self.protect_args(self.start_args()) if protect else self.start_args()
+                        code, out, err, calls = self.run_script(args, timeout=60, token="")    # the stand-in
+                        self.assertEqual(code, 2, out + err)                                  # writes none
+                        self.assertIn("nothing was started", err)
+                        self.assertIn(f"\n  rm -rf '{secrets}'\n", err)
+                        self.assertNotIn("access control list", err)
+                        self.assertEqual(calls, [])
+                        self.assertEqual(self.mode(), 0o755)                         # nothing was changed
+                        self.assertEqual((outside / "token").read_bytes(), b"t" * 40)
+                        if kind:
+                            self.assertTrue(self.has_acl(kind, outside))
+                    finally:
+                        self.clear_secrets()
+        self.protect_baseline()
+        self.assertEqual(self.run_script(self.start_args(), image="present")[0], 0)
 
     def test_usage_errors(self):
         for args in (["--protect-data", "down"], ["--bogus", "a", "b", "c"], ["a", "b", "c", "d"]):

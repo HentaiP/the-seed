@@ -16,21 +16,24 @@
 # chmod that fixes it, and --protect-data runs that chmod first (after every check above), on the directory that was
 # looked at: in a subshell whose working directory it is, its device and inode checked, and only while its name still
 # leads to it (a link or another directory put in its place meanwhile is neither changed nor started, and is
-# reported). (On Linux an access control list gives others no more than the group letters of the mode show.) The image
-# is built from this checkout when it is not there yet (SEED_IMAGE names it), the container runs as you (so the token
-# is yours to read), or as SEED_UID:SEED_GID when they are given, and never as root: run as root, the script needs
-# SEED_UID and SEED_GID, neither 0 (each 1 to 2147483647 in ASCII digits without a leading zero, the largest Docker
-# takes; anything else is refused with the port, before anything is looked at). It is published on 127.0.0.1:SEED_PORT
-# (default 8765; 1 to 65535 in ASCII digits without a leading zero, anything else is refused before anything is looked
-# at); once it is healthy the token's fingerprint is printed with where to read the token itself, and otherwise where
-# its log is, nothing of the token (it may have refused one others could read, which must never be used again). The
-# fingerprint is printed only for a token file that holds the token alone, as the server takes it (32 to 256 of A-Z,
-# a-z, 0-9, _ and -, nothing around it, not even a line end), so it is always the one the server's log shows; any
-# other file is the script's failure, with nothing of it shown. Every docker compose call names the bundle's
-# compose.env as its env file, so a .env beside compose.yaml is never read (it could set the user to root or rename
-# the project). `down` runs docker compose down --remove-orphans: it needs none of the three directories, which may be
-# gone by then.
+# reported). DATA/secrets must be a directory and its token a regular file, neither a link: anything else there (a
+# link to anywhere, a FIFO, a device, a directory) is refused with the command that deletes DATA/secrets before
+# anything about them is looked at, --protect-data included. (On Linux an access control list gives others no more
+# than the group letters of the mode show.) The image is built from this checkout when it is not there yet (SEED_IMAGE
+# names it), the container runs as you (so the token is yours to read), or as SEED_UID:SEED_GID when they are given,
+# and never as root: run as root, the script needs SEED_UID and SEED_GID, neither 0 (each 1 to 2147483647 in ASCII
+# digits without a leading zero, the largest Docker takes; anything else is refused with the port, before anything is
+# looked at). It is published on 127.0.0.1:SEED_PORT (default 8765; 1 to 65535 in ASCII digits without a leading zero,
+# anything else is refused before anything is looked at); once it is healthy the token's fingerprint is printed with
+# where to read the token itself, and otherwise where its log is, nothing of the token (it may have refused one others
+# could read, which must never be used again). The fingerprint is printed only for a token file that holds the token
+# alone, as the server takes it (32 to 256 of A-Z, a-z, 0-9, _ and -, nothing around it, not even a line end), so it
+# is always the one the server's log shows; any other file is the script's failure, with nothing of it shown. Every
+# docker compose call names the bundle's compose.env as its env file, so a .env beside compose.yaml is never read (it
+# could set the user to root or rename the project). `down` runs docker compose down --remove-orphans: it needs none
+# of the three directories, which may be gone by then.
 set -eu
+unset CDPATH     # every cd below goes where it says: a CDPATH would send a relative one elsewhere and print where it went
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 REPO=$(dirname "$HERE")
 NAME=run_linux.sh
@@ -273,10 +276,27 @@ open_to_others() {     # open_to_others MODE: MODE is anything but a private dir
 has_acl() {     # has_acl PATH
     return 1
 }
+# The secrets directory and its token are looked at as themselves, before anything else about them: one that is a link
+# (to anywhere), or no directory, no regular file (a FIFO, a device, a directory), is never followed, opened, judged or
+# repaired, --protect-data included: what a link leads to may be anything of this host. It is refused with the command
+# that deletes the secrets directory; the next start makes a new token, yours alone.
+secrets="$SEED_DATA/secrets"
+odd=
+if [ -L "$secrets" ] || { [ -e "$secrets" ] && [ ! -d "$secrets" ]; }; then
+    odd="$secrets is not a directory of its own (it is a link, or no directory at all)"
+elif [ -L "$secrets/token" ] || { [ -e "$secrets/token" ] && [ ! -f "$secrets/token" ]; }; then
+    odd="$secrets/token is not a file of its own (it is a link, a FIFO, a device or a directory)"
+fi
+if [ -n "$odd" ]; then
+    printf '%s: %s: what it leads to or holds is neither looked at nor used; nothing was started.\n' "$NAME" "$odd" >&2
+    printf 'Delete the secrets directory with this command; a new token, yours alone, is made on the next start:\n  rm -rf %s\n' \
+        "$(quote "$secrets")" >&2
+    exit 2
+fi
 # A secrets directory or token that an access control list may open to others is never repaired, --protect-data
 # included: the token there may be known to them already. It is refused with the command that deletes the secrets
 # directory; the next start makes a new token, yours alone.
-for path in "$SEED_DATA/secrets" "$SEED_DATA/secrets/token"; do
+for path in "$secrets" "$secrets/token"; do
     if [ -e "$path" ] && has_acl "$path"; then
         printf '%s: %s has an access control list that may let others read or change it, so the token may be known to them already; nothing was started.\n' \
             "$NAME" "$path" >&2

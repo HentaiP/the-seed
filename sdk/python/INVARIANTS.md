@@ -442,16 +442,37 @@ could break one must go through its choke point.
   (the `made=$( ... )` subshell and the identity check after it). Held by: `server/tests/test_run_scripts.py`
   `ShellScript.test_protect_data_changes_the_directory_that_was_looked_at_or_nothing` (3 cases for each script, the
   swap made by stand-ins for `chmod` and `ls`).
+- **Before the start, the secrets directory and its token are judged as themselves.** `DATA/secrets` must be a
+  directory and `DATA/secrets/token` a regular file, neither of them a link: anything else there (a link to anywhere,
+  one that leads nowhere, a FIFO, a device, a directory, a file in the directory's place) is refused by the Linux and
+  macOS run scripts with the command that deletes the secrets directory, `--protect-data` included, before any access
+  control list is looked at and before anything is changed or started, so what a link leads to is never judged, opened
+  or repaired, and a FIFO is never opened. Enforced at: `server/run_linux.sh` and `server/run_mac.sh` (the `odd` check
+  right before the access-list loop; Windows refuses a reparse point there in `Assert-NoReparsePoint`). Held by:
+  `server/tests/test_run_scripts.py`
+  `ShellScript.test_a_secrets_directory_or_token_that_is_not_itself_is_refused_before_anything_is_looked_at` (7
+  placements, each with and without `--protect-data`, for each script; for `run_mac.sh` what a link leads to has an
+  allow entry that is never reported).
 - **On macOS an access control list is judged as the mode is.** `run_mac.sh` refuses a data directory whose access
   control list has an allow entry (`ls -le`; deny entries alone let no one in), with `chmod -N` and `chmod 700` as the
   fix that `--protect-data` runs the same careful way, and a secrets directory or token with such a list is never
-  repaired, only refused with the command that deletes the secrets directory. On Linux an access control list can give
-  others no more than the mode's group letters show, so the mode says it all. Enforced at: `server/run_mac.sh`
-  (`has_acl` and its two uses). Held by: `server/tests/test_run_scripts.py`
+  repaired, only refused with the command that deletes the secrets directory. The list judged is always that of the
+  directory or file itself: a secrets directory or token that is a link is refused before any list is looked at, so
+  what a link leads to is never judged. On Linux an access control list can give others no more than the mode's group
+  letters show, so the mode says it all. Enforced at: `server/run_mac.sh` (`has_acl` and its two uses, after the `odd`
+  check). Held by: `server/tests/test_run_scripts.py`
   `RunScript_run_mac_sh.test_an_access_control_list_on_the_data_directory_is_refused_or_removed` (a list of deny
   entries started as it is; an allow entry refused, then removed by `--protect-data`),
-  `.test_a_secrets_directory_or_token_with_an_access_control_list_is_never_repaired` (4 cases); real lists on macOS,
-  stand-ins for `ls -e` and `chmod -N` elsewhere.
+  `.test_a_secrets_directory_or_token_with_an_access_control_list_is_never_repaired` (4 cases),
+  `.test_a_secrets_directory_or_token_that_is_not_itself_is_refused_before_anything_is_looked_at` (14 cases, what a
+  link leads to with an allow entry); real lists on macOS, stand-ins for `ls -e` and `chmod -N` elsewhere.
+- **The run scripts use the bundle beside them.** The Linux and macOS run scripts find `compose.yaml`, `compose.env`
+  and the Dockerfile in the directory the script itself is in, with `CDPATH` unset before the first `cd`: a `CDPATH`
+  in the environment would send the relative `cd` elsewhere (to a decoy bundle of the same name) and make it print
+  where it went. Enforced at: `server/run_linux.sh` and `server/run_mac.sh` (`unset CDPATH` before `HERE` is
+  computed). Held by: `server/tests/test_run_scripts.py`
+  `ShellScript.test_the_bundle_is_the_one_beside_the_script_whatever_cdpath_says` (3 values of `CDPATH`, the script
+  run by a relative path, for each script).
 - **A start refused for privacy says what to make private.** The server reads its token only while the data directory
   itself, `secrets` and the token are the server's alone, and a refusal says which: a data directory that is not
   private (a token made yet or not) is to be made the server's alone, and the token below it is used again once it is;
