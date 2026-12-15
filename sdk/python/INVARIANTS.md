@@ -308,6 +308,16 @@ could break one must go through its choke point.
   `ContinueTests.test_a_request_refused_before_its_body_is_read_gets_no_100` (a table of 15 cases),
   `ContinueTests.test_a_request_whose_body_is_wanted_gets_its_100_then_its_answer`,
   `HeaderLineTests.test_expect_100_continue_is_never_answered_while_the_headers_are_parsed`.
+- **A failure is answered and logged by its type alone.** A request whose handling raises is answered with `500
+  internal error: the request could not be answered` when no answer was begun yet, its connection closed either way,
+  and the server goes on serving; the log gets one line naming the route and the exception's type, and what escapes a
+  connection's handler otherwise (its setup) one line naming the type: never a traceback or the exception's text,
+  either of which may quote the request, and nothing on stderr. A tool or method that raises inside a session is
+  answered with the very error the stdio transport gives for it (-32603 and the type), with one log line instead of
+  that transport's traceback. Enforced at: `theseed_server.app.Handler.handle_one_request` (`Handler.fail`),
+  `Server.handle_error`, and `RpcSession.dispatch`. Held by: `server/seed-server/tests/test_server.py`
+  `FailureTests.test_a_failure_while_a_request_is_handled_is_one_line_and_a_clean_end` (a table of 6 cases),
+  `FailureTests.test_a_call_that_fails_unexpectedly_is_answered_as_stdio_answers_it_and_logged_in_one_line` (2 cases).
 
 ## NPC memory and saves (`theseed.memory`, `theseed.session`, `seed play`)
 

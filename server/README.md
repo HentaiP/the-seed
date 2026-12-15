@@ -58,7 +58,7 @@ seed-server --root kernel/runtime/examples/mistweir --data ./seed-data
 - **大小**：先看 `Content-Length`：沒有就 `411`，超過 `max_body_bytes`（預設 1 MiB，與 stdio 一行的上限相同）就 `413`，本文一個位元組都不讀。`Content-Type` 必須是 `application/json`（否則 `415`），`Accept` 必須允許 `application/json`（否則 `406`）。
 - **並行**：同時處理的請求最多 `max_concurrency`（預設 4），再多就 `503` 加 `Retry-After`。一個請求的 JSON 只解碼一次，而且是在拿到名額的工作執行緒裡解碼、處理、再編碼成回答；沒有名額就直接回 `503`，什麼都不解。同一個 session 的請求一次只處理一個。
 - **逾時**：處理超過 `request_timeout_seconds`（預設 30 秒）的請求回 `504` 加一則帶原 `id` 的 JSON-RPC 錯誤；那份工作會跑到結束（Python 的執行緒停不下來，工具本身各有預算），在那之前一直佔著它的並行名額。用戶端送完整個請求（請求行、標頭與本文）的時間上限是 `read_timeout_seconds`（預設 15 秒）：這是期限，不是兩個位元組之間的間隔，所以每隔一陣子送一個位元組的連線一樣會被切斷。
-- **日誌**：每個請求只記用戶端位址、方法、路由（`/mcp`、`/health`、`/play`、`/assets` 或 `(other)`）與狀態碼，從不記原本送來的請求目標——查詢字串或路徑裡可能有誤放的 token。
+- **日誌**：每個請求只記用戶端位址、方法、路由（`/mcp`、`/health`、`/play`、`/assets` 或 `(other)`）與狀態碼，從不記原本送來的請求目標——查詢字串或路徑裡可能有誤放的 token。處理請求時出了意料外的錯（程式的錯，不是它自己的拒絕）：還沒開始回答就回 `500 internal error: the request could not be answered`，已經開始回答就直接關閉連線，伺服器照常服務；日誌只寫一行，說路由與例外的型別，從不印 traceback，也不印例外的訊息（兩者都可能引用到請求的內容），stderr 也不會有別的東西。工具或方法在 JSON-RPC 裡出錯，回答和 stdio 傳輸完全一樣（`-32603` 加例外的型別），但不像 stdio 那樣把 traceback 寫到 stderr（這裡的 stderr 就是伺服器的日誌），只記一行 `a JSON-RPC call failed: <型別>`。
 - **連線與 session**：同時最多 `max_connections` 條連線（多的直接關閉）與 `max_sessions` 個 session（閒置超過 `session_idle_seconds` 的會被結束）。
 
 ## 已知限制

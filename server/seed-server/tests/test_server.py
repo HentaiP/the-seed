@@ -1110,6 +1110,117 @@ class HealthTests(Running):
                     self.assertEqual(self.request("GET", "/health", auth=None)[:3:2], expected)
 
 
+class FailureTests(Running):
+    """A request whose handling raises is answered with a 500 that says nothing of it (or, when its answer was begun
+    already, its connection is closed), the server goes on serving, and the log holds one line naming the exception's
+    type: never a traceback, nothing of the request or of the exception's text, and nothing at all on stderr."""
+
+    MARK = "leak-6f1e2d"           # in the request and in the exception's text: never shown anywhere
+
+    def raising(self, kind):
+        def raiser(*args, **kwargs):
+            raise kind(self.MARK)
+        return raiser
+
+    def test_a_failure_while_a_request_is_handled_is_one_line_and_a_clean_end(self):
+        from theseed_server import app as served
+        real_end_headers = served.Handler.end_headers
+
+        def end_then_fail(handler):
+            real_end_headers(handler)
+            raise RuntimeError(self.MARK)
+        post, get = "POST", "GET"
+        cases = {        # label -> (what fails, request method and path, what the client gets, the line the log holds)
+            "in the route, before any answer":
+                (mock.patch.object(served.Handler, "framing", self.raising(RuntimeError)), post, "/mcp", 500,
+                 "POST /mcp failed: RuntimeError"),
+            "in the worker, raised again by its result":
+                (mock.patch.object(served.App, "answer", self.raising(KeyError)), post, "/mcp", 500,
+                 "POST /mcp failed: KeyError"),
+            "in /health":
+                (mock.patch.object(served.Health, "check", self.raising(ValueError)), get, "/health", 500,
+                 "GET /health failed: ValueError"),
+            "while the request is read":
+                (mock.patch.object(served.DeadlineReader, "readline", self.raising(ConnectionResetError)), get,
+                 "/health", 500, "failed: ConnectionResetError"),
+            "after the answer's head was sent":
+                (mock.patch.object(served.Handler, "end_headers", end_then_fail), get, "/health", "begun",
+                 "GET /health failed: RuntimeError"),
+            "while the connection is set up, before any request":
+                (mock.patch.object(served.DeadlineReader, "__init__", self.raising(RuntimeError)), get, "/health",
+                 "closed", "the connection failed: RuntimeError"),
+        }
+        self.start()
+        body = json.dumps(call(2, "list_templates", note=self.MARK)).encode()
+        for label, (failing, method, path, expected, line) in cases.items():
+            with self.subTest(label):
+                head = (f"{method} {path}?q={self.MARK} HTTP/1.1\r\nHost: x\r\nX-Note: {self.MARK}\r\n"
+                        f"Authorization: Bearer {self.app.token}\r\nContent-Type: application/json\r\n").encode()
+                data = head + (b"Content-Length: %d\r\n\r\n" % len(body) + body if method == post else b"\r\n")
+                before = len(self.log.getvalue())
+                with mock.patch("sys.stderr", new_callable=io.StringIO) as stderr, failing:
+                    with socket.create_connection(("127.0.0.1", self.port), timeout=30) as s:
+                        s.sendall(data)
+                        answer = b""
+                        while chunk := s.recv(65536):
+                            answer += chunk
+                logged = self.log.getvalue()[before:]
+                self.assertEqual(stderr.getvalue(), "")                        # no traceback, nothing at all
+                self.assertIn(line, logged)
+                self.assertNotIn("Traceback", logged)
+                self.assertNotIn(self.MARK, logged)
+                self.assertNotIn(self.MARK.encode(), answer)
+                if expected == 500:
+                    self.assertTrue(answer.startswith(b"HTTP/1.1 500 "), answer[:80])
+                    self.assertTrue(answer.endswith(b"\r\n\r\n500 internal error: the request could not be answered\n"),
+                                    answer[-80:])
+                elif expected == "begun":                                      # the answer it began, then the end
+                    self.assertTrue(answer.startswith(b"HTTP/1.1 200 "), answer[:80])
+                    self.assertEqual(answer.count(b"HTTP/1.1 "), 1)
+                else:
+                    self.assertEqual(answer, b"")
+                self.assertEqual(self.request("GET", "/health", auth=None)[2], b"ok\n")      # still serving
+        taken = [self.app.slots.acquire(blocking=False) for _ in range(self.app.settings.max_concurrency)]
+        for got in taken:
+            if got:
+                self.app.slots.release()
+        self.assertTrue(all(taken))                                             # every worker slot came back
+
+    def test_a_call_that_fails_unexpectedly_is_answered_as_stdio_answers_it_and_logged_in_one_line(self):
+        """A tool or method that raises (a fault, not one of its refusals) is answered with the very error the stdio
+        transport gives for it (-32603 and the exception's type), but nothing goes to stderr, which is the server's log:
+        one line there names the exception's type, never its text or a traceback."""
+        from theseed.mcp.stdio import encode_message
+        self.start()
+        sid = self.session()
+        cases = {"a tool": (call(5, "list_templates"), mock.patch.object(SeedTools, "run_tool", self.raising(RuntimeError)),
+                            "RuntimeError"),
+                 "a method": ({"jsonrpc": "2.0", "id": 6, "method": "tools/list"},
+                              mock.patch.object(SeedServer, "tool_specs", self.raising(LookupError)), "LookupError")}
+        for label, (message, failing, kind) in cases.items():
+            with self.subTest(label), failing:
+                stdio = SeedServer(EXAMPLE, REPO)
+                try:
+                    with mock.patch("sys.stderr", new_callable=io.StringIO):     # stdio writes its traceback there
+                        stdio.handle(initialize())
+                        stdio.handle({"jsonrpc": "2.0", "method": "notifications/initialized"})
+                        expected = stdio.handle(message)
+                finally:
+                    stdio.close()
+                before = len(self.log.getvalue())
+                with mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                    status, _, body = self.rpc(message, sid)
+                logged = self.log.getvalue()[before:]
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(body)["error"], {"code": -32603, "message": f"internal error: {kind}"})
+                self.assertEqual(body, encode_message(expected))                # what stdio answers, byte for byte
+                self.assertEqual(stderr.getvalue(), "")
+                self.assertIn(f"a JSON-RPC call failed: {kind}", logged)
+                self.assertNotIn("Traceback", logged)
+                self.assertNotIn(self.MARK, logged)
+                self.assertNotIn(self.MARK.encode(), body)
+
+
 class LogTests(Running):
     def test_the_log_names_the_route_and_the_status_and_never_the_request_target(self):
         self.start()

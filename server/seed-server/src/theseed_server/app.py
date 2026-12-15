@@ -13,8 +13,9 @@ Everything but /health needs `Authorization: Bearer <token>` (401 otherwise, com
 that carries an Origin header is refused (403) unless that origin was allowed, on every route and before anything else
 is looked at: a page in a browser cannot reach the server through a rebound host name. The JSON-RPC itself is `theseed.mcp`'s, the same code the stdio transport runs: one
 `SeedTools` (the roots opened and pinned once, at startup) serves every session, and each session (Mcp-Session-Id,
-handed out with the result of initialize) is a `SeedServer.over(tools)` of its own, so for the same requests the
-answers are byte for byte what `seed-mcp` writes on stdout. A request that is not initialize needs its session's id
+handed out with the result of initialize) is a `SeedServer.over(tools)` of its own (`RpcSession`, which answers a
+call that fails unexpectedly as stdio does, without the traceback stdio writes to stderr), so for the same requests
+the answers are byte for byte what `seed-mcp` writes on stdout. A request that is not initialize needs its session's id
 (400 without it, 404 for one that is unknown or ended) and, when it sends MCP-Protocol-Version, the version the session
 negotiated (400 otherwise).
 
@@ -34,7 +35,10 @@ closes the connection, so they are never read as another request.
 
 The access log says the client's address, the method, the route (/mcp, /health, /play, /assets, or "(other)") and the
 status of each request: never the request target as it was sent, whose query or path may carry a token, nor a request
-line the server could not parse.
+line the server could not parse. A request whose handling raises is answered with a 500 that says nothing of it (or,
+when its answer was begun already, its connection is closed), and the log says the route and the exception's type in
+one line: never a traceback or the exception's text, either of which may quote the request; what escapes a
+connection's handler otherwise is one such line as well.
 
 Limits: the body is read only when its Content-Length is within `max_body_bytes` (411 without one, 413 above it); a
 client gets `read_timeout_seconds` to send its whole request, line, headers and body (a deadline, not a time between two
@@ -65,7 +69,8 @@ from dataclasses import dataclass, field
 
 from theseed.core.text import safe_line
 from theseed.fs import SaveRoot
-from theseed.mcp.stdio import OPTIONAL_ID_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS, SeedServer, encode_message, rpc_error
+from theseed.mcp.stdio import (OPTIONAL_ID_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS, RpcError, SeedServer,
+                               encode_message, rpc_error)
 from theseed.mcp.tools import SeedTools, StartupError
 from theseed.pack import audit
 
@@ -139,6 +144,24 @@ class Health:
         self.app.slots.release()
 
 
+class RpcSession(SeedServer):
+    """One session's JSON-RPC: `SeedServer`'s own but for a call that fails unexpectedly (a fault, not one of its
+    refusals). That is answered with the very error the stdio transport gives for it (-32603 and the exception's type),
+    without the traceback that transport writes to stderr: here stderr is the server's log, which never quotes a
+    request, and `report` gets one line naming the exception's type instead."""
+
+    report = staticmethod(lambda line: None)
+
+    def dispatch(self, method: str, params: dict) -> dict:
+        try:
+            return super().dispatch(method, params)
+        except RpcError:
+            raise
+        except Exception as failure:          # noqa: BLE001 - stdio's answer to it, without stdio's traceback
+            self.report(f"a JSON-RPC call failed: {type(failure).__name__}")
+            raise RpcError(-32603, f"internal error: {type(failure).__name__}") from None
+
+
 @dataclass
 class Session:
     """One MCP session: its JSON-RPC state, worked on one request at a time."""
@@ -197,6 +220,12 @@ class App:
         self.work.shutdown(wait=True)
         self.tools.close()
 
+    def new_rpc(self) -> RpcSession:
+        """The JSON-RPC of a new session over the shared tools, its faults reported to this server's log."""
+        rpc = RpcSession.over(self.tools)
+        rpc.report = self.log
+        return rpc
+
     # ------------------------------------------------------------------ the work of one POST /mcp, in a worker
 
     def answer(self, body: bytes, sid: str | None, version: str | None, echo: dict) -> tuple:
@@ -204,7 +233,7 @@ class App:
         session and answered there, and the answer encoded here as well: all of it in the worker that holds a slot.
         `echo["id"]` is the request's id once it is known (what a 504 echoes)."""
         session = self.session(sid) if sid is not None else None
-        rpc = session.rpc if session is not None else SeedServer.over(self.tools)
+        rpc = session.rpc if session is not None else self.new_rpc()
         message, problem = rpc.decode(body)
         omit = rpc.protocol_version == OPTIONAL_ID_PROTOCOL_VERSION
         if problem is not None:               # not JSON at all: the protocol's own parse error, no session needed
@@ -213,7 +242,7 @@ class App:
         echo["id"] = found if isinstance(found, (str, int)) and not isinstance(found, bool) else None
         initialize = isinstance(message, dict) and message.get("method") == "initialize" and "id" in message
         if initialize:
-            session, rpc = None, SeedServer.over(self.tools)
+            session, rpc = None, self.new_rpc()
         else:
             if sid is None:
                 return 400, encode_message(rpc_error(None, -32600, "invalid request: an Mcp-Session-Id header is "
@@ -397,7 +426,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def handle_one_request(self) -> None:
         self.rfile.begin()                      # the whole next request, line to body, within read_timeout_seconds
-        super().handle_one_request()
+        self.answered = False
+        # what a failure before the request line is parsed answers and logs with, never the last request's
+        self.command, self.path, self.request_version, self.requestline = None, "", "", ""
+        try:
+            super().handle_one_request()
+        except Exception as failure:          # noqa: BLE001 - answered and logged by its type alone, never its text
+            self.fail(failure)
+
+    def fail(self, failure: Exception) -> None:
+        """What handling one request raised: one line in the log naming the route and the exception's type, never a
+        traceback or the exception's text (either may quote the request); a 500 that says nothing of it when no answer
+        was begun yet, and the connection closed either way."""
+        self.close_connection = True
+        method = getattr(self, "command", None)
+        method = method if method in self.METHODS else "-"
+        self.app.log(f"{self.client_address[0]} {method} {self.route_name()} failed: {type(failure).__name__}")
+        if self.answered:
+            return
+        try:
+            self.reply(500, b"500 internal error: the request could not be answered\n")
+        except Exception:                     # noqa: BLE001 - the connection may be gone: it is closed all the same
+            pass
+
+    def send_response(self, code, message=None) -> None:
+        self.answered = True                   # a final answer was begun: a failure from here on only closes
+        super().send_response(code, message)
 
     # ------------------------------------------------------------------ the header block, taken whole or refused
 
@@ -668,6 +722,13 @@ class Server(http.server.ThreadingHTTPServer):
             super().process_request_thread(request, client_address)
         finally:
             self.connections.release()
+
+    def handle_error(self, request, client_address) -> None:
+        """What escaped a connection's handler (a request's own failure is answered by `Handler.fail`): one line naming
+        the exception's type, never the traceback socketserver would print, which may quote the request."""
+        failure = sys.exc_info()[1]
+        address = client_address[0] if isinstance(client_address, tuple) and client_address else "-"
+        self.app.log(f"{address} the connection failed: {type(failure).__name__}")
 
 
 def start(settings: Settings, log=None) -> tuple[Server, App, bool]:

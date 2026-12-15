@@ -126,7 +126,13 @@ so the token never goes to something else listening on the port. `--port` (defau
 (default `zones/zone-001`) adjust it. It uses the standard library only.
 
 The log names each request by the client's address, the method, the route (`/mcp`, `/health`, `/play`, `/assets`, or
-`(other)`) and the status: never the request target as sent, whose query or path could carry a token.
+`(other)`) and the status: never the request target as sent, whose query or path could carry a token. A request whose
+handling fails unexpectedly (a fault, not one of its refusals) is answered with `500 internal error: the request could
+not be answered`, or its connection closed when its answer was begun already, and the log gets one line naming the
+route and the exception's type: never a traceback or the exception's text, either of which may quote the request, and
+nothing goes to stderr. A tool or method that fails inside a session is answered with the very error `seed-mcp` gives
+(`-32603`, `internal error: <type>`), logged as `a JSON-RPC call failed: <type>` instead of the traceback the stdio
+transport writes.
 
 ## Limits and known limits
 
