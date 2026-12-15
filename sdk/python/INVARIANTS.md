@@ -215,3 +215,11 @@ could break one must go through its choke point.
   `EvidenceTests.test_after_a_consolidation_every_inference_cites_the_ledger` (a table of 8 ledgers x 2 stores, each
   consolidated then forgotten from), `EvidenceTests.test_the_report_and_the_log_count_the_inferences_that_went`,
   `EvidenceTests.test_what_rests_on_what_goes_is_found_in_linear_time` (a chain of 20,000 inferences).
+- **Cutting the consolidation log costs time linear in its size.** consolidation.md is kept within `MAX_LOG_BYTES` by
+  keeping the newest whole entries that fit (always the newest one) after the line that says older ones were cut; each
+  entry is measured once and the log is put together once, however many short entries it holds, and the store in
+  memory keeps its log by the same rule. Enforced at: `theseed.memory.stores.trim_log` (used by `SqliteStore._replace`
+  and `InMemoryStore._replace`). Held by: `sdk/python/tests/test_memory.py`
+  `LogTrimTests.test_the_newest_entries_that_fit_are_kept` (a table of 6 logs x 4 limits, against the slow
+  definition), `LogTrimTests.test_a_log_of_many_short_entries_is_cut_in_linear_time` (2 MiB of short entries),
+  `LogTrimTests.test_a_change_cuts_the_log_it_writes_and_the_store_in_memory_does_too` (2 stores).

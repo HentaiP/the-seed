@@ -429,6 +429,24 @@ class _StoreLogic:
         return {e.id: e for e in self._ledger(place) if e.recallable}
 
 
+def trim_log(log: str, limit: int | None = None) -> str:
+    """consolidation.md within `limit` bytes of UTF-8 (MAX_LOG_BYTES unless given): `log` as it is when it fits, else
+    LOG_TRIMMED and the newest whole entries that fit after it (the newest one always). Each entry is measured once and
+    the log put together once, so the cost is linear in the size of `log`, however many short entries it holds."""
+    limit = MAX_LOG_BYTES if limit is None else limit
+    if len(log.encode("utf-8")) <= limit:
+        return log
+    entries = [part for part in LOG_ENTRY_RE.split(log) if part.startswith("## ")]
+    room, start = limit - len(LOG_TRIMMED.encode("utf-8")), len(entries)
+    while start > 0:
+        size = len(entries[start - 1].encode("utf-8"))
+        if start < len(entries) and size > room:
+            break
+        room -= size
+        start -= 1
+    return LOG_TRIMMED + "".join(entries[start:])
+
+
 def _top(events: list[MemoryEvent]) -> int:
     """The highest number among the ids of `events` (0 for none)."""
     return max((event_number(e.id) for e in events), default=0)
@@ -529,7 +547,7 @@ class InMemoryStore(_StoreLogic):
     def _replace(self, place: str, events: list[MemoryEvent], core: str | None, entry: str, intents=None, *,
                  before: list[MemoryEvent]) -> None:
         self._next[place] = max(self._next.get(place, 1), _top(before) + 1)      # what goes is never given again
-        self._logs[place] = self._logs.get(place, "") + entry
+        self._logs[place] = trim_log(self._logs.get(place, "") + entry)
         self._events[place] = list(events)
         if core is not None:
             self._cores[place] = core
@@ -918,12 +936,7 @@ class SqliteStore(_StoreLogic):
         follows the ledger the next time it is asked, by its digest: a ledger that came out the same keeps its index
         (and the vectors held for it)."""
         rel = self._dir(place, create=False)
-        log = self._read(rel, LOG, MAX_LOG_BYTES * 2).decode("utf-8", "replace") + entry
-        if len(log.encode("utf-8")) > MAX_LOG_BYTES:            # the oldest entries go first, whole
-            entries = [part for part in LOG_ENTRY_RE.split(log) if part.startswith("## ")]
-            while len(entries) > 1 and len((LOG_TRIMMED + "".join(entries)).encode("utf-8")) > MAX_LOG_BYTES:
-                entries.pop(0)
-            log = LOG_TRIMMED + "".join(entries)
+        log = trim_log(self._read(rel, LOG, MAX_LOG_BYTES * 2).decode("utf-8", "replace") + entry)   # oldest out first
         files = [(LOG, log.encode("utf-8"), MAX_LOG_BYTES),
                  (LEDGER, "".join(e.line() for e in events).encode("utf-8"), MAX_LEDGER_BYTES)]
         if core is not None:

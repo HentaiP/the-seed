@@ -1287,6 +1287,69 @@ class BoundedFilesTests(Stores):
         self.assertEqual(store.consolidate(FERRY, now_minute=91).status, "consolidated")   # with room, it goes on
 
 
+class LogTrimTests(Stores):
+    """consolidation.md is kept within MAX_LOG_BYTES by keeping the newest whole entries that fit (always the newest one)
+    after a line that says older ones were cut; each entry is measured once and the log put together once, so the cost
+    is linear in its size, however many short entries it holds."""
+
+    @staticmethod
+    def newest_that_fit(log: str, limit: int) -> str:
+        """What the log must become, spelled out the slow way: the longest run of its newest entries that fits."""
+        if len(log.encode("utf-8")) <= limit:
+            return log
+        entries = [part for part in STORES.LOG_ENTRY_RE.split(log) if part.startswith("## ")]
+        for start in range(len(entries)):
+            text = STORES.LOG_TRIMMED + "".join(entries[start:])
+            if len(text.encode("utf-8")) <= limit or start == len(entries) - 1:
+                return text
+        return STORES.LOG_TRIMMED
+
+    def test_the_newest_entries_that_fit_are_kept(self):
+        entry = "## 整理：世界時間第 {n} 分\n\n- 事件：{n} 筆 → {n} 筆\n\n"
+        logs = {
+            "under the limit": "".join(entry.format(n=n) for n in range(3)),
+            "many short entries": "".join(entry.format(n=n) for n in range(200)),
+            "one entry larger than the limit": entry.format(n=1) + "## 忘記\n\n" + "霧" * 600 + "\n\n",
+            "every kind of entry": "".join(f"## {title}\n\n- 移除事件：{n} 筆\n\n" for n in range(60)
+                                           for title in ("整理：世界時間第 1 分", "忘記", "區域重置：zone-001")),
+            "a cut log, and text before the first entry": STORES.LOG_TRIMMED + "有人寫的字。\n" + "".join(
+                entry.format(n=n) for n in range(100)),
+            "no entry at all": "沒有標題的字。" * 100,
+        }
+        for label, log in logs.items():
+            for limit in (200, 512, 1000, 4096):
+                with self.subTest(label, limit=limit):
+                    self.assertEqual(STORES.trim_log(log, limit), self.newest_that_fit(log, limit))
+
+    def test_a_log_of_many_short_entries_is_cut_in_linear_time(self):
+        import threading
+        log = "## 忘記\n" * (2 * STORES.MAX_LOG_BYTES // len("## 忘記\n".encode("utf-8")))
+        done = {}
+        worker = threading.Thread(target=lambda: done.setdefault("log", STORES.trim_log(log, STORES.MAX_LOG_BYTES)),
+                                  daemon=True)
+        worker.start()
+        worker.join(20)
+        self.assertFalse(worker.is_alive(), "a log of short entries was not cut within 20 seconds")
+        self.assertLessEqual(len(done["log"].encode("utf-8")), STORES.MAX_LOG_BYTES)
+        self.assertGreater(len(done["log"].encode("utf-8")), STORES.MAX_LOG_BYTES - 64)
+
+    def test_a_change_cuts_the_log_it_writes_and_the_store_in_memory_does_too(self):
+        policy = TierPolicy({FERRY: "COMPANION"})
+        for kind, store in self.stores(policy):
+            with self.subTest(kind):
+                store.record(ev("霜落在渡口。"))
+                old = "## 忘記\n" * (STORES.MAX_LOG_BYTES // len("## 忘記\n".encode("utf-8")))
+                if kind == "memory":
+                    store._logs[FERRY] = old
+                else:
+                    (self.save / "memory" / FERRY / "consolidation.md").write_bytes(old.encode("utf-8"))
+                self.assertEqual(store.forget(FERRY, all=True), 1)
+                log = store.log(FERRY)
+                self.assertLessEqual(len(log.encode("utf-8")), STORES.MAX_LOG_BYTES)
+                self.assertTrue(log.startswith(STORES.LOG_TRIMMED))
+                self.assertIn("霜落在渡口。", log)                                  # the newest entry, whole
+
+
 class UntrustedSaveTests(Stores):
     """A save is often downloaded: nothing in it but the ledger is believed, and nothing in it is changed through a name
     it shares with another file."""
