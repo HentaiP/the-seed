@@ -177,8 +177,10 @@ A persona block is delimited by its NPC's validated id and opens with a JSON lin
 `seed preview` calls no model, so what it prints is a preview of a first turn's requests, not exactly what play sends.
 The planner's request is the one play sends. The writer's request ends with a placeholder plan (the planner's answer is
 not known), its schema lists every NPC who may appear now (in play, the cast the plan validated), and in a zone with
-personas every persona is shown (in play only the cast's). With `--memory` the memory blocks are those of every NPC who
-may appear, recalled by keyword alone: the first lane, with no decision or embedding model called.
+personas the persona of every NPC who has one is shown, one who may not appear yet included (in play only the cast's;
+a note says so). With `--memory` the memory blocks are those of both lists together (who may appear now, and who has
+a persona though not appearing yet), recalled by keyword alone: the first lane, with no decision or embedding model
+called.
 
 ```text
 ===== planner/system =====

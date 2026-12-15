@@ -436,6 +436,24 @@ class SecondLaneTests(unittest.TestCase):
         self.assertIn("玩家在淺灘把燈籠重新點亮。", writer)
         self.assertEqual((embedding.calls, chooser.calls), ([], []))
 
+    def test_a_preview_has_three_scopes(self):
+        """`preview` (`seed preview`): the writer's schema lists who may appear now; the persona blocks are those of every
+        NPC with a persona file, one who may not appear yet included (play attaches the cast's only, and the note says
+        so); and the memory it recalls is that of both lists together, by keyword alone."""
+        store = InMemoryStore()
+        s = Session(World(ZONE, seed=7, start_minute=25), None, memory=store)
+        store.record(MemoryEvent(FERRY, 0, 0, "witnessed", "scene", "\u5c0f\u82ae\u5728\u6dfa\u7058\u6490\u8239\u3002", importance=6))
+        self.assertNotIn("mw_shallows_relit", s.world.flags)            # she may not appear before the lanterns are lit
+        preview = s.preview("\u6211\u53bb\u6dfa\u7058\u770b\u770b\u3002")
+        schema = json.dumps(preview["writer"]["schema"], ensure_ascii=False)
+        content = preview["writer"]["messages"][-1]["content"]
+        self.assertNotIn("\u5c0f\u82ae", schema)                                     # who may appear now
+        self.assertIn("\u827e\u5fb7\u6eab", schema)
+        self.assertIn("===== persona: npc-mw-ferry-girl =====", content)        # every persona
+        self.assertIn("===== memory: npc-mw-ferry-girl =====", content)         # and their memory
+        self.assertIn("\u5c0f\u82ae\u5728\u6dfa\u7058\u6490\u8239\u3002", content)
+        self.assertIsNotNone(preview["note"])
+
 
 def zone_without_an_id(case: unittest.TestCase):
     """The example zone, copied, with every zone_id line taken out (environment.yaml, README.md, the quest): a zone that
