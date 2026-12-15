@@ -11,7 +11,7 @@
 | `quest.md` | 任務範本；選填的 `flag_rules`（旗標的成立條件）以註解示範 |
 | `boss.md` / `skill.yaml` / `item.md` / `guild.md` / `audio.md` | 首領、技能、物品、公會、音訊 |
 
-`cycles`、`aliases`、`appears_when`、`flag_rules` 是執行層的選填欄位，現在都在範本裡：以註解示範，不取消註解就和以前一樣（向下相容），取消註解的範例同樣是合格的寫法。它們依照外部世界包 World #001（sao-100-floors）RFC-0002 中已被接受的提案加入；格式、驗證規則與完整範例見 [`kernel/runtime/README.md`](../kernel/runtime/README.md)。
+`cycles`、`aliases`、`appears_when`、`flag_rules` 是執行層的選填欄位，現在都在範本裡：以註解示範，不取消註解就和以前一樣（向下相容），取消註解的範例同樣是合格的寫法。它們依照外部世界包 World #001 的 RFC-0002 中已被接受的提案加入；格式、驗證規則與完整範例見 [`kernel/runtime/README.md`](../kernel/runtime/README.md)。
 
 ## `persona.md` — 敘事層的搭檔
 

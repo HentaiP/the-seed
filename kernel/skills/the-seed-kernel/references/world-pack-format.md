@@ -293,7 +293,7 @@ flag_rules:                              # from the example pack
 | `npc_present` | each of these NPCs may appear now **and** is in this turn's validated cast |
 | `trigger` | text the planner reads to decide whether the player's action earns the flag; the engine never interprets it |
 
-`zones`, which the RFC-0002 proposal of World #001 (sao-100-floors) also listed, is not a rule key here, because a quest's
+`zones`, which World #001's RFC-0002 proposal also listed, is not a rule key here, because a quest's
 rules apply in its own zone.
 
 A rule must be a mapping (an unconditional rule is `{}`), and one flag's rule may be defined in one quest only (other
