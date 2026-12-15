@@ -6,6 +6,7 @@ and what they are doing, and the places the zone's README names.
 
 from __future__ import annotations
 
+import math
 import random
 import re
 
@@ -71,9 +72,16 @@ class World:
         return [self.phase()[0]] + [phase_at(ph, self.minute)[0] for _, ph in self.extra_cycles]
 
     def temperature(self) -> float:
+        """The phase's range interpolated over the phase, to a tenth: always a finite number between the range's two
+        ends, whatever finite ends the pack gives. Their difference can overflow a float (two ends of opposite signs
+        near the largest one); then each end is weighted on its own, which cannot overflow, so the state a request
+        carries never holds NaN or Infinity."""
         p, t, _ = self.phase()
         a, b = p.temp_range
-        return round(a + (b - a) * (t / p.minutes), 1)
+        share = t / p.minutes
+        span = b - a
+        value = a + span * share if math.isfinite(span) else a * (1 - share) + b * share
+        return round(min(max(value, min(a, b)), max(a, b)), 1)
 
     def weather(self) -> str | None:
         names = self.zone.env["atmosphere"].get("weather_cycle")

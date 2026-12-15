@@ -157,7 +157,8 @@ cycles:                              # from the example pack: one 90-minute lant
 ```
 
 A phase takes `id` (a name), `duration_min` (integer >= 1), `temp_c_range` (`[start, end]` numbers; the temperature
-moves linearly across the phase, down as well as up) and optionally `name` and `note` (text). Phase ids are what
+moves linearly across the phase, down as well as up, to a tenth of a degree and always between the two ends, however
+large they are) and optionally `name` and `note` (text). Phase ids are what
 `daily_routine` keys and `flag_rules.*.phases` refer to.
 
 ## `npcs/*.md` (template: [`templates/npc-persona.md`](../../../../templates/npc-persona.md))

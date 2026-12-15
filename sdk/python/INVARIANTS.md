@@ -517,3 +517,17 @@ could break one must go through its choke point.
   `InstallerTests.test_dev_install_sh_hands_pip_its_arguments_and_exits_with_pips_status` and
   `InstallerTests.test_dev_install_ps1_hands_pip_its_arguments_and_exits_with_pips_status` (4 pip outcomes and a
   missing interpreter each; the second with powershell.exe on Windows, its output redirected as in CI).
+
+## World state (`theseed.world`)
+
+- **The temperature is a finite number within its phase's range.** Whatever finite ends a pack gives a phase's
+  `temp_c_range` and whatever the minute, the temperature is the range interpolated over the phase, held between its
+  two ends and rounded to a tenth: when the difference of the ends overflows a float (ends of opposite signs near the
+  largest float) each end is weighted on its own, and a result that rounding carries past an end (in a phase so long
+  that the share of it a minute stands for rounds to 1) is brought back to that end; so the state a request carries is
+  strict JSON, never NaN or Infinity. Enforced at: `theseed.world.state.World.temperature`. Held by:
+  `sdk/python/tests/test_world.py`
+  `TemperatureTests.test_the_temperature_and_the_state_stay_finite_for_every_finite_range` (12 ranges x 10 minutes,
+  the planner request's state block parsed as strict JSON),
+  `TemperatureTests.test_a_phase_too_long_for_its_share_to_be_exact_stays_within_its_range` (3 ranges) and
+  `TemperatureTests.test_an_ordinary_range_is_interpolated_as_before`.

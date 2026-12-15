@@ -11,6 +11,8 @@ import contextlib
 import copy
 import io
 import json
+import math
+import re
 import shutil
 import sys
 import tempfile
@@ -26,6 +28,7 @@ for _src in sorted(HERE.parent.glob("*/src"), reverse=True):      # run from a c
 
 from theseed.core.errors import PackError  # noqa: E402
 from theseed.core.limits import ValidationLimits  # noqa: E402
+from theseed.core.sections import SEC_ROSTER, SEC_STATE  # noqa: E402
 from theseed.llm import FakeText  # noqa: E402
 from theseed.pack import load_zone, validate_zone  # noqa: E402
 from theseed.session import Session  # noqa: E402
@@ -155,6 +158,77 @@ class ClockTests(unittest.TestCase):
             with self.subTest(bad), self.assertRaises(ValueError):
                 World(zone, start_minute=bad)
         self.assertEqual(World(zone, start_minute=0).minute, 0)
+
+
+def strict_json(text: str):
+    """`text` decoded as JSON allows nothing but JSON: NaN, Infinity and -Infinity are refused."""
+    def refuse(constant):
+        raise ValueError(f"{constant} is not JSON")
+    return json.loads(text, parse_constant=refuse)
+
+
+class TemperatureTests(unittest.TestCase):
+    """The temperature is a finite number between the two ends of the phase's range (to a tenth), whatever finite ends
+    the pack gives and whatever the minute: the difference of two finite ends can overflow a float, and the state a
+    request carries must stay strict JSON."""
+
+    BIG = "1.7976931348623157e+308"        # the largest finite float, as YAML writes one
+    RANGES = ((f"-{BIG}", BIG), (BIG, f"-{BIG}"), (f"-{BIG}", f"-{BIG}"), (BIG, BIG), ("0", BIG), (f"-{BIG}", "0"),
+              ("-1.0e+308", "1.0e+308"), ("9.0e+307", "-9.0e+307"), ("-1.5e+308", "1.0e+308"),
+              ("5.0e-324", "-5.0e-324"), ("-40", "60"), ("12", "15"))
+    MINUTES = (0, 1, 10, 19, 20, 37, 54, 89, 90, 1_000_045)     # phase starts and ends, halfway, the next cycle, far on
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.pack = Path(tmp.name) / "pack"
+        shutil.copytree(EXAMPLE, cls.pack)
+        cls.env = cls.pack / "zones" / "zone-001" / "environment.yaml"
+        cls.original = cls.env.read_text(encoding="utf-8")
+
+    def zone_with_range(self, low: str, high: str):
+        """The example zone with every phase of its cycle running from `low` to `high`."""
+        text, count = re.subn(r"temp_c_range: \[[^\]]*\]", f"temp_c_range: [{low}, {high}]", self.original)
+        self.assertEqual(count, 4)
+        self.env.write_text(text, encoding="utf-8")
+        return load_zone(self.pack, "zones/zone-001")
+
+    def test_the_temperature_and_the_state_stay_finite_for_every_finite_range(self):
+        for low, high in self.RANGES:
+            zone = self.zone_with_range(low, high)
+            ends = sorted(p.temp_range for p in zone._primary)[0]
+            for minute in self.MINUTES:
+                with self.subTest(range=(low, high), minute=minute):
+                    world = World(zone, start_minute=minute)
+                    temperature = world.temperature()
+                    self.assertTrue(math.isfinite(temperature), temperature)
+                    self.assertGreaterEqual(temperature, min(ends) - 0.05)
+                    self.assertLessEqual(temperature, max(ends) + 0.05)
+                    request = Session(world, None).preview("我看看四周。")["planner"]["messages"][-1]["content"]
+                    block = request.split(SEC_STATE + "\n", 1)[1].split("\n" + SEC_ROSTER, 1)[0]
+                    self.assertEqual(strict_json(block)["氣溫_c"], temperature)
+
+    def test_a_phase_too_long_for_its_share_to_be_exact_stays_within_its_range(self):
+        """In a phase of 10**17 minutes the share of it its last minute stands for rounds to 1.0, and the interpolation
+        can then round past an end of a range near 1e300 by far more than a tenth: the temperature is held to the range."""
+        first = "duration_min: 20, temp_c_range: [12, 15]"
+        self.assertEqual(self.original.count(first), 1)
+        long = 10 ** 17
+        for low, high in (("9.187336568287921e+299", "-1.3374609259778641e+299"),
+                          ("-5.866172969789282e+299", "6.042315493115314e+299"), ("12", "15")):
+            with self.subTest(range=(low, high)):
+                self.env.write_text(self.original.replace(first, f"duration_min: {long}, temp_c_range: [{low}, {high}]"),
+                                    encoding="utf-8")
+                zone = load_zone(self.pack, "zones/zone-001")
+                ends = zone._primary[0].temp_range
+                temperature = World(zone, start_minute=long - 1).temperature()
+                self.assertTrue(min(ends) <= temperature <= max(ends), (ends, temperature))
+
+    def test_an_ordinary_range_is_interpolated_as_before(self):
+        zone = self.zone_with_range("12", "15")
+        self.assertEqual([World(zone, start_minute=m).temperature() for m in (0, 5, 10, 19, 20, 37)],
+                         [12.0, 12.8, 13.5, 14.8, 12.0, 13.5])
 
 
 class SnapshotTests(unittest.TestCase):
