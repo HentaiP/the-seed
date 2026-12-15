@@ -190,3 +190,17 @@ could break one must go through its choke point.
   (19 cases), `IndexUpdateTests.test_an_update_that_fails_part_way_leaves_the_index_as_it_was` (4 cases),
   `IndexUpdateTests.test_a_store_discards_an_index_whose_update_failed_and_builds_it_again` (2 cases),
   `IndexUpdateTests.test_a_first_build_that_fails_leaves_no_index_and_no_connection`.
+- **An event id is never given twice for one NPC.** Before any change that removes events (a forget, a consolidation,
+  a zone reset, memory newer than a save discarded), the NPC's counter is made one past every id of the validated
+  ledger as it is before the change, and written, under the NPC's lock (after the new files are measured, before the
+  first is written): a save of an earlier version without `next_id` never gets back an id it removed, in this store or
+  in one opened later. A counter that is there but cannot be read (a link, a directory, a read error) stops the change
+  and every id given instead of being taken as absent; one that holds no number lets the ledger decide; the counter
+  can say that every id was given (1,000,000,000), and forgetting gives none back. Enforced at:
+  `theseed.memory.stores.SqliteStore._replace` through `_hold_ids` and `_counter` (allocation:
+  `SqliteStore._append_event`; the in-process store: `InMemoryStore._replace` / `_append_event`). Held by:
+  `sdk/python/tests/test_memory.py` `IdCounterTests.test_no_change_that_removes_events_frees_an_id` (a table of 6
+  changes x a save with and without the counter x 2 stores, reopened),
+  `IdCounterTests.test_a_counter_that_cannot_be_read_stops_every_change` (4 read failures x record, forget,
+  consolidate), `IdCounterTests.test_a_counter_without_a_number_lets_the_ledger_decide` (9 contents, and the exhausted
+  counter).

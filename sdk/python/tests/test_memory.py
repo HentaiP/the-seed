@@ -320,6 +320,130 @@ def trading_zone(zone_id, tier="VENDOR", npc="npc-trader"):
               env={} if zone_id is None else {"zone_id": zone_id}, readme_meta={})
 
 
+class IdCounterTests(Stores):
+    """An id is never given twice for one NPC. Before any change that removes events (a forget, a consolidation, a zone
+    reset), the NPC's counter is made one past every id of the validated ledger as it was before the change, and
+    written, under the NPC's lock: a save of an earlier version (a ledger without `next_id`) included, so removing its
+    newest event never frees that id, in this store or in one opened later. A counter that is there but cannot be read
+    stops the change (and every id given) instead of being taken as absent; one that holds no number lets the ledger
+    decide, as an absent one does."""
+
+    COMPANION = TierPolicy({FERRY: "COMPANION"})
+
+    def three(self, store, texts=("燈籠線熄了。", "渡船靠岸。", "霜落在渡口。"), legacy=False, **kw):
+        """e-000001..e-000003 of `texts` (keyword arguments for the third one); with `legacy`, as a save of an earlier
+        version holds them: the ledger alone, no counter."""
+        events = [ev(texts[0], minute=10, importance=8), ev(texts[1], minute=20, importance=8),
+                  ev(texts[2], minute=30, **{"importance": 8, **kw})]
+        if not legacy:
+            return [store.record(e) for e in events]
+        stored = [replace(e, id=f"e-{n:06d}") for n, e in enumerate(events, 1)]
+        if isinstance(store, InMemoryStore):
+            store._events[store._place(FERRY)] = list(stored)
+        else:
+            store.record(ev("起頭。"))                                   # the directory and its files
+            folder = self.save / "memory" / store._place(FERRY)
+            (folder / "events.jsonl").write_bytes("".join(e.line() for e in stored).encode("utf-8"))
+            (folder / "next_id").unlink()
+        return stored
+
+    CHANGES = {
+        "forget the newest": lambda s: s.forget(FERRY, event_ids=["e-000003"]),
+        "forget everything": lambda s: s.forget(FERRY, all=True),
+        "a zone reset": lambda s: s.reset_zone("zone-001"),
+        "a consolidation that drops an echo": lambda s: s.consolidate(FERRY, now_minute=40),
+        "a consolidation that merges a duplicate": lambda s: s.consolidate(FERRY, now_minute=40),
+        "a consolidation that trims": lambda s: s.consolidate(FERRY, now_minute=40),
+    }
+    SETUPS = {
+        "forget the newest": {},
+        "forget everything": {},
+        "a zone reset": {},
+        "a consolidation that drops an echo": {"recalled": True},
+        "a consolidation that merges a duplicate": {"text": "燈籠線熄了！", "minute": 5},   # older than its twin
+        "a consolidation that trims": {"importance": 1, "minute": 0},
+    }
+
+    def test_no_change_that_removes_events_frees_an_id(self):
+        tight = POLICY.TierRule(True, True, False, False, 2, 1200)
+        for label, change in self.CHANGES.items():
+            for legacy in (True, False):
+                policy = (TierPolicy({FERRY: "VENDOR"}, {FERRY: "zone-001"}) if label == "a zone reset"
+                          else self.COMPANION)
+                for kind, store in self.stores(policy):
+                    with self.subTest(label, legacy=legacy, store=kind):
+                        setup = dict(self.SETUPS[label])
+                        texts = ["燈籠線熄了。", "渡船靠岸。", setup.pop("text", "霜落在渡口。")]
+                        minute = setup.pop("minute", 30)
+                        stored = self.three(store, texts, legacy=legacy, **setup)
+                        if minute != 30:                                   # the third one, earlier in the world
+                            place = store._place(FERRY)
+                            if kind == "memory":
+                                store._events[place][-1] = replace(store._events[place][-1], world_minute=minute)
+                            else:
+                                ledger = self.save / "memory" / place / "events.jsonl"
+                                lines = ledger.read_text(encoding="utf-8").splitlines(keepends=True)
+                                last = replace(MemoryEvent.from_json(json.loads(lines[-1])), world_minute=minute)
+                                ledger.write_text("".join(lines[:-1]) + last.line(), encoding="utf-8")
+                        with mock.patch.dict(POLICY.TIER_RULES, {"COMPANION": tight}):
+                            change(store)
+                        self.assertNotIn("e-000003", [e.id for e in store.events(FERRY)])   # the newest went
+                        if kind == "sqlite":
+                            store.close()
+                            store = SqliteStore(self.save, policy=policy)          # and a store opened later
+                            self.addCleanup(store.close)
+                        self.assertEqual(store.record(ev("又起霧了。", minute=50)).id, "e-000004")
+                        self.assertEqual(len(stored), 3)
+
+    def test_a_counter_that_cannot_be_read_stops_every_change(self):
+        import errno
+        failures = {"permission": PermissionError(errno.EACCES, "denied"), "input/output": OSError(errno.EIO, "I/O"),
+                    "a directory": IsADirectoryError(errno.EISDIR, "a directory"),
+                    "a link": OSError(errno.ELOOP, "symbolic links are refused in a save directory")}
+        changes = {"record": lambda s: s.record(ev("又起霧了。", minute=50)),
+                   "forget": lambda s: s.forget(FERRY, event_ids=["e-000003"]),
+                   "consolidate": lambda s: s.consolidate(FERRY, now_minute=40)}
+        for label, failure in failures.items():
+            for name, change in changes.items():
+                with self.subTest(label, change=name):
+                    _, store = self.stores(self.COMPANION)[1]
+                    self.three(store, recalled=True)                   # an echo: a consolidation would remove it
+                    folder = self.save / "memory" / FERRY
+                    before = {p.name: p.read_bytes() for p in folder.iterdir() if p.is_file()}
+                    real = store.root.read_bytes
+
+                    def unreadable(rel, **kw):
+                        if rel.endswith("/next_id"):
+                            raise failure
+                        return real(rel, **kw)
+                    with mock.patch.object(store.root, "read_bytes", side_effect=unreadable):
+                        with self.assertRaises(MemoryRuleError):
+                            change(store)
+                    self.assertEqual({p.name: p.read_bytes() for p in folder.iterdir() if p.is_file()}, before)
+
+    def test_a_counter_without_a_number_lets_the_ledger_decide(self):
+        """A counter that holds no number (empty, a word, 0, a sign, a space, more than an id can be) is a counter the
+        ledger decides for: the next id is one past the ledger's, and a change that removes events writes the counter
+        from the ledger first. A counter that says every id was given (one past e-999999999) stops recording."""
+        for counter in ("", "abc\n", "0\n", "-5\n", " 7\n", "7 \n", "７\n", "1000000001\n", "9" * 40 + "\n"):
+            with self.subTest(counter=counter):
+                _, store = self.stores(self.COMPANION)[1]
+                self.three(store)
+                folder = self.save / "memory" / FERRY
+                (folder / "next_id").write_bytes(counter.encode("utf-8"))
+                self.assertEqual(store.forget(FERRY, event_ids=["e-000003"]), 1)
+                self.assertEqual((folder / "next_id").read_bytes(), b"4\n")       # written from the ledger first
+                self.assertEqual(store.record(ev("又起霧了。", minute=50)).id, "e-000004")
+        _, store = self.stores(self.COMPANION)[1]
+        self.three(store)
+        (self.save / "memory" / FERRY / "next_id").write_bytes(b"1000000000\n")
+        with self.assertRaises(MemoryRuleError):
+            store.record(ev("又起霧了。", minute=50))
+        self.assertEqual(store.forget(FERRY, all=True), 3)
+        with self.assertRaises(MemoryRuleError):                              # forgetting gives no id back
+            store.record(ev("又起霧了。", minute=50))
+
+
 class ZoneScopedStorageTests(Stores):
     """A tier whose memory its zone owns (VENDOR) is kept under memory/zones/<zone_id>/ for the valid zone id its policy
     names for it, and nowhere else: without one every operation on that NPC is refused (MemoryRuleError) and nothing is
@@ -603,7 +727,7 @@ class RecallTests(Stores):
         self.addCleanup(again.close)
         self.assertEqual(again.record(ev("霧起了。")).id, "e-000004")               # never e-000003 again
         self.assertEqual((folder / "next_id").read_text(encoding="utf-8"), "5\n")
-        for counter in (None, "", "abc\n", "0\n", "1000000000\n", "-5\n", "2\n"):    # missing, broken, or behind
+        for counter in (None, "", "abc\n", "0\n", "1000000001\n", "-5\n", "2\n"):    # missing, broken, or behind
             with self.subTest(counter=counter):
                 if counter is None:
                     (folder / "next_id").unlink()

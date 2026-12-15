@@ -35,7 +35,11 @@ core.md) is a conflict, and nothing is written (`consolidate` reports it, `forge
 An id comes from the NPC's own counter (`next_id`), which only grows, so one that was removed is not given again; never
 from a text (a player who says "e-999999999" decides nothing). A save without the counter, or with one that is not a
 number, takes it from the ids of its validated ledger alone (one past the highest), and the counter never gives an id
-below one the ledger holds.
+below one the ledger holds. Before any change removes events (a forget, a consolidation, a zone reset, the memory newer
+than a save discarded), the counter is made one past every id of the ledger as it is before the change, and written,
+under the lock: a save of an earlier version, without one, never gets back an id it removed. A counter that is there
+but cannot be read (a link, a directory, a read error) stops the change, and every id given, until it can be: it may
+hold a number past every id of the ledger.
 
 Every directory and file is made and written through `theseed.fs.SaveRoot`: links and special files are refused, a file
 with other names (hard links) is never appended to, core.md, events.jsonl and consolidation.md are replaced atomically,
@@ -53,6 +57,7 @@ once); both rank by the same BM25 (`theseed.memory.ranking`).
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import re
@@ -93,8 +98,9 @@ MAX_VECTOR_CELLS = 1 << 20       # numbers of vectors an NPC holds (8 MiB): fewe
 MAX_VECTOR_DIMENSIONS = 16_384   # numbers of one vector
 MAX_MEMORY_ENTRIES = 4096        # entries of one directory of memory/ that are listed
 COUNTER = "next_id"
-COUNTER_RE = re.compile(r"\A([1-9][0-9]{0,8})\n?\Z")     # the counter as it is written: a number, a line feed
 MAX_EVENT_NUMBER = 999_999_999                             # e- and nine digits
+#: The counter as it is written: a number and a line feed, from 1 to one past the last id (every id given).
+COUNTER_RE = re.compile(r"\A([1-9][0-9]{0,8}|1000000000)\n?\Z")
 LOG_ENTRY_RE = re.compile(r"(?m)^(?=## (?:整理：|忘記|區域重置：))")
 WINDOWS_DEVICE_STEMS = frozenset({"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)}
                                  | {f"LPT{i}" for i in range(1, 10)})
@@ -376,7 +382,7 @@ class _StoreLogic:
             entry = log_entry(plan, old_core, now_minute=now_minute, bad=bad, limit=MAX_ENTRY_BYTES)
             if self._fingerprint(place) != fingerprint:      # compared again, inside the lock, right before replacing
                 return replace(report, status="conflict", notes=(CONFLICT,))
-            self._replace(place, plan.events, plan.core, entry)
+            self._replace(place, plan.events, plan.core, entry, before=events)
             self._mark_consolidated(place, newest)
             return replace(report, status="consolidated")
 
@@ -405,7 +411,7 @@ class _StoreLogic:
             if self._fingerprint(place) != fingerprint:      # compared again, inside the lock, right before replacing
                 raise MemoryConflict(CONFLICT)
             self._replace(place, kept, core if changed or everything else None, entry,
-                          intents="" if everything else None)
+                          intents="" if everything else None, before=events)
             return len(removed)
 
     def reset_zone(self, zone_id: str) -> None:
@@ -421,6 +427,11 @@ class _StoreLogic:
 
     def _recallable(self, place: str) -> dict[str, MemoryEvent]:
         return {e.id: e for e in self._ledger(place) if e.recallable}
+
+
+def _top(events: list[MemoryEvent]) -> int:
+    """The highest number among the ids of `events` (0 for none)."""
+    return max((event_number(e.id) for e in events), default=0)
 
 
 def _embedded(cache: dict, events: dict[str, MemoryEvent], keys: list[str], model, dimensions: int,
@@ -466,7 +477,10 @@ class InMemoryStore(_StoreLogic):
 
     def _append_event(self, event: MemoryEvent) -> MemoryEvent:
         place = self._place(event.npc_id)
-        number = self._next.get(place, 1)
+        number = max(self._next.get(place, 1), _top(self._events.get(place, [])) + 1)
+        if number > MAX_EVENT_NUMBER:
+            raise MemoryRuleError(f"every event id of {event.npc_id} has been given (up to e-{MAX_EVENT_NUMBER}): "
+                                  "nothing more is recorded for it")
         stored = replace(event, id=event_id(number))
         self._events.setdefault(place, []).append(stored)
         self._next[place] = number + 1
@@ -512,7 +526,9 @@ class InMemoryStore(_StoreLogic):
     def _mark_consolidated(self, place: str, newest: int) -> None:
         self._through[place] = max(self._through.get(place, 0), newest)
 
-    def _replace(self, place: str, events: list[MemoryEvent], core: str | None, entry: str, intents=None) -> None:
+    def _replace(self, place: str, events: list[MemoryEvent], core: str | None, entry: str, intents=None, *,
+                 before: list[MemoryEvent]) -> None:
+        self._next[place] = max(self._next.get(place, 1), _top(before) + 1)      # what goes is never given again
         self._logs[place] = self._logs.get(place, "") + entry
         self._events[place] = list(events)
         if core is not None:
@@ -737,13 +753,35 @@ class SqliteStore(_StoreLogic):
         index.events.update(searchable)
 
     def _counter(self, rel: str) -> int | None:
-        """The number the NPC's counter says the next id has, or None when there is no counter or it is not one (a
-        number of one to nine digits, not 0): then the ledger alone decides."""
+        """The number the NPC's counter says the next id has; None when there is no counter (a save of an earlier
+        version) or it holds no such number (COUNTER_RE: one to 1,000,000,000, the last meaning every id was given):
+        then the ledger alone decides. A counter that is there but cannot be read (a link, a directory, a read error)
+        raises MemoryRuleError: the number it holds may be past every id of the ledger, so nothing is given or removed
+        until it can be read."""
         try:
-            found = COUNTER_RE.match(self._read(rel, COUNTER, 32).decode("ascii"))
-        except (OSError, UnicodeDecodeError):
+            data = self.root.read_bytes(f"{rel}/{COUNTER}", limit=32)
+        except FileNotFoundError:
+            return None
+        except OSError as failure:
+            if failure.errno == errno.EFBIG:             # longer than any number it may hold: it holds none
+                return None
+            raise MemoryRuleError(f"the id counter of {_npc(rel)} cannot be read "
+                                  f"({failure.strerror or type(failure).__name__}): nothing is changed until it can be") \
+                from None
+        try:
+            found = COUNTER_RE.match(data.decode("ascii"))
+        except UnicodeDecodeError:
             found = None
         return int(found.group(1)) if found else None
+
+    def _hold_ids(self, rel: str, before: list[MemoryEvent]) -> None:
+        """Before a change removes events (the caller holds the NPC's lock): the counter made one past every id of
+        `before`, the validated ledger as it is before the change, and written, unless it says so already. An id that is
+        removed is then never given again, by this store or one opened later, whatever the ledger becomes."""
+        top = _top(before)
+        counter = self._counter(rel)
+        if counter is None or counter <= top:
+            self.root.write_atomic(f"{rel}/{COUNTER}", f"{top + 1}\n".encode("ascii"))
 
     def _held(self, place: str, events: dict) -> _Index:
         """The index whose events `events` are (what `_recallable` just handed out), or the NPC's index as of now."""
@@ -771,8 +809,8 @@ class SqliteStore(_StoreLogic):
             index = self._index(place, rel)                  # the ledger as it is now, read under the lock
             number = max(self._counter(rel) or 1, index.top + 1)
             if number > MAX_EVENT_NUMBER:
-                raise MemoryRuleError(f"every event id of {event.npc_id} has been given: forget everything or reset "
-                                      "before more is recorded")
+                raise MemoryRuleError(f"every event id of {event.npc_id} has been given (up to e-{MAX_EVENT_NUMBER}): "
+                                      "nothing more is recorded for it")
             stored = replace(event, id=event_id(number))
             line = stored.line().encode("utf-8")
             if not index.terminated:                         # a last line without its line feed: it gets one first
@@ -869,13 +907,16 @@ class SqliteStore(_StoreLogic):
     def _mark_consolidated(self, place: str, newest: int) -> None:
         self._through[place] = max(self._through.get(place, 0), newest)
 
-    def _replace(self, place: str, events: list[MemoryEvent], core: str | None, entry: str, intents=None) -> None:
+    def _replace(self, place: str, events: list[MemoryEvent], core: str | None, entry: str, intents=None, *,
+                 before: list[MemoryEvent]) -> None:
         """The pre-change backup goes to consolidation.md first, then the ledger and the core are replaced atomically
         (under the NPC's lock: the caller holds it). Every file is made and measured before any is written: one larger
         than it is read back with (the log past MAX_LOG_BYTES once its oldest entries are gone, the ledger past
         MAX_LEDGER_BYTES, the core past MAX_CORE_BYTES) raises MemoryRuleError and nothing is written, so the last
-        readable state stays. The index follows the ledger the next time it is asked, by its digest: a ledger that came
-        out the same keeps its index (and the vectors held for it)."""
+        readable state stays. Before the first file is written the counter is made one past every id of `before`, the
+        ledger as it was before the change (`_hold_ids`): what this change removes is never given again. The index
+        follows the ledger the next time it is asked, by its digest: a ledger that came out the same keeps its index
+        (and the vectors held for it)."""
         rel = self._dir(place, create=False)
         log = self._read(rel, LOG, MAX_LOG_BYTES * 2).decode("utf-8", "replace") + entry
         if len(log.encode("utf-8")) > MAX_LOG_BYTES:            # the oldest entries go first, whole
@@ -893,6 +934,7 @@ class SqliteStore(_StoreLogic):
             if len(data) > limit:
                 raise MemoryRuleError(f"{name} of {_npc(place)} would be {len(data)} bytes, more than it is read back with "
                                       f"({limit}): nothing was written")
+        self._hold_ids(rel, before)
         for name, data, _ in files:
             self.root.write_atomic(f"{rel}/{name}", data)
 
