@@ -157,3 +157,21 @@ could break one must go through its choke point.
   `.test_a_secrets_directory_or_token_others_can_use_is_never_repaired`,
   `.test_protect_data_does_not_repair_an_exposed_secrets_directory`,
   `.test_an_owner_other_than_you_system_or_administrators_is_refused` (with powershell.exe 5.1 on Windows).
+
+## NPC memory and saves (`theseed.memory`, `theseed.session`, `seed play`)
+
+- **A vendor's memory lives under its own zone or nowhere.** A tier whose memory its zone owns (VENDOR) is kept only
+  under `memory/zones/<zone_id>/<npc_id>/` for the valid zone id its policy names for it: without one (a zone that
+  states no id, a policy given the tier alone) every store operation on that NPC raises `MemoryRuleError` and nothing
+  is read or written, never the companion namespace `memory/<npc_id>/`; a policy never gives such an NPC the zone of a
+  second zone it was learned from (a zone without an id counts as a zone of its own, a given tier does not lift the
+  check, a given zone stays); and the session goes on without that NPC's memory for the turn, with a note naming it,
+  the others recalled and recorded as usual. Enforced at: `theseed.memory.stores._StoreLogic._place` (and
+  `theseed.memory.policy.TierPolicy.add_zone`; per NPC in `theseed.session.engine.Session._recall` and
+  `Session._remember`). Held by: `sdk/python/tests/test_memory.py`
+  `ZoneScopedStorageTests.test_without_a_zone_id_a_vendor_keeps_and_reads_nothing` (a table of 6 policies x 2 stores x
+  8 operations, plus the index rebuild),
+  `ZoneScopedStorageTests.test_a_policy_never_gives_a_vendor_the_zone_of_another` (a table of 10 cases),
+  `ZoneScopedStorageTests.test_a_vendor_with_a_zone_id_keeps_its_memory_there_and_a_reset_clears_it` (2 stores);
+  `sdk/python/tests/test_session_memory.py`
+  `ZoneWithoutAnIdTests.test_a_vendor_of_a_zone_without_an_id_is_noted_and_the_others_remember` (2 stores).

@@ -277,48 +277,67 @@ class Session:
 
     def _recall(self, ids: list[str], text: str, lanes: bool, notes: list[str] | None) -> str:
         """The memory block of the NPCs `ids` (those that keep memory) for one writer request, recalled for `text`, and
-        the texts it holds kept for the echo guard. Any failure, the query's own included: no memory this turn, and a
-        note (when `notes` is given)."""
+        the texts it holds kept for the echo guard. A failure of the query itself: no memory this turn, and a note; a
+        failure of one NPC's memory (a vendor whose zone states no id, a broken file): no memory of that NPC this turn,
+        and a note naming it, the others recalled as usual (notes only when `notes` is given)."""
         self._recalled = []
         by_id = {n.id: n for n in self.world.npcs}
         wanted = [by_id[i] for i in ids if i in by_id and self.memory_policy.records(i)]
         if self.memory is None or not wanted:
             return ""
-        blocks, recalled = [], []
         try:
             query = self._recall_query(text, lanes)
-            for npc in wanted:
-                # a tier without core impressions (VENDOR) never shows one, whatever a core.md of it holds
-                core = self.memory.core(npc.id) if self.memory_policy.rule(npc.id).core else ""
-                found = self.memory.recall(npc.id, query)
-                if notes is not None:
-                    notes.extend(getattr(found, "notes", []))
-                shown = core_in_prompt(core)                  # what the request carries of the core, and no more
-                in_core = cited(shown)
-                found = [item for item in found if item.event.id not in in_core]     # the request's core says it
-                if shown or found:
-                    blocks.append(memory_block(self.world, npc, core, found))
-                    recalled += [item.text for item in found] + [line for line in shown.split("\n") if line.strip()]
         except Exception as failure:              # memory is an aid: the turn goes on without it
             if notes is not None:
                 notes.append(f"（記憶：本回合不帶記憶（{error_category(failure)}））")
             return ""
+        blocks, recalled = [], []
+        for npc in wanted:
+            try:
+                # a tier without core impressions (VENDOR) never shows one, whatever a core.md of it holds
+                core = self.memory.core(npc.id) if self.memory_policy.rule(npc.id).core else ""
+                found = self.memory.recall(npc.id, query)
+                shown = core_in_prompt(core)              # what the request carries of the core, and no more
+                in_core = cited(shown)
+                kept = [item for item in found if item.event.id not in in_core]     # the request's core says it
+                block = memory_block(self.world, npc, core, kept) if shown or kept else ""
+            except Exception as failure:          # that NPC's memory is left out this turn; the others are not
+                if notes is not None:
+                    notes.append(f"（記憶：{npc.name}本回合不帶記憶（{error_category(failure)}））")
+                continue
+            if notes is not None:
+                notes.extend(getattr(found, "notes", []))
+            if block:
+                blocks.append(block)
+                recalled += [item.text for item in kept] + [line for line in shown.split("\n") if line.strip()]
         self._recalled = recalled
         return "\n\n".join(blocks)
 
     def _remember(self, player_input: str, plan: dict | None, scene: dict, cast: set[str], flags: list[str],
                   notes: list[str]) -> None:
-        """Record what a committed turn's cast witnessed and was told (`turn_events`)."""
+        """Record what a committed turn's cast witnessed and was told (`turn_events`). A failure to make the events: no
+        memory of the turn, and a note; a failure of one NPC's memory: the rest of that NPC's events of the turn are
+        not recorded, and a note naming it, the others recorded as usual."""
         if not self.remembers():
             return
         try:                                      # the turn is committed: whatever fails here only costs the memory
             events = turn_events(self.world, turn=self.turn, minute=self.world.minute, cast=cast,
                                  records=self.memory_policy.records, player_input=player_input, plan=plan, scene=scene,
                                  flags=flags, recalled=self._recalled)
-            for event in events:
-                self.memory.record(event)
         except Exception as failure:              # the turn is committed whatever the memory does
             notes.append(f"（記憶：本回合沒有寫入記憶（{error_category(failure)}））")
+            return
+        names = {n.id: n.name for n in self.world.npcs}
+        failed: set[str] = set()
+        for event in events:
+            if event.npc_id in failed:
+                continue
+            try:
+                self.memory.record(event)
+            except Exception as failure:          # that NPC's memory of the turn is lost; the others' is not
+                failed.add(event.npc_id)
+                notes.append(f"（記憶：{names.get(event.npc_id, event.npc_id)}本回合沒有寫入記憶"
+                             f"（{error_category(failure)}））")
 
     def _end_of_day(self, notes: list[str]) -> None:
         """When the world's main cycle has completed a loop since the last look, consolidate every NPC that keeps memory

@@ -229,7 +229,7 @@ class TierPolicyTests(Stores):
         self.assertEqual(held.events("npc-trader"), [])                          # the same rule in memory
 
     def test_a_store_keeps_nothing_for_a_tier_that_remembers_nothing(self):
-        policy = TierPolicy({"npc-ambient": "AMBIENT", "npc-quest": "QUEST_GIVER", FERRY: "VENDOR"})
+        policy = TierPolicy({"npc-ambient": "AMBIENT", "npc-quest": "QUEST_GIVER", FERRY: "VENDOR"}, {FERRY: "zone-001"})
         for label, store in self.stores(policy):
             with self.subTest(label):
                 self.assertIsNone(store.record(ev("x 發生了。", npc="npc-ambient")))
@@ -253,6 +253,128 @@ class TierPolicyTests(Stores):
                 self.assertEqual(store.recall(FERRY, RecallQuery("燈籠", now_minute=20)), [])
                 store.reset_zone("zone-404")
         InMemoryStore().reset_zone("zone-001")                             # no policy: nothing is known to clear
+
+
+def trading_zone(zone_id, tier="VENDOR", npc="npc-trader"):
+    """A zone of one NPC with a persona of `tier`; `zone_id` None states none at all (environment.yaml and README.md
+    alike), anything else is what its environment.yaml says."""
+    from types import SimpleNamespace as NS
+    return NS(personas=[NS(npc_id=npc, tier=tier)], npcs=[NS(id=npc)],
+              env={} if zone_id is None else {"zone_id": zone_id}, readme_meta={})
+
+
+class ZoneScopedStorageTests(Stores):
+    """A tier whose memory its zone owns (VENDOR) is kept under memory/zones/<zone_id>/ for the valid zone id its policy
+    names for it, and nowhere else: without one every operation on that NPC is refused (MemoryRuleError) and nothing is
+    written or read, on both stores; it never falls back to memory/<npc_id>/, where a companion of the same id keeps its
+    memory. A policy never gives such an NPC the zone of another zone it was learned from."""
+
+    TRADER = "npc-trader"
+    POLICIES = {
+        "a zone without a zone id": lambda: TierPolicy.from_zone(trading_zone(None)),
+        "a zone whose zone id is empty": lambda: TierPolicy.from_zone(trading_zone("")),
+        "a zone whose zone id is not text": lambda: TierPolicy.from_zone(trading_zone(7)),
+        "a fresh policy given the tier alone": lambda: TierPolicy({"npc-trader": "VENDOR"}),
+        "a zone id that cannot name a directory": lambda: TierPolicy({"npc-trader": "VENDOR"}, {"npc-trader": "zone a/.."}),
+        "a zone id that names a device": lambda: TierPolicy({"npc-trader": "VENDOR"}, {"npc-trader": "CON"}),
+    }
+    OPERATIONS = {
+        "record": lambda s: s.record(ev("賣給玩家一盞燈。", npc="npc-trader")),
+        "recall": lambda s: s.recall("npc-trader", RecallQuery("燈 渡河", now_minute=20)),
+        "core": lambda s: s.core("npc-trader"),
+        "events": lambda s: s.events("npc-trader"),
+        "log": lambda s: s.log("npc-trader"),
+        "consolidate": lambda s: s.consolidate("npc-trader", now_minute=20),
+        "forget": lambda s: s.forget("npc-trader", event_ids=["e-000001"]),
+        "forget all": lambda s: s.forget("npc-trader", all=True),
+    }
+
+    def test_without_a_zone_id_a_vendor_keeps_and_reads_nothing(self):
+        """Every policy that names no valid zone for a VENDOR, on both stores, every operation: refused. A companion of
+        the same id keeps its memory at memory/<npc_id>/ beside it, and none of those operations reads or changes it, nor
+        does a zone reset."""
+        companion = TierPolicy({self.TRADER: "COMPANION"})
+        for label, make in self.POLICIES.items():
+            for kind, store in self.stores(companion):
+                store.record(ev("和玩家一起渡河。", npc=self.TRADER))           # the companion's memory, first
+                before = [e.line() for e in store.events(self.TRADER)]
+                store.policy = make()
+                for name, operation in self.OPERATIONS.items():
+                    with self.subTest(policy=label, store=kind, operation=name), self.assertRaises(MemoryRuleError):
+                        operation(store)
+                if kind == "sqlite":
+                    with self.subTest(policy=label, store=kind, operation="rebuild_index"), \
+                            self.assertRaises(MemoryRuleError):
+                        store.rebuild_index(self.TRADER)
+                for zone_id in ("zone-a", "zone-001"):
+                    store.reset_zone(zone_id)
+                store.policy = companion
+                with self.subTest(policy=label, store=kind, check="the companion's memory is as it was"):
+                    self.assertEqual([e.line() for e in store.events(self.TRADER)], before)
+                    self.assertEqual([r.text for r in store.recall(self.TRADER, RecallQuery("渡河 燈", now_minute=20))],
+                                     ["和玩家一起渡河。"])
+                    self.assertEqual(store.log(self.TRADER), "")
+                if kind == "sqlite":
+                    with self.subTest(policy=label, store=kind, check="no directory of a zone was made"):
+                        self.assertFalse((self.save / "memory" / "zones").exists())
+                else:
+                    with self.subTest(policy=label, store=kind, check="no place but the companion's"):
+                        self.assertEqual(sorted(store._events), [self.TRADER])
+
+    def test_a_vendor_with_a_zone_id_keeps_its_memory_there_and_a_reset_clears_it(self):
+        """The same operations with a valid zone id go to memory/zones/<zone_id>/<npc_id>/ alone: the companion of the same
+        id is untouched, and that zone's reset clears the vendor and nothing else."""
+        companion = TierPolicy({self.TRADER: "COMPANION"})
+        for kind, store in self.stores(companion):
+            with self.subTest(store=kind):
+                store.record(ev("和玩家一起渡河。", npc=self.TRADER))
+                store.policy = TierPolicy.from_zone(trading_zone("zone-a"))
+                self.assertEqual(store.events(self.TRADER), [])                       # not the companion's
+                self.assertEqual(store.record(ev("賣給玩家一盞燈。", npc=self.TRADER)).id, "e-000001")
+                self.assertEqual([r.text for r in store.recall(self.TRADER, RecallQuery("燈 渡河", now_minute=20))],
+                                 ["賣給玩家一盞燈。"])
+                store.reset_zone("zone-a")
+                self.assertEqual(store.events(self.TRADER), [])
+                store.policy = companion
+                self.assertEqual([e.text for e in store.events(self.TRADER)], ["和玩家一起渡河。"])
+
+    def test_a_policy_never_gives_a_vendor_the_zone_of_another(self):
+        """An NPC whose memory a zone owns is learned from one zone: a zone that states no id is a zone of its own, so
+        learning it from a named zone and from one without an id (either order), or from two named zones, is refused
+        (ValueError, and nothing of that zone is learned), whether its tier came from the zones or was given; a zone given
+        explicitly stays; a companion goes across zones."""
+        t = self.TRADER
+        cases = [
+            ("a named zone, then one without an id", None, [trading_zone("zone-a"), trading_zone(None)], ValueError),
+            ("a zone without an id, then a named one", None, [trading_zone(None), trading_zone("zone-a")], ValueError),
+            ("two named zones", None, [trading_zone("zone-a"), trading_zone("zone-b")], ValueError),
+            ("one named zone twice", None, [trading_zone("zone-a"), trading_zone("zone-a")], "zone-a"),
+            ("two zones without an id", None, [trading_zone(None), trading_zone(None)], None),
+            ("a given tier, learned from two named zones", ({t: "VENDOR"}, {}),
+             [trading_zone("zone-a", "COMPANION"), trading_zone("zone-b", "COMPANION")], ValueError),
+            ("a given tier, learned from a named zone and one without an id", ({t: "VENDOR"}, {}),
+             [trading_zone("zone-a"), trading_zone(None)], ValueError),
+            ("a given zone stays as it was given", ({t: "VENDOR"}, {t: "zone-a"}),
+             [trading_zone("zone-b"), trading_zone(None)], "zone-a"),
+            ("a companion goes across zones", None,
+             [trading_zone("zone-a", "COMPANION"), trading_zone(None, "COMPANION"), trading_zone("zone-b", "COMPANION")],
+             "zone-a"),
+            ("a given companion tier over vendor personas", ({t: "COMPANION"}, {}),
+             [trading_zone("zone-a"), trading_zone("zone-b")], "zone-a"),
+        ]
+        for label, given, zones, expected in cases:
+            with self.subTest(label):
+                policy = TierPolicy(*given) if given else TierPolicy()
+                for zone in zones[:-1]:
+                    policy.add_zone(zone)
+                if expected is ValueError:
+                    known = (policy.tier(t), policy.zone_of(t), policy.known())
+                    with self.assertRaises(ValueError):
+                        policy.add_zone(zones[-1])
+                    self.assertEqual((policy.tier(t), policy.zone_of(t), policy.known()), known)   # nothing learned
+                else:
+                    policy.add_zone(zones[-1])
+                    self.assertEqual(policy.zone_of(t), expected)
 
 
 class RecallTests(Stores):

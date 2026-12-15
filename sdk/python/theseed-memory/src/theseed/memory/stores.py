@@ -1,10 +1,12 @@
 """Where NPC memories are kept: the MemoryStore contract and its two reference stores.
 
 `InMemoryStore()` keeps everything in the process (tests, tools). `SqliteStore(save_dir)` keeps one directory per NPC in a
-save, `<save>/memory/<npc_id>/`, or for a tier whose memory its zone owns (VENDOR, when the policy knows the zone)
-`<save>/memory/zones/<zone_id>/<npc_id>/`: one vendor id in two zones keeps two memories, whoever opens the save and
-with whatever policy, and a zone reset clears its own zone's directory only. A zone id names a directory by the same
-rules as an NPC id, and the NPC id `zones` names none:
+save, `<save>/memory/<npc_id>/`, or for a tier whose memory its zone owns (VENDOR) `<save>/memory/zones/<zone_id>/<npc_id>/`
+under the zone id the policy names for it: one vendor id in two zones keeps two memories, whoever opens the save and
+with whatever policy, and a zone reset clears its own zone's directory only. A VENDOR whose policy names no valid zone
+id for it (its zone states none) keeps no memory at all: every operation on it raises MemoryRuleError, and it never
+falls back to `memory/<npc_id>/`. A zone id names a directory by the same rules as an NPC id, and the NPC id `zones`
+names none:
 
     core.md            core impressions (consolidation writes it; a person may edit it)
     events.jsonl       the ledger, one event per line: the one source of truth
@@ -213,14 +215,19 @@ class _StoreLogic:
 
     def _place(self, npc_id: str) -> str:
         """Where the NPC's memory lives, relative to the memory directory: `zones/<zone_id>/<npc_id>` for a tier whose
-        memory its zone owns (VENDOR) when the policy knows its zone, else `<npc_id>`. Every store keys an NPC's memory
-        by it, so two zones' vendors of one id never meet, whatever policy a store was opened with."""
+        memory its zone owns (VENDOR), `<npc_id>` for every other tier. Every operation of a store on an NPC starts here,
+        so two zones' vendors of one id never meet, whatever policy a store was opened with. A VENDOR has its memory under
+        the valid zone id its policy names for it or nowhere: without one (a zone that states no id, a policy given the
+        tier alone) every operation on it raises MemoryRuleError, and it never falls back to `<npc_id>`, where a companion
+        of the same id keeps its own memory."""
         check_npc_id(npc_id)
         policy = self.policy
         if policy is not None and policy.rule(npc_id).zone_scoped:
             zone = policy.zone_of(npc_id)
-            if zone is not None:
-                return f"{ZONES_DIR}/{check_zone_id(zone)}/{npc_id}"
+            if zone is None:
+                raise MemoryRuleError("a vendor's memory belongs to its zone, and its zone states no zone id: it keeps no "
+                                      "memory (give the zone a zone_id in environment.yaml)")
+            return f"{ZONES_DIR}/{check_zone_id(zone)}/{npc_id}"
         return npc_id
 
     @contextlib.contextmanager

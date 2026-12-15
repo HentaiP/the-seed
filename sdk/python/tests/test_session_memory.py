@@ -23,7 +23,7 @@ for _src in sorted(HERE.parent.glob("*/src"), reverse=True):      # run from a c
 
 from theseed.core.sections import ENGINE_SECTIONS, MEMORY_SECTIONS, PERSONA_FORBIDDEN_TAGS, SEC_MEMORY  # noqa: E402
 from theseed.llm import FakeDecision, FakeEmbedding, FakeText, ModelSet  # noqa: E402
-from theseed.memory import InMemoryStore, MemoryEvent, SqliteStore, TierPolicy  # noqa: E402
+from theseed.memory import InMemoryStore, MemoryEvent, MemoryRuleError, SqliteStore, TierPolicy  # noqa: E402
 from theseed.pack import load_zone  # noqa: E402
 from theseed.session import Session  # noqa: E402
 from theseed.session.memory import (IMPORTANCE_FLAG, IMPORTANCE_NARRATED_SPOKE, IMPORTANCE_SAID,  # noqa: E402
@@ -414,6 +414,62 @@ class SecondLaneTests(unittest.TestCase):
         self.assertEqual((embedding.calls, chooser.calls), ([], []))
 
 
+def zone_without_an_id(case: unittest.TestCase):
+    """The example zone, copied, with every zone_id line taken out (environment.yaml, README.md, the quest): a zone that
+    validates and states no id."""
+    base = Path(tempfile.mkdtemp(prefix="theseed-zoneless-"))
+    case.addCleanup(shutil.rmtree, base, True)
+    shutil.copytree(EXAMPLE, base / "pack", ignore=shutil.ignore_patterns("__pycache__"))
+    for path in (base / "pack" / "zones" / "zone-001").rglob("*"):
+        if path.is_file() and path.suffix in (".md", ".yaml"):
+            data = path.read_bytes()
+            path.write_bytes(b"".join(line for line in data.splitlines(keepends=True) if not line.startswith(b"zone_id:")))
+    zone = load_zone(base / "pack", "zones/zone-001")
+    case.assertEqual((zone.errors, zone.env.get("zone_id"), zone.readme_meta.get("zone_id")), ([], None, None))
+    return zone, base
+
+
+BOTH = [plan("小芮和艾德溫在堤上說話", ["小芮", "艾德溫"]),
+        scene("小芮和艾德溫在堤上說話。", ["小芮", "艾德溫"], [("小芮", "燈油還夠嗎？"), ("艾德溫", "還夠四晚。")])]
+
+
+class ZoneWithoutAnIdTests(unittest.TestCase):
+    def test_a_vendor_of_a_zone_without_an_id_is_noted_and_the_others_remember(self):
+        """A VENDOR's memory belongs to its zone: in a zone that states no id it has none. The store refuses it
+        (MemoryRuleError), the session goes on without that NPC's memory for the turn and says so, NPC by NPC, and every
+        other NPC of the cast records and recalls as usual; nothing of the vendor is written anywhere, in particular not
+        at memory/<npc_id>/, where a companion of the same id would keep its memory."""
+        zone, base = zone_without_an_id(self)
+        for kind in ("memory", "sqlite"):
+            with self.subTest(kind):
+                given = TierPolicy({WARDEN: "COMPANION"})
+                store = InMemoryStore(policy=given) if kind == "memory" else SqliteStore(base / kind, policy=given)
+                if kind == "sqlite":
+                    self.addCleanup(store.close)
+                model = FakeText(RELIGHT + MEET + BOTH)
+                s = Session(World(zone, seed=7, start_minute=25), model, memory=store, minutes_per_turn=10)
+                self.assertEqual((s.memory_policy.tier(FERRY), s.memory_policy.zone_of(FERRY)), ("VENDOR", None))
+                self.assertEqual(s.act("我帶燈油去淺灘把燈點亮。").status, "committed")      # nobody on stage yet
+                first = s.act("小芮，你今天要撐船嗎？")
+                self.assertEqual(first.status, "committed")
+                self.assertIn("（記憶：小芮本回合沒有寫入記憶（MemoryRuleError））", first.notes)
+                self.assertEqual(len(store.events(WARDEN)), 5)                     # the companion recorded all of it
+                second = s.act("你們兩個在聊什麼？")
+                self.assertEqual(second.status, "committed")
+                self.assertIn("（記憶：小芮本回合不帶記憶（MemoryRuleError））", second.notes)
+                writer = model.calls[5]["messages"][-1]["content"]
+                self.assertIn(f"===== memory: {WARDEN} =====", writer)              # the others recall as usual
+                self.assertNotIn(f"===== memory: {FERRY} =====", writer)
+                with self.assertRaises(MemoryRuleError):
+                    store.events(FERRY)
+                if kind == "sqlite":
+                    memory = base / kind / "memory"
+                    self.assertEqual(((memory / WARDEN).is_dir(), (memory / FERRY).exists(), (memory / "zones").exists()),
+                                     (True, False, False))
+                else:
+                    self.assertEqual(sorted(store._events), [WARDEN])
+
+
 class FailingMemory(InMemoryStore):
     def __init__(self, broken: str):
         super().__init__()
@@ -458,8 +514,8 @@ class FailureTests(unittest.TestCase):
                 self.assertEqual(s.turn, 2)
 
     def test_a_memory_failure_never_blocks_a_turn(self):
-        for broken, note in (("recall", "（記憶：本回合不帶記憶（OSError））"),
-                             ("record", "（記憶：本回合沒有寫入記憶（TimeoutError））")):
+        for broken, note in (("recall", "（記憶：小芮本回合不帶記憶（OSError））"),
+                             ("record", "（記憶：小芮本回合沒有寫入記憶（TimeoutError））")):
             with self.subTest(broken):
                 store = FailingMemory("none")
                 s, _ = session(RELIGHT + MEET + ASK, memory=store)

@@ -66,7 +66,7 @@ session.act("小芮，燈籠線是哪裡被撞熄的？")             # 在場�
 SaveGame(store.root).write(session, lock)              # saves/one/world.json（lock：PackRoot.record_reads() 的結果）
 ```
 
-誰會記憶由 persona 的 `tier` 決定：沒有 persona 就是 AMBIENT（不記）；VENDOR 只記在本區、區域重置就清空，不留核心印象（只有事件帳）；QUEST_GIVER 不另記；COMPANION 與 WORLD_UNIQUE 另有核心印象。玩家的每一句輸入都照原話記成「有人說過」（`玩家說：「…」`），整理時永遠不會變成 NPC 認定的事實。
+誰會記憶由 persona 的 `tier` 決定：沒有 persona 就是 AMBIENT（不記）；VENDOR 只記在本區、區域重置就清空，不留核心印象（只有事件帳），存在 `memory/zones/<zone_id>/<npc_id>/`，所以區域沒寫 `zone_id`（`environment.yaml` 與 `README.md` 都沒有）時它不留任何記憶（每次讀寫都 `MemoryRuleError`，該回合只少這一位 NPC 的記憶並附註），絕不改存到同名夥伴用的 `memory/<npc_id>/`；QUEST_GIVER 不另記；COMPANION 與 WORLD_UNIQUE 另有核心印象。玩家的每一句輸入都照原話記成「有人說過」（`玩家說：「…」`），整理時永遠不會變成 NPC 認定的事實。
 
 還沒接上的部分：
 

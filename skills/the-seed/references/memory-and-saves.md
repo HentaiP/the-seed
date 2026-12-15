@@ -42,9 +42,13 @@ in two zones must have one tier in both, and a `VENDOR` (whose memory belongs to
 policy refuses the second zone (`ValueError`), since one zone's reset would clear, or miss, the other's memory. A
 `VENDOR`'s memory is also kept under its zone in the save, `memory/zones/<zone_id>/<npc_id>/` (every other tier's at
 `memory/<npc_id>/`), so a save opened later for another zone that uses the same vendor id never sees it, whatever
-policy the store was opened with, and a zone reset clears its own zone's directory only. A zone id that cannot name a
-directory (letters, digits, `_` and `-` only) keeps no vendor memory (`MemoryRuleError`, noted as any memory failure),
-and the NPC id `zones` keeps none at all.
+policy the store was opened with, and a zone reset clears its own zone's directory only. A zone that states no
+`zone_id` (neither `environment.yaml` nor `README.md`), or one whose id cannot name a directory (letters, digits, `_`
+and `-` only), gives its vendors no memory at all: every store operation on such an NPC is refused (`MemoryRuleError`),
+the session goes on without that NPC's memory and says so for it (`（記憶：<name>本回合沒有寫入記憶（MemoryRuleError））`),
+and nothing of it is ever kept at `memory/<npc_id>/`, where a companion of that id keeps its own. A policy learns a
+vendor from one zone only: a zone without an id counts as a zone of its own, so the same vendor id in it and in a named
+zone is refused like two named zones. The NPC id `zones` keeps no memory at all.
 
 ## What a committed turn records
 
@@ -108,8 +112,10 @@ sees memory**, and `--no-plan` sends none.
 - **Echoes:** what was recalled into a turn and then repeated in what the turn records is stored with
   `"recalled": true`: kept for the record, never recalled or consolidated again. A memory the core impressions already
   cite, within the part of the core the request carries (its first 1,200 characters), is not recalled a second time.
-- **Failures never block a turn:** the turn goes on without memory and a note says so, built as
-  `（記憶：本回合不帶記憶（<category>））`.
+- **Failures never block a turn:** the turn goes on without memory and a note says so: a recall that fails as a whole
+  is `（記憶：本回合不帶記憶（<category>））`; one NPC whose memory fails is left out alone, the others recalled and
+  recorded as usual, with `（記憶：<name>本回合不帶記憶（<category>））` (recall) or
+  `（記憶：<name>本回合沒有寫入記憶（<category>））` (recording).
 
 The block a writer receives (from `seed preview --memory saves/one` on the session above):
 
@@ -187,7 +193,8 @@ every line of `core.md` that cites one (a section left empty goes too; hand-writ
 names the inference itself before what it rests on (`- 她覺得玩家點燈很可靠。（e-000002；依據 e-000001）`), so forgetting
 the inference alone takes its line out too.
 `store.forget(npc_id, all=True)` removes everything including the core; `store.reset_zone(zone_id)` clears the `VENDOR`
-NPCs of that zone: every directory below `memory/zones/<zone_id>/`, known to the store's policy or not. What is removed is backed up in `consolidation.md` first. `seed play` never calls them: moving
+NPCs of that zone: every NPC directory kept below `memory/zones/<zone_id>/` in the save, known to the store's policy or
+not (a store opened without a policy clears them too; what lives at `memory/<npc_id>/` is never touched). What is removed is backed up in `consolidation.md` first. `seed play` never calls them: moving
 between zones is still open work.
 
 ## The save directory
