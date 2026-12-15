@@ -333,9 +333,10 @@ class InstallCheckTests(unittest.TestCase):
         each environment holds is then checked over exactly what the check made; a package pip made no wheel for stops
         the check before anything is installed from the wheels."""
         cases = (
-            # (label, offline from a wheelhouse, relative paths, the stand-in fails at, exit status)
+            # (label, offline from a wheelhouse (its directory name), relative paths, the stand-in fails at, exit status)
             ("from the package index", False, False, "", 0),
-            ("offline, from a wheelhouse", True, False, "", 0),
+            ("offline, from a wheelhouse", "wheelhouse", False, "", 0),
+            ("offline, from a wheelhouse whose path holds a space", "wheel house", False, "", 0),
             ("given relative paths", False, True, "", 0),
             ("pip wheel that makes no wheel for a package", False, False, "nowheel", 1),
         )
@@ -346,8 +347,8 @@ class InstallCheckTests(unittest.TestCase):
                 self.fresh()
                 extra = {}
                 if offline:
-                    (self.root / "wheelhouse").mkdir()
-                    extra["SEED_WHEELHOUSE"] = str(self.root / "wheelhouse")
+                    (self.root / offline).mkdir()
+                    extra["SEED_WHEELHOUSE"] = str(self.root / offline)
                 done = self.run_check(self.work, fail, relative=relative, **extra)
                 self.assertEqual(done.returncode, status, f"{label}:\n{done.stdout}\n{done.stderr}")
                 calls = self.assert_nothing_changed_and_nothing_left(label)
@@ -363,7 +364,7 @@ class InstallCheckTests(unittest.TestCase):
                 self.assertEqual(sorted(os.path.basename(w) for w in given), wheels)
                 own = str(self.work) + os.sep
                 self.assertTrue(all(w.startswith(own) for w in given), given)
-                index = ["--no-index", "--find-links", str(self.root / "wheelhouse")] if offline else []
+                index = ["--no-index", "--find-links", str(self.root / offline)] if offline else []
                 self.assertEqual([a for a in installs[0] if not a.endswith(".whl")],
                                  ["--quiet", "--disable-pip-version-check", *index])      # nothing by name
                 self.assertEqual(sorted(proofs), ["editable", "regular"])

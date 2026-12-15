@@ -106,16 +106,17 @@ done
 prune_artifacts
 refuse_links "$COPY"
 
-INDEX=""
+INDEX=""          # --no-index --find-links; the wheelhouse path follows as one argument, quoted at each call
 if [ -n "${SEED_WHEELHOUSE:-}" ]; then
-    INDEX="--no-index --find-links $SEED_WHEELHOUSE"
+    INDEX="--no-index --find-links"
 fi
 
 pip_in() {        # pip_in <venv> <arguments...>
     venv=$1
     shift
     # shellcheck disable=SC2086
-    "$venv/bin/python" -m pip install --quiet --disable-pip-version-check $INDEX "$@"
+    "$venv/bin/python" -m pip install --quiet --disable-pip-version-check $INDEX \
+        ${SEED_WHEELHOUSE:+"$SEED_WHEELHOUSE"} "$@"
 }
 
 installed_from() {   # installed_from <venv> <wheel or package directory...>: pip's record of each SDK distribution
@@ -204,7 +205,7 @@ for package in $PACKAGES the-seed; do
     mkdir "$WORK/wheels/$package"
     # shellcheck disable=SC2086
     "$WORK/regular/bin/python" -m pip wheel --quiet --disable-pip-version-check --no-deps $INDEX \
-        -w "$WORK/wheels/$package" "$SOURCES/$package"
+        ${SEED_WHEELHOUSE:+"$SEED_WHEELHOUSE"} -w "$WORK/wheels/$package" "$SOURCES/$package"
 done
 install_built_wheels "$WORK/regular"
 commands_in "$WORK/regular" "regular"
