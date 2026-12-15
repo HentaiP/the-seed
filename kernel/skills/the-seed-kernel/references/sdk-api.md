@@ -280,8 +280,11 @@ The lamp warden has no persona: AMBIENT, so `record` returned `None` and kept no
   (`write_atomic`), `mkdir(rel)` (a new directory: `FileExistsError` when anything has that name, a link included),
   append (a file with more than one hard link is refused before it is changed), `lock(rel, *,
   timeout)` (a cross-process lock file), `publish(rel, data)` (a new file, whole and exclusive: `FileExistsError` when
-  the name is taken), `read_private(rel, *, limit)` (`PermissionError` unless the file and its directories are this
-  user's alone), no links followed.
+  the name is taken; the name goes to the file written and nothing else, `OSError` ESTALE when its temporary was
+  swapped first), `read_private(rel, *, limit)` (`PermissionError` unless the save directory itself, the file's
+  directories and the file are this user's alone), no links followed. A name or a path holding NUL, or a lone
+  surrogate the file system encoding cannot encode, is refused like any name that is not plain (`OSError` EINVAL),
+  here and below a `PackRoot`.
 
 ## Models: `theseed.llm`
 
@@ -320,7 +323,8 @@ models file's `"endpoint"` already do the former; a library caller who passes a 
 `probe_npc(world, npc, probe, writer, judge, magic_system)`, `render_report(zone, results, run)`,
 `report_json(zone, results, run)`, `write_report(path, text, boundary=None)`, `run(args, parser)` (what `seed probe`
 calls). A report's `boundary` is a directory path, or a `theseed.fs.reports.Boundary` (`Boundary.of(pack)` captures the
-pack root's identity from the open `PackRoot`); the walk is fenced by that identity, and `write_report` refuses
-(`UnsafeReportPath`) when the path the root was opened from no longer names it. A boundary that cannot be looked up
-is always a refusal, never "no fence". `theseed.nexus`: `convert_checked(avatar, target)` (the rules the MCP tool and `seed nexus --convert` share),
+identity of the directory the open `PackRoot` holds: from its descriptor, its handle on Windows, or on the fallback
+what it was when it was opened, never what its path names later; a closed root refuses); the walk is fenced by that
+identity, and `write_report` refuses (`UnsafeReportPath`) when the path the root was opened from no longer names
+it. A boundary that cannot be looked up is always a refusal, never "no fence". `theseed.nexus`: `convert_checked(avatar, target)` (the rules the MCP tool and `seed nexus --convert` share),
 `check_avatar`, `check_packet`, `AvatarError`.

@@ -175,7 +175,7 @@ the text model's headers), then the writer. `ModelSet.from_config(...).configure
 | Where | Keys |
 | :--- | :--- |
 | top level | `base_url`, `api_key_env`, `timeout`, `user_agent` (defaults for every section), and the sections `text`, `decision`, `embedding`, `speech`, `transcription` |
-| every section | `model`, `base_url`, `api_key_env`, `timeout` (1-3600 s; default 600 for text, 120 otherwise), `user_agent`, `headers` |
+| every section | `model`, `base_url`, `api_key_env`, `timeout` (1-3600 s, one deadline for the whole request; default 600 for text, 120 otherwise), `user_agent`, `headers` |
 | `text` | also `temperature` (0-2, default 0.8), `max_tokens` (default 1200), `extra_body` |
 | `decision` | also `via` (`text` or `http`), `temperature` (with `via: text`, default 0.0), `endpoint` |
 | `embedding` | also `dimensions` (1-16384), `endpoint` |
