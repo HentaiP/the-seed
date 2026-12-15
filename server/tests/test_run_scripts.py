@@ -16,6 +16,7 @@ and macOS run_linux.sh and run_mac.sh run under sh, each where its hash tool is 
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -930,7 +931,8 @@ class WrittenCommands(unittest.TestCase):
 # --------------------------------------------------------------------------- what the bundle's own files say
 
 class BundleFiles(unittest.TestCase):
-    """compose.yaml read as the file it is: what the container may hold and use."""
+    """compose.yaml and the Dockerfile read as the files they are: what the container may hold and use, and how its
+    health is asked."""
 
     def service(self) -> dict:
         import yaml
@@ -946,6 +948,55 @@ class BundleFiles(unittest.TestCase):
                               ("security_opt", ["no-new-privileges:true"])):
             with self.subTest(key):
                 self.assertEqual(service.get(key), expected)
+
+    def test_the_health_check_asks_the_server_itself_never_a_proxy(self):
+        """The image's health check asks the server's /health on the container's loopback directly: a proxy named by the
+        container's environment (docker passes its client's proxy settings on) is never asked, so it can neither answer
+        for a server that is down or failing nor hide one that is healthy. Run here as the Dockerfile writes it, the
+        port changed to a stand-in's."""
+        import http.server
+        import socket
+        import threading
+        found = re.search(r"^HEALTHCHECK [^\n]*\\\n\s*CMD (\[.*\])$", (SERVER / "Dockerfile").read_text(encoding="utf-8"),
+                          re.M)
+        command = json.loads(found.group(1))
+        self.assertEqual(command[:2], ["python", "-c"])
+        asked = []
+
+        def stand_in(status: int, body: bytes, name: str):
+            class Handler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    asked.append(name)
+                    self.send_response(status)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *args):
+                    pass
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            return server.server_address[1]
+        with socket.socket() as probe:                      # a port nothing listens on: a server that is down
+            probe.bind(("127.0.0.1", 0))
+            down = probe.getsockname()[1]
+        servers = {"down": (down, 1), "failing": (stand_in(503, b"fail\n", "server"), 1),
+                   "healthy": (stand_in(200, b"ok\n", "server"), 0)}
+        proxies = {"a proxy that says ok": stand_in(200, b"ok\n", "proxy"),
+                   "a proxy that says fail": stand_in(503, b"fail\n", "proxy")}
+        for (server, (port, expected)), variable, (proxy, proxy_port) in itertools.product(
+                servers.items(), (None, "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"), proxies.items()):
+            with self.subTest(server=server, variable=variable, proxy=proxy):
+                env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+                if variable:
+                    env[variable] = f"http://127.0.0.1:{proxy_port}"
+                asked.clear()
+                done = subprocess.run([sys.executable, "-c", command[2].replace("8765", str(port))], env=env,
+                                      capture_output=True, timeout=60)
+                self.assertEqual(done.returncode, expected, done.stderr)
+                self.assertNotIn("proxy", asked)
 
 
 if __name__ == "__main__":

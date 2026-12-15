@@ -172,7 +172,10 @@ The image (`server/Dockerfile`, built from the repository root) holds the server
 - read-only root file system, `/tmp` a tmpfs, every capability dropped, `no-new-privileges`, memory capped at 512 MiB
   (no swap beyond it) and processes and threads at 256 (`mem_limit`, `memswap_limit`, `pids_limit`; raise
   `pids_limit` with `max_connections` past about 200), the port published on the host's `127.0.0.1` only;
-- `HEALTHCHECK` asks `/health` every 30 seconds: healthy means the mounted pack root audits cleanly.
+- `HEALTHCHECK` asks `/health` every 30 seconds: healthy means the mounted pack root audits cleanly. It asks the
+  server itself on the container's loopback (`http.client`), never a proxy the container's environment names
+  (docker passes its client's proxy settings on), so a proxy can neither answer for a server that is down nor
+  hide one that is healthy.
 
 `server/compose.yaml` mounts three host directories, each a long-form bind of an existing absolute path
 (`create_host_path: false`: Docker never creates one for you):

@@ -330,6 +330,13 @@ could break one must go through its choke point.
   (13 cases), and `server/tests/test_run_scripts.py`
   `ScriptCase.test_a_token_file_is_shown_only_when_it_is_the_token_alone` (16 cases for each script, with
   powershell.exe 5.1 on Windows).
+- **The health check asks the server itself.** The image's health check asks `/health` on the container's loopback
+  directly (`http.client`), never through a proxy named by the container's environment, which docker fills from its
+  client's proxy settings: a proxy can neither answer for a server that is down or failing nor hide one that is
+  healthy. Enforced at: `server/Dockerfile` (`HEALTHCHECK`). Held by: `server/tests/test_run_scripts.py`
+  `BundleFiles.test_the_health_check_asks_the_server_itself_never_a_proxy` (a table of 30 cases: a server down,
+  failing or healthy, five proxy variables or none, a proxy that says ok or fail; the check run as the Dockerfile
+  writes it).
 
 ## NPC memory and saves (`theseed.memory`, `theseed.session`, `seed play`)
 

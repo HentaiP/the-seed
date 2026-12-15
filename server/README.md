@@ -73,7 +73,7 @@ seed-server --root kernel/runtime/examples/mistweir --data ./seed-data
 - **基底**：`python:3.11-slim`，以多平台索引的 digest 釘住（amd64 與 arm64 同一個 digest）。
 - **多階段**：第一階段把套件建成 wheel，第二階段只裝 wheel（`--no-index`），不留建置工具與原始碼。
 - **非 root**：映像裡的使用者是 `10001:10001`；啟動腳本在 Linux 與 macOS 改用你自己的 uid／gid（有設 `SEED_UID`、`SEED_GID` 就用它們），所以 `/data` 裡的檔案（包括 token）是你的。容器絕不以 root 執行：兩者都不可以是 0，以 root 身分執行腳本時兩個都要設，否則停下；Windows 腳本不用環境裡繼承來的 `SEED_UID`、`SEED_GID`，自己明確設定：有給 `-Uid`、`-Gid` 就用（同樣不可以是 0），沒給就是映像的 `10001:10001`。三支腳本呼叫 `docker compose` 時一律指定 `--env-file server/compose.env`，所以 `compose.yaml` 旁邊即使有 `.env` 也不會被讀（它可能把使用者設成 root，或換掉專案名稱）。
-- **健康檢查**：`HEALTHCHECK` 每 30 秒問一次 `/health`，只有世界包稽核通過才算健康。
+- **健康檢查**：`HEALTHCHECK` 每 30 秒問一次 `/health`，只有世界包稽核通過才算健康。它直接問容器 loopback 上的伺服器（`http.client`），從不經過容器環境變數裡的 proxy（docker 會把用戶端的 proxy 設定傳進容器）：proxy 既不能替一個沒在跑或不健康的伺服器說 `ok`，也不能讓健康的伺服器看起來不健康。
 
 掛載規則寫在 `compose.yaml`：
 

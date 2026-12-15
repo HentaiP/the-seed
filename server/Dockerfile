@@ -5,7 +5,9 @@
 # The base is pinned by the digest of the multi-platform index of python:3.11-slim (amd64 and arm64 alike). Our own
 # code comes from the build context only (server/Dockerfile.dockerignore lets in nothing else); PyYAML and the build
 # tools come from PyPI. The server runs as an unprivileged user, the root file system can be read only, and the health
-# check asks /health, which is ok only while the mounted pack root audits cleanly.
+# check asks /health, which is ok only while the mounted pack root audits cleanly: it asks the server itself on the
+# container's loopback (http.client), never through a proxy the container's environment names (docker passes its
+# client's proxy settings on), which could answer for a server that is down or hide one that is healthy.
 
 FROM python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34 AS build
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_CACHE_DIR=1 PYTHONDONTWRITEBYTECODE=1
@@ -43,6 +45,6 @@ COPY --from=build /checkout/ /opt/the-seed/checkout/
 USER 10001:10001
 EXPOSE 8765
 HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
-    CMD ["python", "-c", "import sys, urllib.request\ntry:\n    ok = urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=8).read() == b'ok\\n'\nexcept Exception:\n    ok = False\nsys.exit(0 if ok else 1)"]
+    CMD ["python", "-c", "import http.client, sys\ntry:\n    connection = http.client.HTTPConnection('127.0.0.1', 8765, timeout=8)\n    connection.request('GET', '/health')\n    answer = connection.getresponse()\n    ok = answer.status == 200 and answer.read() == b'ok\\n'\nexcept Exception:\n    ok = False\nsys.exit(0 if ok else 1)"]
 ENTRYPOINT ["seed-server", "--host", "0.0.0.0", "--port", "8765", "--root", "/packs", "--data", "/data", \
             "--config-dir", "/config", "--checkout", "/opt/the-seed/checkout"]
