@@ -437,6 +437,7 @@ class _Index:
     connection: sqlite3.Connection
     stamp: tuple | None = None
     vectors: dict = field(default_factory=dict)
+    terminated: bool = True          # the ledger it was built from is empty or ends with a line feed
 
 
 class SqliteStore(_StoreLogic):
@@ -548,7 +549,7 @@ class SqliteStore(_StoreLogic):
         if (held is not None and held.size < len(data) and (held.size == 0 or data[held.size - 1:held.size] == b"\n")
                 and hashlib.sha256(data[:held.size]).hexdigest() == held.digest):
             self._grow(npc_id, held, data[held.size:])
-            held.digest, held.size = digest, len(data)
+            held.digest, held.size, held.terminated = digest, len(data), data.endswith(b"\n")
             return held
         if held is not None:
             held.connection.close()
@@ -571,7 +572,7 @@ class SqliteStore(_StoreLogic):
             raise
         index = _Index(digest, 0, set(), 0, {}, self._mentioned(rel), connection)
         self._grow(npc_id, index, data)
-        index.size = len(data)
+        index.size, index.terminated = len(data), not data or data.endswith(b"\n")
         return index
 
     def _grow(self, npc_id: str, index: _Index, data: bytes) -> None:
@@ -633,6 +634,8 @@ class SqliteStore(_StoreLogic):
             number = max(index.top, index.mentioned) + 1
             stored = replace(event, id=event_id(number))
             line = stored.line().encode("utf-8")
+            if not index.terminated:                         # a last line without its line feed: it gets one first
+                line = b"\n" + line
             if index.size + len(line) > MAX_LEDGER_BYTES:    # it is read back up to that: refused before appending
                 raise MemoryRuleError(f"the ledger of {event.npc_id} is full ({MAX_LEDGER_BYTES} bytes): consolidate or "
                                       "forget before more is recorded")

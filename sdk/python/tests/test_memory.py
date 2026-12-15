@@ -335,6 +335,28 @@ class RecallTests(Stores):
             self.assertEqual(store.record(ev("霧起了。")).id, "e-000002")       # exactly full: kept
             self.assertEqual([e.text for e in store.events(FERRY)], ["燈亮了。", "霧起了。"])
 
+    def test_a_ledger_without_a_final_line_feed_loses_nothing_when_it_grows(self):
+        """A ledger whose last line has no line feed (an edit by hand, another tool) is read as it is, and the next event
+        goes on a line of its own: the line feed it lacked is written first, and counted by the size check."""
+        _, store = self.stores()[1]
+        store.record(ev("燈亮了。"))
+        ledger = self.save / "memory" / FERRY / "events.jsonl"
+        ledger.write_bytes(ledger.read_bytes().rstrip(b"\n"))                  # one event, no final line feed
+        self.assertEqual([e.text for e in store.events(FERRY)], ["燈亮了。"])
+        self.assertEqual(store.record(ev("霧起了。")).id, "e-000002")
+        self.assertEqual([e.text for e in store.events(FERRY)], ["燈亮了。", "霧起了。"])
+        self.assertTrue(ledger.read_bytes().endswith(b"\n"))
+        ledger.write_bytes(ledger.read_bytes().rstrip(b"\n"))
+        size = ledger.stat().st_size
+        line = len(replace(ev("雨停了。"), id="e-000003").line().encode("utf-8"))
+        with mock.patch.object(STORES, "MAX_LEDGER_BYTES", size + line):          # the line fits, its line feed does not
+            with self.assertRaises(MemoryRuleError):
+                store.record(ev("雨停了。"))
+            self.assertEqual(ledger.stat().st_size, size)
+        with mock.patch.object(STORES, "MAX_LEDGER_BYTES", size + line + 1):
+            self.assertEqual(store.record(ev("雨停了。")).id, "e-000003")
+        self.assertEqual([e.text for e in store.events(FERRY)], ["燈亮了。", "霧起了。", "雨停了。"])
+
     def test_two_ids_that_differ_only_in_case_are_refused(self):
         _, store = self.stores()[1]
         store.record(ev("燈亮了。", npc="npc-A"))
