@@ -1213,6 +1213,7 @@ for _name, _tool in SHELL_SCRIPTS.items():
 
 EVERYONE, USERS, AUTHENTICATED = "S-1-1-0", "S-1-5-32-545", "S-1-5-11"
 SYSTEM, ADMINISTRATORS = "S-1-5-18", "S-1-5-32-544"
+OWNER_RIGHTS = "S-1-3-4"           # newer Pythons write it on a directory they make private (with SYSTEM, Administrators)
 
 
 def current_sid() -> str:
@@ -1301,7 +1302,7 @@ class PowerShellScript(ScriptCase):
         """data/ yours alone, whatever it inherited or was given before (explicit entries of the test's readers too)."""
         self.me = current_sid()
         icacls(str(self.dirs["data"]), "/inheritance:r", "/remove:g", f"*{EVERYONE}", f"*{USERS}", f"*{AUTHENTICATED}",
-               "/grant:r", f"*{self.me}:(OI)(CI)F", f"*{SYSTEM}:(OI)(CI)F", f"*{ADMINISTRATORS}:(OI)(CI)F")
+               f"*{OWNER_RIGHTS}", "/grant:r", f"*{self.me}:(OI)(CI)F", f"*{SYSTEM}:(OI)(CI)F", f"*{ADMINISTRATORS}:(OI)(CI)F")
         self.assertEqual(readers(self.dirs["data"]), {self.me, SYSTEM, ADMINISTRATORS})
 
     def fix(self, *explicit: str) -> str:
