@@ -728,6 +728,43 @@ class HealthBoundTests(Running):
         self.assertEqual(taken, [True, True])                                    # every slot is free again
         self.assertIsNone(app.health.running)
 
+    def test_a_completed_audit_is_never_a_stale_failure_to_a_concurrent_check(self):
+        """The worker publishes an audit's result before its job completes, so a second check() that finds the job done
+        returns that result and its age, never (False, None), even while the first caller has not yet registered what
+        runs when the job is done. The callback is held at a gate to make that window stand still."""
+        app = self.start(max_concurrency=2, max_connections=8, health_cache_seconds=1000, health_timeout_seconds=5)
+        health = app.health
+        completed, gate, released = threading.Event(), threading.Event(), threading.Event()
+        real_done = health._done
+
+        def delayed_done(job):
+            completed.set()                # the job is done; its callback has not published anything yet
+            gate.wait(30)
+            real_done(job)
+            released.set()
+
+        health._done = delayed_done
+        first = []
+        try:
+            worker = threading.Thread(target=lambda: first.append(health.check()))
+            worker.start()
+            self.assertTrue(completed.wait(30))
+            second = health.check()
+            gate.set()
+            self.assertTrue(released.wait(30))
+            worker.join(60)
+        finally:
+            gate.set()
+        self.assertEqual(second[0], True, second)
+        self.assertIsNotNone(second[1])
+        self.assertEqual(first[0][0], True, first)
+        taken = [app.slots.acquire(blocking=False) for _ in range(2)]
+        for got in taken:
+            if got:
+                app.slots.release()
+        self.assertEqual(taken, [True, True])                              # every slot is free again
+        self.assertIsNone(health.running)
+
     def test_an_origin_that_was_not_allowed_is_refused_on_every_route(self):
         self.start()
         for method, path in (("GET", "/health"), ("HEAD", "/health"), ("GET", "/nope"), ("GET", "/play/x")):

@@ -132,3 +132,9 @@ could break one must go through its choke point.
   `HeaderLineTests.test_a_physical_line_that_cannot_be_a_header_is_refused_before_parsing` (a table of 11 cases, each
   with the rule its 400 names),
   `HeaderBlockTests.test_physical_lines_the_parser_would_have_read_differently_are_refused_on_the_wire`.
+- **A completed audit is a published answer.** The worker publishes an audit's result as the health answer before its
+  job completes, so any `check()` that finds the job done returns that answer with its age and never `(False, None)`;
+  the worker slot is released exactly once, in the job's done callback. Enforced at:
+  `theseed_server.app.Health._audit` (publication before completion) and `Health._done` (the only release). Held by:
+  `server/seed-server/tests/test_server.py`
+  `HealthBoundTests.test_a_completed_audit_is_never_a_stale_failure_to_a_concurrent_check`.

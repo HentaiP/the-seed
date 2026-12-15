@@ -89,17 +89,17 @@ class Health:
     def __init__(self, app: "App", ttl: float, timeout: float):
         self.app, self.ttl, self.timeout = app, ttl, timeout
         self.lock = threading.Lock()
-        self.checked_at: float | None = None
-        self.ok = False
+        self.answer: tuple[bool, float] | None = None     # (healthy, when it was checked): one value, one assignment
         self.running: concurrent.futures.Future | None = None
 
     def check(self) -> tuple[bool, float | None]:
-        """(healthy, the answer's age in seconds, None when there is no answer yet). What runs when an audit is done
+        """(healthy, the answer's age in seconds, None when there is no answer yet). The worker publishes the answer
+        before its job completes (`_audit`), so a caller that finds the job done sees it; what runs when a job is done
         (`_done`, which takes the lock) is registered after the lock is let go: a job that is done already runs it at
         once, in this thread."""
         started = None
         with self.lock:
-            stale = self.checked_at is None or time.monotonic() - self.checked_at >= self.ttl
+            stale = self.answer is None or time.monotonic() - self.answer[1] >= self.ttl
             if stale and self.running is None and self.app.slots.acquire(blocking=False):
                 try:
                     started = self.running = self.app.work.submit(self._audit)
@@ -113,21 +113,23 @@ class Health:
                 running.result(timeout=self.timeout)
             except concurrent.futures.TimeoutError:
                 pass
-        with self.lock:
-            if self.checked_at is None:
-                return False, None
-            return self.ok, time.monotonic() - self.checked_at
+        answer = self.answer
+        if answer is None:
+            return False, None
+        return answer[0], time.monotonic() - answer[1]
 
     def _audit(self) -> bool:
+        """The audit, and its result published as the answer before the job completes: whoever sees the job done sees
+        this answer, never a stale failure."""
         try:
-            return audit(self.app.tools.pack, strict=True).code == 0
+            ok = audit(self.app.tools.pack, strict=True).code == 0
         except Exception:             # whatever the pack provokes, the answer is "fail", never a traceback
-            return False
+            ok = False
+        self.answer = (ok, time.monotonic())
+        return ok
 
     def _done(self, job: concurrent.futures.Future) -> None:
         with self.lock:
-            self.ok = (not job.cancelled() and job.exception() is None and job.result() is True)
-            self.checked_at = time.monotonic()
             self.running = None
         self.app.slots.release()
 
