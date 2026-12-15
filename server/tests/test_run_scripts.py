@@ -656,11 +656,10 @@ class PowerShellScript(ScriptCase):
                 icacls(str(self.dirs["data"]), "/grant", f"*{sid}:{rights}")
                 self.refused(sid, self.fix(sid))
 
-    def test_a_token_others_could_use_is_never_used_again_and_a_secrets_directory_is_fixed_by_reset(self):
+    def test_a_secrets_directory_or_token_others_can_use_is_never_repaired(self):
         """Data is yours alone, but the secrets directory or the token in it is not (an entry of its own, or its
-        inheritance off). A token that is there is taken as known to others: refused, -ProtectData included, with the
-        command that deletes it, and nothing changed. A secrets directory without a token is refused with the /reset
-        that gives it back what it inherits from Data."""
+        inheritance off). Whatever is there, -ProtectData included, it is refused with the command that deletes the
+        secrets directory, and nothing is changed: fixing the list now would not make the token secret again."""
         secrets = self.dirs["data"] / "secrets"
         secrets.mkdir()
         token = secrets / "token"
@@ -679,7 +678,8 @@ class PowerShellScript(ScriptCase):
                         self.assertIn(f"{path} lets others read or change it", err)
                         self.assertIn(f"({sid})", err)
                         self.assertIn("may be known to them already", err)
-                        self.assertIn(f'\n  Remove-Item -LiteralPath "{token}"\n', err.replace("\r\n", "\n"))
+                        self.assertIn(f'\n  Remove-Item -LiteralPath "{secrets}" -Recurse -Force\n',
+                                      err.replace("\r\n", "\n"))
                         self.assertNotIn("icacls", err)                                  # nothing to fix: delete it
                         self.assertEqual(calls, [])
                         self.assertEqual((readers(secrets), readers(token)), before)     # nothing was changed
@@ -687,26 +687,39 @@ class PowerShellScript(ScriptCase):
                     finally:
                         icacls(str(path), "/reset")
         token.unlink()
-        icacls(str(secrets), "/grant", f"*{EVERYONE}:(OI)(CI)R")
-        code, out, err, calls = self.run_script(self.start_args())
-        self.assertEqual(code, 2, out + err)
-        self.assertIn(f'\n  icacls "{secrets}" /reset\n', err.replace("\r\n", "\n"))
-        self.assertNotIn(f'icacls "{self.dirs["data"]}"', err)                          # Data itself is fine
-        self.assertEqual(calls, [])
-        icacls(str(secrets), "/reset")
+        for protect in (False, True):
+            with self.subTest(path="secrets, no token", protect=protect):
+                icacls(str(secrets), "/grant", f"*{EVERYONE}:(OI)(CI)R")
+                before = readers(secrets)
+                args = self.protect_args(self.start_args()) if protect else self.start_args()
+                code, out, err, calls = self.run_script(args)
+                self.assertEqual(code, 2, out + err)
+                self.assertIn(f"{secrets} lets others read or change it", err)
+                self.assertIn(f"({EVERYONE})", err)
+                self.assertIn("and the token would be made there", err)
+                self.assertIn(f'\n  Remove-Item -LiteralPath "{secrets}" -Recurse -Force\n', err.replace("\r\n", "\n"))
+                self.assertNotIn("icacls", err)
+                self.assertEqual(calls, [])
+                self.assertEqual(readers(secrets), before)
+                icacls(str(secrets), "/reset")
         self.assertEqual(self.run_script(self.start_args(), image="present")[0], 0)
 
-    def test_protect_data_makes_data_and_the_secrets_directory_yours_alone(self):
+    def test_protect_data_does_not_repair_an_exposed_secrets_directory(self):
+        """-ProtectData repairs the data directory only: a secrets directory with an entry of its own is refused with
+        the command that deletes it, and the data directory is left as it was."""
         data = self.shared_data()                                        # Everyone, inherited
         secrets = data / "secrets"
         secrets.mkdir()
         icacls(str(secrets), "/grant", f"*{USERS}:(OI)(CI)M")            # an entry of its own
+        before = (readers(data), readers(secrets))
         code, out, err, calls = self.run_script([*self.start_args(), "-ProtectData"])
-        self.check_started(code, out, err, calls)
-        self.assertIn("made " + str(data) + " yours alone: " + self.fix(), out)
-        self.assertIn(f'made {secrets} yours alone: icacls "{secrets}" /reset', out)
-        for path in (data, secrets, secrets / "token"):
-            self.assertFalse(readers(path) & {EVERYONE, USERS, AUTHENTICATED}, path)
+        self.assertEqual(code, 2, out + err)
+        self.assertIn(f"{secrets} lets others read or change it", err)
+        self.assertIn(f'\n  Remove-Item -LiteralPath "{secrets}" -Recurse -Force\n', err.replace("\r\n", "\n"))
+        self.assertNotIn("icacls", err)
+        self.assertEqual(calls, [])
+        self.assertEqual((readers(data), readers(secrets)), before)
+        self.assertFalse((secrets / "token").exists())
 
     def test_a_junction_on_the_way_to_the_token_is_refused_before_anything_is_looked_at(self):
         """A secrets directory that is a junction could send the look at an access list, or -ProtectData's repair,
@@ -726,6 +739,47 @@ class PowerShellScript(ScriptCase):
                 self.assertEqual(calls, [])
                 self.assertEqual((readers(elsewhere), readers(elsewhere / "token")), before)
 
+    def test_a_junction_as_the_data_directory_is_refused_before_anything_is_looked_at(self):
+        """A data directory that is itself a junction could send the look at an access list, or -ProtectData's repair,
+        anywhere: it is refused with the other reparse points, and what it leads to is neither read nor changed."""
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        icacls(str(elsewhere), "/grant", f"*{EVERYONE}:(OI)(CI)R")
+        before = readers(elsewhere)
+        junction = self.root / "data-junction"
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(junction), str(elsewhere)],
+                       capture_output=True, check=True)
+        args = self.mount_args(str(self.dirs["packs"]), str(self.dirs["config"]), str(junction))
+        for args in (args, self.protect_args(args)):
+            with self.subTest(args=args):
+                code, out, err, calls = self.run_script(args)
+                self.assertEqual(code, 2, out + err)
+                self.assertIn("is a junction or a link (a reparse point)", err)
+                self.assertIn("nothing was started", err)
+                self.assertEqual(calls, [])
+                self.assertEqual(readers(elsewhere), before)
+
+    def test_a_data_directory_replaced_while_it_is_repaired_is_refused_and_reported(self):
+        """-ProtectData verifies the data directory's volume serial number and file id before and after the icacls
+        call: a directory put in its place meanwhile (here, by an icacls that swaps it before answering) is refused and
+        reported, and nothing is started."""
+        data = self.dirs["data"]
+        icacls(str(data), "/grant", f"*{EVERYONE}:(OI)(CI)R")
+        replacement = self.root / "replacement"
+        replacement.mkdir()
+        saved = self.root / "data-before"
+        fake = self.state / "icacls.cmd"
+        fake.write_text(f'@echo off\r\nmove /Y "{data}" "{saved}" >nul\r\n'
+                        f'move /Y "{replacement}" "{data}" >nul\r\nexit /b 0\r\n', encoding="ascii")
+        try:
+            code, out, err, calls = self.run_script([*self.start_args(), "-ProtectData"])
+        finally:
+            fake.unlink()
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("changed while its access list was being repaired", err)
+        self.assertIn("nothing was started", err)
+        self.assertEqual(calls, [])
+
     def test_an_owner_other_than_you_system_or_administrators_is_refused(self):
         secrets = self.dirs["data"] / "secrets"
         secrets.mkdir()
@@ -736,6 +790,8 @@ class PowerShellScript(ScriptCase):
             self.assertEqual(code, 2, out + err)
             self.assertIn(f"{secrets} is owned by", err)
             self.assertIn(f"({USERS})", err)
+            self.assertIn("delete the secrets directory", err)
+            self.assertIn(f'Remove-Item -LiteralPath "{secrets}" -Recurse -Force', err)
             self.assertEqual(calls, [])
         finally:
             subprocess.run(["icacls", str(secrets), "/setowner", f"*{self.me}"], capture_output=True)

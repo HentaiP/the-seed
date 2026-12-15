@@ -145,3 +145,15 @@ could break one must go through its choke point.
   `physical`, the resolved-path loop), `server/run_windows.ps1` (mount source check). Held by:
   `server/tests/test_run_scripts.py` `ShellScript.test_a_line_break_in_a_mount_path_starts_nothing` (a table of 6
   cases) and `PowerShellScript.test_a_line_break_in_a_mount_path_starts_nothing`.
+- **Access lists are changed only on the data directory that was inspected.** The data directory itself, `secrets` and
+  the token are refused when any of them is a reparse point before any access list is read; a foreign-owned or exposed
+  `secrets` directory or token is never repaired, only refused with the command that deletes `secrets`; `-ProtectData`
+  repairs the data directory alone, after its volume serial number and file id are read before and after the `icacls`
+  call and the repair is refused and reported when they differ. Enforced at: `server/run_windows.ps1`
+  `Assert-NoReparsePoint`, the exposure refusal, and the `-ProtectData` repair block. Held by:
+  `server/tests/test_run_scripts.py`
+  `PowerShellScript.test_a_junction_as_the_data_directory_is_refused_before_anything_is_looked_at`,
+  `.test_a_data_directory_replaced_while_it_is_repaired_is_refused_and_reported`,
+  `.test_a_secrets_directory_or_token_others_can_use_is_never_repaired`,
+  `.test_protect_data_does_not_repair_an_exposed_secrets_directory`,
+  `.test_an_owner_other_than_you_system_or_administrators_is_refused` (with powershell.exe 5.1 on Windows).

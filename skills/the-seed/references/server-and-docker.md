@@ -223,19 +223,19 @@ The directories can also come from `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` (
 
    With `--protect-data` the script runs that command first: `run_linux.sh: made /path/to/data yours alone: chmod 700
    '/path/to/data'`. On Windows (Docker Desktop, where a file the container writes takes the folder's access list),
-   `run_windows.ps1` first refuses a `secrets` folder or token that is a junction or a link (any reparse point: it
-   could send the look, or the repair, anywhere; nothing it leads to is read or changed), and a Data folder, `secrets`
-   folder or token owned by anyone but you, SYSTEM or Administrators (an owner can let anyone in). Then it refuses a
-   Data folder, or a `secrets` folder or token already in it, whose access list lets anyone but you, SYSTEM and
-   Administrators read or change it (read, write, append, delete or delete a child, change its access list or owner; a
-   write-only entry counts too), names who, and prints the `icacls` commands that fix it, written with SIDs so they
-   work in any language: `icacls "<data>" /inheritance:r /grant:r "*<your SID>:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F"
-   "*S-1-5-32-544:(OI)(CI)F"` (with `/remove:g` for accounts that have entries of the folder's own), and
-   `icacls "<path>" /reset` for a `secrets` folder that has entries of its own (or its inheritance off). `-ProtectData`
-   runs them in that order, Data first, checks again, then starts. A token that is there already while it, or the
-   `secrets` folder, lets others in is taken as known to them: it is never used again, `-ProtectData` included, and the
-   script prints the command that deletes it (`Remove-Item -LiteralPath "<data>\secrets\token"`); the next start makes
-   a new one, yours alone.
+   `run_windows.ps1` first refuses a Data folder, `secrets` folder or token that is a junction or a link (any reparse
+   point, the data directory itself included: it could send the look, or the repair, anywhere; nothing it leads to is
+   read or changed), and one owned by anyone but you, SYSTEM or Administrators (an owner can let anyone in). Then it
+   refuses a Data folder, or a `secrets` folder or token already in it, whose access list lets anyone but you, SYSTEM
+   and Administrators read or change it (read, write, append, delete or delete a child, change its access list or owner;
+   a write-only entry counts too), and names who. The data directory is refused with the `icacls` command that fixes it,
+   written with SIDs so it works in any language: `icacls "<data>" /inheritance:r /grant:r "*<your SID>:(OI)(CI)F"
+   "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"` (with `/remove:g` for accounts that have entries of the folder's
+   own). `-ProtectData` runs that command, for the data directory only and only after checking that it is still the
+   same directory (volume serial number and file id) before and after the `icacls` call: if it changed, the script
+   refuses and reports it. A `secrets` folder or token that is exposed, or owned by someone else, is never repaired:
+   `-ProtectData` included, it is refused with the command that deletes the secrets directory
+   (`Remove-Item -LiteralPath "<data>\secrets" -Recurse -Force`); the next start makes a new token, yours alone.
 3. Builds the image from this checkout when `SEED_IMAGE` (default `the-seed/seed-server:0.1.0`) is not there yet.
 4. Runs `docker compose -f server/compose.yaml --env-file server/compose.env up -d` (port `SEED_PORT`, default 8765;
    on Windows the paths become the `/c/...` form Docker Desktop shares) and waits for the health check. Once the

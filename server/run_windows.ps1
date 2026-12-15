@@ -15,17 +15,18 @@
 # /data the container could change what it may only read. Data keeps the token, and on Docker Desktop a file the container
 # writes there takes the directory's own
 # access list, so Data must be yours alone, and so must Data\secrets and Data\secrets\token when they are there already.
-# Before any access list is read or changed, Data\secrets and its token must be what they say (a junction or another
-# reparse point there is refused: it could send the look, or the repair, anywhere), and Data, the secrets directory and
-# the token must be owned by you, SYSTEM or Administrators (an owner can let anyone in, whatever the list says). An allow
-# entry that lets anyone but you, SYSTEM and Administrators read or change one of them (Everyone, Users, Authenticated
-# Users, ...; a write-only one counts) is refused with the icacls commands that fix it (by SID, so they work in any
-# language: for Data inherited entries off, explicit ones of those accounts removed, full control for you, SYSTEM and
-# Administrators; for the secrets directory with entries of its own, /reset back to what it inherits from Data), and
-# -ProtectData runs them first (after every check above), Data first. A token that is there already while it, or the
-# secrets directory, lets others in is taken as known to them: it is never used again, -ProtectData included, and the
-# script says how to delete it (a new one is made on the next start). The container runs as the image's own user
-# (10001:10001, set explicitly), or as -Uid/-Gid when they are given (neither may be 0, root): SEED_UID and SEED_GID
+# Before any access list is read or changed, Data itself, Data\secrets and its token must be what they say (a junction
+# or another reparse point at any of them is refused: it could send the look, or the repair, anywhere), and Data, the
+# secrets directory and the token must be owned by you, SYSTEM or Administrators (an owner can let anyone in, whatever
+# the list says). An allow entry that lets anyone but you, SYSTEM and Administrators read or change Data (Everyone,
+# Users, Authenticated Users, ...; a write-only one counts) is refused with the icacls command that fixes it (by SID,
+# so it works in any language: inherited entries off, explicit ones of those accounts removed, full control for you,
+# SYSTEM and Administrators), and -ProtectData runs that command first (after every check above), for the data
+# directory only and only while its volume serial number and file id are the same before and after. A secrets directory
+# or token that is exposed or owned by anyone else is never repaired: it is refused with the command that deletes
+# Data\secrets (a new token, yours alone, is made on the next start), -ProtectData included. The container runs as the
+# image's own user (10001:10001, set explicitly), or as -Uid/-Gid when they are given (neither may be 0, root):
+# SEED_UID and SEED_GID
 # inherited from the environment are not used, and every docker compose call names the bundle's compose.env as its env
 # file, so a .env beside compose.yaml is never read. The paths are handed to Docker Desktop as /c/... (C:\... converted).
 # The image is built from this checkout when it is not there yet (SEED_IMAGE names it), the container is published on
@@ -265,12 +266,15 @@ function Get-Attributes([string]$Path) {
 }
 
 function Assert-NoReparsePoint {
-    # On the way from Data to the token, the secrets directory and the token must be what they say: a junction or a link
-    # (any reparse point) there could send the look at an access list, or its repair, anywhere. Nothing it leads to is
-    # looked at or changed.
-    foreach ($path in @($SecretsPath, $TokenPath)) {
+    # On the way from Data to the token, the data directory itself, the secrets directory and the token must be what
+    # they say: a junction or a link (any reparse point) at any of them could send the look at an access list, or its
+    # repair, anywhere. Nothing it leads to is looked at or changed.
+    foreach ($path in @($DataPath, $SecretsPath, $TokenPath)) {
         $attributes = Get-Attributes $path
         if ($null -ne $attributes -and ($attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+            if ($path -eq $DataPath) {
+                Stop-Script "$path is a junction or a link (a reparse point): what it leads to is neither looked at nor changed. Give the data directory as a directory of its own; nothing was started"
+            }
             Stop-Script "$path is a junction or a link (a reparse point): what it leads to is neither looked at nor changed. Remove it (the server makes what it needs there); nothing was started"
         }
     }
@@ -310,11 +314,10 @@ function Format-Command([string[]]$Arguments) {
 
 function Get-Exposure {
     # Data, and the secrets directory and the token when they are there already, each with whoever else may read or
-    # change it and the icacls arguments that make it yours alone: for Data /inheritance:r drops the inherited entries,
-    # /remove:g its own entries for those accounts (when it has any), /grant:r gives you, SYSTEM and Administrators full
-    # control; for the secrets directory or the token with entries of its own (every entry is its own once its
-    # inheritance is off) /reset puts back what it inherits from Data, and one whose others are all inherited follows
-    # the fix above it (no arguments).
+    # change it. Data with any has the icacls arguments that make it yours alone: /inheritance:r drops the inherited
+    # entries, /remove:g its own entries for those accounts (when it has any), /grant:r gives you, SYSTEM and
+    # Administrators full control. A secrets directory or token that is exposed is only reported (no arguments): it is
+    # never repaired, only the command that deletes the secrets directory is.
     $exposed = @()
     foreach ($path in @($DataPath, $SecretsPath, $TokenPath)) {
         if ($path -ne $DataPath -and -not (Test-Path -LiteralPath $path)) { continue }
@@ -330,8 +333,6 @@ function Get-Exposure {
             $arguments = @($path, "/inheritance:r")
             if ($removals.Count -gt 0) { $arguments += @("/remove:g") + $removals }
             $arguments += @("/grant:r") + $Grants
-        } elseif (@($others | Where-Object { $_.Explicit }).Count -gt 0) {
-            $arguments = @($path, "/reset")
         }
         $exposed += [pscustomobject]@{ Path = $path; Others = $others; Arguments = $arguments }
     }
@@ -354,44 +355,51 @@ foreach ($path in @($DataPath, $SecretsPath, $TokenPath)) {
         if ($path -eq $DataPath) {
             Stop-Script "$path is owned by $account ($owner), who can let anyone in whatever its access list says: make it yours (takeown /F `"$path`") and run again; nothing was started"
         }
-        Stop-Script "$path is owned by $account ($owner), who may have read or replaced the token: delete it (Remove-Item -LiteralPath `"$path`" -Recurse -Force) and a new token is made, yours alone, on the next start; nothing was started"
+        Stop-Script "$path is owned by $account ($owner), who may have read or replaced the token: delete the secrets directory (Remove-Item -LiteralPath `"$SecretsPath`" -Recurse -Force); a new token, yours alone, is made on the next start; nothing was started"
     }
 }
 $exposed = Get-Exposure
-# A token that is there already while it, or the secrets directory, lets others in may be known to them: it is never
-# used again, -ProtectData included (fixing the list now would not make it secret again).
-if ($null -ne (Get-Attributes $TokenPath)) {
-    $known = @($exposed | Where-Object { $_.Path -ne $DataPath })
-    if ($known.Count -gt 0) {
-        foreach ($item in $known) {
-            $who = ($item.Others | ForEach-Object { "$(Get-AccountName $_.Sid) ($($_.Sid))" }) -join ", "
+# A secrets directory or token that lets others in is never repaired: fixing its list now would not make the token
+# secret again, -ProtectData included. It is refused with the command that deletes the secrets directory; a new token,
+# yours alone, is made on the next start.
+$known = @($exposed | Where-Object { $_.Path -ne $DataPath })
+if ($known.Count -gt 0) {
+    $tokenThere = $null -ne (Get-Attributes $TokenPath)
+    foreach ($item in $known) {
+        $who = ($item.Others | ForEach-Object { "$(Get-AccountName $_.Sid) ($($_.Sid))" }) -join ", "
+        if ($tokenThere) {
             [Console]::Error.WriteLine("${Name}: $($item.Path) lets others read or change it ($who), so the token in $TokenPath may be known to them already; nothing was started.")
+        } else {
+            [Console]::Error.WriteLine("${Name}: $($item.Path) lets others read or change it ($who), and the token would be made there; nothing was started.")
         }
-        [Console]::Error.WriteLine("A token others could read is never used again, -ProtectData included. Delete it with this command; a new one, yours alone, is made on the next start:")
-        [Console]::Error.WriteLine("  Remove-Item -LiteralPath `"$TokenPath`"")
-        exit 2
     }
+    [Console]::Error.WriteLine("A secrets directory or token that lets others in is never repaired or used again, -ProtectData included. Delete the secrets directory with this command; a new token, yours alone, is made on the next start:")
+    [Console]::Error.WriteLine("  Remove-Item -LiteralPath `"$SecretsPath`" -Recurse -Force")
+    exit 2
 }
-if ($exposed.Count -gt 0) {
-    $fixes = @($exposed | Where-Object { $_.Arguments.Count -gt 0 })
+if ($exposed.Count -gt 0) {               # only the data directory can be here now
+    $exposedData = @($exposed | Where-Object { $_.Path -eq $DataPath })[0]
+    $who = ($exposedData.Others | ForEach-Object { "$(Get-AccountName $_.Sid) ($($_.Sid))" }) -join ", "
     if (-not $ProtectData) {
-        foreach ($item in $exposed) {
-            $who = ($item.Others | ForEach-Object { "$(Get-AccountName $_.Sid) ($($_.Sid))" }) -join ", "
-            [Console]::Error.WriteLine("${Name}: $($item.Path) lets others read or change it ($who), and the token is kept there; nothing was started.")
-        }
-        $these = if ($fixes.Count -eq 1) { "this one command" } else { "these commands, in this order" }
-        [Console]::Error.WriteLine("Make it yours alone (you, SYSTEM and Administrators) with $these, or run again with -ProtectData:")
-        foreach ($item in $fixes) { [Console]::Error.WriteLine("  $(Format-Command $item.Arguments)") }
+        [Console]::Error.WriteLine("${Name}: $($exposedData.Path) lets others read or change it ($who), and the token is kept there; nothing was started.")
+        [Console]::Error.WriteLine("Make it yours alone (you, SYSTEM and Administrators) with this one command, or run again with -ProtectData:")
+        [Console]::Error.WriteLine("  $(Format-Command $exposedData.Arguments)")
         exit 2
     }
-    foreach ($item in $fixes) {           # Data first: once it is yours alone, nobody else can put anything below it
-        if ($item.Path -ne $DataPath) { Assert-NoReparsePoint }       # looked at again right before it is changed
-        $code = Invoke-Native icacls $item.Arguments -Quiet
-        if ($code -ne 0) { Stop-Script "icacls could not change the access list of $($item.Path) (exit code $code); nothing was started" }
+    # -ProtectData changes the data directory only, and only while it is the same directory (volume serial number and
+    # file id) before and after the icacls call: a directory put in its place meanwhile is refused and reported.
+    Assert-NoReparsePoint
+    $before = Get-Identity $DataPath
+    if (-not $before) { Stop-Script "the identity of $DataPath (its volume serial number and file id) cannot be read; nothing was started" }
+    $code = Invoke-Native icacls $exposedData.Arguments -Quiet
+    if ($code -ne 0) { Stop-Script "icacls could not change the access list of $DataPath (exit code $code); nothing was started" }
+    $after = Get-Identity $DataPath
+    if ($after -ne $before) {
+        Stop-Script "$DataPath changed while its access list was being repaired (it was $before, it is now $after): the repair may have been given to another directory; nothing was started"
     }
     $left = Get-Exposure
     if ($left.Count -gt 0) { Stop-Script "$($left[0].Path) still lets others read or change it after icacls; nothing was started" }
-    foreach ($item in $fixes) { Write-Output "${Name}: made $($item.Path) yours alone: $(Format-Command $item.Arguments)" }
+    Write-Output "${Name}: made $DataPath yours alone: $(Format-Command $exposedData.Arguments)"
 }
 Assert-Docker
 
