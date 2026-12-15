@@ -298,9 +298,8 @@ class BodyTests(Running):
         self.assertEqual((status, json.loads(body)["error"]["code"]), (400, -32700))
 
 
-class FramingTests(Running):
-    """Where a request ends is never in doubt: one Content-Length, ASCII digits only, no transfer coding, no body on a
-    route that takes none; and a connection whose next bytes cannot be trusted is closed after the answer."""
+class RawRequests(Running):
+    """A server started with a small body limit, and requests sent as raw bytes, answered until the connection ends."""
 
     def setUp(self):
         super().setUp()
@@ -320,6 +319,11 @@ class FramingTests(Running):
     def post(self, headers: bytes, body: bytes = b"{}") -> bytes:
         return self.exchange(b"POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + self.app.token.encode()
                              + b"\r\nContent-Type: application/json\r\n" + headers + b"\r\n" + body)
+
+
+class FramingTests(RawRequests):
+    """Where a request ends is never in doubt: one Content-Length, ASCII digits only, no transfer coding, no body on a
+    route that takes none; and a connection whose next bytes cannot be trusted is closed after the answer."""
 
     def test_a_length_that_is_not_one_ascii_decimal_number_is_refused(self):
         for lengths in ([b"2", b"2"], [b"2", b"3"], [b"+2"], [b" 2x"], [b"2_0"], [b"\xd9\xa2"], [b"0x2"], [b"-0"],
@@ -352,6 +356,39 @@ class FramingTests(Running):
         two = b"GET /health HTTP/1.1\r\nHost: x\r\n\r\nGET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
         answer = self.exchange(two)
         self.assertEqual(answer.count(b"HTTP/1.1 200 "), 2)
+
+
+class HeaderBlockTests(RawRequests):
+    """A header block the request parser could not read whole is refused before anything is routed or acknowledged:
+    a line that is no header (the parser would take it, and every line after it, for the body, hiding a Content-Length
+    or an Origin), a name that is no token, a folded or a control character in a value. One answer, 400, and the
+    connection closed: nothing of the request is read as another one."""
+
+    CASES = {"a line that is no header, hiding the ones after it":
+             b"GET /health HTTP/1.1\r\nHost: x\r\nno colon here\r\nOrigin: http://evil.example\r\nContent-Length: 5\r\n\r\nhello",
+             "a space before the colon":
+             b"GET /health HTTP/1.1\r\nHost: x\r\nContent-Length : 5\r\nOrigin: http://evil.example\r\n\r\nhello",
+             "a name that is no token": b"GET /health HTTP/1.1\r\nHost: x\r\nX(A): 1\r\n\r\n",
+             "obsolete folding": b"GET /health HTTP/1.1\r\nHost: x\r\nX-A: 1\r\n folded\r\n\r\n",
+             "a continuation line first": b"GET /health HTTP/1.1\r\n X-A: 1\r\nHost: x\r\n\r\n",
+             "a control character in a value": b"GET /health HTTP/1.1\r\nHost: x\r\nX-A: a\x01b\r\n\r\n"}
+
+    def test_a_header_block_the_parser_could_not_read_whole_is_refused_and_the_connection_closed(self):
+        for label, data in self.CASES.items():
+            with self.subTest(label):
+                answer = self.exchange(data)
+                self.assertTrue(answer.startswith(b"HTTP/1.1 400 "), answer[:80])
+                self.assertEqual(answer.count(b"HTTP/1.1 "), 1)              # one answer, then the end
+        served = self.exchange(b"GET /health HTTP/1.1\r\nHost: x\r\nX-A: 1\r\nConnection: close\r\n\r\n")
+        self.assertRegex(served[:13], rb"\AHTTP/1\.1 (200|503) ")              # the control: a sound block is served
+
+    def test_expect_100_continue_is_never_acknowledged_for_such_a_block(self):
+        answer = self.exchange(b"POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + self.app.token.encode()
+                               + b"\r\nContent-Type: application/json\r\nContent-Length: 2\r\nExpect: 100-continue\r\n"
+                               b"broken line\r\nOrigin: http://evil.example\r\n\r\n{}")
+        self.assertTrue(answer.startswith(b"HTTP/1.1 400 "), answer[:80])
+        self.assertNotIn(b" 100 ", answer)
+        self.assertEqual(answer.count(b"HTTP/1.1 "), 1)
 
 
 class DeadlineTests(Running):

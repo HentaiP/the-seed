@@ -65,10 +65,15 @@ session_idle_seconds)`.
 Other refusals of `POST /mcp`: no `Content-Length` 411, over `max_body_bytes` 413 (the body is never read), not
 `application/json` 415, an `Accept` that excludes JSON 406, too many requests at once 503 with `Retry-After`.
 
-Framing, on every route: any `Transfer-Encoding` is `411 a Content-Length is required: transfer codings are not
-accepted`; more than one `Content-Length`, or one that is not ASCII digits, is `400 a request has at most one
-Content-Length, of ASCII digits`; a body sent to `GET`/`HEAD /health` or `DELETE /mcp` is `400 this route takes no
-request body`. Every error answer closes the connection, so bytes left unread are never taken for another request.
+Framing, on every route: a header block the parser could not read whole is refused before anything is routed or
+`Expect: 100-continue` is answered: a line that is no header (no colon, a space before it, a continuation first: the
+parser would take it and every line after it for the body) is `400 a header line is not a header`, a name that is no
+token `400 a header name is not a token`, a value folded over two lines or holding a control character `400 a header
+value is folded or holds a control character`. Any `Transfer-Encoding` is `411 a Content-Length is required: transfer
+codings are not accepted`; more than one `Content-Length`, or one that is not ASCII digits, is `400 a request has at
+most one Content-Length, of ASCII digits`; a body sent to `GET`/`HEAD /health` or `DELETE /mcp` is `400 this route
+takes no request body`. Every error answer closes the connection, so bytes left unread are never taken for another
+request.
 
 ## The token
 

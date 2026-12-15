@@ -18,8 +18,11 @@ answers are byte for byte what `seed-mcp` writes on stdout. A request that is no
 (400 without it, 404 for one that is unknown or ended) and, when it sends MCP-Protocol-Version, the version the session
 negotiated (400 otherwise).
 
-Framing: a request's end is never in doubt. A Transfer-Encoding of any kind is refused (411), and so is more than one
-Content-Length or one that is not ASCII digits (400); a body is refused where a route that takes none would answer
+Framing: a request's end is never in doubt. A header block the request parser could not read whole (a line that is no
+header, which the parser would take, with every line after it, for the body; a name that is no token; a value folded or
+holding a control character) is refused (400) before anything is routed or Expect: 100-continue is answered. A
+Transfer-Encoding of any kind is refused (411), and so is more than one Content-Length or one that is not ASCII digits
+(400); a body is refused where a route that takes none would answer
 (GET or HEAD /health, DELETE /mcp: 400); and every answer that may leave bytes of the request unread (any error)
 closes the connection, so they are never read as another request.
 
@@ -69,6 +72,8 @@ RESERVED = {"/play": "the play API (sessions, turns, cancelling) is an open RFC;
             "/assets": "the asset catalogue and its sources are an open RFC; see rfcs/"}
 STOP_SIGNALS = ("SIGTERM", "SIGINT", "SIGHUP", "SIGBREAK")
 LENGTH_RE = re.compile(r"\A[0-9]{1,15}\Z")         # a Content-Length: ASCII digits, nothing else (int() takes more)
+FIELD_NAME_RE = re.compile(r"\A[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")     # a header's name: an RFC 9110 token
+FIELD_VALUE_RE = re.compile(r"\A[\t\x20-\x7e\x80-\xff]*\Z")         # its value: no CR, LF or other control character
 BODYLESS = {(HEALTH_PATH, "GET"), (HEALTH_PATH, "HEAD"), (MCP_PATH, "DELETE")}     # served without reading a body
 TEXT = "text/plain; charset=utf-8"
 JSON = "application/json"
@@ -316,6 +321,43 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def handle_one_request(self) -> None:
         self.rfile.begin()                      # the whole next request, line to body, within read_timeout_seconds
         super().handle_one_request()
+
+    # ------------------------------------------------------------------ the header block, taken whole or refused
+
+    def parse_request(self) -> bool:
+        """The request line and the headers, as the base class reads them, then refused (400, the connection closed)
+        unless the header block was read whole (`header_problem`): before anything is routed, and before Expect:
+        100-continue is answered (`handle_expect_100`)."""
+        self._headers_judged = False
+        if not super().parse_request():
+            return False
+        return self._headers_judged or self._headers_whole()
+
+    def handle_expect_100(self) -> bool:
+        self._headers_judged = True
+        return self._headers_whole() and super().handle_expect_100()
+
+    def header_problem(self) -> str | None:
+        """Why this request's header block cannot be taken whole (None when it can). The parser takes a line that is no
+        header (no colon, a space before it, a continuation first) and every line after it for the body: whatever
+        Content-Length or Origin stood there is unseen, so it is a defect, never a shorter block. A name must be a token
+        and a value one line of text: no folding, no control character."""
+        headers = self.headers
+        if headers.defects or headers.get_payload():
+            return "a header line is not a header"
+        for name, value in headers.items():
+            if not FIELD_NAME_RE.match(name):
+                return "a header name is not a token"
+            if not FIELD_VALUE_RE.match(value):
+                return "a header value is folded or holds a control character"
+        return None
+
+    def _headers_whole(self) -> bool:
+        problem = self.header_problem()
+        if problem is None:
+            return True
+        self.reply(400, f"400 {problem}\n".encode())         # an error: the connection is closed after it
+        return False
 
     # ------------------------------------------------------------------ the access log
 
