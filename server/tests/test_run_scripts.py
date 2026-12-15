@@ -20,6 +20,7 @@ import itertools
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -518,6 +519,65 @@ class ShellScript(ScriptCase):
         self.dirs["data"].chmod(0o700)
         self.assertEqual(self.run_script(self.start_args(), image="present")[0], 0)
 
+    #: label -> (what a stand-in `ls -ld` says of the data directory, DIR for its path; its exit code; private)
+    MODES = {
+        "ls fails": ("", 2, False),
+        "ls says nothing": ("", 0, False),
+        "a mode ls could not read": ("d????????? ? ? ? ?            ? DIR", 0, False),
+        "no mode at all": ("total 0", 0, False),
+        "a mode cut short": ("drwx-----", 0, False),
+        "a file's mode": ("-rwx------ 1 u g 0 Dec 15 00:00 DIR", 0, False),
+        "others may read": ("drwx---r-- 2 u g 40 Dec 15 00:00 DIR", 0, False),
+        "the group may enter": ("drwx--s--- 2 u g 40 Dec 15 00:00 DIR", 0, False),
+        "others may enter": ("drwx-----t 2 u g 40 Dec 15 00:00 DIR", 0, False),
+        "private": ("drwx------ 2 u g 40 Dec 15 00:00 DIR", 0, True),
+        "set-group-ID alone": ("drwx--S--- 2 u g 40 Dec 15 00:00 DIR", 0, True),
+        "sticky alone": ("drwx-----T 2 u g 40 Dec 15 00:00 DIR", 0, True),
+        "an access control list mark after it": ("drwx------+ 2 u g 40 Dec 15 00:00 DIR", 0, True),
+        "an extended attribute mark after it": ("drwx------@ 2 u g 40 Dec 15 00:00 DIR", 0, True),
+    }
+
+    def test_a_mode_that_is_not_seen_to_be_private_counts_as_open(self):
+        """The data directory is taken for yours alone only when `ls -ld` shows a private mode (no letter for its group
+        or others but S or T, which let no one in); anything else counts as open to others: an ls that fails or says
+        nothing, a mode it could not read, anything that is no directory's mode. Refused, and with --protect-data made
+        private by chmod 700 and then required to show a private mode. The data directory here is private: only what
+        ls says of it differs."""
+        data = os.path.realpath(self.dirs["data"])
+        for label, (said, status, private) in self.MODES.items():
+            line = said.replace("DIR", data)
+            self.stand_in("ls", f'if [ "$1" = -ld ] && {{ [ "$2" = "{data}" ] || [ "$2" = . ]; }}; then\n'
+                                f"  printf '%s' {shlex.quote(line + chr(10) if line else '')}; exit {status}\nfi\n"
+                                'exec "$REAL" "$@"')
+            for protect in (False, True):
+                with self.subTest(label, protect=protect):
+                    args = self.protect_args(self.start_args()) if protect else self.start_args()
+                    code, out, err, calls = self.run_script(args, image="present")
+                    if private:
+                        self.assertEqual(code, 0, out + err)
+                    else:
+                        self.assertEqual(code, 2, out + err)
+                        self.assertIn("nothing was started", err)
+                        self.assertEqual(calls, [])
+                    self.assertEqual(self.mode(), 0o700)
+
+    def test_an_overlap_is_seen_whatever_grep_and_head_answer(self):
+        """Whether the mounts overlap is judged by the script itself from what stat says of each directory: a grep or a
+        head that fails (here, stand-ins that say nothing and exit 2) never lets an overlap go unseen."""
+        for name in ("grep", "head"):
+            self.stand_in(name, "exit 2")
+        packs, config, data = self.dirs["packs"], self.dirs["config"], self.dirs["data"]
+        (packs / "data").mkdir(mode=0o700)
+        (data / "config").mkdir()
+        for (p, c, d), other in (((packs, config, packs / "data"), "packs"), ((packs, data / "config", data), "config"),
+                                 ((packs, config, packs), "packs")):
+            with self.subTest(data=str(d), other=other):
+                code, out, err, calls = self.run_script(self.mount_args(str(p), str(c), str(d)))
+                self.assertEqual(code, 2, out + err)
+                self.assertIn(f"the {other} directory", err)
+                self.assertIn("overlap: the writable mount may neither lie inside a read-only one nor hold one", err)
+                self.assertEqual(calls, [])
+
     def test_protect_data_closes_it_then_starts(self):
         self.dirs["data"].chmod(0o755)
         code, out, err, calls = self.run_script(["--protect-data", *self.start_args()])
@@ -649,6 +709,38 @@ class ShellScript(ScriptCase):
         self.assertIn("made " + os.path.realpath(data) + " yours alone: " + fix, out)
         self.assertFalse(self.has_acl(kind, data))
         self.assertEqual(self.mode(), 0o700)
+
+    def test_an_access_control_list_that_cannot_be_judged_counts_as_one(self):
+        """run_mac.sh reads the entries of an access control list from what `ls -le` says by itself: a sed or a grep
+        that fails (stand-ins that say nothing and exit 2) never lets an allow entry go unseen, and an `ls -le` that
+        fails or shows nothing at all counts as a list that lets others in."""
+        kind = self.acls()
+        data = os.path.realpath(self.dirs["data"])
+        before = self.state / "ls-before"               # what answers every other ls call: the ACL stand-in, or ls
+        if (self.state / "ls").exists():
+            (self.state / "ls").rename(before)
+        else:
+            before.symlink_to(shutil.which("ls"))
+        cases = {"sed and grep fail, an allow entry": (None, True), "ls -le shows nothing": ("exit 0", False),
+                 "ls -le fails": ("exit 1", False)}
+        for label, (says, entry) in cases.items():
+            with self.subTest(label):
+                if entry:
+                    self.give_acl(kind, self.dirs["data"])
+                    for name in ("sed", "grep"):
+                        self.stand_in(name, "exit 2")
+                body = (f'if [ "$1" = -lde ] && [ "$2" = "{data}" ]; then {says}; fi\n' if says else "")
+                self.stand_in("ls", body + f'exec "{before}" "$@"')
+                try:
+                    code, out, err, calls = self.run_script(self.start_args())
+                    self.assertEqual(code, 2, out + err)
+                    self.assertIn("has an access control list", err)
+                    self.assertEqual(calls, [])
+                finally:
+                    for name in ("sed", "grep"):
+                        (self.state / name).unlink(missing_ok=True)
+                    if entry:
+                        self.clear_acl(kind, self.dirs["data"])
 
     def test_a_secrets_directory_or_token_with_an_access_control_list_is_never_repaired(self):
         """A secrets directory or token that an access control list may open to others is refused with the command

@@ -254,7 +254,12 @@ The directories can also come from `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` (
    environment holds with a placeholder. All of these come before anything is changed.
 
 2. **Checks that the data directory is yours alone**, because the token lives there. Linux and macOS refuse a
-   directory its group or others may enter or read (`mode & 077`) and print the one command that fixes it:
+   directory its group or others may enter or read (`mode & 077`) and print the one command that fixes it. Only a
+   mode that `ls -ld` shows as a private directory's counts as private (each letter of its group and others `-`, but
+   for `S` and `T`, which let no one in): an `ls` that fails or shows nothing, or a mode it could not read
+   (`d?????????`), counts as open. The scripts compare `stat`'s device and inode and read macOS's access list entries
+   by themselves, never through `grep`, `head` or `sed`, and a list that cannot be read counts as one that lets others
+   in:
 
    ```text
    run_linux.sh: /path/to/data can be entered or read by its group or by others (drwxr-xr-x), and the token is kept there; nothing was started.

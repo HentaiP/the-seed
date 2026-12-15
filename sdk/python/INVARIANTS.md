@@ -420,6 +420,20 @@ could break one must go through its choke point.
   `ShellScript.test_the_container_never_runs_as_root` (the root refusal and 6 refused values),
   `PowerShellScript.test_inherited_uid_and_gid_are_dropped_and_root_is_refused` (inherited values dropped, whatever
   they hold; 6 refused values).
+- **What the shell run scripts read from `ls` and `stat` fails closed.** The data directory is taken for yours alone
+  only when `ls -ld` shows it a private directory mode (each letter of its group and others `-`, but for `S` and `T`,
+  which let no one in); anything else counts as open to others: an `ls` that fails or shows nothing, a mode it could
+  not read (`d?????????`), anything that is not a directory's mode, and with `--protect-data` the mode must show
+  private after `chmod 700`. The identities `stat` gives (device and inode) are compared by the script itself, never
+  through `grep` or `head`, and one that cannot be read stops the start; on macOS the entries `ls -le` shows are read
+  by the script itself as well, and an `ls -le` that fails or shows nothing at all counts as a list that lets others
+  in. Enforced at: `server/run_linux.sh` and `server/run_mac.sh` (`mode`, `open_to_others`, `chain`, `within`, the
+  first line of each chain), `server/run_mac.sh` (`has_acl`). Held by: `server/tests/test_run_scripts.py`
+  `ShellScript.test_a_mode_that_is_not_seen_to_be_private_counts_as_open` (14 answers of a stand-in `ls -ld`, 9
+  refused and 5 private, each with and without `--protect-data`, for each script),
+  `ShellScript.test_an_overlap_is_seen_whatever_grep_and_head_answer` (3 overlaps, for each script, with a `grep` and
+  a `head` that fail), `RunScript_run_mac_sh.test_an_access_control_list_that_cannot_be_judged_counts_as_one` (3
+  cases).
 - **`--protect-data` changes the directory that was looked at, by itself.** On Linux and macOS the repair of the data
   directory runs in a subshell whose working directory is that directory, once its device and inode are found to be
   those compared with the other mounts, on `.` and never by its name again, and the start goes on only while the name

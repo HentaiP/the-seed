@@ -12,23 +12,24 @@
 # nor hold one of them (compared by what each directory and every directory above it is, its device and inode, never
 # by how it is spelled: another mount of the same directory is that directory): through the writable /data the
 # container could change what it may only read. DATA keeps the token, so it must be yours alone: a DATA that its group
-# or others may enter or read (mode & 077) is refused with the one chmod that fixes it, and --protect-data runs that
-# chmod first (after every check above), on the directory that was looked at: in a subshell whose working directory it
-# is, its device and inode checked, and only while its name still leads to it (a link or another directory put in its
-# place meanwhile is neither changed nor started, and is reported). (On Linux an access control list gives others no
-# more than the group letters of the mode show.) The image is built from this checkout when it is not there yet
-# (SEED_IMAGE names it), the container runs as you (so the token is yours to read), or as SEED_UID:SEED_GID when they
-# are given, and never as root: run as root, the script needs SEED_UID and SEED_GID, neither 0 (each 1 to 2147483647
-# in ASCII digits without a leading zero, the largest Docker takes; anything else is refused with the port, before
-# anything is looked at). It is published on 127.0.0.1:SEED_PORT (default 8765; 1 to 65535 in ASCII digits without a
-# leading zero, anything else is refused before anything is looked at); once it is healthy the token's fingerprint is
-# printed with where to read the token itself, and otherwise where its log is, nothing of the token (it may have
-# refused one others could read, which must never be used again). The fingerprint is printed only for a token file
-# that holds the token alone, as the server takes it (32 to 256 of A-Z, a-z, 0-9, _ and -, nothing around it, not even
-# a line end), so it is always the one the server's log shows; any other file is the script's failure, with nothing of
-# it shown. Every docker compose call names the bundle's compose.env as its env file, so a .env beside compose.yaml is
-# never read (it could set the user to root or rename the project). `down` runs docker compose down --remove-orphans:
-# it needs none of the three directories, which may be gone by then.
+# or others may enter or read (mode & 077), or whose mode ls -ld does not show as private, is refused with the one
+# chmod that fixes it, and --protect-data runs that chmod first (after every check above), on the directory that was
+# looked at: in a subshell whose working directory it is, its device and inode checked, and only while its name still
+# leads to it (a link or another directory put in its place meanwhile is neither changed nor started, and is
+# reported). (On Linux an access control list gives others no more than the group letters of the mode show.) The image
+# is built from this checkout when it is not there yet (SEED_IMAGE names it), the container runs as you (so the token
+# is yours to read), or as SEED_UID:SEED_GID when they are given, and never as root: run as root, the script needs
+# SEED_UID and SEED_GID, neither 0 (each 1 to 2147483647 in ASCII digits without a leading zero, the largest Docker
+# takes; anything else is refused with the port, before anything is looked at). It is published on 127.0.0.1:SEED_PORT
+# (default 8765; 1 to 65535 in ASCII digits without a leading zero, anything else is refused before anything is looked
+# at); once it is healthy the token's fingerprint is printed with where to read the token itself, and otherwise where
+# its log is, nothing of the token (it may have refused one others could read, which must never be used again). The
+# fingerprint is printed only for a token file that holds the token alone, as the server takes it (32 to 256 of A-Z,
+# a-z, 0-9, _ and -, nothing around it, not even a line end), so it is always the one the server's log shows; any
+# other file is the script's failure, with nothing of it shown. Every docker compose call names the bundle's
+# compose.env as its env file, so a .env beside compose.yaml is never read (it could set the user to root or rename
+# the project). `down` runs docker compose down --remove-orphans: it needs none of the three directories, which may be
+# gone by then.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 REPO=$(dirname "$HERE")
@@ -229,15 +230,18 @@ for dir in "$SEED_DATA" "$SEED_PACKS" "$SEED_CONFIG"; do
     fi
 done
 data_chain=$(chain "$SEED_DATA")
-data_id=$(printf '%s\n' "$data_chain" | head -n 1)
+data_id=${data_chain%%"$NL"*}     # the first line: what the data directory itself is
 within() {    # within CHAIN ID: ID is one of the identities of CHAIN (the directory itself or one above it)
-    printf '%s\n' "$1" | grep -qxF "$2"
+    case "$NL$1$NL" in
+        *"$NL$2$NL"*) return 0 ;;
+        *) return 1 ;;
+    esac
 }
 overlap=0
 for label in packs config; do
     if [ "$label" = packs ]; then other=$SEED_PACKS; else other=$SEED_CONFIG; fi
     other_chain=$(chain "$other")
-    other_id=$(printf '%s\n' "$other_chain" | head -n 1)
+    other_id=${other_chain%%"$NL"*}
     if within "$data_chain" "$other_id" || within "$other_chain" "$data_id"; then
         printf '%s: the data directory %s and the %s directory %s overlap: the writable mount may neither lie inside a read-only one nor hold one; nothing was started.\n' \
             "$NAME" "$SEED_DATA" "$label" "$other" >&2
@@ -248,15 +252,20 @@ if [ "$overlap" = 1 ]; then
     exit 2
 fi
 
-# DATA keeps the token: neither its group nor others may enter or read it. The group and other letters of `ls -ld`
-# (r, w, x, or s and t, which include x) say whether they can; S and T alone do not let anyone in.
-mode() {
-    ls -ld "$1" | head -n 1 | cut -c1-10
+# DATA keeps the token: neither its group nor others may enter or read it. Only a mode that `ls -ld` shows as private
+# counts as private: a directory's, whose group and other letters are each - but for S and T (set-group-ID and sticky
+# without x), which let no one in. Anything else counts as open to others: an ls that fails or shows nothing, a mode
+# it could not read (d?????????), anything that is not a directory's mode.
+mode() {     # mode DIR: the ten letters of DIR's mode as `ls -ld` shows them, or nothing when it shows none
+    line=$(ls -ld "$1" 2>/dev/null) || return 0
+    line=${line%%"$NL"*}
+    rest=${line#??????????}
+    printf '%s' "${line%"$rest"}"
 }
-open_to_others() {
-    case $(printf '%s' "$1" | cut -c5-10) in
-        *[rwxst]*) return 0 ;;
-        *) return 1 ;;
+open_to_others() {     # open_to_others MODE: MODE is anything but a private directory's
+    case $1 in
+        d???--[-S]--[-T]) return 1 ;;
+        *) return 0 ;;
     esac
 }
 # On Linux an access control list can give others no more than the group letters of the mode show (its mask), so the
@@ -282,14 +291,21 @@ if has_acl "$SEED_DATA"; then
     acl=1
     fix="chmod -N $(quote "$SEED_DATA") && $fix"
 fi
-if [ "$acl" = 1 ] || open_to_others "$(mode "$SEED_DATA")"; then
+shown=$(mode "$SEED_DATA")
+if [ "$acl" = 1 ] || open_to_others "$shown"; then
     if [ "$protect" = 0 ]; then
         if [ "$acl" = 1 ]; then
             printf '%s: %s has an access control list that may let others in whatever its mode says, and the token is kept there; nothing was started.\n' \
                 "$NAME" "$SEED_DATA" >&2
         else
-            printf '%s: %s can be entered or read by its group or by others (%s), and the token is kept there; nothing was started.\n' \
-                "$NAME" "$SEED_DATA" "$(mode "$SEED_DATA")" >&2
+            case $shown in
+                d?????????)
+                    printf '%s: %s can be entered or read by its group or by others (%s), and the token is kept there; nothing was started.\n' \
+                        "$NAME" "$SEED_DATA" "$shown" >&2 ;;
+                *)
+                    printf '%s: the mode of %s cannot be read (ls -ld shows none), so it counts as open to its group and others, and the token is kept there; nothing was started.\n' \
+                        "$NAME" "$SEED_DATA" >&2 ;;
+            esac
         fi
         printf 'Make it yours alone with this one command, or run again with --protect-data:\n  %s\n' "$fix" >&2
         exit 2
