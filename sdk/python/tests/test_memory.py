@@ -1868,6 +1868,71 @@ class ReturnCostTests(Stores):
                 with self.subTest(npc, operation=operation), self.assertRaises(MemoryRuleError):
                     getattr(fresh, operation)(npc)
 
+class NumberBoundTests(Stores):
+    """Every world minute and turn of the memory format is a whole number from 0 to MAX_NUMBER (2**53, exactly a
+    float), wherever it is made or read: an event, a ledger line, a recall's clock, a consolidation's clock; so no rule
+    of ranking or consolidation overflows, and a ledger line past the bound is no event (backed up and moved out by the
+    next change), never a reason an NPC is refused for good."""
+
+    INSIDE = (0, 1, 2 ** 53)
+    OUTSIDE = (2 ** 53 + 1, 10 ** 30, 10 ** 400, -1, True, 1.0, "5")
+
+    def test_a_minute_or_a_turn_past_the_bound_is_refused_where_it_is_made_or_read(self):
+        from theseed.memory.events import MAX_NUMBER
+        self.assertEqual(MAX_NUMBER, 2 ** 53)
+        for field in ("world_minute", "turn"):
+            for value in self.INSIDE + self.OUTSIDE:
+                inside = value in self.INSIDE and type(value) is int
+                with self.subTest(field, value=str(value)[:12]):
+                    made = lambda: replace(ev("霜落在渡口。"), **{field: value})
+                    line = dict(replace(ev("霜落在渡口。"), id="e-000001").to_json(), **{field: value})
+                    events, bad = STORES.parse_ledger(FERRY, (json.dumps(line) + "\n").encode("utf-8"))
+                    if inside:
+                        made()
+                        self.assertEqual((len(events), bad), (1, []))
+                    else:
+                        with self.assertRaises(MemoryRuleError):
+                            made()
+                        self.assertEqual((events, len(bad)), ([], 1))
+        for value in self.INSIDE + self.OUTSIDE:
+            inside = value in self.INSIDE and type(value) is int
+            with self.subTest("a recall's clock", value=str(value)[:12]):
+                if inside:
+                    RecallQuery("霜", now_minute=value)
+                else:
+                    with self.assertRaises(MemoryRuleError):
+                        RecallQuery("霜", now_minute=value)
+            for kind, store in self.stores(TierPolicy({FERRY: "COMPANION"})):
+                with self.subTest("a consolidation's clock", value=str(value)[:12], store=kind):
+                    store.record(ev("霜落在渡口。"))
+                    if inside:
+                        store.consolidate(FERRY, now_minute=value)
+                    else:
+                        with self.assertRaises(MemoryRuleError):
+                            store.consolidate(FERRY, now_minute=value)
+
+    def test_a_ledger_line_past_the_bound_never_stops_a_return_or_a_consolidation(self):
+        """A ledger trimmed by its tier's cap ranks by importance and decay: with a line of minute 10**400 among its
+        events, the rank overflowed and the NPC could never be brought back to a save. The line is no event: it is
+        backed up and moved out, and the NPC is brought back."""
+        rules = dict(POLICY.TIER_RULES, COMPANION=replace(POLICY.TIER_RULES["COMPANION"], max_events=2))
+        with mock.patch.dict(POLICY.TIER_RULES, rules):
+            for label, field in (("a minute", "world_minute"), ("a turn", "turn")):
+                with self.subTest(label):
+                    _, store = self.stores(TierPolicy({FERRY: "COMPANION"}))[1]
+                    store.record(at(1, "霜落在渡口。", importance=8))
+                    store.record(at(1, "燈籠線熄了。", importance=5))
+                    store.record(at(2, "霧起了。", importance=5))
+                    ledger = self.save / "memory" / FERRY / "events.jsonl"
+                    huge = dict(replace(at(1, "水獸上岸了。", importance=6), id="e-000004").to_json(), **{field: 10 ** 400})
+                    ledger.write_bytes(ledger.read_bytes() + (json.dumps(huge, ensure_ascii=False) + "\n").encode("utf-8"))
+                    self.assertEqual(store.discard_after(1), 1)
+                    self.assertEqual([e.id for e in store.events(FERRY)], ["e-000001", "e-000002"])
+                    self.assertNotIn("水獸上岸了", ledger.read_text(encoding="utf-8"))
+                    self.assertIn("水獸上岸了", store.log(FERRY))                   # backed up, not lost
+                    self.assertEqual(store.consolidate(FERRY, now_minute=100).status, "unchanged")
+
+
 class LogTrimTests(Stores):
     """consolidation.md is kept within MAX_LOG_BYTES by keeping the newest whole entries that fit (always the newest one)
     after a line that says older ones were cut; each entry is measured once and the log put together once, so the cost

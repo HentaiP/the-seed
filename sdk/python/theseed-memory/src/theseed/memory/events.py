@@ -43,6 +43,10 @@ LINE_BREAKS = frozenset("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
 MAX_ACTORS = 16
 MAX_FLAGS = 8
 MAX_EVIDENCE = 32
+#: The largest world minute or turn the memory holds (an event's, a recall's clock, a consolidation's clock): every whole
+#: number up to it is exactly a float, so no rule of ranking or consolidation overflows. A ledger line past it is no
+#: event.
+MAX_NUMBER = 2 ** 53
 EVENT_KEYS = ("id", "npc_id", "world_minute", "turn", "origin", "kind", "text", "actors", "flags", "importance",
               "supersedes", "recalled")
 
@@ -81,6 +85,12 @@ class RecallBudget:
 class MemoryConflict(RuntimeError):
     """A memory file changed while a store was changing it (something that takes no lock, such as a person editing
     core.md): nothing was written; the change can be made again."""
+
+
+def check_minute(value, label: str = "now_minute") -> int:
+    """`value` when it is a world minute the memory holds (a whole number from 0 to MAX_NUMBER), MemoryRuleError
+    otherwise."""
+    return _int(value, label, 0, MAX_NUMBER)
 
 
 def _int(value, label: str, low: int, high: int | None = None) -> int:
@@ -124,8 +134,8 @@ class MemoryEvent:
                                   "digits, from e-000001; no other spelling of a number)")
         if not isinstance(self.npc_id, str) or not NAME_RE.fullmatch(self.npc_id):
             raise MemoryRuleError("npc_id must be a valid NPC id")
-        _int(self.world_minute, "world_minute", 0)
-        _int(self.turn, "turn", 0)
+        _int(self.world_minute, "world_minute", 0, MAX_NUMBER)
+        _int(self.turn, "turn", 0, MAX_NUMBER)
         if self.origin not in ORIGINS:
             raise MemoryRuleError(f"origin is one of {', '.join(ORIGINS)}")
         if not isinstance(self.kind, str) or not KIND_RE.match(self.kind):
@@ -214,7 +224,7 @@ class RecallQuery:
     def __post_init__(self):
         if not isinstance(self.text, str):
             raise MemoryRuleError("a query's text is a string")
-        _int(self.now_minute, "now_minute", 0)
+        _int(self.now_minute, "now_minute", 0, MAX_NUMBER)
         _int(self.limit, "limit", 1, 50)
         _int(self.max_chars, "max_chars", 1, 20_000)
         _int(self.half_life, "half_life", 1)

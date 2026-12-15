@@ -296,3 +296,15 @@ could break one must go through its choke point.
   `ReturnCostTests.test_a_return_lists_each_directory_of_the_memory_once` (3 saves, every entry it lists counted),
   `ReturnCostTests.test_a_return_lists_no_more_than_its_budget_and_brings_back_the_rest_when_used` and
   `ReturnCostTests.test_a_return_never_takes_a_directory_another_differs_from_only_in_case` (3 NPCs x 2 operations).
+- **Every minute and turn of the memory is a number no ranking overflows on.** An event's world minute and turn, a
+  recall's clock and a consolidation's clock are whole numbers from 0 to MAX_NUMBER (2**53, every whole number up to
+  it exactly a float), wherever they are made or read: an event made past it, a recall or a consolidation asked at a
+  clock past it is refused (MemoryRuleError), and a ledger line past it is no event (backed up and moved out by the
+  next change), so a line of minute 10**400 never makes a return to a save or a consolidation overflow and an NPC is
+  never refused for good for it. Enforced at: `theseed.memory.events.MemoryEvent` and `RecallQuery` (`MAX_NUMBER`,
+  through `_int`) and `theseed.memory.events.check_minute` (called by
+  `theseed.memory.stores._StoreLogic.consolidate`). Held by: `sdk/python/tests/test_memory.py`
+  `NumberBoundTests.test_a_minute_or_a_turn_past_the_bound_is_refused_where_it_is_made_or_read` (10 values x an
+  event's minute and turn, made and read from a ledger line, a recall's and a consolidation's clock on 2 stores) and
+  `NumberBoundTests.test_a_ledger_line_past_the_bound_never_stops_a_return_or_a_consolidation` (a minute and a turn of
+  10**400 in a ledger trimmed by its tier's cap).

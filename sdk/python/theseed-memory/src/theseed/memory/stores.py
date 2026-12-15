@@ -88,7 +88,7 @@ from theseed.fs.saves import SaveRoot
 from .consolidation import (NOT_USED, cited, dependents, log_entry, model_core, plan_consolidation, plan_rewind,
                             reset_entry, without_events)
 from .events import (ConsolidationReport, MemoryConflict, MemoryEvent, MemoryRuleError, RecallBudgetSpent, RecallQuery,
-                     Recalled, Recollection, event_id, event_number)
+                     Recalled, Recollection, check_minute, event_id, event_number)
 from .policy import TierPolicy, rule_for
 from .ranking import bm25, combine, cosine, decay, keyword_scores, query_tokens, split_query, tokens, unigrams, weight
 
@@ -425,9 +425,11 @@ class _StoreLogic:
     def consolidate(self, npc_id: str, *, now_minute: int, models=None, half_life: int = 1440) -> ConsolidationReport:
         """Consolidate the NPC's memory at the end of its day (see `theseed.memory.consolidation`), when it has events
         newer than the last consolidation. The files are hashed when read and compared before anything is written: a
-        change in between is a conflict, and nothing is written."""
+        change in between is a conflict, and nothing is written. `now_minute` is a world minute the memory holds
+        (`check_minute`)."""
         self._writable()
         check_npc_id(npc_id)
+        check_minute(now_minute)
         rule = rule_for(self.policy, npc_id)
         if not rule.records:
             return ConsolidationReport(npc_id, "not_kept")
