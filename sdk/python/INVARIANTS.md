@@ -555,3 +555,12 @@ could break one must go through its choke point.
   (`_without_seed_environment`). Held by: `sdk/python/tests/test_golden.py`
   `CallerEnvironmentTests.test_a_command_scenario_records_its_fixture_whatever_the_callers_model_environment` (7
   environments x the preview scenario and the probe's dry run, the environment unchanged after each).
+
+## Validation diagnostics (`theseed.pack`)
+
+- **A zone's diagnostics are the same, in the same order, in every process.** Every NPC identity (id, name, aliases)
+  is walked once, in the order its card declares it, so which identities collide is said in that order whatever the
+  hash seed of the process, and a cap on the cross-file diagnostics keeps the same ones every time. Enforced at:
+  `theseed.pack.analysis._cross_validate` (the identity walk). Held by: `sdk/python/tests/test_pack.py`
+  `IdentityOrderTests.test_identity_diagnostics_come_in_the_order_declared_whatever_the_hash_seed` (six shared
+  identities; 8 hash seeds x no limits and a cap of 3).

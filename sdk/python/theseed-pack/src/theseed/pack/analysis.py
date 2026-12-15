@@ -58,7 +58,8 @@ def cross_validate(zone: Zone, limits: ValidationLimits | None = None) -> None:
 def _cross_validate(zone: Zone, limits: ValidationLimits | None, add) -> None:
     keys: dict[str, str] = {}
     for n in zone.npcs:
-        for k in {n.id, n.name, *n.aliases}:
+        for k in dict.fromkeys((n.id, n.name, *n.aliases)):    # each once, in the card's order: a set's order changes
+            # with the hash seed of the process, and with it the order of these messages and which ones a cap keeps
             read = " ".join(visible_form(k).split())        # two identities that read the same are one identity: a filler or
             if read in keys and keys[read] != n.path.name:   # a different run of spaces does not make a second name
                 add(f"identity {_show(k)} is used by both {keys[read]} and {n.path.name}")

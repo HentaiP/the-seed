@@ -8,8 +8,10 @@ The formats themselves are covered by kernel/runtime/test_seed_runtime.py; this 
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -94,6 +96,60 @@ class ValidateZoneTests(PackTreeCase):
         path.write_text(text.replace("diameter_km: 3.0\n", "diameter_km: " + "1" * 65 + "\n"), encoding="utf-8")
         self.assertIn("a number is longer than 64 characters", validate_zone(self.pack, ZONE).errors[0])
         self.assertTrue(validate_zone(self.pack, ZONE, limits=None).ok)
+
+
+#: Two NPC cards whose aliases name the same six identities, in the order the second card declares them.
+SHARED = ("乙", "丙", "丁", "戊", "己", "庚")
+CARD = """# NPC
+
+```yaml
+npc_id: "{id}"
+name: "{name}"
+aliases: [{aliases}]
+role: "村民"
+is_ai_npc: true
+persona:
+  speech_style: "慢"
+  knowledge_scope:
+    knows: ["堰"]
+    does_not_know: ["塔"]
+  values: ["安靜"]
+  daily_routine:
+    clear_day: "在堰邊"
+  boundaries: ["不出村"]
+```
+"""
+#: validate_zone in a process of its own: the messages it keeps, as JSON (the diagnostics cap, or "none" for no limits).
+VALIDATE = ("import json, sys; from theseed.core import ValidationLimits; from theseed.pack import validate_zone; "
+            "limits = None if sys.argv[2] == 'none' else ValidationLimits(max_diagnostics=int(sys.argv[2])); "
+            "print(json.dumps(validate_zone(sys.argv[1], 'zones/zone-001', limits=limits).errors))")
+
+
+class IdentityOrderTests(PackTreeCase):
+    """Which identities collide is said in the order the cards declare them (id, name, aliases), in every process: the
+    order a set of strings would give changes with the hash seed of the process, and with a cap on the diagnostics it
+    would also change which of them are kept."""
+
+    def test_identity_diagnostics_come_in_the_order_declared_whatever_the_hash_seed(self):
+        npcs = self.pack / ZONE / "npcs"
+        aliases = ", ".join(f'"{a}"' for a in SHARED)
+        (npcs / "npc-x.md").write_text(CARD.format(id="npc-x", name="甲", aliases=aliases), encoding="utf-8")
+        (npcs / "npc-y.md").write_text(CARD.format(id="npc-y", name="辛", aliases=aliases), encoding="utf-8")
+        sources = [str(p) for p in sorted(HERE.parent.glob("*/src"))]
+        path = os.pathsep.join(sources + [os.environ["PYTHONPATH"]] if os.environ.get("PYTHONPATH") else sources)
+        for cap, kept in (("none", len(SHARED)), ("3", 3)):
+            with self.subTest(cap=cap):
+                seen = {}
+                for seed in range(8):
+                    done = subprocess.run([sys.executable, "-B", "-c", VALIDATE, str(self.pack), cap], capture_output=True,
+                                          text=True, encoding="utf-8", timeout=120,
+                                          env={**os.environ, "PYTHONHASHSEED": str(seed), "PYTHONPATH": path})
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    seen[seed] = json.loads(done.stdout)
+                self.assertEqual(len({json.dumps(errors) for errors in seen.values()}), 1, seen)
+                said = [message for message in seen[0] if message.startswith("identity ")]
+                self.assertEqual([next(a for a in SHARED if a in message) for message in said], list(SHARED[:kept]))
+                self.assertTrue(all("npc-x.md and npc-y.md" in message for message in said), said)
 
 
 class AuditTests(PackTreeCase):
