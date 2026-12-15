@@ -94,7 +94,8 @@ def consolidations(session) -> list[dict]:
 
 def memory_files(save_dir: Path, npc_ids: list[str]) -> dict:
     """What `<save>/memory/<npc>/` holds for each NPC, as a person reading the files would see it: the ledger (one object
-    per line), core.md, intents.jsonl and consolidation.md (None for an NPC that has no directory)."""
+    per line), core.md, intents.jsonl, consolidation.md and the id counter next_id (None for an NPC that has no
+    directory; the counter None before the NPC's first event)."""
     out = {}
     for npc_id in npc_ids:
         folder = save_dir / "memory" / npc_id
@@ -106,7 +107,9 @@ def memory_files(save_dir: Path, npc_ids: list[str]) -> dict:
                        "events": [json.loads(line) for line in ledger if line.strip()],
                        "core": (folder / "core.md").read_text(encoding="utf-8"),
                        "intents": (folder / "intents.jsonl").read_text(encoding="utf-8"),
-                       "consolidation": (folder / "consolidation.md").read_text(encoding="utf-8")}
+                       "consolidation": (folder / "consolidation.md").read_text(encoding="utf-8"),
+                       "next_id": ((folder / "next_id").read_text(encoding="utf-8")
+                                   if (folder / "next_id").is_file() else None)}
     return out
 
 

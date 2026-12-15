@@ -184,6 +184,7 @@ drwx------ saves/one/memory/npc-mw-ferry-girl
 -rw------- saves/one/memory/npc-mw-ferry-girl/core.md
 -rw------- saves/one/memory/npc-mw-ferry-girl/events.jsonl
 -rw------- saves/one/memory/npc-mw-ferry-girl/intents.jsonl
+-rw------- saves/one/memory/npc-mw-ferry-girl/next_id
 -rw------- saves/one/world.json
 ```
 
@@ -194,6 +195,7 @@ drwx------ saves/one/memory/npc-mw-ferry-girl
 | `memory/<npc_id>/core.md` | core impressions (consolidation writes it; a person may edit it) |
 | `memory/<npc_id>/consolidation.md` | what every consolidation, forget and reset changed, with a backup of what it removed |
 | `memory/<npc_id>/intents.jsonl` | empty until intents get their triggers |
+| `memory/<npc_id>/next_id` | the number of the next event id: it only grows, so a removed id is never given again; ids never come from a text (a save without it takes one past the highest id of its ledger) |
 | `memory/<npc_id>/.lock` | what every change of this NPC's files is made under (never written) |
 
 The ledger is the only truth. The search index is not a file of the save: each store builds it in memory from the

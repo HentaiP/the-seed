@@ -341,9 +341,11 @@
       "consolidation.md",
       "core.md",
       "events.jsonl",
-      "intents.jsonl"
+      "intents.jsonl",
+      "next_id"
      ],
-     "intents": ""
+     "intents": "",
+     "next_id": "6\n"
     },
     "npc-mw-lamp-warden": null
    },
@@ -732,9 +734,11 @@
       "consolidation.md",
       "core.md",
       "events.jsonl",
-      "intents.jsonl"
+      "intents.jsonl",
+      "next_id"
      ],
-     "intents": ""
+     "intents": "",
+     "next_id": "10\n"
     },
     "npc-mw-lamp-warden": null
    },
@@ -1116,9 +1120,11 @@
       "consolidation.md",
       "core.md",
       "events.jsonl",
-      "intents.jsonl"
+      "intents.jsonl",
+      "next_id"
      ],
-     "intents": ""
+     "intents": "",
+     "next_id": "10\n"
     },
     "npc-mw-lamp-warden": null
    },
@@ -1370,9 +1376,11 @@
       "consolidation.md",
       "core.md",
       "events.jsonl",
-      "intents.jsonl"
+      "intents.jsonl",
+      "next_id"
      ],
-     "intents": ""
+     "intents": "",
+     "next_id": "14\n"
     },
     "npc-mw-lamp-warden": null
    },
@@ -1634,9 +1642,11 @@
       "consolidation.md",
       "core.md",
       "events.jsonl",
-      "intents.jsonl"
+      "intents.jsonl",
+      "next_id"
      ],
-     "intents": ""
+     "intents": "",
+     "next_id": "14\n"
     },
     "npc-mw-lamp-warden": null
    },
@@ -1768,9 +1778,11 @@
       "consolidation.md",
       "core.md",
       "events.jsonl",
-      "intents.jsonl"
+      "intents.jsonl",
+      "next_id"
      ],
-     "intents": ""
+     "intents": "",
+     "next_id": "18\n"
     },
     "npc-mw-lamp-warden": null
    },

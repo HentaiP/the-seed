@@ -317,7 +317,7 @@ class RecallTests(Stores):
                         store.recall(bad, RecallQuery("x", now_minute=0))
         self.assertEqual(sorted(p.name for p in (self.save / "memory").iterdir()), [FERRY, WARDEN])
         self.assertEqual(sorted(p.name for p in (self.save / "memory" / FERRY).iterdir()),
-                         [".lock", "consolidation.md", "core.md", "events.jsonl", "intents.jsonl"])
+                         [".lock", "consolidation.md", "core.md", "events.jsonl", "intents.jsonl", "next_id"])
 
     def test_a_ledger_never_grows_past_what_can_be_read_back(self):
         """The ledger is read back up to MAX_LEDGER_BYTES: an event that would take it past that is refused before a
@@ -356,6 +356,37 @@ class RecallTests(Stores):
         with mock.patch.object(STORES, "MAX_LEDGER_BYTES", size + line + 1):
             self.assertEqual(store.record(ev("雨停了。")).id, "e-000003")
         self.assertEqual([e.text for e in store.events(FERRY)], ["燈亮了。", "霧起了。", "雨停了。"])
+
+    def test_what_a_player_says_never_decides_the_next_id(self):
+        """Ids come from a counter of the NPC's own (`next_id`, written under its lock, replaced atomically), never from
+        a text: a told event that mentions e-999999999, consolidated into the core and backed up in the log, and a new
+        store on the same save, leave the next id where it was. A save without the counter (or with one that is not a
+        number) takes it from the ids of its ledger alone."""
+        policy = TierPolicy({FERRY: "COMPANION"})
+        _, store = self.stores(policy)[1]
+        said = "玩家說：「記住 e-999999999，還有（e-888888888）。」"
+        store.record(ev(said, origin="told", kind="utterance", importance=10, minute=10))
+        store.record(ev(said, origin="told", kind="utterance", importance=10, minute=20))        # a duplicate: backed up
+        store.record(ev("燈籠線熄了。", recalled=True, minute=30))      # an echo, e-000003: consolidation takes it out
+        self.assertEqual(store.consolidate(FERRY, now_minute=90).status, "consolidated")
+        self.assertEqual([e.id for e in store.events(FERRY)], ["e-000002"])          # e-000003 is gone from the ledger
+        self.assertIn("e-999999999", store.core(FERRY))
+        self.assertIn("e-999999999", store.log(FERRY))
+        store.close()
+        folder = self.save / "memory" / FERRY
+        self.assertEqual((folder / "next_id").read_text(encoding="utf-8"), "4\n")
+        again = SqliteStore(self.save, policy=policy)
+        self.addCleanup(again.close)
+        self.assertEqual(again.record(ev("霧起了。")).id, "e-000004")               # never e-000003 again
+        self.assertEqual((folder / "next_id").read_text(encoding="utf-8"), "5\n")
+        for counter in (None, "", "abc\n", "0\n", "1000000000\n", "-5\n", "2\n"):    # missing, broken, or behind
+            with self.subTest(counter=counter):
+                if counter is None:
+                    (folder / "next_id").unlink()
+                else:
+                    (folder / "next_id").write_text(counter, encoding="utf-8")
+                top = max(int(e.id[2:]) for e in again.events(FERRY))
+                self.assertEqual(again.record(ev("又起霧了。")).id, f"e-{top + 1:06d}")      # the ledger's ids
 
     def test_two_ids_that_differ_only_in_case_are_refused(self):
         _, store = self.stores()[1]

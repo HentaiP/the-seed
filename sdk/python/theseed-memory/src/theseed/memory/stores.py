@@ -7,6 +7,7 @@ save, `<save>/memory/<npc_id>/`:
     events.jsonl       the ledger, one event per line: the one source of truth
     intents.jsonl      what the NPC means to do (kept empty until intents get their triggers)
     consolidation.md   what every consolidation, forget and zone reset changed, with a backup of what it removed
+    next_id            the number of the next event id (written under the lock, replaced atomically)
     .lock              what every change of this NPC's files is made under (never written)
 
 The ledger is the only truth. A save is often downloaded, so nothing else in it is believed: the search index is a cache
@@ -22,8 +23,10 @@ under the NPC's lock (`theseed.fs.SaveRoot.lock` on `.lock`): two stores on one 
 the same id or replace the ledger over each other's events. Inside the lock the files are read afresh and hashed, and
 hashed again right before they are replaced: a change meanwhile by something that takes no lock (a person editing
 core.md) is a conflict, and nothing is written (`consolidate` reports it, `forget` and `reset_zone` raise MemoryConflict).
-An id is one past every id the NPC's ledger, core.md and consolidation.md mention, so one that was removed is not given
-again while its backup is kept.
+An id comes from the NPC's own counter (`next_id`), which only grows, so one that was removed is not given again; never
+from a text (a player who says "e-999999999" decides nothing). A save without the counter, or with one that is not a
+number, takes it from the ids of its validated ledger alone (one past the highest), and the counter never gives an id
+below one the ledger holds.
 
 Every directory and file is made and written through `theseed.fs.SaveRoot`: links and special files are refused, a file
 with other names (hard links) is never appended to, core.md, events.jsonl and consolidation.md are replaced atomically,
@@ -73,7 +76,9 @@ MAX_LOG_BYTES = 1024 * 1024
 LOG_TRIMMED = "（更早的整理紀錄已截去）\n\n"
 EMBED_BATCH = 64
 MAX_QUERY_TOKENS = 200
-MENTIONED_RE = re.compile(r"\be-(\d{6,9})\b")     # an event id, wherever core.md or consolidation.md mentions one
+COUNTER = "next_id"
+COUNTER_RE = re.compile(r"\A([1-9][0-9]{0,8})\n?\Z")     # the counter as it is written: a number, a line feed
+MAX_EVENT_NUMBER = 999_999_999                             # e- and nine digits
 LOG_ENTRY_RE = re.compile(r"(?m)^(?=## (?:整理：|忘記|區域重置：))")
 WINDOWS_DEVICE_STEMS = frozenset({"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)}
                                  | {f"LPT{i}" for i in range(1, 10)})
@@ -425,15 +430,14 @@ class InMemoryStore(_StoreLogic):
 class _Index:
     """What a store knows of one NPC's ledger, built from it: the digest and size of the bytes it was built from, every
     event id the ledger holds and the highest number among them, the recallable events by id (the ones a search may
-    return), the highest id core.md and consolidation.md mention, and the private SQLite database in memory that
-    searches them. `vectors` are the second lane's, by id (with the text they were made of), of the model `stamp`."""
+    return), and the private SQLite database in memory that searches them. `vectors` are the second lane's, by id (with
+    the text they were made of), of the model `stamp`."""
 
     digest: str
     size: int
     ids: set
     top: int
     events: dict
-    mentioned: int
     connection: sqlite3.Connection
     stamp: tuple | None = None
     vectors: dict = field(default_factory=dict)
@@ -570,7 +574,7 @@ class SqliteStore(_StoreLogic):
         except BaseException:
             connection.close()
             raise
-        index = _Index(digest, 0, set(), 0, {}, self._mentioned(rel), connection)
+        index = _Index(digest, 0, set(), 0, {}, connection)
         self._grow(npc_id, index, data)
         index.size, index.terminated = len(data), not data or data.endswith(b"\n")
         return index
@@ -601,11 +605,14 @@ class SqliteStore(_StoreLogic):
             index.connection.execute("ROLLBACK")
             raise
 
-    def _mentioned(self, rel: str) -> int:
-        """The highest event number core.md or consolidation.md mentions (a backup of a removed event included)."""
-        text = (self._read(rel, CORE, MAX_CORE_BYTES) + b"\n" + self._read(rel, LOG, MAX_LOG_BYTES * 2)).decode(
-            "utf-8", "replace")
-        return max((int(number) for number in MENTIONED_RE.findall(text)), default=0)
+    def _counter(self, rel: str) -> int | None:
+        """The number the NPC's counter says the next id has, or None when there is no counter or it is not one (a
+        number of one to nine digits, not 0): then the ledger alone decides."""
+        try:
+            found = COUNTER_RE.match(self._read(rel, COUNTER, 32).decode("ascii"))
+        except (OSError, UnicodeDecodeError):
+            found = None
+        return int(found.group(1)) if found else None
 
     def _held(self, npc_id: str, events: dict) -> _Index:
         """The index whose events `events` are (what `_recallable` just handed out), or the NPC's index as of now."""
@@ -631,7 +638,10 @@ class SqliteStore(_StoreLogic):
         self._writable()
         with self._changing(event.npc_id, create=True) as rel:
             index = self._index(event.npc_id, rel)           # the ledger as it is now, read under the lock
-            number = max(index.top, index.mentioned) + 1
+            number = max(self._counter(rel) or 1, index.top + 1)
+            if number > MAX_EVENT_NUMBER:
+                raise MemoryRuleError(f"every event id of {event.npc_id} has been given: forget everything or reset "
+                                      "before more is recorded")
             stored = replace(event, id=event_id(number))
             line = stored.line().encode("utf-8")
             if not index.terminated:                         # a last line without its line feed: it gets one first
@@ -639,6 +649,8 @@ class SqliteStore(_StoreLogic):
             if index.size + len(line) > MAX_LEDGER_BYTES:    # it is read back up to that: refused before appending
                 raise MemoryRuleError(f"the ledger of {event.npc_id} is full ({MAX_LEDGER_BYTES} bytes): consolidate or "
                                       "forget before more is recorded")
+            # the counter first: a failure after it skips a number, and never gives one twice
+            self.root.write_atomic(f"{rel}/{COUNTER}", f"{number + 1}\n".encode("ascii"))
             self.root.append(f"{rel}/{LEDGER}", line)
         return stored
 
