@@ -497,6 +497,34 @@ class PinnedRootTests(TempTree):
 
 @unittest.skipUnless(fs.fs_support_problem() is None and SYMLINKS,
                      "needs descriptor-relative calls or the windows backend, and symbolic links")
+class RemovedScratchTests(TempTree):
+    def test_a_removed_scratch_refuses_everything_and_never_reaches_a_reused_descriptor(self):
+        """remove() gives the scratch directory's descriptors (or handle) back, and their numbers may then go to
+        anything else: a directory opened next takes them. Every later operation of the removed scratch refuses
+        (ScratchError), so nothing is made in, read from or checked against what took one of those numbers."""
+        with mock.patch.dict(os.environ, {"TMPDIR": str(self.base)}):
+            scratch = fs.create_scratch()
+        scratch.write("zone/card.md", b"x")
+        self.assertEqual(scratch.remove(), [])
+        if hasattr(scratch, "handle"):                     # nothing given back is kept: no number, no handle value
+            self.assertIsNone(scratch.handle.value)
+        else:
+            self.assertEqual((scratch.fd, scratch.parent_fd), (None, None))
+        victim = self.base / "victim"
+        victim.mkdir()
+        held = []                                          # descriptors that take the numbers given back, where they exist
+        if os.name != "nt":
+            held = [os.open(victim, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)) for _ in range(8)]
+        self.addCleanup(lambda: [os.close(fd) for fd in held])
+        for label, act in (("write", lambda: scratch.write("planted.md", b"x")),
+                           ("write deeper", lambda: scratch.write("zone/planted.md", b"x")),
+                           ("dir", lambda: scratch.dir(["made"])), ("root", scratch.root), ("verify", scratch.verify)):
+            with self.subTest(label), self.assertRaises(fs.ScratchError):
+                act()
+        self.assertEqual(os.listdir(victim), [])
+        self.assertEqual(scratch.remove(), [])                                       # once only: nothing more
+
+
 class ScratchRootTests(TempTree):
     def test_what_a_scratch_directory_holds_is_read_back_through_its_descriptor(self):
         with mock.patch.dict(os.environ, {"TMPDIR": str(self.base)}):

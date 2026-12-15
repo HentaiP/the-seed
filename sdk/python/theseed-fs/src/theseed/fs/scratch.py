@@ -41,6 +41,9 @@ class ScratchError(Exception):
     """The scratch directory cannot be made, written, checked or opened; the message says why and quotes no content."""
 
 
+REMOVED_SCRATCH = "the private scratch directory was removed: nothing more is made, read or checked in it"
+
+
 TEMP_PARENT_DEFAULTS = ("/tmp", "/var/tmp", "/usr/tmp")   # tried in this order only when TMPDIR is unset
 SHOWN_PATH_CHARS = 120                # characters of a candidate parent a message quotes
 
@@ -334,9 +337,16 @@ class Scratch:
                 raise
         raise ScratchError("cannot find an unused name for the directory")
 
+    def _live(self) -> None:
+        """Raise ScratchError once the directory was removed: its descriptors were given back, and their numbers may by
+        now be another directory's, so nothing is made, read or checked through them again."""
+        if self._removed:
+            raise ScratchError(REMOVED_SCRATCH)
+
     def dir(self, parts: list[str] | tuple[str, ...]) -> int:
         """The descriptor of a directory below the scratch directory, creating it (and its parents) once. Every
         component is a plain name (`_names`)."""
+        self._live()
         key = tuple(_names(list(parts)))
         if not key:
             return self.fd
@@ -350,6 +360,7 @@ class Scratch:
         `data` to it. Every component, of a string or of a sequence, is a plain name (`_names`: no separator, no
         absolute path), and every name is created exclusively below its parent's descriptor: one that exists already is
         refused too (ScratchError)."""
+        self._live()
         parts = _names(rel)
         if not parts:
             raise ScratchError("a file name is needed")
@@ -359,10 +370,12 @@ class Scratch:
         """The scratch directory as a PackRoot, pinned to the directory this Scratch made (opened from its descriptor,
         never by name): what is read through it is what was written, wherever the directory's name points by then."""
         from .access import PackRoot
+        self._live()
         return PackRoot(self.path, self.path, reopen(self.fd, "the private scratch directory"), "posix")
 
     def verify(self) -> None:
         """The path the runtime will read still names the pinned directory: nothing moved or replaced it."""
+        self._live()
         try:
             info = os.lstat(self.path)
         except OSError:
@@ -416,8 +429,8 @@ class Scratch:
         """Remove everything, through the pinned descriptors; what cannot be removed is returned, one line each
         (`could not remove <path>: <why>`), for the caller to report.
 
-        Once only: the descriptors are closed here, and a second call must not close a number that has
-        meanwhile been given to something else.
+        Once only: the descriptors are closed here and forgotten, and neither a second call nor any other operation
+        (ScratchError) may use a number that has meanwhile been given to something else.
         """
         if self._removed:
             return []
@@ -444,6 +457,7 @@ class Scratch:
             for fd in (self.fd, self.parent_fd):
                 with contextlib.suppress(OSError):
                     os.close(fd)
+            self.fd = self.parent_fd = None             # given back: the numbers are no longer this directory's
         return [f"could not remove {self.path}: {message}" for message in problems]
 
 
@@ -481,9 +495,15 @@ class WindowsScratch:
                 return cls(parent_path, name, handle)
         raise ScratchError("cannot find an unused name for the directory")
 
+    def _live(self) -> None:
+        """Raise ScratchError once the directory was removed: its handles were closed, and nothing goes through them."""
+        if self._removed:
+            raise ScratchError(REMOVED_SCRATCH)
+
     def dir(self, parts) -> object:
         """The handle of a directory below the scratch directory, made (exclusively, private) the first time; every
         component a plain name (`_names`, then the Windows name rules)."""
+        self._live()
         key = tuple(_names(list(parts)))
         if not key:
             return self.handle
@@ -499,6 +519,7 @@ class WindowsScratch:
     def write(self, rel, data: bytes) -> None:
         """Create the file `<scratch>/rel` exclusively (its directories as needed) and write `data` to it; a name that is
         not plain, or one that exists already, is refused (ScratchError)."""
+        self._live()
         parts = _names(rel)
         if not parts:
             raise ScratchError("a file name is needed")
@@ -515,10 +536,12 @@ class WindowsScratch:
     def root(self):
         """The scratch directory as a PackRoot pinned to the handle this WindowsScratch made."""
         from .access import PackRoot
+        self._live()
         return PackRoot(self.path, self.path, None, _windows.NAME, _windows.reopen(self.handle))
 
     def verify(self) -> None:
         """The path the runtime names still leads to the pinned directory itself (not to a link, not elsewhere)."""
+        self._live()
         if _windows.path_identity(self.path) != self.identity:
             raise ScratchError(MOVED_SCRATCH)
 
