@@ -42,16 +42,17 @@ It exited 143. Started again on the same data directory: `seed-server: using the
 | `--allow-origin ORIGIN` | an `Origin` a browser page may call from (repeatable; none by default) |
 
 The configuration file takes only `host`, `port`, `max_body_bytes`, `max_concurrency`, `max_connections`,
-`request_timeout_seconds`, `read_timeout_seconds`, `max_sessions`, `session_idle_seconds`, `health_cache_seconds` and
-`allowed_origins`; options win over the file. Another key: `seed-server: cannot start: unknown configuration key
-'colour' (known: allowed_origins, health_cache_seconds, host, max_body_bytes, max_concurrency, max_connections,
-max_sessions, port, read_timeout_seconds, request_timeout_seconds, session_idle_seconds)`.
+`request_timeout_seconds`, `read_timeout_seconds`, `max_sessions`, `session_idle_seconds`, `health_cache_seconds`,
+`health_timeout_seconds` and `allowed_origins`; options win over the file. Another key: `seed-server: cannot start:
+unknown configuration key 'colour' (known: allowed_origins, health_cache_seconds, health_timeout_seconds, host,
+max_body_bytes, max_concurrency, max_connections, max_sessions, port, read_timeout_seconds, request_timeout_seconds,
+session_idle_seconds)`.
 
 ## Routes
 
 | Route | Token | Behaviour (real answers) |
 | :--- | :--- | :--- |
-| `GET /health` | no | `200` `ok` when the pack root audits cleanly (strict), else `503` `fail`: a root with no zone is `fail` on purpose (nothing to serve); computed at most every `health_cache_seconds` (10) |
+| `GET /health` | no | `200` `ok` when the pack root audits cleanly (strict), else `503` `fail`: a root with no zone is `fail` on purpose (nothing to serve); computed at most every `health_cache_seconds` (10), by a worker like any request, waited for at most `health_timeout_seconds` (5), else the last answer is said (`fail` while there is none); `Age` says how old the answer is |
 | `POST /mcp` | yes | JSON-RPC; `initialize` returns an `Mcp-Session-Id` header that every later request must send (400 without, 404 unknown or ended); a sent `MCP-Protocol-Version` must be the session's (400); only notifications or responses: `202` |
 | `DELETE /mcp` | yes | ends the session named by `Mcp-Session-Id` |
 | `GET /mcp` | yes | `405 method not allowed: POST JSON-RPC here (this server opens no event stream)` |
@@ -59,7 +60,7 @@ max_sessions, port, read_timeout_seconds, request_timeout_seconds, session_idle_
 | `/assets`, `/assets/...` | yes | `501 not implemented: the asset catalogue and its sources are an open RFC; see rfcs/` |
 | anything else | yes | `404 not found` |
 | any route but `/health`, without the token | - | `401 a bearer token is required` with `WWW-Authenticate: Bearer realm="seed-server"` |
-| a request with an `Origin` not allowed | - | `403 requests from this origin are not allowed` |
+| a request with an `Origin` not allowed | - | `403 requests from this origin are not allowed`, on every route (`/health` too) and before anything else |
 
 Other refusals of `POST /mcp`: no `Content-Length` 411, over `max_body_bytes` 413 (the body is never read), not
 `application/json` 415, an `Accept` that excludes JSON 406, too many requests at once 503 with `Retry-After`.
@@ -106,7 +107,8 @@ Exit 0 only when every step answered as it should. `--port` (default 8765), `--h
 | `max_concurrency` (requests worked on at once) | 4 |
 | `max_connections` | 64 |
 | `request_timeout_seconds` (then `504` and a JSON-RPC error with the request's id) | 30 |
-| `read_timeout_seconds` (for the client to send its request) | 15 |
+| `read_timeout_seconds` (for the client to send its whole request: a deadline, not a gap between two bytes) | 15 |
+| `health_timeout_seconds` (what `/health` waits for an audit before it says the last answer) | 5 |
 | `max_sessions` / `session_idle_seconds` | 64 / 3600 |
 
 A request that times out is answered at once, but its work runs to its end (a Python thread cannot be stopped) and

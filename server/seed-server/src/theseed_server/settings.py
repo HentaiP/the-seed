@@ -24,7 +24,8 @@ CONFIG_NAME = "server.json"                 # what --config-dir looks for
 #: What a configuration file may set, and the type of each value.
 CONFIG_KEYS = {"host": str, "port": int, "max_body_bytes": int, "max_concurrency": int, "max_connections": int,
                "request_timeout_seconds": (int, float), "read_timeout_seconds": (int, float), "max_sessions": int,
-               "session_idle_seconds": (int, float), "health_cache_seconds": (int, float), "allowed_origins": list}
+               "session_idle_seconds": (int, float), "health_cache_seconds": (int, float),
+               "health_timeout_seconds": (int, float), "allowed_origins": list}
 
 
 @dataclass(frozen=True)
@@ -40,10 +41,11 @@ class Settings:
     max_concurrency: int = 4                   # requests worked on at once; more get 503
     max_connections: int = 64                  # connections held open at once; more are closed at once
     request_timeout_seconds: float = 30.0      # how long a request may run before it is answered with a timeout
-    read_timeout_seconds: float = 15.0         # how long a client may take to send its request
+    read_timeout_seconds: float = 15.0         # how long a client may take to send its whole request
     max_sessions: int = 64                     # MCP sessions held at once
     session_idle_seconds: float = 3600.0       # a session unused this long is ended
     health_cache_seconds: float = 10.0         # /health audits the pack at most this often
+    health_timeout_seconds: float = 5.0        # /health waits at most this long for an audit, then says the last answer
     allowed_origins: tuple[str, ...] = field(default_factory=tuple)
 
     def check(self) -> "Settings":
@@ -57,7 +59,8 @@ class Settings:
         for name in ("max_body_bytes", "max_concurrency", "max_connections", "max_sessions"):
             if getattr(self, name) < 1:
                 raise ValueError(f"{name} must be at least 1")
-        for name in ("request_timeout_seconds", "read_timeout_seconds", "session_idle_seconds", "health_cache_seconds"):
+        for name in ("request_timeout_seconds", "read_timeout_seconds", "session_idle_seconds", "health_cache_seconds",
+                     "health_timeout_seconds"):
             value = getattr(self, name)
             if not finite_number(value) or value <= 0:
                 raise ValueError(f"{name} must be a positive number of seconds")

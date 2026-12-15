@@ -234,16 +234,25 @@ class SeedServer(SeedTools):
 
     def process(self, raw: bytes) -> dict | list | None:
         """One request line in; one response out: an object, an array for a batch, None for nothing."""
+        message, problem = self.decode(raw)
+        return problem if problem is not None else self.handle(message)
+
+    def decode(self, raw: bytes) -> tuple[object, dict | None]:
+        """(the JSON value of a request line, None), or (None, the error response) when it is not UTF-8 JSON. The one
+        place a request is parsed: a transport that must look at a message first (HTTP) decodes it here, once."""
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
-            return self.error(None, -32700, "parse error: request is not valid UTF-8")
+            return None, self.error(None, -32700, "parse error: request is not valid UTF-8")
         try:
-            message = json.loads(text, parse_constant=_reject_constant)
+            return json.loads(text, parse_constant=_reject_constant), None
         except _NonFiniteNumber:
-            return self.error(None, -32700, "parse error: NaN and Infinity are not valid JSON")
+            return None, self.error(None, -32700, "parse error: NaN and Infinity are not valid JSON")
         except (ValueError, RecursionError):
-            return self.error(None, -32700, "parse error: request is not valid JSON")
+            return None, self.error(None, -32700, "parse error: request is not valid JSON")
+
+    def handle(self, message) -> dict | list | None:
+        """The answer to a decoded request line: an object, an array for a batch, None for nothing."""
         if isinstance(message, list):
             return self.process_batch(message)
         return self.process_message(message)

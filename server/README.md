@@ -37,7 +37,7 @@ seed-server --root kernel/runtime/examples/mistweir --data ./seed-data
 - `--data`：唯一可寫的目錄（token 放在 `secrets/token`；之後的存檔放這裡）。經 `theseed.fs.SaveRoot` 寫入：目錄 0700、檔案 0600（Windows 上是只給目前使用者權限的 DACL），不經任何連結。
 - `--checkout`：提供範本與規格的 the-seed checkout（不是從 checkout 安裝時必給，同 `seed-mcp --checkout`）。
 - `--host`／`--port`：預設 `127.0.0.1:8765`。只在明確指定時才綁其他位址（容器裡是 `0.0.0.0`，由 compose 只發佈到主機的 `127.0.0.1`）。
-- `--config FILE`：JSON 設定檔，鍵只能是 `host`、`port`、`max_body_bytes`、`max_concurrency`、`max_connections`、`request_timeout_seconds`、`read_timeout_seconds`、`max_sessions`、`session_idle_seconds`、`health_cache_seconds`、`allowed_origins`；其他鍵一律拒收。命令列選項優先於設定檔。
+- `--config FILE`：JSON 設定檔，鍵只能是 `host`、`port`、`max_body_bytes`、`max_concurrency`、`max_connections`、`request_timeout_seconds`、`read_timeout_seconds`、`max_sessions`、`session_idle_seconds`、`health_cache_seconds`、`health_timeout_seconds`、`allowed_origins`；其他鍵一律拒收。命令列選項優先於設定檔。
 - `SIGTERM`、`SIGINT`、`SIGHUP`（Windows 是 Ctrl+Break）：不再接新請求，正在跑的跑完，結束碼 128 + 訊號編號。啟動失敗（根目錄不能用、token 檔壞了、設定不對）是 stderr 一行、結束碼 2。
 
 ## 路由
@@ -47,17 +47,17 @@ seed-server --root kernel/runtime/examples/mistweir --data ./seed-data
 | `POST /mcp` | 要 | JSON-RPC。`initialize` 成功時回 `Mcp-Session-Id`；其餘請求都要帶它（沒帶 400、不認得或已結束 404），帶了 `MCP-Protocol-Version` 就必須是這個 session 協商出來的版本（否則 400）。只有通知或回應時是 `202`。 |
 | `DELETE /mcp` | 要 | 結束 `Mcp-Session-Id` 指名的 session。 |
 | `GET /mcp` | 要 | `405`：本伺服器不開事件串流。 |
-| `GET /health` | 不要 | 「這個伺服器能提供一個有效的世界包」：世界包根目錄以 strict 稽核通過才是 `200 ok`，否則 `503 fail`。根目錄裡一個區域都沒有也是 `fail`，這是刻意的：沒有任何東西可以提供。本文就這兩個字，不透露其他任何東西。結果最多每 `health_cache_seconds` 秒算一次，同時只算一次。 |
+| `GET /health` | 不要 | 「這個伺服器能提供一個有效的世界包」：世界包根目錄以 strict 稽核通過才是 `200 ok`，否則 `503 fail`。根目錄裡一個區域都沒有也是 `fail`，這是刻意的：沒有任何東西可以提供。本文就這兩個字，不透露其他任何東西（只多一個 `Age` 標頭：那次稽核到現在的秒數）。結果最多每 `health_cache_seconds` 秒算一次，同時只算一次；稽核和其他請求一樣要佔一個並行名額（沒有空的就沿用上一次的結果），最多等 `health_timeout_seconds`（預設 5 秒），等不到就回上一次的結果，還沒有任何結果時是 `fail`。 |
 | `/play`、`/assets` | 要 | `501`，一行說明：這兩組 API 還是開放中的 RFC。 |
 
 ## 認證與限制
 
 - **token**：第一次啟動時產生（`secrets.token_urlsafe(32)`），寫進 `<data>/secrets/token`，之後每次啟動沿用。檔案裡只有 token 本身（沒有換行），所以檔案的 SHA-256 就是它的指紋；日誌與啟動腳本只顯示指紋的前 8 個十六進位字，從不顯示 token。請求以 `Authorization: Bearer <token>` 帶上，比對用固定時間的 `hmac.compare_digest`。換 token：刪掉檔案再重啟。
-- **Origin**：帶 `Origin` 標頭的請求（瀏覽器發出的）除非該來源在 `allowed_origins` 裡，一律 `403`，防 DNS rebinding。
+- **Origin**：帶 `Origin` 標頭的請求（瀏覽器發出的）除非該來源在 `allowed_origins` 裡，一律 `403`，防 DNS rebinding；所有路由都一樣（`/health` 也是），而且在其他檢查之前。
 - **請求的邊界**：一個請求到哪裡結束，從不含糊：帶任何 `Transfer-Encoding` 的一律 `411`；`Content-Length` 不只一個、或不是純 ASCII 數字（`+2`、`2_0`、全形或其他文字的數字都算）的一律 `400`；會直接回答的無本文路由（`GET`／`HEAD /health`、`DELETE /mcp`）帶了本文就 `400`；任何錯誤回答都關閉連線，所以沒讀的位元組不會被當成下一個請求。
 - **大小**：先看 `Content-Length`：沒有就 `411`，超過 `max_body_bytes`（預設 1 MiB，與 stdio 一行的上限相同）就 `413`，本文一個位元組都不讀。`Content-Type` 必須是 `application/json`（否則 `415`），`Accept` 必須允許 `application/json`（否則 `406`）。
-- **並行**：同時處理的請求最多 `max_concurrency`（預設 4），再多就 `503` 加 `Retry-After`。同一個 session 的請求一次只處理一個。
-- **逾時**：處理超過 `request_timeout_seconds`（預設 30 秒）的請求回 `504` 加一則帶原 `id` 的 JSON-RPC 錯誤；那份工作會跑到結束（Python 的執行緒停不下來，工具本身各有預算），在那之前一直佔著它的並行名額。用戶端送完請求的時間上限是 `read_timeout_seconds`（預設 15 秒）。
+- **並行**：同時處理的請求最多 `max_concurrency`（預設 4），再多就 `503` 加 `Retry-After`。一個請求的 JSON 只解碼一次，而且是在拿到名額的工作執行緒裡解碼、處理、再編碼成回答；沒有名額就直接回 `503`，什麼都不解。同一個 session 的請求一次只處理一個。
+- **逾時**：處理超過 `request_timeout_seconds`（預設 30 秒）的請求回 `504` 加一則帶原 `id` 的 JSON-RPC 錯誤；那份工作會跑到結束（Python 的執行緒停不下來，工具本身各有預算），在那之前一直佔著它的並行名額。用戶端送完整個請求（請求行、標頭與本文）的時間上限是 `read_timeout_seconds`（預設 15 秒）：這是期限，不是兩個位元組之間的間隔，所以每隔一陣子送一個位元組的連線一樣會被切斷。
 - **連線與 session**：同時最多 `max_connections` 條連線（多的直接關閉）與 `max_sessions` 個 session（閒置超過 `session_idle_seconds` 的會被結束）。
 
 ## 已知限制

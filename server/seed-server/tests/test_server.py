@@ -283,6 +283,147 @@ class FramingTests(Running):
         self.assertEqual(answer.count(b"HTTP/1.1 200 "), 2)
 
 
+class DeadlineTests(Running):
+    """A client gets `read_timeout_seconds` for its whole request, not per byte: one that sends a byte now and then is
+    cut off all the same, and work begins only with a worker."""
+
+    def trickle(self, head: bytes, drip: bytes, seconds: float) -> float | None:
+        """Send `head`, then one byte of `drip` every 0.2 s; when the server closed the connection (seconds after the
+        start), or None when it was still open after `seconds`."""
+        started = time.monotonic()
+        with socket.create_connection(("127.0.0.1", self.port), timeout=30) as s:
+            s.sendall(head)
+            s.settimeout(0.2)
+            for byte in drip:
+                if time.monotonic() - started > seconds:
+                    return None
+                try:
+                    if s.recv(65536) == b"":
+                        return time.monotonic() - started
+                except socket.timeout:
+                    pass
+                except OSError:
+                    return time.monotonic() - started
+                try:
+                    s.sendall(bytes([byte]))
+                except OSError:
+                    return time.monotonic() - started
+        return None
+
+    def test_headers_sent_a_byte_at_a_time_do_not_hold_the_connection(self):
+        self.start(read_timeout_seconds=1.0)
+        closed = self.trickle(b"GET /health HTTP/1.1\r\nHost: x\r\n", b"X-Slow: " + b"a" * 200, 4.0)
+        self.assertIsNotNone(closed, "still open after 4 s")
+        self.assertLess(closed, 2.5)
+
+    def test_a_body_sent_a_byte_at_a_time_does_not_hold_the_connection(self):
+        self.start(read_timeout_seconds=1.0)
+        head = (b"POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + self.app.token.encode()
+                + b"\r\nContent-Type: application/json\r\nContent-Length: 200\r\n\r\n")
+        closed = self.trickle(head, b" " * 200, 4.0)
+        self.assertIsNotNone(closed, "still open after 4 s")
+        self.assertLess(closed, 2.5)
+
+    def test_a_request_is_decoded_once_and_only_with_a_worker(self):
+        self.start(max_concurrency=1, max_connections=8)
+        sid = self.session()
+        real, decoded = json.loads, []
+        text = json.dumps(call(2, "list_templates"))
+
+        def counting(value, *args, **kwargs):
+            if value == text or value == text.encode():
+                decoded.append(threading.current_thread().name)
+            return real(value, *args, **kwargs)
+        with mock.patch("json.loads", side_effect=counting):
+            self.assertEqual(self.request("POST", "/mcp", text.encode(), {"Mcp-Session-Id": sid})[0], 200)
+            self.assertEqual(len(decoded), 1, decoded)                          # once
+            self.assertTrue(decoded[0].startswith("seed-call"), decoded)        # in a worker
+            decoded.clear()
+            release, entered = threading.Event(), threading.Event()
+            real_run = SeedTools.run_tool
+
+            def held(tool_self, tool, arguments):
+                entered.set()
+                release.wait(30)
+                return real_run(tool_self, tool, arguments)
+            with mock.patch.object(SeedTools, "run_tool", held):
+                worker = threading.Thread(target=lambda: self.rpc(call(3, "list_templates"), sid))
+                worker.start()
+                self.assertTrue(entered.wait(30))
+                decoded.clear()
+                self.assertEqual(self.request("POST", "/mcp", text.encode(), {"Mcp-Session-Id": sid})[0], 503)
+                self.assertEqual(decoded, [])                                    # turned away undecoded
+                release.set()
+                worker.join(60)
+
+
+class HealthBoundTests(Running):
+    def slow_audit(self, gate: threading.Event, calls: list):
+        from theseed_server import app as APP
+        real = APP.audit
+
+        def audit(*args, **kwargs):
+            calls.append(1)
+            gate.wait(30)
+            return real(*args, **kwargs)
+        return mock.patch.object(APP, "audit", audit)
+
+    def test_a_slow_audit_never_holds_health_past_its_bound_and_the_last_answer_is_served_with_its_age(self):
+        self.start(health_cache_seconds=0.2, health_timeout_seconds=0.5)
+        gate, calls = threading.Event(), []
+        with self.slow_audit(gate, calls):
+            started = time.monotonic()
+            status, headers, body = self.request("GET", "/health", auth=None)
+            self.assertLess(time.monotonic() - started, 2.0)
+            self.assertEqual((status, body), (503, b"fail\n"))                  # no answer yet: not healthy
+            for _ in range(3):                                                   # one audit at a time
+                self.assertEqual(self.request("GET", "/health", auth=None)[0], 503)
+            self.assertEqual(len(calls), 1)
+            gate.set()
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline and self.request("GET", "/health", auth=None)[0] != 200:
+                time.sleep(0.05)
+            gate.clear()
+            time.sleep(0.3)                                                      # the answer gets old
+            started = time.monotonic()
+            status, headers, body = self.request("GET", "/health", auth=None)      # a new audit runs, slowly
+            self.assertLess(time.monotonic() - started, 2.0)
+            self.assertEqual((status, body), (200, b"ok\n"))                    # the last answer, served at once
+            self.assertIn("age", headers)
+            gate.set()
+
+    def test_health_takes_a_worker_like_any_request(self):
+        self.start(max_concurrency=1, max_connections=8, health_cache_seconds=0.05, health_timeout_seconds=0.5)
+        release, entered = threading.Event(), threading.Event()
+        real_run = SeedTools.run_tool
+
+        def held(tool_self, tool, arguments):
+            entered.set()
+            release.wait(30)
+            return real_run(tool_self, tool, arguments)
+        sid = self.session()
+        time.sleep(0.1)
+        with mock.patch.object(SeedTools, "run_tool", held):
+            worker = threading.Thread(target=lambda: self.rpc(call(3, "list_templates"), sid))
+            worker.start()
+            self.assertTrue(entered.wait(30))
+            from theseed_server import app as APP
+            audits = []
+            with mock.patch.object(APP, "audit", side_effect=lambda *a, **k: audits.append(1)):
+                status, _, _ = self.request("GET", "/health", auth=None)
+                self.assertIn(status, (200, 503))                                # the last answer, or none
+                release.set()
+                worker.join(60)
+                time.sleep(0.3)                                                  # an audit queued behind it would run now
+            self.assertEqual(audits, [])                                         # none was started without a worker
+
+    def test_an_origin_that_was_not_allowed_is_refused_on_every_route(self):
+        self.start()
+        for method, path in (("GET", "/health"), ("HEAD", "/health"), ("GET", "/nope"), ("GET", "/play/x")):
+            with self.subTest(method=method, path=path):
+                self.assertEqual(self.request(method, path, headers={"Origin": "http://evil.example"}, auth=None)[0], 403)
+
+
 class SessionTests(Running):
     def setUp(self):
         super().setUp()

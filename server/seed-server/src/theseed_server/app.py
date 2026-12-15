@@ -5,12 +5,13 @@ Routes:
     POST   /mcp        JSON-RPC (one message, or a batch in a 2025-03-26 session) -> application/json, or 202 for none
     DELETE /mcp        ends the session named by Mcp-Session-Id
     GET    /mcp        405: this server opens no event stream
-    GET    /health     200 "ok" when the pack root audits cleanly (strict), else 503 "fail"; nothing else is said
+    GET    /health     200 "ok" when the pack root audits cleanly (strict), else 503 "fail"; nothing else is said but the
+                       answer's Age (seconds since that audit) when there is one
     /play, /assets     501: reserved for APIs that are still open RFCs
 
 Everything but /health needs `Authorization: Bearer <token>` (401 otherwise, compared in constant time), and a request
-that carries an Origin header is refused (403) unless that origin was allowed: a page in a browser cannot reach the
-server through a rebound host name. The JSON-RPC itself is `theseed.mcp`'s, the same code the stdio transport runs: one
+that carries an Origin header is refused (403) unless that origin was allowed, on every route and before anything else
+is looked at: a page in a browser cannot reach the server through a rebound host name. The JSON-RPC itself is `theseed.mcp`'s, the same code the stdio transport runs: one
 `SeedTools` (the roots opened and pinned once, at startup) serves every session, and each session (Mcp-Session-Id,
 handed out with the result of initialize) is a `SeedServer.over(tools)` of its own, so for the same requests the
 answers are byte for byte what `seed-mcp` writes on stdout. A request that is not initialize needs its session's id
@@ -22,11 +23,15 @@ Content-Length or one that is not ASCII digits (400); a body is refused where a 
 (GET or HEAD /health, DELETE /mcp: 400); and every answer that may leave bytes of the request unread (any error)
 closes the connection, so they are never read as another request.
 
-Limits: the body is read only when its Content-Length is within `max_body_bytes` (411 without one, 413 above it); at most
-`max_concurrency` requests are worked on at once (503 with Retry-After beyond that); a request that runs longer than
+Limits: the body is read only when its Content-Length is within `max_body_bytes` (411 without one, 413 above it); a
+client gets `read_timeout_seconds` to send its whole request, line, headers and body (a deadline, not a time between two
+bytes: one that keeps sending a byte now and then is cut off all the same); at most `max_concurrency` requests are worked
+on at once (503 with Retry-After beyond that), and the work of one, decoding its JSON (once), answering it and encoding
+the answer, is done by one of that many workers, never before one was free; a request that runs longer than
 `request_timeout_seconds` is answered with a JSON-RPC error and 504 (its work goes on to its end, still holding its slot,
-and is bounded by the tools' own budgets); a client gets `read_timeout_seconds` to send its request; at most
-`max_connections` connections and `max_sessions` sessions are held. The server listens on 127.0.0.1 unless told
+and is bounded by the tools' own budgets); /health takes a worker for its audit like any request, waits for it at most
+`health_timeout_seconds`, and otherwise says the last answer (or "fail" when there is none yet), one audit at a time,
+at most every `health_cache_seconds`; at most `max_connections` connections and `max_sessions` sessions are held. The server listens on 127.0.0.1 unless told
 otherwise. SIGTERM, SIGINT, SIGHUP and Ctrl+Break stop it: no new request is taken, the ones running finish, and it
 exits with 128 + the signal.
 """
@@ -66,23 +71,51 @@ JSON = "application/json"
 
 
 class Health:
-    """Whether the pack root audits cleanly (strict): checked at most once per `ttl` seconds, one check at a time."""
+    """Whether the pack root audits cleanly (strict). An answer older than `ttl` is refreshed by an audit that takes a
+    worker like any request (none free: the last answer stands), one audit at a time; a caller waits for it at most
+    `timeout` seconds, and otherwise gets the last answer, or "fail" when there is none yet."""
 
-    def __init__(self, tools: SeedTools, ttl: float):
-        self.tools, self.ttl = tools, ttl
+    def __init__(self, app: "App", ttl: float, timeout: float):
+        self.app, self.ttl, self.timeout = app, ttl, timeout
         self.lock = threading.Lock()
         self.checked_at: float | None = None
         self.ok = False
+        self.running: concurrent.futures.Future | None = None
 
-    def check(self) -> bool:
+    def check(self) -> tuple[bool, float | None]:
+        """(healthy, the answer's age in seconds, None when there is no answer yet)."""
         with self.lock:
-            if self.checked_at is None or time.monotonic() - self.checked_at >= self.ttl:
+            stale = self.checked_at is None or time.monotonic() - self.checked_at >= self.ttl
+            if stale and self.running is None and self.app.slots.acquire(blocking=False):
                 try:
-                    self.ok = audit(self.tools.pack, strict=True).code == 0
-                except Exception:             # whatever the pack provokes, the answer is "fail", never a traceback
-                    self.ok = False
-                self.checked_at = time.monotonic()
-            return self.ok
+                    self.running = self.app.work.submit(self._audit)
+                except RuntimeError:           # the server is stopping
+                    self.app.slots.release()
+                else:
+                    self.running.add_done_callback(self._done)
+            running = self.running if stale else None
+        if running is not None:
+            try:
+                running.result(timeout=self.timeout)
+            except concurrent.futures.TimeoutError:
+                pass
+        with self.lock:
+            if self.checked_at is None:
+                return False, None
+            return self.ok, time.monotonic() - self.checked_at
+
+    def _audit(self) -> bool:
+        try:
+            return audit(self.app.tools.pack, strict=True).code == 0
+        except Exception:             # whatever the pack provokes, the answer is "fail", never a traceback
+            return False
+
+    def _done(self, job: concurrent.futures.Future) -> None:
+        with self.lock:
+            self.ok = (not job.cancelled() and job.exception() is None and job.result() is True)
+            self.checked_at = time.monotonic()
+            self.running = None
+        self.app.slots.release()
 
 
 @dataclass
@@ -105,7 +138,7 @@ class App:
         self.slots = threading.BoundedSemaphore(settings.max_concurrency)
         self.work = concurrent.futures.ThreadPoolExecutor(max_workers=settings.max_concurrency,
                                                           thread_name_prefix="seed-call")
-        self.health = Health(tools, settings.health_cache_seconds)
+        self.health = Health(self, settings.health_cache_seconds, settings.health_timeout_seconds)
         self.log_lock = threading.Lock()
 
     def log(self, line: str) -> None:
@@ -143,6 +176,53 @@ class App:
         self.work.shutdown(wait=True)
         self.tools.close()
 
+    # ------------------------------------------------------------------ the work of one POST /mcp, in a worker
+
+    def answer(self, body: bytes, sid: str | None, version: str | None, echo: dict) -> tuple:
+        """(status, body, content type, headers) of one POST /mcp: its JSON decoded here, once, then routed to its
+        session and answered there, and the answer encoded here as well: all of it in the worker that holds a slot.
+        `echo["id"]` is the request's id once it is known (what a 504 echoes)."""
+        session = self.session(sid) if sid is not None else None
+        rpc = session.rpc if session is not None else SeedServer.over(self.tools)
+        message, problem = rpc.decode(body)
+        omit = rpc.protocol_version == OPTIONAL_ID_PROTOCOL_VERSION
+        if problem is not None:               # not JSON at all: the protocol's own parse error, no session needed
+            return 400, encode_message(problem, omit_null_id=omit), JSON, None
+        found = message.get("id") if isinstance(message, dict) else None
+        echo["id"] = found if isinstance(found, (str, int)) and not isinstance(found, bool) else None
+        initialize = isinstance(message, dict) and message.get("method") == "initialize" and "id" in message
+        if initialize:
+            session, rpc = None, SeedServer.over(self.tools)
+        else:
+            if sid is None:
+                return 400, encode_message(rpc_error(None, -32600, "invalid request: an Mcp-Session-Id header is "
+                                                                   "required; send initialize first")), JSON, None
+            if session is None:
+                return 404, encode_message(rpc_error(None, -32600, "invalid request: this session is unknown or has "
+                                                                   "ended; send initialize again")), JSON, None
+            negotiated = session.rpc.protocol_version
+            if version is not None and (version not in SUPPORTED_PROTOCOL_VERSIONS
+                                        or (negotiated is not None and version != negotiated)):
+                return 400, encode_message(rpc_error(None, -32600, "invalid request: MCP-Protocol-Version is not the "
+                                                                   "version this session negotiated")), JSON, None
+        if session is None:
+            payload = rpc.handle(message)
+        else:
+            with session.lock:
+                session.used = time.monotonic()
+                payload = rpc.handle(message)
+        if payload is None:                   # notifications and responses only
+            return 202, b"", TEXT, None
+        headers = None
+        if initialize and isinstance(payload, dict) and "result" in payload:
+            sid = self.add_session(rpc)
+            if sid is None:
+                return 503, b"503 busy: too many sessions are held; end one or retry later\n", TEXT, {"Retry-After": "5"}
+            headers = {"Mcp-Session-Id": sid}
+        unknowable = isinstance(payload, dict) and "error" in payload and payload.get("id") is None
+        omit = rpc.protocol_version == OPTIONAL_ID_PROTOCOL_VERSION
+        return (400 if unknowable else 200), encode_message(payload, omit_null_id=omit), JSON, headers
+
 
 def accepts_json(value: str | None) -> bool:
     """Whether an Accept header allows an application/json answer (no header allows anything)."""
@@ -153,6 +233,60 @@ def accepts_json(value: str | None) -> bool:
         if kind in ("application/json", "application/*", "*/*"):
             return True
     return False
+
+
+class DeadlineReader:
+    """The reading side of one connection: every read waits at most until the deadline of the request being read (set
+    when the server starts waiting for it), so a client gets so many seconds for its whole request however it spaces its
+    bytes; TimeoutError when that passes (the request is dropped and the connection closed). What
+    BaseHTTPRequestHandler asks of its rfile: `readline(limit)`, `read(n)`, `close()`."""
+
+    def __init__(self, sock: socket.socket, seconds: float):
+        self.sock, self.seconds = sock, seconds
+        self.buffer = bytearray()
+        self.deadline = time.monotonic() + seconds
+
+    def begin(self) -> None:
+        self.deadline = time.monotonic() + self.seconds
+
+    def _fill(self) -> bool:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("the request did not arrive in time")
+        self.sock.settimeout(remaining)
+        chunk = self.sock.recv(65536)
+        if not chunk:
+            return False
+        self.buffer += chunk
+        return True
+
+    def readline(self, limit: int = -1) -> bytes:
+        while True:
+            end = self.buffer.find(b"\n")
+            if end >= 0 and (limit < 0 or end < limit):
+                take = end + 1
+                break
+            if 0 <= limit <= len(self.buffer):
+                take = limit
+                break
+            if not self._fill():
+                take = len(self.buffer)
+                break
+        out = bytes(self.buffer[:take])
+        del self.buffer[:take]
+        return out
+
+    def read(self, size: int = -1) -> bytes:
+        while size < 0 or len(self.buffer) < size:
+            if not self._fill():
+                break
+        take = len(self.buffer) if size < 0 else min(size, len(self.buffer))
+        out = bytes(self.buffer[:take])
+        del self.buffer[:take]
+        return out
+
+    def close(self) -> None:
+        self.buffer.clear()
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -169,6 +303,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def setup(self) -> None:
         self.timeout = self.server.app.settings.read_timeout_seconds      # applied to the socket by setup()
         super().setup()
+        self.rfile.close()
+        self.rfile = DeadlineReader(self.connection, self.timeout)
+
+    def handle_one_request(self) -> None:
+        self.rfile.begin()                      # the whole next request, line to body, within read_timeout_seconds
+        super().handle_one_request()
 
     def log_message(self, format: str, *args) -> None:       # noqa: A002 - the name the base class calls
         self.app.log(f"{self.client_address[0]} {format % args}")
@@ -177,6 +317,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def reply(self, code: int, body: bytes = b"", *, content_type: str = TEXT, headers: dict | None = None,
               head: bool = False) -> None:
+        self.connection.settimeout(self.app.settings.read_timeout_seconds)     # what writing the answer may take
         self.send_response(code)
         if body:
             self.send_header("Content-Type", content_type)
@@ -241,16 +382,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         size = self.framing(method, path)
         if size is None:
             return
+        origins = self.headers.get_all("Origin") or []
+        if origins and (len(origins) > 1 or origins[0] not in self.app.settings.allowed_origins):
+            return self.reply(403, b"403 requests from this origin are not allowed\n")     # every route, before all else
         if path == HEALTH_PATH:
             if method not in ("GET", "HEAD"):
                 return self.reply(405, b"405 method not allowed\n", headers={"Allow": "GET, HEAD"})
-            ok = self.app.health.check()
-            return self.reply(200 if ok else 503, b"ok\n" if ok else b"fail\n", head=method == "HEAD")
+            ok, age = self.app.health.check()
+            return self.reply(200 if ok else 503, b"ok\n" if ok else b"fail\n", head=method == "HEAD",
+                              headers={"Age": str(int(age))} if age is not None else None)
         if not self.authorized():
             return self.reply(401, b"401 a bearer token is required\n",
                               headers={"WWW-Authenticate": 'Bearer realm="seed-server"'})
-        if self.headers.get("Origin") is not None and self.headers.get("Origin") not in self.app.settings.allowed_origins:
-            return self.reply(403, b"403 requests from this origin are not allowed\n")
         if path == MCP_PATH:
             if method == "POST":
                 return self.post_mcp(size)
@@ -297,67 +440,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
         body = self.read_body(size)
         if body is None:
             return
-        try:
-            message = json.loads(body.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError, RecursionError):
-            message = None
-        initialize = isinstance(message, dict) and message.get("method") == "initialize" and "id" in message
-        session = None
-        if message is None:                    # not JSON at all: the protocol's own parse error, no session needed
-            return self.rpc_reply(400, SeedServer.over(self.app.tools).process(body))
-        if not initialize:
-            sid = self.headers.get("Mcp-Session-Id")
-            if sid is None:
-                return self.rpc_reply(400, rpc_error(None, -32600, "invalid request: an Mcp-Session-Id header is "
-                                                                   "required; send initialize first"))
-            session = self.app.session(sid)
-            if session is None:
-                return self.rpc_reply(404, rpc_error(None, -32600, "invalid request: this session is unknown or has "
-                                                                   "ended; send initialize again"))
-            version = self.headers.get("MCP-Protocol-Version")
-            negotiated = session.rpc.protocol_version
-            if version is not None and (version not in SUPPORTED_PROTOCOL_VERSIONS
-                                        or (negotiated is not None and version != negotiated)):
-                return self.rpc_reply(400, rpc_error(None, -32600, "invalid request: MCP-Protocol-Version is not the "
-                                                                   "version this session negotiated"))
-        rpc = session.rpc if session is not None else SeedServer.over(self.app.tools)
-        if not self.app.slots.acquire(blocking=False):
+        if not self.app.slots.acquire(blocking=False):           # a worker first: nothing is decoded without one
             return self.reply(503, b"503 busy: too many requests are being worked on; retry\n",
                               headers={"Retry-After": "1"})
+        echo: dict = {"id": None}
         try:
-            job = self.app.work.submit(self.process, rpc, session, body)
+            job = self.app.work.submit(self.app.answer, body, self.headers.get("Mcp-Session-Id"),
+                                       self.headers.get("MCP-Protocol-Version"), echo)
         except RuntimeError:                     # the server is stopping
             self.app.slots.release()
             return self.reply(503, b"503 the server is stopping\n")
         job.add_done_callback(lambda _: self.app.slots.release())
         try:
-            payload = job.result(timeout=self.app.settings.request_timeout_seconds)
+            status, data, content_type, headers = job.result(timeout=self.app.settings.request_timeout_seconds)
         except concurrent.futures.TimeoutError:
-            echo = message.get("id") if isinstance(message, dict) else None
-            echo = echo if isinstance(echo, (str, int)) and not isinstance(echo, bool) else None
-            return self.rpc_reply(504, rpc_error(echo, -32603, f"internal error: the request did not finish within "
-                                                               f"{self.app.settings.request_timeout_seconds:g} seconds"))
-        omit = rpc.protocol_version == OPTIONAL_ID_PROTOCOL_VERSION
-        if payload is None:                      # notifications and responses only
-            return self.reply(202)
-        headers = None
-        if initialize and isinstance(payload, dict) and "result" in payload:
-            sid = self.app.add_session(rpc)
-            if sid is None:
-                return self.reply(503, b"503 busy: too many sessions are held; end one or retry later\n",
-                                  headers={"Retry-After": "5"})
-            headers = {"Mcp-Session-Id": sid}
-        unknowable = isinstance(payload, dict) and "error" in payload and payload.get("id") is None
-        self.rpc_reply(400 if unknowable else 200, payload, omit_null_id=omit, headers=headers)
-
-    @staticmethod
-    def process(rpc: SeedServer, session: Session | None, body: bytes):
-        """One message of one session, the session's requests one at a time: what the stdio transport would answer."""
-        if session is None:
-            return rpc.process(body)
-        with session.lock:
-            session.used = time.monotonic()
-            return rpc.process(body)
+            return self.rpc_reply(504, rpc_error(echo["id"], -32603, f"internal error: the request did not finish "
+                                                                     f"within {self.app.settings.request_timeout_seconds:g}"
+                                                                     " seconds"))
+        self.reply(status, data, content_type=content_type, headers=headers)
 
     def delete_session(self) -> None:
         sid = self.headers.get("Mcp-Session-Id")
