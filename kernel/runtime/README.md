@@ -130,6 +130,8 @@ flag_rules:                 # 選填：旗標的成立條件
     trigger: "給規劃者看的自然語言條件"
 ```
 
+World #001（sao-100-floors）RFC-0002 提案中的 `zones` 不是 `flag_rules` 的鍵，因為任務的規則只在它自己的區域生效。
+
 README 或任務宣告了 `zone_id` 時，`environment.yaml` 也必須宣告，而且三者一致。`flag_rules` 引用的旗標、時段、NPC 都必須存在，而且不能形成循環（含「旗標需要某 NPC 在場、而那位 NPC 的 `appears_when` 又需要這個旗標」），前置條件（含經由 NPC 登場條件帶進來的）也不能同時包含一對互斥的旗標；每條規則必須是 mapping（無條件就寫 `{}`）；同一個旗標的規則只能在一個任務裡定義（其他任務可以在內文用 `world_flag.<name> = true` 一起宣告）。
 
 這幾個選填欄位（`cycles`、`aliases`、`appears_when`、`flag_rules`）現在都在 `templates/` 裡，依照外部世界包 World #001（sao-100-floors）RFC-0002 中已被接受的提案：以註解示範，選填、向下相容（不取消註解，範本照舊是合格的區域）。
