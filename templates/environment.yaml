@@ -1,3 +1,4 @@
+# 五感環境（sensory bus）：氣溫、天候、聲景、觸感、氣味
 schema: "the-seed/sensory-bus/v1"
 zone_id: "zone-001"
 zone_name: "Opening Plaza"
@@ -24,3 +25,16 @@ touch:
 
 smell:
   primary_notes: ["warm_stone", "fresh_grass", "hearth_bread"]
+
+# 選填：cycles（自訂時段）。沒有這一段時，一天是預設的 morning／afternoon／evening／night 四個時段。
+# 第一個 cycle 是主週期（它轉一圈就是這個世界的一天），其餘的 cycle 與它並行。
+# 時段 id 整個區域唯一，也是 NPC 卡 daily_routine 的鍵、任務 flag_rules 裡 phases 的值：改了 id，兩邊要一起改。
+# 每個時段要有 id、duration_min（正整數，分鐘）、temp_c_range（[開始, 結束]，時段內線性變化，可以遞減）；name、note 選填。
+# 下面是預設的一天寫成 cycles 的樣子（溫度對應上面的 temperature_c）；要自訂就改這裡。
+# cycles:
+#   - id: "plaza_day"
+#     phases:
+#       - {id: "morning", name: "上午", duration_min: 360, temp_c_range: [15, 23]}
+#       - {id: "afternoon", name: "下午", duration_min: 300, temp_c_range: [23, 23]}
+#       - {id: "evening", name: "傍晚", duration_min: 180, temp_c_range: [23, 15]}
+#       - {id: "night", name: "夜晚", duration_min: 600, temp_c_range: [15, 15]}

@@ -161,6 +161,9 @@ moves linearly across the phase, down as well as up, to a tenth of a degree and 
 large they are) and optionally `name` and `note` (text). Phase ids are what
 `daily_routine` keys and `flag_rules.*.phases` refer to.
 
+`templates/environment.yaml` shows `cycles` as a commented-out, optional block: the default day written as one cycle,
+with the phase ids that the NPC and quest templates already use.
+
 ## `npcs/*.md` (template: [`templates/npc-persona.md`](../../../../templates/npc-persona.md))
 
 An NPC card is Markdown with **exactly one** fenced ` ```yaml ` block and no other code fence, and no frontmatter. The
@@ -181,6 +184,8 @@ block is a mapping:
 | `persona.values` | list of text | no |
 | `persona.daily_routine` | non-empty mapping: phase id of this zone -> text | **yes** |
 | `persona.boundaries` | list of text | no |
+
+`aliases` and `appears_when` are optional; `templates/npc-persona.md` shows both as commented-out lines.
 
 - `npc_id`, `name` and every alias share one namespace across the zone, compared as a reader sees them (invisible
   characters removed, runs of spaces collapsed): two NPCs cannot answer to the same name.
@@ -290,7 +295,8 @@ flag_rules:                              # from the example pack
 
 A rule must be a mapping (an unconditional rule is `{}`), and one flag's rule may be defined in one quest only (other
 quests may still declare the same flag with `world_flag.<name> = true`). The number of NPCs a turn may put on stage is
-the largest `npc_present` list of the zone, and at least 3.
+the largest `npc_present` list of the zone, and at least 3. `templates/quest.md` shows `flag_rules` as a commented-out,
+optional block.
 
 ## Rules across files
 

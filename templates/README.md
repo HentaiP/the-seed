@@ -6,10 +6,12 @@
 | :--- | :--- |
 | `world-pack.yaml` | 世界包 manifest（`ruleset.magic_system` 必填） |
 | `zone-README.md` | 區域說明與「空間／地標」段 |
-| `environment.yaml` | 感官總線（sensory bus） |
-| `npc-persona.md` | NPC 卡（引擎讀的：`knows`／`does_not_know`、作息、邊界） |
-| `quest.md` | 任務範本（選填的 `flag_rules` 不在範本裡，見 [`kernel/runtime/README.md`](../kernel/runtime/README.md)） |
+| `environment.yaml` | 感官總線（sensory bus）；選填的 `cycles`（自訂時段）以註解示範 |
+| `npc-persona.md` | NPC 卡（引擎讀的：`knows`／`does_not_know`、作息、邊界）；選填的 `aliases`、`appears_when` 以註解示範 |
+| `quest.md` | 任務範本；選填的 `flag_rules`（旗標的成立條件）以註解示範 |
 | `boss.md` / `skill.yaml` / `item.md` / `guild.md` / `audio.md` | 首領、技能、物品、公會、音訊 |
+
+`cycles`、`aliases`、`appears_when`、`flag_rules` 是執行層的選填欄位，現在都在範本裡：以註解示範，不取消註解就和以前一樣（向下相容），取消註解的範例同樣是合格的寫法。它們依照外部世界包 World #001（sao-100-floors）RFC-0002 中已被接受的提案加入；格式、驗證規則與完整範例見 [`kernel/runtime/README.md`](../kernel/runtime/README.md)。
 
 ## `persona.md` — 敘事層的搭檔
 

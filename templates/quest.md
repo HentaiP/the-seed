@@ -5,6 +5,16 @@ type: "side_story" # main_story | side_story | dynamic_ecology | hidden_chain
 zone_id: "zone-001"
 recommended_level: 5
 repeatable: false
+# 選填：flag_rules（旗標的成立條件）。不寫就沒有條件：旗標只要規劃者判定玩家的行動夠格，隨時都能成立。
+# 要加條件時，取消下面整段的註解。鍵是旗標名稱（下方「世界編年史旗標」那一行宣告的，或在這裡直接宣告新的）。
+# 每條規則必須是 mapping，只接受這五個鍵，而且都選填；完全沒有條件就寫成 {}（例如 zone001_bell_restored: {}），不能留空。
+# flag_rules:
+#   zone001_bell_restored:
+#     requires_flags: []   # 這些旗標都已成立才行（本區已宣告的旗標名稱，不能是它自己）
+#     excludes_flags: []   # 這些旗標只要有一個已成立就不行（兩兩互斥；只對列出的這一對生效）
+#     phases: ["evening"]  # 只在這些時段成立（本區的時段 id；空 = 任何時段）
+#     npc_present: []      # 這些 NPC 必須真的出現在本回合（本區的 npc_id）
+#     trigger: "玩家把調音水晶裝回鐘樓，黃昏的鐘聲重新響起"  # 給規劃者讀的自然語言條件；引擎不解讀
 ---
 
 # 委託：鐘樓的失落共鳴

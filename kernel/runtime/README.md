@@ -132,7 +132,7 @@ flag_rules:                 # 選填：旗標的成立條件
 
 README 或任務宣告了 `zone_id` 時，`environment.yaml` 也必須宣告，而且三者一致。`flag_rules` 引用的旗標、時段、NPC 都必須存在，而且不能形成循環（含「旗標需要某 NPC 在場、而那位 NPC 的 `appears_when` 又需要這個旗標」），前置條件（含經由 NPC 登場條件帶進來的）也不能同時包含一對互斥的旗標；每條規則必須是 mapping（無條件就寫 `{}`）；同一個旗標的規則只能在一個任務裡定義（其他任務可以在內文用 `world_flag.<name> = true` 一起宣告）。
 
-這幾個選填欄位（`cycles`、`aliases`、`appears_when`、`flag_rules`）目前不在 `templates/` 裡，與外部世界包 World #001 的 RFC-0002 討論中的提案一致；要不要寫進範本，應該另外走 RFC。
+這幾個選填欄位（`cycles`、`aliases`、`appears_when`、`flag_rules`）現在都在 `templates/` 裡，依照外部世界包 World #001（sao-100-floors）RFC-0002 中已被接受的提案：以註解示範，選填、向下相容（不取消註解，範本照舊是合格的區域）。
 
 範例世界 [`examples/mistweir/`](./examples/mistweir/) 是完全原創的單區世界，三種選填欄位都有示範：擺渡人小芮要等 `mw_shallows_relit` 成立後才會登場；水獸「驅離／擊殺」兩個結局只在燈夜時段、且互斥。同一個區域也示範了 `personas/`：小芮的人格檔案（`templates/persona.md` 的寫法）附了一張「測試錨點」表。
 

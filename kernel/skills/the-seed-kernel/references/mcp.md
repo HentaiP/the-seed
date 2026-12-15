@@ -98,9 +98,9 @@ JSON object, so a client that reads only text can use them; `structuredContent` 
 ```text
 已依 templates/ 產生區域 zone-002（4 個檔案；尚未寫入磁碟）
 - README.md（1606 bytes）
-- environment.yaml（525 bytes）
-- npcs/npc-zone-002-keeper.md（820 bytes）
-- quests/q-zone-002-intro.md（1345 bytes）
+- environment.yaml（1655 bytes）
+- npcs/npc-zone-002-keeper.md（1455 bytes）
+- quests/q-zone-002-intro.md（2433 bytes）
 - world_pack：world-pack.yaml（687 bytes）
 旗標：zone_002_intro_done；NPC id：npc-zone-002-keeper；任務 id：q-zone-002-intro
 下一步：把下面 JSON 的 files 與 world_pack 交給 validate_zone_files，errors 清空後再寫入磁碟。
