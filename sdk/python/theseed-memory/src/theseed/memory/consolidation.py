@@ -3,7 +3,9 @@
 The rules version (`plan_consolidation`), in order:
 
 1. echoes go: an event marked `recalled` came back from a recall and is not a memory of its own;
-2. `supersedes`: an event that a later one supersedes goes;
+2. `supersedes`: an event that a later one of equal or higher trust supersedes goes (TRUST: what the engine confirmed
+   and what the pack's author wrote, then an inference, then words someone said and prose a model wrote; so words
+   never remove a fact, and an earlier event, or the event itself, supersedes nothing);
 3. duplicates go: of the events with the same origin, kind and text (as a reader sees it) the newest stays, with the
    highest importance of them and their flags; an inference that cited one that went cites the one that stays;
 4. the ledger is trimmed to its tier's cap, keeping the highest importance x decay (newer first on a tie);
@@ -54,6 +56,9 @@ CORE_HEADINGS = (CORE_TITLE, SECTION_HAND, SECTION_FACTS, SECTION_SAID, SECTION_
 SOURCE_RE = re.compile(rf"（({EVENT_ID}(?:、{EVENT_ID})*)(?:；依據 ({EVENT_ID}(?:、{EVENT_ID})*))?）\s*$")
 EVIDENCE_MARK = "；依據 "
 MAX_DELETED_RATIO = 0.5
+#: How far an origin is trusted when one event supersedes another: only a later event of equal or higher trust removes
+#: the one it names.
+TRUST = {"witnessed": 2, "authored": 2, "inferred": 1, "told": 0, "narrated": 0}
 
 
 @dataclass
@@ -186,6 +191,18 @@ def dependents(events: list[MemoryEvent], gone: set[str]) -> set[str]:
     return out
 
 
+def superseded_ids(events: list[MemoryEvent]) -> set[str]:
+    """The ids of the events of `events` that a later event of equal or higher trust (TRUST) names in `supersedes`."""
+    by_id = {e.id: e for e in events}
+    out = set()
+    for event in events:
+        target = by_id.get(event.supersedes) if event.supersedes else None
+        if (target is not None and event_number(target.id) < event_number(event.id)
+                and TRUST[event.origin] >= TRUST[target.origin]):
+            out.add(target.id)
+    return out
+
+
 def settle(events: list[MemoryEvent], merged: dict[str, str] | None = None) -> tuple[list[MemoryEvent], set[str]]:
     """The events of `events` that stand on what `events` holds, and the ids of those that do not. Every inferred
     event's evidence is first read through `merged` (the id of a duplicate that went -> the id of the event that stands
@@ -248,7 +265,7 @@ def plan_consolidation(npc_id: str, events: list[MemoryEvent], old_core: str, ru
     """The rules version (see the module docstring) over `events` (the whole ledger, chronological)."""
     echoes = [e for e in events if e.recalled]
     live = [e for e in events if not e.recalled]
-    replaced = {e.supersedes for e in live if e.supersedes}
+    replaced = superseded_ids(live)
     superseded = [e for e in live if e.id in replaced]
     live = [e for e in live if e.id not in replaced]
     groups: dict[tuple, list[MemoryEvent]] = {}

@@ -151,7 +151,8 @@ events (new since the store's last consolidation of it: a new process looks once
 consolidated by the rules version:
 
 1. echoes (`recalled: true`) go;
-2. an event that a later one `supersedes` goes;
+2. an event that a later one of equal or higher trust `supersedes` goes (`witnessed` and `authored`, then `inferred`,
+   then `told` and `narrated`: words never remove what the engine confirmed or the author wrote);
 3. duplicates go: of the events with the same origin, kind and visible text the newest stays, with the highest
    importance and the flags of them all; an `inferred` event that cited one that went cites the one that stays;
 4. the ledger is trimmed to the tier's cap, keeping the highest importance x decay; an `inferred` event resting on an

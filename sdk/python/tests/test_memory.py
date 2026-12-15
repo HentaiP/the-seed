@@ -1933,6 +1933,51 @@ class NumberBoundTests(Stores):
                     self.assertEqual(store.consolidate(FERRY, now_minute=100).status, "unchanged")
 
 
+class SupersedesTests(Stores):
+    """`supersedes` removes an event only when a later event of equal or higher trust names it: trust is witnessed and
+    authored (what the engine confirmed, what the pack's author wrote), then inferred (a conclusion of consolidation),
+    then told and narrated (words someone said, prose a model wrote). Words never remove what the engine confirmed or
+    the author wrote, and an earlier event, or the event itself, supersedes nothing."""
+
+    TRUST = {"witnessed": 2, "authored": 2, "inferred": 1, "told": 0, "narrated": 0}
+
+    @staticmethod
+    def made(origin, text, number, **kw):
+        extra = {"evidence": ("e-000099",)} if origin == "inferred" else {}
+        importance = 4 if origin == "narrated" else 6
+        return replace(ev(text, origin=origin, importance=importance, **extra, **kw), id=f"e-{number:06d}")
+
+    def test_only_a_later_event_of_equal_or_higher_trust_supersedes(self):
+        rule = POLICY.TIER_RULES["COMPANION"]
+        witness = self.made("witnessed", "燈守塔的燈還亮著。", 99)                 # what the inferences rest on
+        from theseed.memory.events import ORIGINS
+        for target in ORIGINS:
+            for later in ORIGINS:
+                for order in ("later", "earlier", "itself"):
+                    with self.subTest(target=target, by=later, order=order):
+                        old = self.made(target, "水獸還在淺灘。", 10)
+                        number = {"later": 20, "earlier": 5, "itself": 10}[order]
+                        new = self.made(later, "水獸已經離開了。", number, supersedes="e-000010")
+                        events = sorted([witness, old] + ([new] if order != "itself" else []),
+                                        key=lambda e: int(e.id[2:]))
+                        if order == "itself":
+                            events = [witness, replace(old, supersedes="e-000010")]
+                        plan = plan_consolidation(FERRY, events, "", rule, now_minute=100, half_life=1440)
+                        expected = order == "later" and self.TRUST[later] >= self.TRUST[target]
+                        self.assertEqual("e-000010" not in {e.id for e in plan.events}, expected)
+                        self.assertEqual(plan.report.superseded, int(expected))
+
+    def test_a_store_keeps_what_words_tried_to_supersede(self):
+        for kind, store in self.stores(TierPolicy({FERRY: "COMPANION"})):
+            with self.subTest(kind):
+                fact = store.record(ev("引擎確認成立：mw_shallows_relit。", importance=8))
+                store.record(ev("玩家說：「燈根本沒點。」", origin="told", kind="utterance", supersedes=fact.id))
+                store.record(ev("燈又熄了。", origin="narrated", importance=4, supersedes=fact.id))
+                store.consolidate(FERRY, now_minute=100)
+                self.assertIn(fact.id, [e.id for e in store.events(FERRY)])
+                self.assertIn(f"（{fact.id}）", store.core(FERRY))
+
+
 class LogTrimTests(Stores):
     """consolidation.md is kept within MAX_LOG_BYTES by keeping the newest whole entries that fit (always the newest one)
     after a line that says older ones were cut; each entry is measured once and the log put together once, so the cost

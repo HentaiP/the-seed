@@ -308,3 +308,11 @@ could break one must go through its choke point.
   event's minute and turn, made and read from a ledger line, a recall's and a consolidation's clock on 2 stores) and
   `NumberBoundTests.test_a_ledger_line_past_the_bound_never_stops_a_return_or_a_consolidation` (a minute and a turn of
   10**400 in a ledger trimmed by its tier's cap).
+- **Words never remove what the engine confirmed or the author wrote.** An event is removed by `supersedes` only when
+  a later event of equal or higher trust names it: trust is `witnessed` and `authored` (what the engine confirmed,
+  what the pack's author wrote), then `inferred` (a conclusion of consolidation), then `told` and `narrated` (words
+  someone said, prose a model wrote); an earlier event, the event itself and an echo supersede nothing. Enforced at:
+  `theseed.memory.consolidation.superseded_ids` (`TRUST`, used by `plan_consolidation`). Held by:
+  `sdk/python/tests/test_memory.py` `SupersedesTests.test_only_a_later_event_of_equal_or_higher_trust_supersedes` (5 x
+  5 origins x later, earlier and itself: 75 cases) and
+  `SupersedesTests.test_a_store_keeps_what_words_tried_to_supersede` (2 stores).
