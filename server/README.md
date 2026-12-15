@@ -72,7 +72,7 @@ seed-server --root kernel/runtime/examples/mistweir --data ./seed-data
 
 - **基底**：`python:3.11-slim`，以多平台索引的 digest 釘住（amd64 與 arm64 同一個 digest）。
 - **多階段**：第一階段把套件建成 wheel，第二階段只裝 wheel（`--no-index`），不留建置工具與原始碼。
-- **非 root**：映像裡的使用者是 `10001:10001`；啟動腳本在 Linux 與 macOS 改用你自己的 uid／gid（有設 `SEED_UID`、`SEED_GID` 就用它們），所以 `/data` 裡的檔案（包括 token）是你的。容器絕不以 root 執行：兩者都不可以是 0，以 root 身分執行腳本時兩個都要設，否則停下；Windows 腳本不用環境裡繼承來的 `SEED_UID`、`SEED_GID`，只用 `-Uid`、`-Gid`（同樣不可以是 0），沒給就是映像的 `10001:10001`。
+- **非 root**：映像裡的使用者是 `10001:10001`；啟動腳本在 Linux 與 macOS 改用你自己的 uid／gid（有設 `SEED_UID`、`SEED_GID` 就用它們），所以 `/data` 裡的檔案（包括 token）是你的。容器絕不以 root 執行：兩者都不可以是 0，以 root 身分執行腳本時兩個都要設，否則停下；Windows 腳本不用環境裡繼承來的 `SEED_UID`、`SEED_GID`，自己明確設定：有給 `-Uid`、`-Gid` 就用（同樣不可以是 0），沒給就是映像的 `10001:10001`。三支腳本呼叫 `docker compose` 時一律指定 `--env-file server/compose.env`，所以 `compose.yaml` 旁邊即使有 `.env` 也不會被讀（它可能把使用者設成 root，或換掉專案名稱）。
 - **健康檢查**：`HEALTHCHECK` 每 30 秒問一次 `/health`，只有世界包稽核通過才算健康。
 
 掛載規則寫在 `compose.yaml`：
@@ -96,18 +96,18 @@ powershell -ExecutionPolicy Bypass -File server\run_windows.ps1 ... -ProtectData
 server/run_linux.sh down          # 停止並移除容器（run_mac.sh down；Windows：run_windows.ps1 -Down）
 ```
 
-三支腳本做同樣的事：**先檢查三個掛載來源，缺的、不合規定的全部列出來後停下**（結束碼 2，什麼都不啟動）：每個都必須是絕對路徑（Windows 是磁碟機開頭的 `C:\…`）、不含 `..`、是已存在的目錄；**data 不可以在 packs 或 config 裡面，也不可以包含它們**（用解析後的路徑比較，連結會跟過去；Windows 用最終路徑，junction 與 8.3 短名也算），不然容器可以經由可寫的 `/data` 改到唯讀的那兩個；容器的 uid／gid 不可以是 0（見上）；這些都在任何權限變更之前。**再檢查 data 目錄是不是只有你能讀寫**（見下）；映像不存在就從這個 checkout 建（`SEED_IMAGE` 可以改名字）；`docker compose up -d`；等健康檢查有結果；最後印出 token 的指紋與 token 檔的位置（`<data>/secrets/token`，自己去讀，當成 `Authorization: Bearer <token>` 送出）。Windows 版把 `C:\…` 轉成 Docker Desktop 用的 `/c/…`。埠預設 8765，用 `SEED_PORT` 改。想先試試看：把 `kernel/runtime/examples/mistweir` 當成 packs 掛進去，`/health` 就會是 `ok`。
+三支腳本做同樣的事：**先檢查三個掛載來源，缺的、不合規定的全部列出來後停下**（結束碼 2，什麼都不啟動）：每個都必須是絕對路徑（Windows 是磁碟機開頭的 `C:\…`）、不含 `..`、是已存在的目錄；**data 不可以在 packs 或 config 裡面，也不可以包含它們**（比的是每個目錄與它上面每一層目錄「是什麼」：Linux／macOS 用 `stat` 的裝置與 inode，Windows 用最終路徑上每一層的磁碟區序號與檔案 ID，不看路徑怎麼寫；連結、junction、8.3 短名、同一個目錄的另一個掛載點（bind mount）都算同一個），不然容器可以經由可寫的 `/data` 改到唯讀的那兩個；容器的 uid／gid 不可以是 0（見上）；這些都在任何權限變更之前。**再檢查 data 目錄是不是只有你能讀寫**（見下）；映像不存在就從這個 checkout 建（`SEED_IMAGE` 可以改名字）；`docker compose up -d`；等健康檢查有結果；最後印出 token 的指紋與 token 檔的位置（`<data>/secrets/token`，自己去讀，當成 `Authorization: Bearer <token>` 送出）。Windows 版把 `C:\…` 轉成 Docker Desktop 用的 `/c/…`。埠預設 8765，用 `SEED_PORT` 改。想先試試看：把 `kernel/runtime/examples/mistweir` 當成 packs 掛進去，`/health` 就會是 `ok`。
 
 **data 目錄必須只有你能讀寫。** token 放在 data 裡。容器裡的 token 是 0600、所在目錄 0700，但那是容器裡的權限：在 Docker Desktop for Windows 上，容器寫出的檔案在主機上直接沿用資料夾的存取清單（ACL），資料夾開放給誰，token 就開放給誰（實測過 `Everyone` 完全控制）。所以啟動前會先檢查：
 
 - Linux／macOS：data 目錄的權限若讓群組或其他人能進入或讀取（`mode & 077` 不是 0），就拒絕啟動，結束碼 2，並印出修正它的那一行：`chmod 700 '<data>'`。加 `--protect-data` 時腳本自己先執行這一行再啟動。
-- Windows：data 目錄的 ACL，以及已經存在的 `secrets` 目錄與 token 檔的 ACL，若有任何允許項目讓你、`SYSTEM`、`Administrators` 以外的人讀取或修改（讀、寫、附加、刪除、改存取清單或擁有者；只能寫的也算；`Everyone`、`Users`、`Authenticated Users` 等等；繼承來的、只套用到之後建立的檔案的也算），就拒絕啟動，結束碼 2，並依序印出修正它們的指令：data 目錄是 `icacls "<data>" /inheritance:r /grant:r "*<你的 SID>:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"`（用 SID 而不是帳戶名稱，任何語言的 Windows 都能用；資料夾裡已經有的檔案會跟著改用新的繼承）；`secrets` 目錄或 token 檔有自己的項目（或關掉了繼承）時是 `icacls "<那個路徑>" /reset`，改回從 data 繼承。加 `-ProtectData` 時腳本自己依序執行這些指令，再檢查一次才啟動。
+- Windows：先看 `secrets` 目錄與 token 檔是不是 junction 或連結（任何 reparse point 都拒絕，它指到哪裡都不讀也不改），再看 data、`secrets`、token 的擁有者是不是你、`SYSTEM` 或 `Administrators`（擁有者不管存取清單怎麼寫都能讓別人進來），不是就拒絕。接著，data 目錄的 ACL，以及已經存在的 `secrets` 目錄與 token 檔的 ACL，若有任何允許項目讓你、`SYSTEM`、`Administrators` 以外的人讀取或修改（讀、寫、附加、刪除或刪除子項目、改存取清單或擁有者；只能寫的也算；`Everyone`、`Users`、`Authenticated Users` 等等；繼承來的、只套用到之後建立的檔案的也算），就拒絕啟動，結束碼 2，並依序印出修正它們的指令：data 目錄是 `icacls "<data>" /inheritance:r /grant:r "*<你的 SID>:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"`（用 SID 而不是帳戶名稱，任何語言的 Windows 都能用；資料夾裡已經有的檔案會跟著改用新的繼承）；`secrets` 目錄有自己的項目（或關掉了繼承）時是 `icacls "<那個路徑>" /reset`，改回從 data 繼承。加 `-ProtectData` 時腳本自己依序執行這些指令（先改 data），再檢查一次才啟動。已經存在的 token，若它本身或 `secrets` 目錄讓別人能讀寫，就視為可能已經外洩：不再使用（`-ProtectData` 也一樣），腳本印出刪除它的指令 `Remove-Item -LiteralPath "<data>\secrets\token"`，下次啟動會重新產生一個只有你能用的 token。
 
 **停止：** `run_linux.sh down`、`run_mac.sh down`、`run_windows.ps1 -Down` 執行 `docker compose -f server/compose.yaml down --remove-orphans`。compose 檔裡三個掛載變數是必填的，直接下 `docker compose down` 會因為沒設定它們而失敗；停止模式會自己給它們一個值（停止時不掛載任何東西，所以不必是真的目錄），三個目錄就算已經刪掉了也停得下來。
 
 **Windows PowerShell 5.1：** 輸出被轉向時（例如從別的程式或遠端執行），5.1 會把原生指令寫到 stderr 的每一行變成錯誤紀錄，在 `$ErrorActionPreference = "Stop"` 之下第一行就會讓腳本中止；docker 的建置與 compose 進度、還有「No such image」都寫在 stderr。所以 `run_windows.ps1` 的每一個原生指令（docker、icacls）都經過 `Invoke-Native`／`Get-NativeOutput`：只在那一次呼叫改用 `Continue`，stderr 照原文印出，成功與否只看結束碼；`Stop` 只留給 PowerShell 自己的 cmdlet。
 
-`server/tests/test_run_scripts.py` 用一個假的 `docker`（照真的 docker 的方式寫 stderr、照測試指定的結束碼結束）跑三支腳本：缺掛載、路徑規則（相對路徑、`..`、data 與 packs／config 重疊，含經由連結或 junction 的）、容器的 uid／gid（root、0、Windows 繼承來的環境變數）、data 權限（Linux／macOS 的 mode，Windows 的 ACL：讀取與修改、已經存在的 `secrets` 目錄與 token，含 `-ProtectData` 之後資料夾裡原有的檔案）、建置與啟動的順序和參數、建置或啟動失敗、不健康、停止模式（三個目錄都刪掉了也一樣）。Windows 上用 `powershell.exe`（5.1）跑，有安裝 `pwsh` 也跑一次；CI 的三個平台都會跑它。
+`server/tests/test_run_scripts.py` 用一個假的 `docker`（照真的 docker 的方式寫 stderr、照測試指定的結束碼結束）跑三支腳本：缺掛載、路徑規則（相對路徑、`..`、data 與 packs／config 重疊，含經由連結、junction 或 bind mount 的）、`compose.yaml` 旁的 `.env` 不被讀、容器的 uid／gid（root、0、Windows 繼承來的環境變數）、data 權限（Linux／macOS 的 mode，Windows 的 ACL：讀取與修改、已經存在的 `secrets` 目錄與 token、junction、擁有者、可能外洩的 token，含 `-ProtectData` 之後資料夾裡原有的檔案）、建置與啟動的順序和參數、建置或啟動失敗、不健康、停止模式（三個目錄都刪掉了也一樣）。Windows 上用 `powershell.exe`（5.1）跑，有安裝 `pwsh` 也跑一次；CI 的三個平台都會跑它。
 
 起來之後可以從主機檢查一遍（只用標準庫）：`python server/check_server.py --token-file <data>/secrets/token`（`--port` 預設 8765）會問 `/health`、確認沒帶 token 的請求被拒（這兩步沒照預期就停下，不會把 token 送給埠上的其他東西）、開一個 session、列出工具、驗證 `zones/zone-001`，全部照預期才是結束碼 0。CI 的 docker 工作就是這樣檢查映像的，另外也確認缺掛載來源與 data 開放給別人時都不會啟動，最後刪掉三個目錄再用 `run_linux.sh down` 停止。
 

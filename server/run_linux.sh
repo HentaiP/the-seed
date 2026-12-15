@@ -7,20 +7,23 @@
 # PACKS is the world-pack root (read only at /packs), CONFIG a directory that may hold server.json (read only at /config),
 # DATA the one writable directory (/data: the token, later the saves). Each is given as an absolute path without a ..
 # component, and all three must already exist: every missing or refused one is listed and nothing is started. DATA may
-# neither lie inside PACKS or CONFIG nor hold one of them (compared by their resolved paths, links followed): through
+# neither lie inside PACKS or CONFIG nor hold one of them (compared by what each directory and every directory above it
+# is, its device and inode, never by how it is spelled: another mount of the same directory is that directory): through
 # the writable /data the container could change what it may only read. DATA keeps the token, so it must be yours alone:
 # a DATA that its group or others may enter or read (mode & 077) is refused with the one chmod that fixes it, and
 # --protect-data runs that chmod first (after every check above). The image is built from this checkout when it is not
 # there yet (SEED_IMAGE names it), the container runs as you (so the token is yours to read), or as SEED_UID:SEED_GID
 # when they are given, and never as root: run as root, the script needs SEED_UID and SEED_GID, neither 0. It is
 # published on 127.0.0.1:SEED_PORT (default 8765), and the token's fingerprint is printed with where to read the token
-# itself. `down` runs docker compose down --remove-orphans: it needs none of the three
-# directories, which may be gone by then.
+# itself. Every docker compose call names the bundle's compose.env as its env file, so a .env beside compose.yaml is
+# never read (it could set the user to root or rename the project). `down` runs docker compose down --remove-orphans: it
+# needs none of the three directories, which may be gone by then.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 REPO=$(dirname "$HERE")
 NAME=run_linux.sh
 IMAGE=${SEED_IMAGE:-the-seed/seed-server:0.1.0}
+ENV_FILE="$HERE/compose.env"     # the only env file compose reads: never a .env beside compose.yaml
 USAGE="usage: $NAME [--protect-data] PACKS CONFIG DATA | $NAME down"
 
 protect=0
@@ -61,7 +64,7 @@ if [ "$count" -eq 1 ] && [ "$first" = down ]; then
     # path satisfies them (the directories may be gone by now)
     status=0
     SEED_PACKS=/nonexistent/seed-packs SEED_CONFIG=/nonexistent/seed-config SEED_DATA=/nonexistent/seed-data \
-        SEED_IMAGE=$IMAGE docker compose -f "$HERE/compose.yaml" down --remove-orphans || status=$?
+        SEED_IMAGE=$IMAGE docker compose -f "$HERE/compose.yaml" --env-file "$ENV_FILE" down --remove-orphans || status=$?
     if [ "$status" -ne 0 ]; then
         echo "$NAME: docker compose down failed (exit code $status)" >&2
         exit "$status"
@@ -119,18 +122,42 @@ SEED_CONFIG=$(cd "$CONFIG" && pwd -P)
 SEED_DATA=$(cd "$DATA" && pwd -P)
 
 # DATA is the one writable mount: it may neither lie inside a read-only one nor hold one, or the container could change
-# the packs or the configuration through /data. The paths are the resolved ones (links followed).
-within() {    # within A B: A is B or lies below it
-    [ "$2" = / ] && return 0
-    case "$1/" in
-        "$2"/*) return 0 ;;
-    esac
-    return 1
+# the packs or the configuration through /data. Directories are compared by what they are, never by how they are
+# spelled: the device and inode of each (stat, links followed) and of every directory above it. Another mount of the
+# same directory, or of one above it (a bind mount), is that directory still.
+if stat -L -c '%d:%i' / >/dev/null 2>&1; then
+    identity() { stat -L -c '%d:%i' "$1"; }     # GNU stat
+else
+    identity() { stat -L -f '%d:%i' "$1"; }     # BSD stat (macOS)
+fi
+chain() {     # chain DIR: the identity of DIR and of every directory above it, one a line; fails when one cannot be read
+    d=$1
+    while :; do
+        id=$(identity "$d" 2>/dev/null) || return 1
+        case $id in ''|*[!0-9:]*) return 1 ;; esac
+        printf '%s\n' "$id"
+        [ "$d" = / ] && return 0
+        d=$(dirname "$d")
+    done
+}
+for dir in "$SEED_DATA" "$SEED_PACKS" "$SEED_CONFIG"; do
+    if ! chain "$dir" >/dev/null; then
+        printf '%s: what %s is (its device and inode, or those of a directory above it) cannot be read, so it cannot be compared with the other mounts; nothing was started.\n' \
+            "$NAME" "$dir" >&2
+        exit 2
+    fi
+done
+data_chain=$(chain "$SEED_DATA")
+data_id=$(printf '%s\n' "$data_chain" | head -n 1)
+within() {    # within CHAIN ID: ID is one of the identities of CHAIN (the directory itself or one above it)
+    printf '%s\n' "$1" | grep -qxF "$2"
 }
 overlap=0
 for label in packs config; do
     if [ "$label" = packs ]; then other=$SEED_PACKS; else other=$SEED_CONFIG; fi
-    if within "$SEED_DATA" "$other" || within "$other" "$SEED_DATA"; then
+    other_chain=$(chain "$other")
+    other_id=$(printf '%s\n' "$other_chain" | head -n 1)
+    if within "$data_chain" "$other_id" || within "$other_chain" "$data_id"; then
         printf '%s: the data directory %s and the %s directory %s overlap: the writable mount may neither lie inside a read-only one nor hold one; nothing was started.\n' \
             "$NAME" "$SEED_DATA" "$label" "$other" >&2
         overlap=1
@@ -198,8 +225,8 @@ export SEED_PACKS SEED_CONFIG SEED_DATA SEED_UID SEED_GID SEED_PORT SEED_IMAGE
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
     docker build -f "$HERE/Dockerfile" -t "$IMAGE" "$REPO"
 fi
-docker compose -f "$HERE/compose.yaml" up -d
-container=$(docker compose -f "$HERE/compose.yaml" ps -q seed-server)
+docker compose -f "$HERE/compose.yaml" --env-file "$ENV_FILE" up -d
+container=$(docker compose -f "$HERE/compose.yaml" --env-file "$ENV_FILE" ps -q seed-server)
 status=starting
 tries=0
 while [ "$tries" -lt 90 ]; do
@@ -214,6 +241,6 @@ if [ -r "$token" ]; then
     echo "token fingerprint: $(sha256sum < "$token" | cut -c1-8) (the server's log shows the same)"
     echo "the token itself is in $token: read it there and send it as the header 'Authorization: Bearer <token>'"
 else
-    echo "the token is not there yet; see: docker compose -f $HERE/compose.yaml logs" >&2
+    echo "the token is not there yet; see: docker compose -f $HERE/compose.yaml --env-file $ENV_FILE logs" >&2
 fi
 [ "$status" = healthy ]

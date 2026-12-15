@@ -9,19 +9,27 @@
 # Packs is the world-pack root (read only at /packs), Config a directory that may hold server.json (read only at /config),
 # Data the one writable directory (/data: the token, later the saves). Each is given as an absolute path on a drive
 # (C:\...) without a .. component, and all three must already exist: every missing or refused one is listed and nothing
-# is started. Data may neither lie inside Packs or Config nor hold one of them (compared by their final paths, links and
-# junctions followed): through the writable /data the container could change what it may only read. Data keeps the token, and on Docker Desktop a file the container writes there takes the
-# directory's own access list, so Data must be yours alone, and so must Data\secrets and Data\secrets\token when they
-# are there already: an allow entry that lets anyone but you, SYSTEM and Administrators read or change one of them
-# (Everyone, Users, Authenticated Users, ...; a write-only one counts) is refused with the icacls commands that fix it (by
-# SID, so they work in any language: for Data inherited entries off, explicit ones of those accounts removed, full
-# control for you, SYSTEM and Administrators; for the secrets directory or the token with entries of its own, /reset
-# back to what it inherits from Data), and -ProtectData runs them first (after every check above). The container runs
-# as the image's own user (10001:10001), or as -Uid/-Gid when they are given (neither may be 0, root): SEED_UID and
-# SEED_GID inherited from the environment are not used. The paths are handed to Docker Desktop as /c/... (C:\...
-# converted). The image is built from this checkout when it is not there yet (SEED_IMAGE names it), the container
-# is published on 127.0.0.1:SEED_PORT (default 8765), and the token's fingerprint is printed with where to read the token
-# itself. -Down runs docker compose down --remove-orphans: it needs none of the three directories, which may be gone.
+# is started. Data may neither lie inside Packs or Config nor hold one of them (compared by what each directory and every
+# directory above it is, its volume and file id, never by how it is spelled: links, junctions, 8.3 names and other
+# mounts of one volume are that directory still): through the writable /data the container could change what it may
+# only read. Data keeps the token, and on Docker Desktop a file the container writes there takes the directory's own
+# access list, so Data must be yours alone, and so must Data\secrets and Data\secrets\token when they are there already.
+# Before any access list is read or changed, Data\secrets and its token must be what they say (a junction or another
+# reparse point there is refused: it could send the look, or the repair, anywhere), and Data, the secrets directory and
+# the token must be owned by you, SYSTEM or Administrators (an owner can let anyone in, whatever the list says). An allow
+# entry that lets anyone but you, SYSTEM and Administrators read or change one of them (Everyone, Users, Authenticated
+# Users, ...; a write-only one counts) is refused with the icacls commands that fix it (by SID, so they work in any
+# language: for Data inherited entries off, explicit ones of those accounts removed, full control for you, SYSTEM and
+# Administrators; for the secrets directory with entries of its own, /reset back to what it inherits from Data), and
+# -ProtectData runs them first (after every check above), Data first. A token that is there already while it, or the
+# secrets directory, lets others in is taken as known to them: it is never used again, -ProtectData included, and the
+# script says how to delete it (a new one is made on the next start). The container runs as the image's own user
+# (10001:10001, set explicitly), or as -Uid/-Gid when they are given (neither may be 0, root): SEED_UID and SEED_GID
+# inherited from the environment are not used, and every docker compose call names the bundle's compose.env as its env
+# file, so a .env beside compose.yaml is never read. The paths are handed to Docker Desktop as /c/... (C:\... converted).
+# The image is built from this checkout when it is not there yet (SEED_IMAGE names it), the container is published on
+# 127.0.0.1:SEED_PORT (default 8765), and the token's fingerprint is printed with where to read the token itself. -Down
+# runs docker compose down --remove-orphans: it needs none of the three directories, which may be gone.
 #
 # Windows PowerShell 5.1 turns what a native command writes to stderr into error records once its output is redirected,
 # and under $ErrorActionPreference = "Stop" the first of them ends the script: docker writes its progress there, and "No
@@ -44,6 +52,7 @@ $Here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Repo = Split-Path -Parent $Here
 $Image = if ($env:SEED_IMAGE) { $env:SEED_IMAGE } else { "the-seed/seed-server:0.1.0" }
 $Compose = Join-Path $Here "compose.yaml"
+$EnvFile = Join-Path $Here "compose.env"      # the only env file compose reads: never a .env beside compose.yaml
 
 function ConvertTo-NativeText($Item) {
     # One line a native command printed, as text. Windows PowerShell 5.1 hands each stderr line back as an error record
@@ -104,7 +113,7 @@ if ($Down) {
     $env:SEED_CONFIG = "/nonexistent/seed-config"
     $env:SEED_DATA = "/nonexistent/seed-data"
     $env:SEED_IMAGE = $Image
-    $code = Invoke-Native docker @("compose", "-f", $Compose, "down", "--remove-orphans")
+    $code = Invoke-Native docker @("compose", "-f", $Compose, "--env-file", $EnvFile, "down", "--remove-orphans")
     if ($code -ne 0) { Stop-Script "docker compose down failed (exit code $code)" $code }
     Write-Output "seed-server: stopped and removed (docker compose down)"
     exit 0
@@ -136,8 +145,9 @@ if ($missing.Count -gt 0) {
 if ($refused.Count -gt 0 -or $missing.Count -gt 0) { exit 2 }
 
 # Data is the one writable mount: it may neither lie inside a read-only one nor hold one, or the container could change
-# the packs or the configuration through /data. Each directory is compared by its final path (what an open handle of it
-# is: links, junctions and 8.3 names resolved), without regard to case.
+# the packs or the configuration through /data. Each directory is compared by what it is, never by how it is spelled:
+# the volume serial number and file id of the directory and of every directory above it on its final path (what an open
+# handle of it is: links, junctions and 8.3 names resolved).
 Add-Type -Namespace SeedRun -Name FinalPath -MemberDefinition @'
 [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
 public static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name, uint access, uint share,
@@ -145,11 +155,23 @@ public static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(stri
 [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
 public static extern uint GetFinalPathNameByHandleW(Microsoft.Win32.SafeHandles.SafeFileHandle handle,
     System.Text.StringBuilder path, uint size, uint flags);
+[StructLayout(LayoutKind.Sequential)]
+public struct FileInformation {
+    public uint Attributes, CreationLow, CreationHigh, AccessLow, AccessHigh, WriteLow, WriteHigh;
+    public uint VolumeSerialNumber, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+}
+[DllImport("kernel32.dll", SetLastError = true)]
+public static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle handle,
+    out FileInformation information);
 '@
 
-function Get-FinalPath([string]$Path) {
+function Open-Directory([string]$Path) {
     # FILE_READ_ATTRIBUTES, every sharing mode, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS (what opens a directory)
-    $handle = [SeedRun.FinalPath]::CreateFileW($Path, 0x80, 7, [IntPtr]::Zero, 3, 0x02000000, [IntPtr]::Zero)
+    return [SeedRun.FinalPath]::CreateFileW($Path, 0x80, 7, [IntPtr]::Zero, 3, 0x02000000, [IntPtr]::Zero)
+}
+
+function Get-FinalPath([string]$Path) {
+    $handle = Open-Directory $Path
     if ($handle.IsInvalid) { Stop-Script "$Path cannot be opened to compare it with the other mounts; nothing was started" }
     try {
         $buffer = New-Object System.Text.StringBuilder 32768
@@ -161,36 +183,61 @@ function Get-FinalPath([string]$Path) {
     }
 }
 
-function Test-Within([string]$Inner, [string]$Outer) {
-    # $Inner is $Outer or lies below it
-    return ($Inner.TrimEnd('\') + '\').StartsWith($Outer.TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase)
+function Get-Identity([string]$Path) {
+    # The volume serial number and file id of the directory $Path names, or $null when it cannot be read.
+    $handle = Open-Directory $Path
+    if ($handle.IsInvalid) { return $null }
+    try {
+        $information = New-Object SeedRun.FinalPath+FileInformation
+        if (-not [SeedRun.FinalPath]::GetFileInformationByHandle($handle, [ref]$information)) { return $null }
+        return ("{0:x8}:{1:x8}{2:x8}" -f $information.VolumeSerialNumber, $information.IndexHigh, $information.IndexLow)
+    } finally {
+        $handle.Dispose()
+    }
 }
 
-$final = @{}
+function Get-Chain([string]$Path) {
+    # The identity of the directory $Path names and of every directory above it on its final path, itself first.
+    $current = (Get-FinalPath $Path).TrimEnd('\')
+    $chain = @()
+    while ($true) {
+        $root = $current -match '^\\\\\?\\[A-Za-z]:$' -or $current -match '^\\\\\?\\UNC\\[^\\]+\\[^\\]+$'
+        $id = Get-Identity $(if ($root) { $current + '\' } else { $current })
+        if (-not $id) { Stop-Script "what $Path is (its file id, or that of a directory above it) cannot be read, so it cannot be compared with the other mounts; nothing was started" }
+        $chain += $id
+        $cut = $current.LastIndexOf('\')
+        if ($root -or $cut -lt 0) { return ,$chain }
+        $current = $current.Substring(0, $cut)
+    }
+}
+
+$chains = @{}
 foreach ($mount in @(@("packs", $Packs), @("config", $Config), @("data", $Data))) {
-    $final[$mount[0]] = Get-FinalPath (Resolve-Path -LiteralPath $mount[1]).ProviderPath
+    $chains[$mount[0]] = Get-Chain (Resolve-Path -LiteralPath $mount[1]).ProviderPath
 }
 $overlap = $false
 foreach ($mount in @(@("packs", $Packs), @("config", $Config))) {
     $label, $value = $mount
-    if ((Test-Within $final["data"] $final[$label]) -or (Test-Within $final[$label] $final["data"])) {
+    if (($chains["data"] -contains $chains[$label][0]) -or ($chains[$label] -contains $chains["data"][0])) {
         [Console]::Error.WriteLine("${Name}: the data directory $Data and the $label directory $value overlap: the writable mount may neither lie inside a read-only one nor hold one; nothing was started.")
         $overlap = $true
     }
 }
 if ($overlap) { exit 2 }
 
-# The container runs as the image's own user unless -Uid/-Gid name another, and never as root: SEED_UID and SEED_GID
-# inherited from the environment are dropped.
-Remove-Item Env:SEED_UID, Env:SEED_GID -ErrorAction SilentlyContinue
+# The container never runs as root: as -Uid/-Gid when they are given, otherwise as the image's own user, 10001:10001,
+# said explicitly: SEED_UID and SEED_GID inherited from the environment are never used (and compose reads no .env).
+$ids = @{ "SEED_UID" = "10001"; "SEED_GID" = "10001" }
 foreach ($pair in @(@("Uid", $Uid, "SEED_UID"), @("Gid", $Gid, "SEED_GID"))) {
     $label, $value, $variable = $pair
     if (-not $PSBoundParameters.ContainsKey($label)) { continue }
     if ($value -notmatch '^[1-9][0-9]{0,9}$') {
         Stop-Script "-$label must be a number other than 0 (root), not '$value'; nothing was started"
     }
-    Set-Item -LiteralPath "Env:$variable" -Value $value
+    $ids[$variable] = $value
 }
+$env:SEED_UID = $ids["SEED_UID"]
+$env:SEED_GID = $ids["SEED_GID"]
 
 # Data keeps the token: nobody but you, SYSTEM and Administrators may read or change it, what it holds, or the token.
 $DataPath = (Resolve-Path -LiteralPath $Data).ProviderPath
@@ -198,6 +245,31 @@ $Me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $Grants = @("*${Me}:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F")
 $SecretsPath = Join-Path $DataPath "secrets"
 $TokenPath = Join-Path $SecretsPath "token"
+$Trusted = @($Me, "S-1-5-18", "S-1-5-32-544")       # you, SYSTEM, Administrators
+
+function Get-Attributes([string]$Path) {
+    # The attributes of what $Path names itself (a junction or a link at the end is not followed), $null when nothing
+    # is there.
+    try {
+        return [System.IO.File]::GetAttributes($Path)
+    } catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] {
+        return $null
+    } catch {
+        Stop-Script "$Path cannot be looked at ($($_.Exception.GetType().Name)); nothing was started"
+    }
+}
+
+function Assert-NoReparsePoint {
+    # On the way from Data to the token, the secrets directory and the token must be what they say: a junction or a link
+    # (any reparse point) there could send the look at an access list, or its repair, anywhere. Nothing it leads to is
+    # looked at or changed.
+    foreach ($path in @($SecretsPath, $TokenPath)) {
+        $attributes = Get-Attributes $path
+        if ($null -ne $attributes -and ($attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+            Stop-Script "$path is a junction or a link (a reparse point): what it leads to is neither looked at nor changed. Remove it (the server makes what it needs there); nothing was started"
+        }
+    }
+}
 # What lets an account read or change a file or what a directory holds: read, write and append data (list, add a file,
 # add a directory), delete a child, delete, change the access list or the owner, and the generic rights that include
 # one of them (all, write, read).
@@ -261,7 +333,40 @@ function Get-Exposure {
     return ,$exposed
 }
 
+Assert-NoReparsePoint
+
+# Data, the secrets directory and the token are owned by you, SYSTEM or Administrators: an owner can let anyone in,
+# whatever the access list says.
+foreach ($path in @($DataPath, $SecretsPath, $TokenPath)) {
+    if ($path -ne $DataPath -and $null -eq (Get-Attributes $path)) { continue }
+    try {
+        $owner = (Get-Acl -LiteralPath $path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    } catch {
+        Stop-Script "the owner of $path cannot be read ($($_.Exception.GetType().Name)); nothing was started"
+    }
+    if ($Trusted -notcontains $owner) {
+        $account = Get-AccountName $owner
+        if ($path -eq $DataPath) {
+            Stop-Script "$path is owned by $account ($owner), who can let anyone in whatever its access list says: make it yours (takeown /F `"$path`") and run again; nothing was started"
+        }
+        Stop-Script "$path is owned by $account ($owner), who may have read or replaced the token: delete it (Remove-Item -LiteralPath `"$path`" -Recurse -Force) and a new token is made, yours alone, on the next start; nothing was started"
+    }
+}
 $exposed = Get-Exposure
+# A token that is there already while it, or the secrets directory, lets others in may be known to them: it is never
+# used again, -ProtectData included (fixing the list now would not make it secret again).
+if ($null -ne (Get-Attributes $TokenPath)) {
+    $known = @($exposed | Where-Object { $_.Path -ne $DataPath })
+    if ($known.Count -gt 0) {
+        foreach ($item in $known) {
+            $who = ($item.Others | ForEach-Object { "$(Get-AccountName $_.Sid) ($($_.Sid))" }) -join ", "
+            [Console]::Error.WriteLine("${Name}: $($item.Path) lets others read or change it ($who), so the token in $TokenPath may be known to them already; nothing was started.")
+        }
+        [Console]::Error.WriteLine("A token others could read is never used again, -ProtectData included. Delete it with this command; a new one, yours alone, is made on the next start:")
+        [Console]::Error.WriteLine("  Remove-Item -LiteralPath `"$TokenPath`"")
+        exit 2
+    }
+}
 if ($exposed.Count -gt 0) {
     $fixes = @($exposed | Where-Object { $_.Arguments.Count -gt 0 })
     if (-not $ProtectData) {
@@ -274,7 +379,8 @@ if ($exposed.Count -gt 0) {
         foreach ($item in $fixes) { [Console]::Error.WriteLine("  $(Format-Command $item.Arguments)") }
         exit 2
     }
-    foreach ($item in $fixes) {
+    foreach ($item in $fixes) {           # Data first: once it is yours alone, nobody else can put anything below it
+        if ($item.Path -ne $DataPath) { Assert-NoReparsePoint }       # looked at again right before it is changed
         $code = Invoke-Native icacls $item.Arguments -Quiet
         if ($code -ne 0) { Stop-Script "icacls could not change the access list of $($item.Path) (exit code $code); nothing was started" }
     }
@@ -301,9 +407,9 @@ if ((Invoke-Native docker @("image", "inspect", $Image) -Quiet) -ne 0) {
     $code = Invoke-Native docker @("build", "-f", (Join-Path $Here "Dockerfile"), "-t", $Image, $Repo)
     if ($code -ne 0) { Stop-Script "docker build failed (exit code $code)" $code }
 }
-$code = Invoke-Native docker @("compose", "-f", $Compose, "up", "-d")
+$code = Invoke-Native docker @("compose", "-f", $Compose, "--env-file", $EnvFile, "up", "-d")
 if ($code -ne 0) { Stop-Script "docker compose up failed (exit code $code)" $code }
-$found = Get-NativeOutput docker @("compose", "-f", $Compose, "ps", "-q", "seed-server")
+$found = Get-NativeOutput docker @("compose", "-f", $Compose, "--env-file", $EnvFile, "ps", "-q", "seed-server")
 $container = $found.Lines | Select-Object -First 1
 if ($found.Code -ne 0 -or -not $container) { Stop-Script "no seed-server container after docker compose up (exit code $($found.Code))" 1 }
 $status = "starting"
@@ -320,7 +426,7 @@ if (Test-Path -LiteralPath $token -PathType Leaf) {
     Write-Output "token fingerprint: $fingerprint (the server's log shows the same)"
     Write-Output "the token itself is in ${token}: read it there and send it as the header 'Authorization: Bearer <token>'"
 } else {
-    [Console]::Error.WriteLine("the token is not there yet; see: docker compose -f $Compose logs")
+    [Console]::Error.WriteLine("the token is not there yet; see: docker compose -f $Compose --env-file $EnvFile logs")
 }
 if ($status -ne "healthy") { exit 1 }
 exit 0

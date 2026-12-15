@@ -30,6 +30,8 @@ sys.dont_write_bytecode = True
 
 SERVER = Path(__file__).resolve().parents[1]
 COMPOSE = SERVER / "compose.yaml"
+ENV_FILE = SERVER / "compose.env"
+BUNDLE = ("run_linux.sh", "run_mac.sh", "run_windows.ps1", "compose.yaml", "compose.env", "Dockerfile")
 WINDOWS = os.name == "nt"
 TOKEN = b"stand-in-token-6f1e2d"
 STANDIN = r'''
@@ -39,10 +41,27 @@ from pathlib import Path
 state = Path(os.environ["SEED_STANDIN"])
 plan = json.loads((state / "plan.json").read_text(encoding="utf-8"))
 argv = sys.argv[1:]
-seen = {k: os.environ.get(k) for k in ("SEED_PACKS", "SEED_CONFIG", "SEED_DATA", "SEED_IMAGE", "SEED_PORT", "SEED_UID",
-                                       "SEED_GID")}
+# compose's own options come before its command; like compose, without --env-file the .env beside the (first) compose
+# file is read, and a variable of the environment wins over one of the file
+options, rest = {}, argv[1:] if argv[:1] == ["compose"] else []
+while len(rest) > 1 and rest[0] in ("-f", "--file", "--env-file", "-p", "--project-name", "--project-directory"):
+    options.setdefault(rest[0], rest[1])
+    rest = rest[2:]
+effective, env_file = dict(os.environ), None
+if argv[:1] == ["compose"]:
+    env_file = options.get("--env-file") or os.path.join(os.path.dirname(options.get("-f", "")) or ".", ".env")
+    if os.path.isfile(env_file):
+        for line in open(env_file, encoding="utf-8"):
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                key, value = line.split("=", 1)
+                effective.setdefault(key.strip(), value.strip())
+    else:
+        env_file = None
+seen = {k: effective.get(k) for k in ("SEED_PACKS", "SEED_CONFIG", "SEED_DATA", "SEED_IMAGE", "SEED_PORT", "SEED_UID",
+                                      "SEED_GID", "COMPOSE_PROJECT_NAME")}
 with open(state / "calls.jsonl", "a", encoding="utf-8") as log:
-    log.write(json.dumps({"argv": argv, "env": seen}) + "\n")
+    log.write(json.dumps({"argv": argv, "env": seen, "env_file": env_file, "command": rest[:1]}) + "\n")
 
 
 def answer(code, out=(), err=()):
@@ -62,20 +81,20 @@ if argv[:2] == ["image", "inspect"]:
 if argv[:1] == ["build"]:
     answer(plan.get("build", 0), err=['#0 building with "default" instance using docker driver', "",
                                       "#1 [internal] load build definition from Dockerfile", "#1 DONE 0.0s", ""])
-if argv[:2] == ["compose", "-f"] and len(argv) > 3:
-    unset = [k for k in ("SEED_PACKS", "SEED_CONFIG", "SEED_DATA") if not os.environ.get(k)]
+if argv[:1] == ["compose"] and "-f" in options and rest:
+    unset = [k for k in ("SEED_PACKS", "SEED_CONFIG", "SEED_DATA") if not effective.get(k)]
     if unset:
         answer(1, err=["error while interpolating services.seed-server.volumes.[]: required variable "
                        + unset[0] + " is missing a value"])
-    if argv[3] == "up":
+    if rest[0] == "up":
         if plan.get("up", 0) == 0 and plan.get("token"):
             Path(plan["token"]).parent.mkdir(parents=True, exist_ok=True)
             Path(plan["token"]).write_bytes(TOKEN)
         answer(plan.get("up", 0), err=["", " Network the-seed_default  Created", "",
                                        " Container the-seed-seed-server-1  Started"])
-    if argv[3] == "ps":
+    if rest[0] == "ps":
         answer(0, out=["0123456789ab"])
-    if argv[3] == "down":
+    if rest[0] == "down":
         answer(plan.get("down", 0), err=[" Container the-seed-seed-server-1  Removed", "",
                                          " Network the-seed_default  Removed"])
 if argv[:2] == ["inspect", "--format"]:
@@ -91,6 +110,8 @@ def calls_of(state: Path) -> list[dict]:
 
 class ScriptCase(unittest.TestCase):
     """A temporary directory with packs/, config/ and data/ (data yours alone), and a stand-in docker first on PATH."""
+
+    server = SERVER                 # where the scripts run from (a copy of the bundle, for a test that plants a file)
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="seed-run-")
@@ -169,13 +190,29 @@ class ScriptCase(unittest.TestCase):
 
     # ------------------------------------------------------------------ what every script does
 
+    def compose(self, *command: str) -> list[str]:
+        """A docker compose call as every script makes it: the bundle's compose file and its own env file, never a .env."""
+        return ["compose", "-f", str(self.server / "compose.yaml"), "--env-file", str(self.server / "compose.env"),
+                *command]
+
+    def bundle(self) -> Path:
+        """A copy of the server bundle (the scripts, compose.yaml, compose.env, the Dockerfile) that the scripts then run
+        from, for a test that plants a file beside them."""
+        copy = self.root / "bundle" / "server"
+        copy.mkdir(parents=True)
+        for name in BUNDLE:
+            shutil.copy2(SERVER / name, copy / name)
+        self.server = copy
+        return copy
+
     def check_started(self, code, out, err, calls, *, built=True):
         self.assertEqual(code, 0, out + err)
-        kinds = [" ".join(c["argv"][:1] if c["argv"][0] != "compose" else c["argv"][3:4]) for c in calls]
+        kinds = [" ".join(c["argv"][:1] if c["argv"][0] != "compose" else c["command"]) for c in calls]
         self.assertEqual(kinds, ["image", *(["build"] if built else []), "up", "ps", "inspect"])
         self.assertEqual(calls[0]["argv"], ["image", "inspect", "the-seed/seed-server:0.1.0"])
         up = calls[-3]
-        self.assertEqual(up["argv"], ["compose", "-f", str(COMPOSE), "up", "-d"])
+        self.assertEqual(up["argv"], self.compose("up", "-d"))
+        self.assertEqual(up["env_file"], str(self.server / "compose.env"))
         self.assertEqual((up["env"]["SEED_IMAGE"], up["env"]["SEED_PORT"]), ("the-seed/seed-server:0.1.0", "8765"))
         self.assertIn("seed-server: healthy, MCP at http://127.0.0.1:8765/mcp", out)
         self.assertIn(f"token fingerprint: {hashlib.sha256(TOKEN).hexdigest()[:8]}", out)
@@ -247,19 +284,36 @@ class ScriptCase(unittest.TestCase):
         self.assertEqual([c["argv"][0] for c in calls], ["image", "build"])
         code, _, err, calls = self.run_script(self.start_args(), image="present", up=1)
         self.assertNotEqual(code, 0)
-        self.assertEqual([c["argv"][:4] for c in calls][-1], ["compose", "-f", str(COMPOSE), "up"])
+        self.assertEqual(calls[-1]["argv"], self.compose("up", "-d"))
 
     def test_an_unhealthy_server_is_a_failure(self):
         code, out, _, _ = self.run_script(self.start_args(), image="present", health="unhealthy")
         self.assertEqual(code, 1)
         self.assertIn("seed-server: unhealthy", out)
 
+    def test_a_stray_env_file_beside_compose_yaml_is_never_read(self):
+        """docker compose reads a .env beside its compose file unless it is given another env file: one planted in the
+        bundle could make the container run as root, rename the project or change the image. Every compose call of the
+        scripts names the bundle's own compose.env, and the user the container runs as is never 0."""
+        server = self.bundle()
+        (server / ".env").write_text("SEED_UID=0\nSEED_GID=0\nSEED_PORT=1\nSEED_IMAGE=planted/image\n"
+                                     "COMPOSE_PROJECT_NAME=planted\n", encoding="utf-8")
+        code, out, err, calls = self.run_script(self.start_args())
+        up = self.check_started(code, out, err, calls)
+        self.assertEqual(up["env"]["COMPOSE_PROJECT_NAME"], None)
+        self.assertNotIn(up["env"]["SEED_UID"], (None, "0"))
+        self.assertNotIn(up["env"]["SEED_GID"], (None, "0"))
+        code, out, err, calls = self.run_script(self.down_args())
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual([(c["argv"], c["env_file"], c["env"]["COMPOSE_PROJECT_NAME"]) for c in calls],
+                         [(self.compose("down", "--remove-orphans"), str(server / "compose.env"), None)])
+
     def test_down_needs_none_of_the_directories(self):
         for path in self.dirs.values():
             shutil.rmtree(path)
         code, out, err, calls = self.run_script(self.down_args())
         self.assertEqual(code, 0, out + err)
-        self.assertEqual([c["argv"] for c in calls], [["compose", "-f", str(COMPOSE), "down", "--remove-orphans"]])
+        self.assertEqual([c["argv"] for c in calls], [self.compose("down", "--remove-orphans")])
         self.assertTrue(all(calls[0]["env"][k] for k in ("SEED_PACKS", "SEED_CONFIG", "SEED_DATA")))
         self.assertIn("seed-server: stopped and removed", out)
         code, out, err, calls = self.run_script(self.down_args(), down=1)
@@ -276,7 +330,7 @@ class ShellScript(ScriptCase):
     script = ""
 
     def command(self, args):
-        return ["sh", str(SERVER / self.script), *args]
+        return ["sh", str(self.server / self.script), *args]
 
     def mount_args(self, packs, config, data):
         return [packs, config, data]
@@ -366,6 +420,41 @@ class ShellScript(ScriptCase):
                 self.assertIn("must be a number other than 0 (root)", err)
                 self.assertEqual(calls, [])
 
+    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("unshare") and shutil.which("mount"),
+                         "a bind mount in a user namespace is Linux's")
+    def test_an_overlap_through_another_mount_is_seen_by_identity(self):
+        """Mounts are compared by what they are (device and inode of each directory and of every one above it), never
+        by how they are spelled: a data directory reached through another mount of the packs (made in a user namespace
+        of this test's own) is still inside them, and the data directory is still the packs' too."""
+        if subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "true"], capture_output=True).returncode:
+            self.skipTest("unprivileged user namespaces are not available here")
+        packs, config, data = self.dirs["packs"], self.dirs["config"], self.dirs["data"]
+        (packs / "inner").mkdir(mode=0o700)
+        (packs / "inner").chmod(0o700)
+        alias = self.root / "alias"
+        alias.mkdir()
+        cases = [("data inside packs, through another mount of packs", packs, alias, (packs, config, alias / "inner"),
+                  "packs"),
+                 ("data is packs, through another mount of it", packs, alias, (packs, config, alias), "packs"),
+                 ("packs hold data, through another mount of their parent", self.root, alias, (alias, config, data),
+                  "packs")]
+        for label, source, mount, (p, c, d), other in cases:
+            with self.subTest(label):
+                self.plan()
+                log = self.state / "calls.jsonl"
+                if log.exists():
+                    log.unlink()
+                done = subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "sh", "-c",
+                                       'mount --bind "$1" "$2" && shift 2 && exec "$@"', "sh", str(source), str(mount),
+                                       *self.command(self.mount_args(str(p), str(c), str(d)))],
+                                      capture_output=True, timeout=300, cwd=str(self.root),
+                                      env=self.environment({"SEED_UID": "1000", "SEED_GID": "1000"}))
+                err = done.stderr.decode("utf-8", "replace")
+                self.assertEqual(done.returncode, 2, err)
+                self.assertIn(f"the {other} directory", err)
+                self.assertIn("overlap: the writable mount may neither lie inside a read-only one nor hold one", err)
+                self.assertEqual(calls_of(self.state), [])
+
     def test_usage_errors(self):
         for args in (["--protect-data", "down"], ["--bogus", "a", "b", "c"], ["a", "b", "c", "d"]):
             with self.subTest(args=args):
@@ -417,7 +506,7 @@ class PowerShellScript(ScriptCase):
 
     def command(self, args):
         return [self.shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
-                str(SERVER / "run_windows.ps1"), *args]
+                str(self.server / "run_windows.ps1"), *args]
 
     def mount_args(self, packs, config, data):
         return ["-Packs", packs, "-Config", config, "-Data", data]
@@ -513,9 +602,11 @@ class PowerShellScript(ScriptCase):
                 icacls(str(self.dirs["data"]), "/grant", f"*{sid}:{rights}")
                 self.refused(sid, self.fix(sid))
 
-    def test_a_secrets_directory_or_token_others_can_use_starts_nothing(self):
-        """Data is yours alone but the secrets directory or the token already in it is not (an entry of its own, or its
-        inheritance off): refused with the /reset that gives it back what it inherits from Data."""
+    def test_a_token_others_could_use_is_never_used_again_and_a_secrets_directory_is_fixed_by_reset(self):
+        """Data is yours alone, but the secrets directory or the token in it is not (an entry of its own, or its
+        inheritance off). A token that is there is taken as known to others: refused, -ProtectData included, with the
+        command that deletes it, and nothing changed. A secrets directory without a token is refused with the /reset
+        that gives it back what it inherits from Data."""
         secrets = self.dirs["data"] / "secrets"
         secrets.mkdir()
         token = secrets / "token"
@@ -523,40 +614,82 @@ class PowerShellScript(ScriptCase):
         for path, change, sid in ((secrets, ["/grant", f"*{EVERYONE}:(OI)(CI)R"], EVERYONE),
                                   (token, ["/grant", f"*{USERS}:W"], USERS),
                                   (token, ["/inheritance:d", "/grant", f"*{AUTHENTICATED}:M"], AUTHENTICATED)):
-            with self.subTest(path=path.name, change=change):
-                icacls(str(path), *change)
-                try:
-                    before = readers(path)
-                    code, out, err, calls = self.run_script(self.start_args())
-                    self.assertEqual(code, 2, out + err)
-                    self.assertIn(f"{path} lets others read or change it", err)
-                    self.assertIn(f"({sid})", err)
-                    self.assertIn(f'\n  icacls "{path}" /reset\n', err.replace("\r\n", "\n"))
-                    self.assertNotIn(f'icacls "{self.dirs["data"]}"', err)          # Data itself is fine
-                    self.assertEqual(calls, [])
-                    self.assertEqual(readers(path), before)                         # nothing was changed
-                finally:
-                    icacls(str(path), "/reset")
+            for protect in (False, True):
+                with self.subTest(path=path.name, change=change, protect=protect):
+                    icacls(str(path), *change)
+                    try:
+                        before = (readers(secrets), readers(token))
+                        args = self.protect_args(self.start_args()) if protect else self.start_args()
+                        code, out, err, calls = self.run_script(args)
+                        self.assertEqual(code, 2, out + err)
+                        self.assertIn(f"{path} lets others read or change it", err)
+                        self.assertIn(f"({sid})", err)
+                        self.assertIn("may be known to them already", err)
+                        self.assertIn(f'\n  Remove-Item -LiteralPath "{token}"\n', err.replace("\r\n", "\n"))
+                        self.assertNotIn("icacls", err)                                  # nothing to fix: delete it
+                        self.assertEqual(calls, [])
+                        self.assertEqual((readers(secrets), readers(token)), before)     # nothing was changed
+                        self.assertEqual(token.read_bytes(), TOKEN)
+                    finally:
+                        icacls(str(path), "/reset")
+        token.unlink()
+        icacls(str(secrets), "/grant", f"*{EVERYONE}:(OI)(CI)R")
+        code, out, err, calls = self.run_script(self.start_args())
+        self.assertEqual(code, 2, out + err)
+        self.assertIn(f'\n  icacls "{secrets}" /reset\n', err.replace("\r\n", "\n"))
+        self.assertNotIn(f'icacls "{self.dirs["data"]}"', err)                          # Data itself is fine
+        self.assertEqual(calls, [])
+        icacls(str(secrets), "/reset")
         self.assertEqual(self.run_script(self.start_args(), image="present")[0], 0)
 
-    def test_protect_data_makes_the_secrets_yours_alone_too(self):
+    def test_protect_data_makes_data_and_the_secrets_directory_yours_alone(self):
         data = self.shared_data()                                        # Everyone, inherited
         secrets = data / "secrets"
         secrets.mkdir()
-        token = secrets / "token"
-        token.write_bytes(TOKEN)
-        icacls(str(token), "/inheritance:d", "/grant", f"*{USERS}:M")    # entries of its own, inheritance off
+        icacls(str(secrets), "/grant", f"*{USERS}:(OI)(CI)M")            # an entry of its own
         code, out, err, calls = self.run_script([*self.start_args(), "-ProtectData"])
         self.check_started(code, out, err, calls)
         self.assertIn("made " + str(data) + " yours alone: " + self.fix(), out)
-        self.assertIn(f'made {token} yours alone: icacls "{token}" /reset', out)
-        for path in (data, secrets, token):
+        self.assertIn(f'made {secrets} yours alone: icacls "{secrets}" /reset', out)
+        for path in (data, secrets, secrets / "token"):
             self.assertFalse(readers(path) & {EVERYONE, USERS, AUTHENTICATED}, path)
+
+    def test_a_junction_on_the_way_to_the_token_is_refused_before_anything_is_looked_at(self):
+        """A secrets directory that is a junction could send the look at an access list, or -ProtectData's repair,
+        anywhere: it is refused first, and what it leads to is neither read nor changed."""
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "token").write_bytes(TOKEN)
+        icacls(str(elsewhere), "/grant", f"*{EVERYONE}:(OI)(CI)R")
+        before = (readers(elsewhere), readers(elsewhere / "token"))
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(self.dirs["data"] / "secrets"), str(elsewhere)],
+                       capture_output=True, check=True)
+        for args in (self.start_args(), self.protect_args(self.start_args())):
+            with self.subTest(args=args):
+                code, out, err, calls = self.run_script(args)
+                self.assertEqual(code, 2, out + err)
+                self.assertIn("is a junction or a link (a reparse point)", err)
+                self.assertEqual(calls, [])
+                self.assertEqual((readers(elsewhere), readers(elsewhere / "token")), before)
+
+    def test_an_owner_other_than_you_system_or_administrators_is_refused(self):
+        secrets = self.dirs["data"] / "secrets"
+        secrets.mkdir()
+        if subprocess.run(["icacls", str(secrets), "/setowner", f"*{USERS}"], capture_output=True).returncode:
+            self.skipTest("this account may not give a directory to another owner")
+        try:
+            code, out, err, calls = self.run_script(self.protect_args(self.start_args()))
+            self.assertEqual(code, 2, out + err)
+            self.assertIn(f"{secrets} is owned by", err)
+            self.assertIn(f"({USERS})", err)
+            self.assertEqual(calls, [])
+        finally:
+            subprocess.run(["icacls", str(secrets), "/setowner", f"*{self.me}"], capture_output=True)
 
     def test_inherited_uid_and_gid_are_dropped_and_root_is_refused(self):
         code, out, err, calls = self.run_script(self.start_args(), extra={"SEED_UID": "0", "SEED_GID": "0"})
         up = self.check_started(code, out, err, calls)
-        self.assertEqual((up["env"]["SEED_UID"], up["env"]["SEED_GID"]), (None, None))   # compose's 10001:10001
+        self.assertEqual((up["env"]["SEED_UID"], up["env"]["SEED_GID"]), ("10001", "10001"))   # the image's user, said
         code, out, err, calls = self.run_script([*self.start_args(), "-Uid", "1000", "-Gid", "1001"],
                                                 extra={"SEED_UID": "0"}, image="present")
         up = self.check_started(code, out, err, calls, built=False)

@@ -1,8 +1,9 @@
 # The Seed server in Docker. Start it with run_linux.sh, run_mac.sh or run_windows.ps1: they build the image when it is
 # missing, check that all three mount sources are existing directories given as absolute paths without .. (listing
 # every missing or refused one and starting nothing otherwise) and that the data directory neither lies inside nor holds
-# the other two, never run the container as root (SEED_UID and SEED_GID are never 0), and set the variables below to
-# absolute paths.
+# the other two (compared by what each directory is, not by how it is spelled), never run the container as root
+# (SEED_UID and SEED_GID are set, never 0), set the variables below to absolute paths, and hand docker compose the
+# bundle's compose.env as its env file (--env-file), so no .env beside this file is ever read.
 #
 #   SEED_PACKS   the world-pack root        -> /packs   (read only)
 #   SEED_CONFIG  may hold server.json       -> /config  (read only)

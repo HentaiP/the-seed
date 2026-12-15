@@ -185,9 +185,11 @@ The directories can also come from `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` (
      data: /path/to/no-data is not an existing directory
    ```
 
-   The data directory may neither lie inside the pack root or the config directory nor hold one of them (compared by
-   their resolved paths, links followed; on Windows by their final paths, junctions and 8.3 names included): through
-   the writable `/data` the container could change what it may only read.
+   The data directory may neither lie inside the pack root or the config directory nor hold one of them, compared by
+   what each directory and every directory above it is (device and inode with `stat`; on Windows the volume serial
+   number and file id along the final path), never by how it is spelled: a link, a junction, an 8.3 name or another
+   mount of the same directory (a bind mount) is that directory still. Through the writable `/data` the container could
+   change what it may only read.
 
    ```text
    run_linux.sh: the data directory /srv/seed and the packs directory /srv/seed/packs overlap: the writable mount may neither lie inside a read-only one nor hold one; nothing was started.
@@ -196,8 +198,10 @@ The directories can also come from `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` (
    The container never runs as root. Linux and macOS run it as your uid and gid, or as `SEED_UID` and `SEED_GID` when
    they are set; neither may be 0, and run as root the script stops unless both are set (`you are root, and the
    container never runs as root: set SEED_UID and SEED_GID ...`). Windows drops `SEED_UID` and `SEED_GID` inherited
-   from the environment and uses `-Uid` and `-Gid` when they are given (not 0), the image's `10001:10001` otherwise.
-   All of these come before anything is changed.
+   from the environment and sets them itself: `-Uid` and `-Gid` when they are given (not 0), the image's
+   `10001:10001` otherwise. Every `docker compose` call of the three scripts names `server/compose.env` as its env file,
+   so a `.env` beside `compose.yaml` is never read (it could set the user to root or rename the project). All of these
+   come before anything is changed.
 
 2. **Checks that the data directory is yours alone**, because the token lives there. Linux and macOS refuse a
    directory its group or others may enter or read (`mode & 077`) and print the one command that fixes it:
@@ -210,15 +214,21 @@ The directories can also come from `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` (
 
    With `--protect-data` the script runs that command first: `run_linux.sh: made /path/to/data yours alone: chmod 700
    '/path/to/data'`. On Windows (Docker Desktop, where a file the container writes takes the folder's access list),
-   `run_windows.ps1` refuses a Data folder, or a `secrets` folder or token already in it, whose access list lets
-   anyone but you, SYSTEM and Administrators read or change it (read, write, append, delete, change its access list or
-   owner; a write-only entry counts too), names who, and prints the `icacls` commands that fix it, written with SIDs so
-   they work in any language: `icacls "<data>" /inheritance:r /grant:r "*<your SID>:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F"
+   `run_windows.ps1` first refuses a `secrets` folder or token that is a junction or a link (any reparse point: it
+   could send the look, or the repair, anywhere; nothing it leads to is read or changed), and a Data folder, `secrets`
+   folder or token owned by anyone but you, SYSTEM or Administrators (an owner can let anyone in). Then it refuses a
+   Data folder, or a `secrets` folder or token already in it, whose access list lets anyone but you, SYSTEM and
+   Administrators read or change it (read, write, append, delete or delete a child, change its access list or owner; a
+   write-only entry counts too), names who, and prints the `icacls` commands that fix it, written with SIDs so they
+   work in any language: `icacls "<data>" /inheritance:r /grant:r "*<your SID>:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F"
    "*S-1-5-32-544:(OI)(CI)F"` (with `/remove:g` for accounts that have entries of the folder's own), and
-   `icacls "<path>" /reset` for the `secrets` folder or the token when it has entries of its own (or its inheritance
-   off). `-ProtectData` runs them in that order, checks again, then starts.
+   `icacls "<path>" /reset` for a `secrets` folder that has entries of its own (or its inheritance off). `-ProtectData`
+   runs them in that order, Data first, checks again, then starts. A token that is there already while it, or the
+   `secrets` folder, lets others in is taken as known to them: it is never used again, `-ProtectData` included, and the
+   script prints the command that deletes it (`Remove-Item -LiteralPath "<data>\secrets\token"`); the next start makes
+   a new one, yours alone.
 3. Builds the image from this checkout when `SEED_IMAGE` (default `the-seed/seed-server:0.1.0`) is not there yet.
-4. Runs `docker compose -f server/compose.yaml up -d` (port `SEED_PORT`, default 8765; on Windows the paths become the
+4. Runs `docker compose -f server/compose.yaml --env-file server/compose.env up -d` (port `SEED_PORT`, default 8765; on Windows the paths become the
    `/c/...` form Docker Desktop shares), waits for the health check, then prints the token's fingerprint and where to
    read it.
 
