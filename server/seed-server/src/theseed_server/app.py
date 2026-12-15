@@ -87,17 +87,20 @@ class Health:
         self.running: concurrent.futures.Future | None = None
 
     def check(self) -> tuple[bool, float | None]:
-        """(healthy, the answer's age in seconds, None when there is no answer yet)."""
+        """(healthy, the answer's age in seconds, None when there is no answer yet). What runs when an audit is done
+        (`_done`, which takes the lock) is registered after the lock is let go: a job that is done already runs it at
+        once, in this thread."""
+        started = None
         with self.lock:
             stale = self.checked_at is None or time.monotonic() - self.checked_at >= self.ttl
             if stale and self.running is None and self.app.slots.acquire(blocking=False):
                 try:
-                    self.running = self.app.work.submit(self._audit)
+                    started = self.running = self.app.work.submit(self._audit)
                 except RuntimeError:           # the server is stopping
                     self.app.slots.release()
-                else:
-                    self.running.add_done_callback(self._done)
             running = self.running if stale else None
+        if started is not None:
+            started.add_done_callback(self._done)
         if running is not None:
             try:
                 running.result(timeout=self.timeout)

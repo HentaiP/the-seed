@@ -488,6 +488,42 @@ class HealthBoundTests(Running):
                 time.sleep(0.3)                                                  # an audit queued behind it would run now
             self.assertEqual(audits, [])                                         # none was started without a worker
 
+    def test_an_audit_done_before_its_callback_is_registered_never_deadlocks_health(self):
+        """A worker can finish the audit before check() registers what runs when it is done, which then runs at once,
+        in check()'s own thread. /health still answers within its bound, a second request too, and every worker slot
+        comes back."""
+        import concurrent.futures
+        app = self.start(max_concurrency=2, max_connections=8, health_cache_seconds=0.01, health_timeout_seconds=5)
+
+        class DoneAtSubmit:                              # the job is done by the time submit() returns
+            def __init__(self, real):
+                self.real = real
+
+            def submit(self, fn, *args, **kwargs):
+                job = self.real.submit(fn, *args, **kwargs)
+                concurrent.futures.wait([job])
+                return job
+
+            def shutdown(self, *args, **kwargs):
+                return self.real.shutdown(*args, **kwargs)
+        app.work = DoneAtSubmit(app.work)
+        for attempt in range(2):
+            with self.subTest(attempt=attempt):
+                time.sleep(0.05)                                                 # the last answer gets old
+                connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+                try:
+                    connection.request("GET", "/health")
+                    answer = connection.getresponse()
+                    self.assertEqual((answer.status, answer.read()), (200, b"ok\n"))
+                finally:
+                    connection.close()
+        taken = [app.slots.acquire(blocking=False) for _ in range(2)]
+        for got in taken:
+            if got:
+                app.slots.release()
+        self.assertEqual(taken, [True, True])                                    # every slot is free again
+        self.assertIsNone(app.health.running)
+
     def test_an_origin_that_was_not_allowed_is_refused_on_every_route(self):
         self.start()
         for method, path in (("GET", "/health"), ("HEAD", "/health"), ("GET", "/nope"), ("GET", "/play/x")):
