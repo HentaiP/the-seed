@@ -654,7 +654,9 @@ class NetworkRuleTests(unittest.TestCase):
                     self.assertIn("TimeoutError", error_category(caught.exception))
 
     def test_the_key_comes_from_a_seed_variable_only(self):
-        with mock.patch.dict(os.environ, {"SEED_LLM_API_KEY": "a", "SEED_VOICE_KEY": "b", "OPENAI_API_KEY": "c"}, clear=True):
+        without_seed = {k: v for k, v in os.environ.items() if not k.upper().startswith("SEED_")}   # Windows keeps SystemRoot
+        with mock.patch.dict(os.environ, {**without_seed, "SEED_LLM_API_KEY": "a", "SEED_VOICE_KEY": "b",
+                                          "OPENAI_API_KEY": "c"}, clear=True):
             self.assertEqual((resolve_api_key(), resolve_api_key("SEED_VOICE_KEY")), ("a", "b"))
             for name in ("OPENAI_API_KEY", "seed_llm_api_key", "SEED_", "SEED_X;Y", "HOME"):
                 with self.subTest(name), self.assertRaises(ValueError):

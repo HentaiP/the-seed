@@ -10,6 +10,7 @@ from __future__ import annotations
 import email.message
 import io
 import json
+import os
 import sys
 import unittest
 import urllib.error
@@ -213,7 +214,10 @@ class ContractTests(unittest.TestCase):
         self.assertFalse(is_configured(None))
 
     def test_the_http_client_is_a_text_model_and_states_it_is_configured(self):
-        with mock.patch.dict("os.environ", {}, clear=True):
+        # Only the SEED_ variables go: Windows needs the system ones (SystemRoot) to make an HTTPS context, which
+        # newer Pythons build when the client is made.
+        without_seed = {k: v for k, v in os.environ.items() if not k.upper().startswith("SEED_")}
+        with mock.patch.dict(os.environ, without_seed, clear=True):
             client = OpenAICompatible("http://127.0.0.1:9/v1", "m")
         self.assertIsInstance(client, TextGeneration)
         self.assertTrue(client.capabilities().configured)
