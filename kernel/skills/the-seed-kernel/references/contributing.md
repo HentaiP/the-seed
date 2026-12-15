@@ -58,7 +58,7 @@ same bytes.
 
 Every test file runs on its own, on Python 3.11 and on the newest Python, and must pass on both before a commit. CI
 runs on a push to `main` or to a `feat/**` branch, on a pull request, and by hand (`workflow_dispatch`). Its `tests`
-job runs exactly these on Ubuntu, macOS and Windows, each with Python 3.11 and the latest 3.x:
+job runs these on Ubuntu, macOS and Windows, each with Python 3.11 and the latest 3.x:
 
 ```bash
 python -m pip install "pyyaml==6.0.4"
@@ -72,6 +72,12 @@ python server/tests/test_run_scripts.py
 python tests/golden/run_golden.py
 python tests/compat/run_compat.py
 ```
+
+Then it installs the SDK as a user would, into a fresh virtual environment: `sdk/python/dev-install.sh` on Ubuntu and
+macOS, `sdk\python\dev-install.ps1` under Windows PowerShell on Windows. From outside the checkout it runs the installed
+`seed --help`, `seed validate`, `seed audit --strict`, `seed-mcp --help`, and an MCP session with the installed
+`seed-mcp --checkout <the checkout>` (`sdk/python/tests/seed_mcp_session.py`: it passes only when the templates of
+that checkout are listed). On Ubuntu it also runs the install check (`sdk/python/check_install.sh python`).
 
 The CI `specs` job runs `python scripts/generate_nexus_card.py`, `python scripts/validate_world.py`,
 `python scripts/nexus_convert.py --test` and `node --check` on the four `engine/web3d/*.js` files; the `docker` job is

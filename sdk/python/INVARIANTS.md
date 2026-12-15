@@ -502,3 +502,18 @@ could break one must go through its choke point.
   interpreter failing at each step or passing, with a given, default, missing or relative work directory) and
   `InstallCheckTests.test_an_interrupted_check_removes_its_own_directory_and_nothing_else` (3 signals x 2 work
   directories).
+- **CI runs the SDK as it is installed, not only from its sources.** On every system of the `tests` matrix the
+  packages are installed with that system's installer (`dev-install.sh`; on Windows `dev-install.ps1` under Windows
+  PowerShell) into a fresh virtual environment, and the installed `seed --help`, `seed validate`, `seed audit
+  --strict`, `seed-mcp --help` and an MCP session with `--checkout` (`sdk/python/tests/seed_mcp_session.py`, which
+  passes only when the templates of the checkout named are listed) run from outside the checkout; on Linux the install
+  check runs too. The installers (and the install check) take every package after the ones its pyproject.toml depends
+  on, and an installer exits with pip's status. Enforced at: the `tests` job of `.github/workflows/validate.yml` (its
+  two installed-SDK steps and the install-check step). Held by: `sdk/python/tests/test_install.py`
+  `WorkflowTests.test_every_system_installs_the_sdk_fresh_and_runs_it_from_outside_the_checkout` (3 systems),
+  `WorkflowTests.test_the_install_check_runs_on_linux`,
+  `McpSessionTests.test_it_passes_only_when_the_checkout_given_is_served` (5 cases),
+  `InstallerTests.test_every_installer_lists_every_package_after_the_ones_it_depends_on` (3 lists),
+  `InstallerTests.test_dev_install_sh_hands_pip_its_arguments_and_exits_with_pips_status` and
+  `InstallerTests.test_dev_install_ps1_hands_pip_its_arguments_and_exits_with_pips_status` (4 pip outcomes and a
+  missing interpreter each; the second with powershell.exe on Windows, its output redirected as in CI).

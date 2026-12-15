@@ -1,34 +1,53 @@
 #!/usr/bin/env python3
-"""Installing the SDK: the install check writes and removes nothing but a directory of its own.
+"""Installing the SDK: the install check writes and removes nothing but a directory of its own, the installers put every
+package in after the ones it depends on and judge pip by its exit code alone, and CI runs what it installed.
 
     python sdk/python/tests/test_install.py
 
-The install check (`sdk/python/check_install.sh`) runs as a copy of itself in a stand-in checkout whose packages already
-hold the build/ and *.egg-info directories an earlier build leaves, given a work directory that already holds the names
-the check uses inside its own (editable, regular, wheels, audit.out, mcp.err) and one more. The interpreter it is given
-is a stand-in too: a shell script that is just enough of python, its venv module and pip for the check to run from end
-to end, offline and in a moment, and that fails at the step a case names. Whatever happens (an interpreter that fails, a
-virtual environment that cannot be made, a pip that cannot install or build, a check that passes, a check interrupted by
-a signal), every file that was there before is there after, as it was, and nothing the check made is left behind: not in
-the sources, not in the work directory, not in the temporary directory. Every install and build is made from the check's
-own copy of the sources, never from the checkout.
+* The install check (`sdk/python/check_install.sh`) runs as a copy of itself in a stand-in checkout whose packages
+  already hold the build/ and *.egg-info directories an earlier build leaves, given a work directory that already holds
+  the names the check uses inside its own (editable, regular, wheels, audit.out, mcp.err) and one more. The interpreter
+  it is given is a stand-in too: a shell script that is just enough of python, its venv module and pip for the check to
+  run from end to end, offline and in a moment, and that fails at the step a case names. Whatever happens (an
+  interpreter that fails, a virtual environment that cannot be made, a pip that cannot install or build, a check that
+  passes, a check interrupted by a signal), every file that was there before is there after, as it was, and nothing the
+  check made is left behind: not in the sources, not in the work directory, not in the temporary directory. Every
+  install and build is made from the check's own copy of the sources, never from the checkout.
+* The installers (`dev-install.sh`, `dev-install.ps1`) and the install check list every package of sdk/python after the
+  ones its pyproject.toml depends on; an installer passes its extra arguments to pip first, and its exit status is
+  pip's: a pip that writes to stderr and succeeds is a success, also under Windows PowerShell 5.1 with the output
+  redirected as in CI (where stderr a script redirects itself would become error records), and one that fails is a
+  failure with its code.
+* CI (`.github/workflows/validate.yml`, the `tests` job) installs the SDK on every system of its matrix with that
+  system's installer into a fresh environment and runs the installed `seed` and `seed-mcp` from outside the checkout;
+  on Linux it runs the install check too. Its MCP session (`seed_mcp_session.py`) passes only when the server it is
+  given lists the templates of the checkout named with `--checkout`.
 """
 
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
+import tomllib
 import unittest
 from pathlib import Path
+
+import yaml
 
 HERE = Path(__file__).resolve().parent
 SDK = HERE.parent
 SCRIPT = SDK / "check_install.sh"
 PACKAGES = sorted(p.name for p in SDK.iterdir() if (p / "pyproject.toml").is_file())
+WORKFLOW = SDK.parents[1] / ".github" / "workflows" / "validate.yml"
+REPO = SDK.parents[1]
+SESSION = HERE / "seed_mcp_session.py"
+SEED_MCP = "import sys; from theseed.cli import mcp_main; sys.exit(mcp_main(sys.argv[1:]))"
 
 #: A stand-in for python, its venv module and pip. STUB_FAIL names the step that fails ("interpreter": every call,
 #: "venv", "install", "wheel"; "hang": pip install waits, after leaving a mark, until it is stopped); every pip call is
@@ -205,6 +224,184 @@ class InstallCheckTests(unittest.TestCase):
                     self.assertEqual(code, 128 + signum)
                     mark.unlink()
                     self.assert_nothing_changed_and_nothing_left(f"{signal.Signals(signum).name}, {where}")
+
+
+#: Where each installer (and the install check) lists the packages, in the order it installs them.
+INSTALLER_LISTS = {"dev-install.sh": r'PACKAGES="([^"]*)"', "dev-install.ps1": r"\$Packages = @\(([^)]*)\)",
+                   "check_install.sh": r'PACKAGES="([^"]*)"'}
+
+
+def listed_packages(installer: str) -> list[str]:
+    """The packages `installer` installs, in its order (the install check adds the meta package after its list)."""
+    found = re.search(INSTALLER_LISTS[installer], (SDK / installer).read_text(encoding="utf-8"))
+    names = re.findall(r"[a-z][a-z0-9-]*", found.group(1))
+    return names + (["the-seed"] if installer == "check_install.sh" else [])
+
+
+def sdk_dependencies(package: str) -> set[str]:
+    """The packages of sdk/python that `package`'s pyproject.toml depends on."""
+    with open(SDK / package / "pyproject.toml", "rb") as f:
+        dependencies = tomllib.load(f)["project"].get("dependencies", [])
+    return {re.split(r"[<>=!~;\[ ]", d, maxsplit=1)[0].strip().lower() for d in dependencies} & set(PACKAGES)
+
+
+#: A stand-in pip for the installers: its arguments one per line to STUB_LOG, a line on stderr when STUB_STDERR is set,
+#: and STUB_EXIT as its exit status.
+STUB_PIP_SH = """#!/bin/sh
+printf '%s\\n' "$@" > "$STUB_LOG"
+if [ -n "$STUB_STDERR" ]; then echo "stand-in pip: a notice on stderr" >&2; fi
+exit "$STUB_EXIT"
+"""
+STUB_PIP_CMD = ("@echo off\r\n>\"%STUB_LOG%\" echo %*\r\n"
+                "if defined STUB_STDERR echo stand-in pip: a notice on stderr 1>&2\r\nexit /b %STUB_EXIT%\r\n")
+#: (pip's exit status, whether it writes to stderr) for each case.
+PIP_OUTCOMES = ((0, True), (0, False), (3, True), (3, False))
+
+
+class InstallerTests(unittest.TestCase):
+    def test_every_installer_lists_every_package_after_the_ones_it_depends_on(self):
+        for installer in INSTALLER_LISTS:
+            with self.subTest(installer):
+                listed = listed_packages(installer)
+                self.assertEqual(sorted(listed), PACKAGES)
+                for i, package in enumerate(listed):
+                    self.assertLessEqual(sdk_dependencies(package), set(listed[:i]), package)
+
+    def run_installer(self, command: list[str], python: str, exit_code: int, stderr: bool, log: Path):
+        env = {k: v for k, v in os.environ.items() if k not in ("STUB_STDERR",)}
+        env.update(PYTHON=python, STUB_LOG=str(log), STUB_EXIT=str(exit_code))
+        if stderr:
+            env["STUB_STDERR"] = "1"
+        return subprocess.run(command, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=120)
+
+    def expected_arguments(self, extra: list[str]) -> list[str]:
+        return ["-m", "pip", "install", *extra] + [a for p in listed_packages("dev-install.sh")
+                                                   for a in ("-e", str(SDK / p))]
+
+    @unittest.skipIf(os.name == "nt" or shutil.which("sh") is None, "the POSIX installer")
+    def test_dev_install_sh_hands_pip_its_arguments_and_exits_with_pips_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stub, log = Path(tmp) / "python", Path(tmp) / "pip.args"
+            stub.write_text(STUB_PIP_SH, encoding="utf-8")
+            stub.chmod(0o755)
+            extra = ["--no-index", "--find-links", "/wheel house"]
+            for exit_code, stderr in PIP_OUTCOMES:
+                with self.subTest(pip_exit=exit_code, stderr=stderr):
+                    done = self.run_installer(["sh", str(SDK / "dev-install.sh"), *extra], str(stub), exit_code,
+                                              stderr, log)
+                    self.assertEqual(done.returncode, exit_code, done.stderr)
+                    self.assertEqual(log.read_text(encoding="utf-8").splitlines(), self.expected_arguments(extra))
+            with self.subTest("an interpreter that is not there"):
+                done = self.run_installer(["sh", str(SDK / "dev-install.sh")], str(Path(tmp) / "missing"), 0, False,
+                                          log)
+                self.assertNotEqual(done.returncode, 0)
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("powershell.exe"), "Windows PowerShell")
+    def test_dev_install_ps1_hands_pip_its_arguments_and_exits_with_pips_status(self):
+        """Under Windows PowerShell 5.1 with its output redirected (here, as in CI), pip's stderr is no failure: the script
+        leaves pip's stderr alone, and 5.1 makes error records only of a native stderr a script redirects itself."""
+        with tempfile.TemporaryDirectory() as tmp:
+            stub, log = Path(tmp) / "python.cmd", Path(tmp) / "pip.args"
+            stub.write_bytes(STUB_PIP_CMD.encode("ascii"))
+            extra = ["--no-index", "--find-links", tmp]
+            command = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                       str(SDK / "dev-install.ps1"), *extra]
+            for exit_code, stderr in PIP_OUTCOMES:
+                with self.subTest(pip_exit=exit_code, stderr=stderr):
+                    done = self.run_installer(command, str(stub), exit_code, stderr, log)
+                    self.assertEqual(done.returncode, exit_code, done.stdout + done.stderr)
+                    self.assertEqual(log.read_text(encoding="utf-8", errors="replace").split(),
+                                     self.expected_arguments(extra))
+                    self.assertNotIn("NativeCommandError", done.stdout + done.stderr)
+                    if stderr:
+                        self.assertIn("stand-in pip: a notice on stderr", done.stderr)
+            with self.subTest("an interpreter that is not there"):
+                done = self.run_installer(command, str(Path(tmp) / "missing.exe"), 0, False, log)
+                self.assertNotEqual(done.returncode, 0)
+
+
+class McpSessionTests(unittest.TestCase):
+    """The session CI holds the installed seed-mcp to, run here on the checkout's own (from the sources, offline)."""
+
+    def session(self, *command: str) -> subprocess.CompletedProcess:
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join(str(p) for p in sorted(SDK.glob("*/src"))),
+               "PYTHONDONTWRITEBYTECODE": "1"}
+        return subprocess.run([sys.executable, str(SESSION), *command], env=env, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=180)
+
+    def test_it_passes_only_when_the_checkout_given_is_served(self):
+        pack = str(REPO / "kernel" / "runtime" / "examples" / "mistweir")
+        seed_mcp = (sys.executable, "-B", "-c", SEED_MCP)
+        with tempfile.TemporaryDirectory() as tmp:
+            other = Path(tmp) / "checkout"           # a checkout to seed-mcp, whose templates hold no persona.md
+            (other / "templates").mkdir(parents=True)
+            (other / "templates" / "zone.md").write_text("stand-in\n", encoding="utf-8")
+            (other / "kernel").mkdir()
+            (other / "kernel" / "KERNEL_SPEC.md").write_text("stand-in\n", encoding="utf-8")
+            cases = (
+                ("the checkout", (*seed_mcp, "--root", pack, "--checkout", str(REPO)), 0),
+                ("a checkout without its templates", (*seed_mcp, "--root", pack, "--checkout", str(other)), 1),
+                ("a server that cannot start", (*seed_mcp, "--root", str(Path(tmp) / "missing"), "--checkout", str(REPO)), 1),
+                ("a command that answers no JSON", (sys.executable, "-c", "print('ready')"), 1),
+                ("a command that answers nothing", (sys.executable, "-c", "pass"), 1),
+            )
+            for label, command, status in cases:
+                with self.subTest(label):
+                    done = self.session(*command)
+                    self.assertEqual(done.returncode, status, done.stdout + done.stderr)
+                    self.assertNotIn("Traceback", done.stderr)
+                    self.assertTrue((done.stdout + done.stderr).isascii())
+
+
+#: The value of `runner.os` on each runner the matrix names.
+RUNNER_OS = {"ubuntu-latest": "Linux", "macos-latest": "macOS", "windows-latest": "Windows"}
+INSTALLED_COMMANDS = (r"seed(\.exe)?\"? --help\b", r"seed(\.exe)?\"? validate\b", r"seed(\.exe)?\"? audit\b.*--strict\b",
+                      r"seed-mcp(\.exe)?\"? --help\b", r"seed-mcp(\.exe)?\"? .*--checkout\b")
+
+
+def runs_on(step: dict, system: str) -> bool:
+    """Whether `step` runs where `runner.os` is `system`: no condition, or one comparison of runner.os with a name."""
+    condition = step.get("if")
+    if condition is None:
+        return True
+    found = re.fullmatch(r"runner\.os (==|!=) '(\w+)'", condition.strip())
+    if not found:
+        raise AssertionError(f"a condition this test cannot read: {condition!r}")
+    return (system == found.group(2)) == (found.group(1) == "==")
+
+
+class WorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.job = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["tests"]
+        self.systems = self.job["strategy"]["matrix"]["os"]
+
+    def test_every_system_installs_the_sdk_fresh_and_runs_it_from_outside_the_checkout(self):
+        self.assertEqual(sorted(RUNNER_OS[s] for s in self.systems), ["Linux", "Windows", "macOS"])
+        for runner in self.systems:
+            system = RUNNER_OS[runner]
+            with self.subTest(system):
+                windows = system == "Windows"
+                installer = "sdk\\python\\dev-install.ps1" if windows else "sdk/python/dev-install.sh"
+                steps = [s for s in self.job["steps"] if runs_on(s, system) and installer in s.get("run", "")]
+                self.assertEqual(len(steps), 1, f"one step installs with {installer} on {system}")
+                step, text = steps[0], steps[0]["run"]
+                if windows:     # Windows PowerShell 5.1 runs the step and the installer alike
+                    self.assertEqual(step.get("shell"), "powershell")
+                    self.assertRegex(text, r"(?m)^\S.*\bpowershell -NoProfile .*-File " + re.escape(installer))
+                    away = text.index("Set-Location $env:RUNNER_TEMP")
+                else:
+                    self.assertEqual(step.get("shell", self.job["defaults"]["run"]["shell"]), "bash")
+                    away = text.index('cd "$RUNNER_TEMP"')
+                self.assertRegex(text[:text.index(installer)], r"-m venv \"?\$(env:)?RUNNER_TEMP")   # a fresh one
+                self.assertLess(text.index(installer), away)
+                for command in INSTALLED_COMMANDS:          # every one of them after leaving the checkout
+                    self.assertRegex(text[away:], command)
+                    self.assertNotRegex(text[:away], command)
+
+    def test_the_install_check_runs_on_linux(self):
+        steps = [s for s in self.job["steps"] if "sdk/python/check_install.sh" in s.get("run", "")]
+        self.assertEqual([[RUNNER_OS[r] for r in self.systems if runs_on(s, RUNNER_OS[r])] for s in steps], [["Linux"]])
 
 
 if __name__ == "__main__":

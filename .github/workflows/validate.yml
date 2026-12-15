@@ -74,6 +74,46 @@ jobs:
         run: python tests/golden/run_golden.py
       - name: The legacy command line against main
         run: python tests/compat/run_compat.py
+      # The steps above import the SDK from the checkout's sources. These install it, as a user would, into a fresh
+      # environment and run what was installed from outside the checkout.
+      - name: The installed SDK, run from outside the checkout (dev-install.sh)
+        if: runner.os != 'Windows'
+        run: |
+          python -m venv "$RUNNER_TEMP/seed-venv"
+          PYTHON="$RUNNER_TEMP/seed-venv/bin/python" sdk/python/dev-install.sh --quiet
+          bin="$RUNNER_TEMP/seed-venv/bin"
+          pack="$GITHUB_WORKSPACE/kernel/runtime/examples/mistweir"
+          cd "$RUNNER_TEMP"
+          "$bin/seed" --help > /dev/null
+          "$bin/seed" validate "$pack/zones/zone-001" --pack-root "$pack"
+          "$bin/seed" audit "$pack" --strict
+          "$bin/seed-mcp" --help > /dev/null
+          "$bin/python" "$GITHUB_WORKSPACE/sdk/python/tests/seed_mcp_session.py" "$bin/seed-mcp" --root "$pack" --checkout "$GITHUB_WORKSPACE"
+      - name: The installed SDK, run from outside the checkout (dev-install.ps1, Windows PowerShell)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          # A native command's exit code says whether it worked (Windows PowerShell does not stop on one that fails).
+          function Invoke-Checked {
+              $command = $args[0]
+              $rest = @($args | Select-Object -Skip 1)       # an array even for one argument (a string would splat by letter)
+              & $command @rest
+              if ($LASTEXITCODE -ne 0) { throw "$command exited with $LASTEXITCODE" }
+          }
+          Invoke-Checked python -m venv "$env:RUNNER_TEMP\seed-venv"
+          $env:PYTHON = "$env:RUNNER_TEMP\seed-venv\Scripts\python.exe"
+          Invoke-Checked powershell -NoProfile -ExecutionPolicy Bypass -File sdk\python\dev-install.ps1 --quiet
+          $bin = "$env:RUNNER_TEMP\seed-venv\Scripts"
+          $pack = "$env:GITHUB_WORKSPACE\kernel\runtime\examples\mistweir"
+          Set-Location $env:RUNNER_TEMP
+          Invoke-Checked "$bin\seed.exe" --help | Out-Null
+          Invoke-Checked "$bin\seed.exe" validate "$pack\zones\zone-001" --pack-root $pack
+          Invoke-Checked "$bin\seed.exe" audit $pack --strict
+          Invoke-Checked "$bin\seed-mcp.exe" --help | Out-Null
+          Invoke-Checked "$bin\python.exe" "$env:GITHUB_WORKSPACE\sdk\python\tests\seed_mcp_session.py" "$bin\seed-mcp.exe" --root $pack --checkout $env:GITHUB_WORKSPACE
+      - name: Install check (editable and wheel installs, each in a fresh environment)
+        if: runner.os == 'Linux'
+        run: sdk/python/check_install.sh python
 
   docker:
     name: Server image (build, health, MCP over HTTP)
