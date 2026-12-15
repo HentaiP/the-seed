@@ -128,12 +128,20 @@ def is_package(path: Path) -> bool:
 PATH_READS = {"read_text", "read_bytes"}
 PATH_WRITES = {"write_text", "write_bytes"}
 FILE_MODE_RE = re.compile(r"\A[rwxabt+U]+\Z")
+#: Other calls that open, make, copy, move or remove files by path (module -> names).
+FILE_MODULE_CALLS = {"codecs": {"open"},
+                     "tempfile": {"TemporaryFile", "NamedTemporaryFile", "SpooledTemporaryFile", "mkstemp", "mkdtemp",
+                                  "TemporaryDirectory"},
+                     "shutil": {"copy", "copy2", "copyfile", "copytree", "copymode", "copystat", "move", "rmtree",
+                                "make_archive", "unpack_archive", "chown"}}
 
 
 def file_access_uses(tree: ast.AST) -> list[str]:
-    """What only theseed.fs may do: call the builtin `open` (or `io.open`), make a file object of a descriptor
-    (`os.fdopen`), call a path's `read_text()` or `read_bytes()` without a `limit`, its `write_text()` or `write_bytes()`,
-    or its `open()` with a file mode (`os.open` is the descriptor rule's)."""
+    """What only theseed.fs may do: call the builtin `open` (or `io.open`, `codecs.open`), make a file object of a
+    descriptor (`os.fdopen`), make, copy, move or remove files by path (`tempfile`, `shutil`: FILE_MODULE_CALLS), call a
+    path's `read_text()` or `read_bytes()` without a `limit`, its `write_text()` or `write_bytes()`, or its `open()` with
+    a file mode or with no argument at all (a path opened for reading by default; `os.open` is the descriptor
+    rule's)."""
     found = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -143,19 +151,22 @@ def file_access_uses(tree: ast.AST) -> list[str]:
         if isinstance(func, ast.Name) and func.id == "open":
             found.append(f"open() (line {node.lineno})")
         elif isinstance(func, ast.Attribute):
-            if func.attr == "open" and isinstance(func.value, ast.Name) and func.value.id == "io":
+            owner = func.value.id if isinstance(func.value, ast.Name) else None
+            if func.attr == "open" and owner == "io":
                 found.append(f"io.open() (line {node.lineno})")
-            elif func.attr == "fdopen" and isinstance(func.value, ast.Name) and func.value.id == "os":
+            elif func.attr == "fdopen" and owner == "os":
                 found.append(f"os.fdopen() (line {node.lineno})")
+            elif func.attr in FILE_MODULE_CALLS.get(owner, ()):
+                found.append(f"{owner}.{func.attr}() (line {node.lineno})")
             elif func.attr in PATH_READS and "limit" not in keywords:
                 found.append(f".{func.attr}() without a limit (line {node.lineno})")
             elif func.attr in PATH_WRITES:
                 found.append(f".{func.attr}() (line {node.lineno})")
-            elif func.attr == "open" and not (isinstance(func.value, ast.Name) and func.value.id == "os") and (
-                    "mode" in keywords or (node.args and isinstance(node.args[0], ast.Constant)
-                                           and isinstance(node.args[0].value, str)
-                                           and FILE_MODE_RE.match(node.args[0].value))):
-                found.append(f".open(mode) (line {node.lineno})")
+            elif func.attr == "open" and owner != "os" and (
+                    "mode" in keywords or not node.args or (isinstance(node.args[0], ast.Constant)
+                                                            and isinstance(node.args[0].value, str)
+                                                            and FILE_MODE_RE.match(node.args[0].value))):
+                found.append(f".open() (line {node.lineno})")
     return found
 
 
@@ -369,12 +380,17 @@ class TheChecksCatchWhatTheyAreForTests(unittest.TestCase):
         for source in ("x = open('f')\n", "with open(p, 'rb') as f: pass\n", "x = io.open('f')\n",
                        "x = Path('f').read_text()\n", "x = p.read_text(encoding='utf-8')\n", "x = p.read_bytes()\n",
                        "p.write_text('x')\n", "p.write_bytes(b'x')\n", "f = p.open('rb')\n",
-                       "f = Path(x).open(mode='w')\n", "f = os.fdopen(fd, 'rb')\n"):
+                       "f = Path(x).open(mode='w')\n", "f = os.fdopen(fd, 'rb')\n",
+                       "f = Path('f').open()\n", "with p.open() as f: pass\n", "f = p.open(encoding='utf-8')\n",
+                       "f = p.open(newline='')\n", "f = codecs.open('f')\n", "d = tempfile.mkdtemp()\n",
+                       "f = tempfile.NamedTemporaryFile()\n", "f = tempfile.TemporaryFile()\n", "shutil.rmtree(p)\n",
+                       "shutil.copy(a, b)\n", "shutil.move(a, b)\n", "shutil.copytree(a, b)\n"):
             with self.subTest(source):
                 self.assertTrue(file_access_uses(ast.parse(source)), source)
         for source in ("x = root.read_bytes('a/b', limit=10)\n", "x = save.read_text('a', limit=10)\n",
                        "w = wave.open(buffer, 'wb')\n", "r = opener.open(request, timeout=3)\n",
-                       "root = PackRoot.open(path)\n", "x = 'open'\n", "fd = os.open('x', 0)\n"):
+                       "root = PackRoot.open(path)\n", "x = 'open'\n", "fd = os.open('x', 0)\n",
+                       "shutil.which('docker')\n", "shutil.copyfileobj(a, b)\n", "t = tempfile.gettempdir()\n"):
             with self.subTest(source):
                 self.assertEqual(file_access_uses(ast.parse(source)), [], source)
 
