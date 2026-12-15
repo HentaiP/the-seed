@@ -50,11 +50,7 @@ def main() -> int:
     (cases.FIXTURES / "SOURCE").write_text(f"{commit}\n", encoding="utf-8")
     for case in cases.CASES:
         with tempfile.TemporaryDirectory(prefix="seed-compat-") as tmp:
-            places = {"pack": cases.PACK, "invalid": cases.INVALID, "empty": Path(tmp) / "empty",
-                      "cwd": Path(tmp) / "cwd"}
-            places["empty"].mkdir()
-            places["cwd"].mkdir()
-            out, err, code = cases.run(checkout, case, places)
+            out, err, code = cases.run(checkout, case, cases.places_in(Path(tmp)))
         (cases.FIXTURES / f"{case.name}.stdout").write_bytes(out)
         (cases.FIXTURES / f"{case.name}.stderr").write_bytes(err)
         (cases.FIXTURES / f"{case.name}.exit").write_text(f"{code}\n", encoding="utf-8")

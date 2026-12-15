@@ -4,8 +4,9 @@ Each case runs an entry point that exists on main (`kernel/runtime/seed_runtime.
 same arguments against the same input: `main/mistweir`, a copy of main's example pack, and `main/mistweir-invalid`, that
 copy with INVALID_EDITS applied. A case runs in an empty directory of its own, with no SEED_* variable in the
 environment and stdin closed; what it prints has the paths of its places written back as placeholders ({pack},
-{invalid}, {empty}, {cwd}, {checkout}), path separators as `/` on those lines, and line ends as LF, so the output of one
-machine compares with another's byte for byte.
+{invalid}, {empty}, {cwd}, {checkout}, and {stdlib} for the interpreter's standard library, which a traceback names),
+path separators as `/` on those lines, and line ends as LF, so the output of one machine compares with another's byte
+for byte.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import sysconfig
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -33,11 +35,14 @@ class Case:
     name: str
     args: tuple[str, ...]              # the entry point (relative to a checkout), then its arguments, with placeholders
     exceptions: tuple[str, ...] = ()   # the ids of EXCEPTIONS.md that apply to it
+    says: str = ""                     # for a command this tree refuses at start: the last line of its standard error
 
 
 RUNTIME = "kernel/runtime/seed_runtime.py"
 ZONE = "{pack}/zones/zone-001"
 AS_JSON = ("author-text-as-json",)
+USAGE_ERROR = "seed_runtime.py: error: "
+NOT_NEGATIVE = "must be a whole number that is not negative"
 CASES = (
     Case("dry_run", (RUNTIME, "--zone", ZONE, "--pack-root", "{pack}", "--dry-run"), AS_JSON),
     Case("dry_run_no_plan", (RUNTIME, "--zone", ZONE, "--pack-root", "{pack}", "--dry-run", "--no-plan"), AS_JSON),
@@ -54,13 +59,44 @@ CASES = (
     Case("invalid_audit_strict", (RUNTIME, "--audit", "{invalid}", "--strict")),
     Case("missing_zone", (RUNTIME, "--zone", "{empty}/zones/zone-001", "--pack-root", "{empty}", "--dry-run")),
     Case("negative_start_minute", (RUNTIME, "--zone", ZONE, "--pack-root", "{pack}", "--dry-run", "--start-minute", "-5"),
-         ("negative-start-minute",)),
-    Case("no_text_model", (RUNTIME, "--zone", ZONE, "--pack-root", "{pack}"), ("no-text-model",)),
+         ("negative-start-minute",), says=f"{USAGE_ERROR}argument --start-minute: {NOT_NEGATIVE}"),
+    Case("negative_minutes_per_turn", (RUNTIME, "--zone", ZONE, "--pack-root", "{pack}", "--dry-run", "--minutes-per-turn",
+                                       "-5"),
+         ("negative-minutes-per-turn",), says=f"{USAGE_ERROR}argument --minutes-per-turn: {NOT_NEGATIVE}"),
+    Case("temperature_not_finite", (RUNTIME, "--zone", ZONE, "--pack-root", "{pack}", "--dry-run", "--temperature", "nan"),
+         ("finite-temperature",), says=f"{USAGE_ERROR}argument --temperature: must be a finite number"),
+    Case("extra_body_not_json", (RUNTIME, "--zone", ZONE, "--pack-root", "{pack}", "--dry-run", "--extra-body", "broken"),
+         ("extra-body-checked-at-start",),
+         says=f"{USAGE_ERROR}--extra-body: not valid JSON (Expecting value: line 1 column 1 (char 0))"),
+    Case("extra_body_request_field", (RUNTIME, "--zone", ZONE, "--pack-root", "{pack}", "--dry-run", "--extra-body",
+                                      '{{"model": "other"}}'),       # braces doubled: the arguments are formatted
+         ("extra-body-checked-at-start",),
+         says=f"{USAGE_ERROR}--extra-body: may not set model (the client sets these request fields itself; use the "
+              "dedicated option)"),
+    Case("base_url_with_credentials", (RUNTIME, "--zone", ZONE, "--pack-root", "{pack}", "--dry-run", "--base-url",
+                                       "http://user:secret@127.0.0.1:9/v1", "--model", "compat"),
+         ("base-url-checked-at-start",),
+         says=f"{USAGE_ERROR}base URL may not carry user:password@ credentials or a #fragment (the value is not echoed)"),
+    Case("no_text_model", (RUNTIME, "--zone", ZONE, "--pack-root", "{pack}"), ("no-text-model",),
+         says="seed_runtime.py: --base-url and --model are required to play; --dry-run shows the prompts"),
+    Case("unreadable_script", (RUNTIME, "--zone", ZONE, "--pack-root", "{pack}", "--script", "{empty}/no-actions.txt",
+                               "--base-url", "http://127.0.0.1:9/v1", "--model", "compat"),
+         ("unreadable-script",), says="seed_runtime.py: --script cannot be read (No such file or directory)"),
     Case("no_command", (RUNTIME,), ("usage-lists-new-options",)),
     Case("help", (RUNTIME, "--help"), ("usage-lists-new-options",)),
     Case("nexus_test", ("scripts/nexus_convert.py", "--test")),
     Case("nexus_demo", ("scripts/nexus_convert.py", "--demo")),
 )
+
+
+def places_in(tmp: Path) -> dict[str, Path]:
+    """The places of one case run in the temporary directory `tmp`: the packs, a new empty directory and a new working
+    directory below `tmp`, and the standard library of the interpreter that runs the cases."""
+    places = {"pack": PACK, "invalid": INVALID, "empty": tmp / "empty", "cwd": tmp / "cwd",
+              "stdlib": Path(sysconfig.get_paths()["stdlib"])}
+    places["empty"].mkdir()
+    places["cwd"].mkdir()
+    return places
 
 
 def normalized(data: bytes, places: dict[str, Path]) -> bytes:

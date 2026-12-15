@@ -83,28 +83,27 @@ def author_text_as_json(expected: tuple[bytes, bytes, int]) -> tuple[bytes, byte
     return "\n".join(lines).encode("utf-8"), err, code
 
 
-def negative_start_minute(expected, actual) -> None:
-    """Refused as a usage error (exit 2, nothing on standard output) where main printed a state of a minute before the
-    clock starts."""
+def refused_at_start(case: cases.Case, expected, actual) -> None:
+    """This tree refuses the command before it starts: exit 2, nothing on standard output, and on standard error the
+    case's line (`case.says`), alone, or after the usage when it is a usage error (`seed_runtime.py: error: ...`), as
+    argparse prints one; where main went on with it: it printed what it was asked for (exit 0), or it ended in a
+    traceback (exit 1)."""
+    went_on = (expected[2] == 0 and expected[0]) or (expected[2] == 1 and b"Traceback" in expected[1])
+    if not went_on or expected == actual:
+        raise Different("main did not go on with it: the exception is stale")
     out, err, code = actual
     lines = err.decode("utf-8").rstrip("\n").split("\n")
-    if expected[2] != 0 or not expected[0]:
-        raise Different("main no longer printed a state for a negative minute: the exception is stale")
-    if (code, out) != (2, b"") or not lines[0].startswith("usage: seed_runtime.py") or lines[-1] != (
-            "seed_runtime.py: error: argument --start-minute: must be a whole number that is not negative"):
-        raise Different(f"a negative --start-minute: exit {code}, {err[-160:]!r}")
+    before = lines[:-1]
+    if ": error: " in case.says:           # argparse's usage first: its first line, then indented ones
+        before_ok = bool(before) and before[0].startswith("usage: seed_runtime.py ") and all(
+            line[:1].isspace() for line in before[1:])
+    else:
+        before_ok = not before
+    if (code, out) != (2, b"") or lines[-1] != case.says or not before_ok:
+        raise Different(f"refused at start: exit {code}, {err[-200:]!r}")
 
 
-def no_text_model(expected, actual) -> None:
-    """One line and exit 2 before anything is printed, where main printed its banner and ended with a traceback."""
-    if expected[2] != 1 or b"Traceback" not in expected[1]:
-        raise Different("main no longer ended without a model in a traceback: the exception is stale")
-    wanted = (b"", b"seed_runtime.py: --base-url and --model are required to play; --dry-run shows the prompts\n", 2)
-    if actual != wanted:
-        raise Different(f"playing without a text model: exit {actual[2]}, {actual[1][-160:]!r}")
-
-
-def usage_lists_new_options(expected, actual) -> None:
+def usage_lists_new_options(case: cases.Case, expected, actual) -> None:
     """The usage and the help list the options added since and describe the ones main had; every option main had is
     still there, the exit status is main's, and the line after the usage (an error) is main's."""
     for stream in (0, 1):
@@ -122,8 +121,10 @@ def usage_lists_new_options(expected, actual) -> None:
 
 
 TRANSFORMS = {"author-text-as-json": author_text_as_json}
-CHECKS = {"negative-start-minute": negative_start_minute, "no-text-model": no_text_model,
-          "usage-lists-new-options": usage_lists_new_options}
+CHECKS = {"negative-start-minute": refused_at_start, "negative-minutes-per-turn": refused_at_start,
+          "finite-temperature": refused_at_start, "extra-body-checked-at-start": refused_at_start,
+          "base-url-checked-at-start": refused_at_start, "no-text-model": refused_at_start,
+          "unreadable-script": refused_at_start, "usage-lists-new-options": usage_lists_new_options}
 
 
 def listed_exceptions() -> set[str]:
@@ -151,7 +152,7 @@ def compare(case: cases.Case, places: dict) -> None:
             expected = TRANSFORMS[exception](expected)
     if checks:
         for check in checks:
-            check(expected, actual)
+            check(case, expected, actual)
         return
     for label, index in (("standard output", 0), ("standard error", 1)):
         if expected[index] != actual[index]:
@@ -170,12 +171,8 @@ def main() -> int:
     failed = 0
     for case in cases.CASES:
         with tempfile.TemporaryDirectory(prefix="seed-compat-") as tmp:
-            places = {"pack": cases.PACK, "invalid": cases.INVALID, "empty": Path(tmp) / "empty",
-                      "cwd": Path(tmp) / "cwd"}
-            places["empty"].mkdir()
-            places["cwd"].mkdir()
             try:
-                compare(case, places)
+                compare(case, cases.places_in(Path(tmp)))
             except Different as difference:
                 failed += 1
                 print(f"✗ {case.name}: {difference}")

@@ -95,8 +95,11 @@ described in [server-and-docker.md](server-and-docker.md). Run a single test wit
 `python tests/compat/run_compat.py` runs the entry points main has (`kernel/runtime/seed_runtime.py`,
 `scripts/nexus_convert.py`) with main's arguments against main's example pack and compares what they print with what
 main printed (`tests/compat/main/`, captured from the commit in `main/SOURCE` by `capture_main.py`), byte for byte:
-`compat: 18 of 18 cases as main printed them`. The only differences allowed are the deliberate ones of
-`tests/compat/EXCEPTIONS.md`, each with its reason; the runner fails when one of them no longer changes anything. A
+`compat: 24 of 24 cases as main printed them`. The cases include the values of old options this tree refuses when a
+command starts (a negative `--minutes-per-turn`, a `--temperature` that is not finite, an `--extra-body` that is not
+a JSON object, ...), so a change of what an old option takes is caught as well. The only differences allowed are the
+deliberate ones of `tests/compat/EXCEPTIONS.md`, each with its reason; the runner fails when one of them no longer
+changes anything. A
 change of what a legacy command prints is either undone or added there with its reason, in the same commit; the
 fixtures are captured again only from a new main (`git worktree add --detach DIR origin/main`, then
 `python tests/compat/capture_main.py DIR`), never to make this tree pass.

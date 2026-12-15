@@ -101,13 +101,17 @@ could break one must go through its choke point.
 
 - **The legacy command line prints what main printed.** Run with main's arguments against main's example pack, every
   entry point main has (`kernel/runtime/seed_runtime.py`: the dry run with and without a plan and with other options,
-  the audit, a zone with errors, a missing zone, the usage; `scripts/nexus_convert.py --test` and `--demo`) prints byte
-  for byte what main printed, standard output and error and the exit status, except the deliberate differences of
-  `tests/compat/EXCEPTIONS.md`, each applied as a rule with its reason (author text in a request as JSON values, a
-  negative start minute refused, playing without a text model said in one line, the usage listing the options added
-  since); an exception that no longer changes anything fails too. Enforced at: the entry points themselves
-  (`theseed.cli.runtime`, `theseed.session.prompts`, `theseed.pack.auditing`), held to fixtures captured from main.
-  Held by: `tests/compat/run_compat.py` (18 cases, fixtures `tests/compat/main/` from the commit in `main/SOURCE`).
+  the audit, a zone with errors, a missing zone, the usage, and the values of its old options it now refuses;
+  `scripts/nexus_convert.py --test` and `--demo`) prints byte for byte what main printed, standard output and error
+  and the exit status, except the deliberate differences of `tests/compat/EXCEPTIONS.md`, each applied as a rule with
+  its reason: author text in a request as JSON values; the values of old options that main took and this tree refuses
+  when the command starts, each with exit 2, nothing on standard output and its exact line (a negative start minute
+  or minutes per turn, a temperature that is not finite, an extra body that is not a JSON object or sets a request
+  field, a base URL with credentials, and playing without a text model or with a script that cannot be read, where
+  main ended in a traceback); the usage listing the options added since. An exception that no longer changes anything
+  fails too. Enforced at: the entry points themselves (`theseed.cli.runtime`, `theseed.session.prompts`,
+  `theseed.pack.auditing`), held to fixtures captured from main. Held by: `tests/compat/run_compat.py` (24 cases,
+  fixtures `tests/compat/main/` from the commit in `main/SOURCE`).
 
 ## Filesystem and reports (`theseed.fs`, `theseed.probe`, `theseed.mcp`)
 
