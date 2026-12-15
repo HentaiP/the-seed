@@ -318,6 +318,18 @@ could break one must go through its choke point.
   `Server.handle_error`, and `RpcSession.dispatch`. Held by: `server/seed-server/tests/test_server.py`
   `FailureTests.test_a_failure_while_a_request_is_handled_is_one_line_and_a_clean_end` (a table of 6 cases),
   `FailureTests.test_a_call_that_fails_unexpectedly_is_answered_as_stdio_answers_it_and_logged_in_one_line` (2 cases).
+- **The token file is the token, byte for byte.** The token file is read as it is and never trimmed: a file with
+  anything around the token (a line end, a space) or anything that is no token (32 to 256 of A-Z, a-z, 0-9, _ and -)
+  stops the start, and the run scripts and `check_server.py` take the file by the same rule, printing a fingerprint,
+  or sending the token, only for a file that is the token alone; so the fingerprint a script prints is always the one
+  the server's log shows. Enforced at: `theseed_server.token.load_or_create` (`TOKEN_RE` on the whole file),
+  `server/run_linux.sh` and `server/run_mac.sh` (`is_token`), `server/run_windows.ps1` (the fingerprint block, which
+  hashes the bytes it judged), `server/check_server.py` (`TOKEN_RE`). Held by:
+  `server/seed-server/tests/test_server.py` `TokenTests.test_a_token_file_is_the_token_alone_byte_for_byte` (a table
+  of 16 cases), `CheckServerTests.test_a_token_file_with_anything_around_the_token_is_refused_before_anything_is_sent`
+  (13 cases), and `server/tests/test_run_scripts.py`
+  `ScriptCase.test_a_token_file_is_shown_only_when_it_is_the_token_alone` (16 cases for each script, with
+  powershell.exe 5.1 on Windows).
 
 ## NPC memory and saves (`theseed.memory`, `theseed.session`, `seed play`)
 

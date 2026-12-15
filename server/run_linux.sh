@@ -18,7 +18,9 @@
 # when they are given, and never as root: run as root, the script needs SEED_UID and SEED_GID, neither 0. It is
 # published on 127.0.0.1:SEED_PORT (default 8765); once it is healthy the token's fingerprint is printed with where to
 # read the token itself, and otherwise where its log is, nothing of the token (it may have refused one others could
-# read, which must never be used again). Every docker compose call names the bundle's compose.env as its env file, so
+# read, which must never be used again). The fingerprint is printed only for a token file that holds the token alone,
+# as the server takes it (32 to 256 of A-Z, a-z, 0-9, _ and -, nothing around it, not even a line end), so it is
+# always the one the server's log shows; any other file is the script's failure, with nothing of it shown. Every docker compose call names the bundle's compose.env as its env file, so
 # a .env beside compose.yaml is never read (it could set the user to root or rename the project). `down` runs docker
 # compose down --remove-orphans: it needs none of the three directories, which may be gone by then.
 set -eu
@@ -265,6 +267,16 @@ while [ "$tries" -lt 90 ]; do
     tries=$((tries + 1))
     sleep 1
 done
+# The token file holds the token alone, as the server takes it: 32 to 256 of A-Z, a-z, 0-9, _ and -, nothing around it,
+# not even a line end (the server refuses anything else). Only such a file's fingerprint is shown, and it is then the
+# one the server's log shows.
+is_token() {     # is_token FILE
+    size=$(wc -c < "$1" | tr -d ' \t') || return 1
+    case $size in ''|*[!0123456789]*|????*) return 1 ;; esac
+    [ "$size" -ge 32 ] && [ "$size" -le 256 ] || return 1
+    others=$(LC_ALL=C tr -d 'A-Za-z0-9_-' < "$1" | wc -c | tr -d ' \t') || return 1
+    [ "$others" = 0 ]
+}
 token="$SEED_DATA/secrets/token"
 echo "seed-server: $status, MCP at http://127.0.0.1:$SEED_PORT/mcp"
 if [ "$status" != healthy ]; then
@@ -272,9 +284,13 @@ if [ "$status" != healthy ]; then
     echo "the server did not become healthy; see its log: docker compose -f $HERE/compose.yaml --env-file $ENV_FILE logs" >&2
     exit 1
 fi
-if [ -r "$token" ]; then
+if [ ! -r "$token" ]; then
+    echo "the token is not there yet; see: docker compose -f $HERE/compose.yaml --env-file $ENV_FILE logs" >&2
+elif ! is_token "$token"; then
+    printf '%s: %s holds no usable token (the token alone: 32 to 256 of A-Z, a-z, 0-9, _ and -, with nothing around it, not even a line end), so nothing of it is shown: remove it, then stop the server (%s down) and start it again, and it makes a new one\n' \
+        "$NAME" "$token" "$NAME" >&2
+    exit 1
+else
     echo "token fingerprint: $(sha256sum < "$token" | cut -c1-8) (the server's log shows the same)"
     echo "the token itself is in $token: read it there and send it as the header 'Authorization: Bearer <token>'"
-else
-    echo "the token is not there yet; see: docker compose -f $HERE/compose.yaml --env-file $ENV_FILE logs" >&2
 fi

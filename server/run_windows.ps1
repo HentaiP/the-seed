@@ -32,7 +32,9 @@
 # The image is built from this checkout when it is not there yet (SEED_IMAGE names it), the container is published on
 # 127.0.0.1:SEED_PORT (default 8765); once it is healthy the token's fingerprint is printed with where to read the token
 # itself, and otherwise where its log is, nothing of the token (it may have refused one others could read, which must
-# never be used again). -Down runs docker compose down --remove-orphans: it needs none of the three directories, which
+# never be used again). The fingerprint is printed only for a token file that holds the token alone, as the server
+# takes it (32 to 256 of A-Z, a-z, 0-9, _ and -, nothing around it, not even a line end), so it is always the one the
+# server's log shows; any other file is the script's failure, with nothing of it shown. -Down runs docker compose down --remove-orphans: it needs none of the three directories, which
 # may be gone.
 #
 # Windows PowerShell 5.1 turns what a native command writes to stderr into error records once its output is redirected,
@@ -440,7 +442,18 @@ if ($status -ne "healthy") {
     exit 1
 }
 if (Test-Path -LiteralPath $token -PathType Leaf) {
-    $fingerprint = (Get-FileHash -Algorithm SHA256 -LiteralPath $token).Hash.Substring(0, 8).ToLower()
+    # The token file holds the token alone, as the server takes it: 32 to 256 of A-Z, a-z, 0-9, _ and -, nothing around
+    # it, not even a line end (the server refuses anything else). Only such a file's fingerprint is shown, hashed from
+    # the bytes that were judged, and it is then the one the server's log shows.
+    $bytes = [byte[]]@()                # assigned, never the output of a statement: that would unroll an empty array
+    if ((Get-Item -LiteralPath $token).Length -le 256) { $bytes = [System.IO.File]::ReadAllBytes($token) }
+    if ([System.Text.Encoding]::ASCII.GetString($bytes) -cnotmatch '\A[A-Za-z0-9_-]{32,256}\z') {
+        [Console]::Error.WriteLine("${Name}: $token holds no usable token (the token alone: 32 to 256 of A-Z, a-z, 0-9, _ and -, with nothing around it, not even a line end), so nothing of it is shown: remove it, then stop the server (-Down) and start it again, and it makes a new one")
+        exit 1
+    }
+    $hasher = [System.Security.Cryptography.SHA256]::Create()
+    try { $digest = $hasher.ComputeHash($bytes) } finally { $hasher.Dispose() }
+    $fingerprint = (($digest | ForEach-Object { $_.ToString("x2") }) -join "").Substring(0, 8)
     Write-Output "token fingerprint: $fingerprint (the server's log shows the same)"
     Write-Output "the token itself is in ${token}: read it there and send it as the header 'Authorization: Bearer <token>'"
 } else {

@@ -98,11 +98,18 @@ a request refused before then gets its final answer and no `100`.
   the token alone) and a new token, private, is made on the next start`. It never offers to make that token private
   and keep it, and removing the directory, not the token alone, is also the way out when it is `secrets/` that others
   could get into.
-- The file holds the token alone, without a line end, so its SHA-256 is the fingerprint; the log and the run scripts
-  show its first 8 hex digits and never the token.
+- The file holds the token alone, without a line end, and is read back byte for byte, never trimmed, so its SHA-256
+  is always the fingerprint; the log and the run scripts show its first 8 hex digits and never the token. A file with
+  anything around the token (a line end, a space) is refused like one that holds no token (below), and the run scripts
+  and `check_server.py` take the file by the same rule: a script prints a fingerprint only for a file that is the token
+  alone, so it is always the one the log shows, and any other file is its failure (exit 1, nothing of it shown:
+  `run_linux.sh: /path/to/data/secrets/token holds no usable token (the token alone: 32 to 256 of A-Z, a-z, 0-9, _ and
+  -, with nothing around it, not even a line end), so nothing of it is shown: remove it, then stop the server
+  (run_linux.sh down) and start it again, and it makes a new one`).
 - Send it as `Authorization: Bearer <token>`; it is compared in constant time.
 - To rotate it, delete the file and restart. A file that holds no usable token stops the start with:
-  `secrets/token below the data directory holds no usable token: remove it and a new one is made on the next start`.
+  `secrets/token below the data directory holds no usable token (the token alone: 32 to 256 of A-Z, a-z, 0-9, _ and -,
+  with nothing around it, not even a line end): remove it and a new one is made on the next start`.
 
 ## Checking a running server
 
@@ -122,8 +129,10 @@ ok   the session ends: 200
 
 Exit 0 only when every step answered as it should. Unless `/health` answered `200 ok` and the request without the token
 was refused with `401`, it stops there (`FAIL stopped before the token was sent: this is not a healthy seed-server`),
-so the token never goes to something else listening on the port. `--port` (default 8765), `--host` and `--zone`
-(default `zones/zone-001`) adjust it. It uses the standard library only.
+so the token never goes to something else listening on the port. It reads the token file as the server does, and a
+file with anything around the token is refused before any request is made (`FAIL ... holds no usable token (...):
+nothing was sent`). `--port` (default 8765), `--host` and `--zone` (default `zones/zone-001`) adjust it. It uses the
+standard library only.
 
 The log names each request by the client's address, the method, the route (`/mcp`, `/health`, `/play`, `/assets`, or
 `(other)`) and the status: never the request target as sent, whose query or path could carry a token. A request whose
@@ -263,7 +272,7 @@ here; docker's own progress lines, on stderr, came in between and are left out):
 
 ```text
 seed-server: healthy, MCP at http://127.0.0.1:8765/mcp
-token fingerprint: 2a152803 (the server's log shows the same)
+token fingerprint: 06aea321 (the server's log shows the same)
 the token itself is in /path/to/data/secrets/token: read it there and send it as the header 'Authorization: Bearer <token>'
 ```
 

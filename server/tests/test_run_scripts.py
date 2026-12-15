@@ -34,7 +34,7 @@ COMPOSE = SERVER / "compose.yaml"
 ENV_FILE = SERVER / "compose.env"
 BUNDLE = ("run_linux.sh", "run_mac.sh", "run_windows.ps1", "compose.yaml", "compose.env", "Dockerfile")
 WINDOWS = os.name == "nt"
-TOKEN = b"stand-in-token-6f1e2d"
+TOKEN = b"stand-in-token-6f1e2d-0123456789abcdefghijk"      # a token as the server makes one: 43 characters
 STANDIN = r'''
 import json, os, sys
 from pathlib import Path
@@ -90,7 +90,8 @@ if argv[:1] == ["compose"] and "-f" in options and rest:
     if rest[0] == "up":
         if plan.get("up", 0) == 0 and plan.get("token"):
             Path(plan["token"]).parent.mkdir(parents=True, exist_ok=True)
-            Path(plan["token"]).write_bytes(TOKEN)
+            held = plan.get("token_bytes")          # what the token file holds, as Latin-1 text; the token by default
+            Path(plan["token"]).write_bytes(held.encode("latin-1") if held is not None else TOKEN)
         answer(plan.get("up", 0), err=["", " Network the-seed_default  Created", "",
                                        " Container the-seed-seed-server-1  Started"])
     if rest[0] == "ps":
@@ -300,6 +301,34 @@ class ScriptCase(unittest.TestCase):
                 self.assertNotIn("Authorization", out + err)
                 self.assertIn("did not become healthy; see its log: docker compose -f ", err)
                 self.assertIn(" --env-file ", err)
+
+    #: label -> what the token file holds: anything around the token, or anything that is no token
+    UNUSABLE = {"a line feed after it": TOKEN.decode() + "\n", "a carriage return and a line feed after it":
+                TOKEN.decode() + "\r\n", "a space before it": " " + TOKEN.decode(), "a tab after it": TOKEN.decode() + "\t",
+                "a line feed before it": "\n" + TOKEN.decode(), "spaces around it": " " + TOKEN.decode() + " ",
+                "a NUL after it": TOKEN.decode() + "\x00", "too short": TOKEN.decode()[:31], "too long": "a" * 257,
+                "a character outside the alphabet": TOKEN.decode()[:-1] + ".",
+                "an 8-bit byte": TOKEN.decode()[:-1] + "\xe9", "a single character": "a", "empty": ""}
+
+    def test_a_token_file_is_shown_only_when_it_is_the_token_alone(self):
+        """The server takes the token file as the token alone (32 to 256 of A-Z, a-z, 0-9, _ and -, nothing around it,
+        not even a line end) and refuses anything else, so a script prints a fingerprint only for such a file, and it is
+        then the one the server's log shows: a file with anything around the token, or anything else, shows nothing of
+        it, says to remove it, and is the script's failure."""
+        for label, content in self.UNUSABLE.items():
+            with self.subTest(label):
+                code, out, err, calls = self.run_script(self.start_args(), image="present", token_bytes=content)
+                self.assertEqual(code, 1, out + err)
+                self.assertIn("holds no usable token", err)
+                self.assertNotIn("token fingerprint", out + err)
+                self.assertNotIn("Authorization", out + err)
+                self.assertEqual(calls[-1]["argv"][:2], ["inspect", "--format"])     # started, then judged
+        for label, content in (("32 characters", "a" * 32), ("256 characters", "Z" * 256),
+                               ("every character it may hold", "AZaz09_-" * 4)):
+            with self.subTest(label):
+                code, out, err, _ = self.run_script(self.start_args(), image="present", token_bytes=content)
+                self.assertEqual(code, 0, out + err)
+                self.assertIn(f"token fingerprint: {hashlib.sha256(content.encode()).hexdigest()[:8]}", out)
 
     def test_a_stray_env_file_beside_compose_yaml_is_never_read(self):
         """docker compose reads a .env beside its compose file unless it is given another env file: one planted in the

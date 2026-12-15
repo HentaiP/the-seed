@@ -166,6 +166,43 @@ class TokenTests(Running):
             self.start()
         self.assertNotIn("short", str(caught.exception))
 
+    GOOD = "a" * 20 + "B" * 20 + "_-9"           # a token as the server makes one: 43 of A-Z, a-z, 0-9, _ and -
+
+    #: label -> what the token file holds: anything around the token, or anything that is no token
+    UNUSABLE = {"a line feed after it": GOOD + "\n", "a carriage return and a line feed after it": GOOD + "\r\n",
+                "a space before it": " " + GOOD, "a tab after it": GOOD + "\t", "a line feed before it": "\n" + GOOD,
+                "spaces around it": " " + GOOD + " ", "a form feed after it": GOOD + "\x0c",
+                "a NUL after it": GOOD + "\x00", "too short": GOOD[:31], "too long": "a" * 257,
+                "a character outside the alphabet": GOOD[:-1] + ".", "an 8-bit byte": GOOD[:-1] + "\xe9", "empty": ""}
+    USABLE = {"32 characters": "a" * 32, "256 characters": "Z" * 256, "one made by the server": GOOD}
+
+    def test_a_token_file_is_the_token_alone_byte_for_byte(self):
+        """What the token file holds is used as it is, never trimmed, so its SHA-256 (what the run scripts print) is the
+        token's (what the log says). A file with anything around the token, or anything that is no token, stops the
+        start without saying what it holds; a private file that holds a token alone is used."""
+        from theseed.fs import SaveRoot
+        for number, (label, content) in enumerate({**self.UNUSABLE, **self.USABLE}.items()):
+            with self.subTest(label):
+                data = self.base / f"data-{number}"
+                with SaveRoot.open(data, create=True) as root:          # private, as the server publishes one
+                    root.publish(tokens.TOKEN_FILE, content.encode("latin-1"))
+                settings = Settings(root=EXAMPLE, data=data, checkout=REPO, port=0).check()
+                if label in self.UNUSABLE:
+                    with self.assertRaises(tokens.TokenError) as caught:
+                        start(settings, log=io.StringIO())
+                    self.assertIn("holds no usable token", str(caught.exception))
+                    self.assertIn("nothing around it, not even a line end", str(caught.exception))
+                    if content.strip():
+                        self.assertNotIn(content.strip(), str(caught.exception))
+                    continue
+                log = io.StringIO()
+                server, app, made = start(settings, log=log)
+                server.server_close()
+                app.close()
+                fingerprint = __import__("hashlib").sha256(content.encode("ascii")).hexdigest()[:8]
+                self.assertEqual((made, app.token), (False, content))
+                self.assertIn(f"fingerprint {fingerprint}", log.getvalue())    # the file's, as the scripts print it
+
     def test_two_first_starts_at_once_agree_on_one_token(self):
         """Two servers started together on a new data directory: one token is published, exclusively, and the other
         start reads it back instead of writing its own over it."""
@@ -1268,6 +1305,25 @@ class CheckServerTests(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         return server.server_address[1], seen
+
+    def test_a_token_file_with_anything_around_the_token_is_refused_before_anything_is_sent(self):
+        """check_server.py reads the token file as the server does, the token alone: a file with anything around it, or
+        anything that is no token, is refused before any request is made."""
+        sys.path.insert(0, str(HERE.parents[1]))
+        import check_server
+        base = Path(tempfile.mkdtemp(prefix="seed-check-"))
+        self.addCleanup(shutil.rmtree, base, True)
+        token = base / "token"
+        port, seen = self.fake((200, b"ok\n"), 401)
+        for label, content in TokenTests.UNUSABLE.items():
+            with self.subTest(label):
+                token.write_bytes(content.encode("latin-1"))
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    code = check_server.main(["--port", str(port), "--token-file", str(token)])
+                self.assertEqual(code, 1)
+                self.assertIn("holds no usable token", out.getvalue())
+                self.assertEqual(seen, [])                                              # nothing was asked
 
     def test_the_token_never_goes_to_a_server_that_failed_the_first_checks(self):
         sys.path.insert(0, str(HERE.parents[1]))

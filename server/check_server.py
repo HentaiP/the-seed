@@ -3,9 +3,10 @@
 
     python server/check_server.py --token-file DATA/secrets/token [--port 8765]
 
-It asks /health (no token) and sends one request without the token; unless /health answered `200 ok` and that request
-was refused (401), it stops there, so the token is never sent to something that is not the server (another service on
-the port). Then it opens a session (initialize, notifications/initialized), lists the tools and validates the first zone
+The token file is read as the server reads it, the token alone (32 to 256 of A-Z, a-z, 0-9, _ and -, nothing around
+it, not even a line end): anything else is refused before any request is made. It asks /health (no token) and sends
+one request without the token; unless /health answered `200 ok` and that request was refused (401), it stops there, so
+the token is never sent to something that is not the server (another service on the port). Then it opens a session (initialize, notifications/initialized), lists the tools and validates the first zone
 it is told about (--zone, default zones/zone-001). Every step is printed; the exit status is 0 only when all of them answered as they should. Standard
 library only, so it runs wherever Python 3.11+ does.
 """
@@ -15,9 +16,11 @@ from __future__ import annotations
 import argparse
 import http.client
 import json
+import re
 import sys
 
 PROTOCOL = "2025-11-25"
+TOKEN_RE = re.compile(rb"\A[A-Za-z0-9_-]{32,256}\Z")     # the whole file, as the server takes it: nothing around it
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -27,8 +30,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--token-file", required=True, help="<data>/secrets/token of the server")
     ap.add_argument("--zone", default="zones/zone-001", help="a zone below the server's pack root to validate")
     args = ap.parse_args(argv)
-    with open(args.token_file, encoding="ascii") as f:
-        token = f.read().strip()
+    with open(args.token_file, "rb") as f:
+        raw = f.read(257)
+    if not TOKEN_RE.match(raw):
+        print(f"FAIL {args.token_file} holds no usable token (the token alone: 32 to 256 of A-Z, a-z, 0-9, _ and -, "
+              "with nothing around it, not even a line end): nothing was sent")
+        return 1
+    token = raw.decode("ascii")
 
     def send(method: str, path: str, message=None, *, sid=None, auth=True):
         connection = http.client.HTTPConnection(args.host, args.port, timeout=60)

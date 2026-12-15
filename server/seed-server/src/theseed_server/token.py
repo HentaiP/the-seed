@@ -8,9 +8,10 @@ alone (POSIX: owned by the server's user, no permission for group or others; Win
 entry for anyone but the user, SYSTEM and Administrators): a token that others could read, change or replace is not a
 secret any more and must never be used again, so the start stops with a TokenError saying so and how to have a new one
 made (remove the secrets directory, which holds the token alone), never how to make that one private again. The file
-holds the token and nothing else (no line end), so `sha256(<the file>)` is the token's fingerprint: what the log and
-the run scripts print is its first 8 hexadecimal digits, never the token itself. Requests are compared with it in
-constant time.
+holds the token and nothing else (no line end), and it is read back byte for byte, never trimmed: a file with anything
+around the token (a line end, a space) or anything that is no token stops the start. So `sha256(<the file>)` is always
+the token's fingerprint: what the log and the run scripts print is its first 8 hexadecimal digits, never the token
+itself. Requests are compared with it in constant time.
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ from theseed.fs import SaveRoot
 
 TOKEN_FILE = "secrets/token"
 TOKEN_BYTES = 32                                      # secrets.token_urlsafe(32): 43 characters
-TOKEN_RE = re.compile(r"\A[A-Za-z0-9_-]{32,256}\Z")
+TOKEN_RE = re.compile(r"\A[A-Za-z0-9_-]{32,256}\Z")      # the whole file: nothing around the token, not a line end
 
 
 class TokenError(ValueError):
@@ -58,12 +59,13 @@ def load_or_create(data: SaveRoot) -> tuple[str, bool]:
     else:
         raise TokenError(f"{TOKEN_FILE} below the data directory could not be published or read: start again")
     try:
-        token = raw.decode("ascii").strip()
+        token = raw.decode("ascii")         # as it is: what the run scripts hash is the file, so the file is the token
     except UnicodeDecodeError:
         token = ""
     if not TOKEN_RE.match(token):
-        raise TokenError(f"{TOKEN_FILE} below the data directory holds no usable token: remove it and a new one is made "
-                         "on the next start")
+        raise TokenError(f"{TOKEN_FILE} below the data directory holds no usable token (the token alone: 32 to 256 of "
+                         "A-Z, a-z, 0-9, _ and -, with nothing around it, not even a line end): remove it and a new one "
+                         "is made on the next start")
     return token, False
 
 
