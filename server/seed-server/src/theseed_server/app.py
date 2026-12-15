@@ -22,7 +22,8 @@ Framing: a request's end is never in doubt. The header block is judged as physic
 the email-style parser takes them: a line holding a carriage return, a line that is no header (name a token, a colon,
 one line of text, not folded), the first one included, and a block that ends at the end of the file without its empty
 line are refused (400, the connection closed) before anything is routed or Expect: 100-continue is answered, as is a
-request that names no HTTP version (0.9 has no header block). A Transfer-Encoding of any kind is refused (411), and so
+request that names no HTTP version (0.9 has no header block); the block is read up to `MAX_HEADER_BYTES` in all (its
+empty line too) and never a byte past that: the line that would take it further is refused the same way (431). A Transfer-Encoding of any kind is refused (411), and so
 is more than one Content-Length or one that is not ASCII digits
 (400); a body is refused where a route that takes none would answer
 (GET or HEAD /health, DELETE /mcp: 400); and every answer that may leave bytes of the request unread (any error)
@@ -74,6 +75,7 @@ RESERVED = {"/play": "the play API (sessions, turns, cancelling) is an open RFC;
             "/assets": "the asset catalogue and its sources are an open RFC; see rfcs/"}
 STOP_SIGNALS = ("SIGTERM", "SIGINT", "SIGHUP", "SIGBREAK")
 LENGTH_RE = re.compile(r"\A[0-9]{1,15}\Z")         # a Content-Length: ASCII digits, nothing else (int() takes more)
+MAX_HEADER_BYTES = 64 * 1024        # a request's header block in all: every line after the request line, its empty one too
 FIELD_NAME_RE = re.compile(r"\A[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")     # a header's name: an RFC 9110 token
 FIELD_VALUE_RE = re.compile(r"\A[\t\x20-\x7e\x80-\xff]*\Z")         # its value: no CR, LF or other control character
 BODYLESS = {(HEALTH_PATH, "GET"), (HEALTH_PATH, "HEAD"), (MCP_PATH, "DELETE")}     # served without reading a body
@@ -308,6 +310,14 @@ class DeadlineReader:
 class HeaderLineError(ValueError):
     """A physical line of a header block is not a header line, or the block ends at the end of the file."""
 
+    status = 400
+
+
+class HeaderBlockTooLarge(HeaderLineError):
+    """A header block goes on past what one may hold in all."""
+
+    status = 431
+
 
 def header_line_problem(line: bytes) -> str | None:
     """Why one physical line read from a header block cannot stand there (None when it can): the block ends at an empty
@@ -337,14 +347,20 @@ def header_line_problem(line: bytes) -> str | None:
 class HeaderLines:
     """The reading side of one header block as http.client's parser asks of its file (`readline`), one physical line at
     a time: a line that cannot be a header line is refused before the email-style parser sees it, and a block that
-    ends at the end of the file instead of at its empty line with it. The lines read are the lines the parser would
-    have read: one too long for it is left to it to refuse."""
+    ends at the end of the file instead of at its empty line with it. The block is read up to `limit` bytes in all, its
+    empty line too, and never a byte past that: the line that would take it further is refused (431), however short
+    each line and however few they are. The lines read are the lines the parser would have read: one too long for it
+    is left to it to refuse."""
 
-    def __init__(self, stream):
-        self.stream = stream
+    def __init__(self, stream, limit: int = MAX_HEADER_BYTES):
+        self.stream, self.limit, self.left = stream, limit, limit
 
     def readline(self, limit: int = -1) -> bytes:
-        line = self.stream.readline(limit)
+        room = self.left + 1                 # one byte more than is left: a line that takes it goes past the cap
+        line = self.stream.readline(room if limit < 0 else min(limit, room))
+        self.left -= len(line)
+        if self.left < 0:
+            raise HeaderBlockTooLarge(f"the header block is larger than {self.limit} bytes")
         if 0 <= limit == len(line):          # the parser's own line limit: LineTooLong, its refusal, not ours
             return line
         problem = header_line_problem(line)
@@ -385,9 +401,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def parse_request(self) -> bool:
         """The request line and the headers, as the base class reads them, with the header block's physical lines judged
         as they are read (`HeaderLines`), before the email-style parser takes them: anything that is not a header line
-        or a block without its empty line is refused (400, the connection closed) before anything is routed, and before
-        Expect: 100-continue is answered (`handle_expect_100`). A request without an HTTP version has no header block
-        and nothing that frames it: refused as well."""
+        or a block without its empty line is refused (400, the connection closed), and so is a block larger than
+        `MAX_HEADER_BYTES` (431), before anything is routed, and before Expect: 100-continue is answered
+        (`handle_expect_100`). A request without an HTTP version has no header block and nothing that frames it:
+        refused as well."""
         self._headers_judged = False
         lines = HeaderLines(self.rfile)
         self.rfile = lines
@@ -395,7 +412,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not super().parse_request():
                 return False
         except HeaderLineError as problem:
-            self.reply(400, f"400 {problem}\n".encode())
+            self.reply(problem.status, f"{problem.status} {problem}\n".encode())
             return False
         finally:
             self.rfile = lines.stream

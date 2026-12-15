@@ -898,5 +898,26 @@ class WrittenCommands(unittest.TestCase):
                          [])
 
 
+# --------------------------------------------------------------------------- what the bundle's own files say
+
+class BundleFiles(unittest.TestCase):
+    """compose.yaml read as the file it is: what the container may hold and use."""
+
+    def service(self) -> dict:
+        import yaml
+        return yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))["services"]["seed-server"]
+
+    def test_the_container_is_bounded(self):
+        """What clients can make the container hold is capped whatever the server's own limits are set to: its memory,
+        with no swap beyond it, and its processes and threads; its file system is read only, it holds no capability and
+        gains no privilege."""
+        service = self.service()
+        for key, expected in (("mem_limit", "512m"), ("memswap_limit", "512m"), ("pids_limit", 256),
+                              ("read_only", True), ("cap_drop", ["ALL"]),
+                              ("security_opt", ["no-new-privileges:true"])):
+            with self.subTest(key):
+                self.assertEqual(service.get(key), expected)
+
+
 if __name__ == "__main__":
     unittest.main()

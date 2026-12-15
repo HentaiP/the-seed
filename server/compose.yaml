@@ -10,13 +10,18 @@
 #   SEED_DATA    the token, later the saves -> /data    (the one writable mount)
 #
 # Every mount is a long-form bind of an existing absolute path (create_host_path: false). The container's own file
-# system is read only, /tmp is a tmpfs, every capability is dropped, and the port is published on the host's loopback.
+# system is read only, /tmp is a tmpfs, every capability is dropped, its memory (512 MiB, no swap beyond it) and its
+# processes and threads (256: the server's 64 connections and 4 workers by default, with room) are capped, and the port
+# is published on the host's loopback.
 name: the-seed
 services:
   seed-server:
     image: ${SEED_IMAGE:-the-seed/seed-server:0.1.0}
     user: "${SEED_UID:-10001}:${SEED_GID:-10001}"
     read_only: true
+    mem_limit: 512m
+    memswap_limit: 512m
+    pids_limit: 256
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
     cap_drop:

@@ -73,11 +73,12 @@ space before it, a continuation first: the parser would take it and every line a
 too, which the parser could take for an envelope) is `400 a line is not a header line`, a name that is no token `400 a
 header name is not a token`, a value folded over two lines or holding a control character `400 a header value is
 folded or holds a control character`; a request that names no HTTP version (HTTP/0.9 has no header block) is `400 a
-request must name its HTTP version`. Any `Transfer-Encoding` is `411 a Content-Length is required: transfer
-codings are not accepted`; more than one `Content-Length`, or one that is not ASCII digits, is `400 a request has at
-most one Content-Length, of ASCII digits`; a body sent to `GET`/`HEAD /health` or `DELETE /mcp` is `400 this route
-takes no request body`. Every error answer closes the connection, so bytes left unread are never taken for another
-request.
+request must name its HTTP version`; a header block (every line after the request line, its empty line too) holds at
+most 64 KiB in all, and the line that takes it past that is `431 the header block is larger than 65536 bytes`, nothing
+past the cap read. Any `Transfer-Encoding` is `411 a Content-Length is required: transfer codings are not accepted`;
+more than one `Content-Length`, or one that is not ASCII digits, is `400 a request has at most one Content-Length, of
+ASCII digits`; a body sent to `GET`/`HEAD /health` or `DELETE /mcp` is `400 this route takes no request body`. Every
+error answer closes the connection, so bytes left unread are never taken for another request.
 
 ## The token
 
@@ -150,8 +151,9 @@ The image (`server/Dockerfile`, built from the repository root) holds the server
   only;
 - runs as `10001:10001` (the Linux and macOS scripts run it as your own uid and gid, so the token is yours, or as
   `SEED_UID:SEED_GID`; the scripts never run it as root);
-- read-only root file system, `/tmp` a tmpfs, every capability dropped, `no-new-privileges`, the port published on the
-  host's `127.0.0.1` only;
+- read-only root file system, `/tmp` a tmpfs, every capability dropped, `no-new-privileges`, memory capped at 512 MiB
+  (no swap beyond it) and processes and threads at 256 (`mem_limit`, `memswap_limit`, `pids_limit`; raise
+  `pids_limit` with `max_connections` past about 200), the port published on the host's `127.0.0.1` only;
 - `HEALTHCHECK` asks `/health` every 30 seconds: healthy means the mounted pack root audits cleanly.
 
 `server/compose.yaml` mounts three host directories, each a long-form bind of an existing absolute path

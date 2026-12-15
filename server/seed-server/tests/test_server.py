@@ -57,6 +57,24 @@ def call(rid, tool, **arguments) -> dict:
     return {"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}
 
 
+HEADER_CAP = 64 * 1024      # what a header block may hold in all: every line after the request line, its empty line too
+
+
+def header_block(size: int, *, end: bytes = b"\r\n", width: int = 1024, first: bytes = b"Host: x") -> bytes:
+    """A header block of exactly `size` bytes, its empty line included: `first` (one or more header lines), then
+    padding headers of `width` bytes each, the last one sized to fit."""
+    head, tail = first.replace(b"\r\n", end) + end, end
+    left, lines = size - len(head) - len(tail), []
+    while left:
+        take = width if left >= width + 32 else left
+        prefix = b"X-Pad-%03d: " % len(lines)
+        lines.append(prefix + b"a" * (take - len(prefix) - len(end)) + end)
+        left -= take
+    block = head + b"".join(lines) + tail
+    assert len(block) == size, (len(block), size)
+    return block
+
+
 class Running(unittest.TestCase):
     """A server started in this process, served from a thread, stopped and closed when the test ends."""
 
@@ -448,6 +466,32 @@ class HeaderBlockTests(RawRequests):
         self.assertNotIn(b" 100 ", answer)
         self.assertEqual(answer.count(b"HTTP/1.1 "), 1)
 
+    def test_a_header_block_past_its_cap_is_refused_on_the_wire(self):
+        """A header block holds at most 64 KiB in all (its empty line too): the line that takes it past that is answered
+        with 431 and the connection closed, on every route, before the token or anything else is looked at, and
+        Expect: 100-continue is never acknowledged for it; a block of exactly 64 KiB is served."""
+        token = self.app.token.encode()
+        post = b"Host: x\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: 2"
+        for label, data in {
+                "GET /health": b"GET /health HTTP/1.1\r\n" + header_block(HEADER_CAP + 1, first=b"Host: x\r\nConnection: close"),
+                "POST /mcp without the token": b"POST /mcp HTTP/1.1\r\n" + header_block(HEADER_CAP + 1, first=post),
+                "POST /mcp with the token, expecting 100-continue":
+                    b"POST /mcp HTTP/1.1\r\n" + header_block(HEADER_CAP + 1, first=post + b"\r\nAuthorization: Bearer "
+                                                              + token + b"\r\nExpect: 100-continue"),
+                "a line feed alone ends each line":
+                    b"GET /health HTTP/1.1\n" + header_block(HEADER_CAP + 1, end=b"\n", first=b"Host: x\r\nConnection: close"),
+                "lines of 40 KiB":
+                    b"GET /health HTTP/1.1\r\n" + header_block(HEADER_CAP + 1, width=40 * 1024,
+                                                             first=b"Host: x\r\nConnection: close")}.items():
+            with self.subTest(label):
+                answer = self.exchange(data)
+                self.assertTrue(answer.startswith(b"HTTP/1.1 431 "), answer[:80])
+                self.assertIn(b"the header block is larger than 65536 bytes", answer)
+                self.assertNotIn(b" 100 ", answer)
+                self.assertEqual(answer.count(b"HTTP/1.1 "), 1)              # one answer, then the end
+        served = self.exchange(b"GET /health HTTP/1.1\r\n" + header_block(HEADER_CAP, first=b"Host: x\r\nConnection: close"))
+        self.assertRegex(served[:13], rb"\AHTTP/1\.1 (200|503) ")              # the control: exactly the cap is served
+
 
 class HeaderLineTests(Running):
     """The header block is judged as physical lines while they are read, before the email-style parser takes them: a
@@ -525,6 +569,45 @@ class HeaderLineTests(Running):
                 self.assertIn(reason.encode(), answer)          # refused by the line it read, for that line's reason
                 self.assertEqual(answer.count(b"HTTP/1.1 "), 1)
                 self.assertTrue(handler.close_connection)
+
+    def test_a_header_block_past_its_cap_is_refused_as_it_is_read(self):
+        """A header block (every line after the request line, its empty line too) is read up to 64 KiB in all: the line
+        that takes it past that is refused with 431 and the connection closed, before anything is routed or
+        Expect: 100-continue is answered, and nothing past the cap is read (98 lines of 1 KiB after Host, each line and
+        their number within what the parser takes, no longer make 98 KiB); a block of exactly 64 KiB still parses."""
+        self.start()
+        get, lf, post = b"GET /health HTTP/1.1\r\n", b"GET /health HTTP/1.1\n", b"POST /mcp HTTP/1.1\r\n"
+        expect = b"Host: x\r\nContent-Length: 2\r\nExpect: 100-continue"
+        cases = {
+            "exactly the cap": (get + header_block(HEADER_CAP), True),
+            "exactly the cap, line feeds alone": (lf + header_block(HEADER_CAP, end=b"\n"), True),
+            "exactly the cap, in lines of 40 KiB": (get + header_block(HEADER_CAP, width=40 * 1024), True),
+            "one byte past the cap (its empty line)": (get + header_block(HEADER_CAP + 1), False),
+            "one byte past the cap, line feeds alone": (lf + header_block(HEADER_CAP + 1, end=b"\n"), False),
+            "a header line across the cap": (get + header_block(HEADER_CAP + 1000), False),
+            "98 lines of 1 KiB": (get + header_block(98 * 1024 + 11), False),
+            "two lines of 40 KiB": (get + header_block(80 * 1024 + 11, width=40 * 1024), False),
+            "a line of 60000 bytes and one of 6000": (get + header_block(66011, width=60000), False),
+            "past the cap, a POST that expects 100-continue":
+                (post + header_block(HEADER_CAP + 1, first=expect) + b"{}", False),
+            "one line longer than the parser takes":
+                (get + b"Host: x\r\nX-Long: " + b"a" * 70000 + b"\r\n\r\n", False),
+        }
+        for label, (data, served) in cases.items():
+            with self.subTest(label):
+                ok, answer, handler = self.parse_request(data)
+                line = len(data.split(b"\n", 1)[0]) + 1
+                if served:
+                    self.assertTrue(ok, answer[:80])
+                    self.assertEqual(answer, b"")
+                    self.assertEqual((handler.command, handler.path), ("GET", "/health"))
+                    continue
+                self.assertFalse(ok)
+                self.assertTrue(answer.startswith(b"HTTP/1.1 431 "), answer[:80])
+                self.assertNotIn(b" 100 ", answer)
+                self.assertEqual(answer.count(b"HTTP/1.1 "), 1)
+                self.assertTrue(handler.close_connection)
+                self.assertLessEqual(handler.rfile.tell() - line, HEADER_CAP + 1)    # nothing read past the cap
 
     def test_a_well_formed_block_still_parses(self):
         self.start()

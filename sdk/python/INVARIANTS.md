@@ -288,6 +288,17 @@ could break one must go through its choke point.
   `.test_a_secrets_directory_or_token_others_can_use_is_never_repaired`,
   `.test_protect_data_does_not_repair_an_exposed_secrets_directory`,
   `.test_an_owner_other_than_you_system_or_administrators_is_refused` (with powershell.exe 5.1 on Windows).
+- **A header block is bounded as it is read.** A request's header block, every line after the request line and its
+  empty line too, is read up to 64 KiB (`MAX_HEADER_BYTES`) in all and never a byte past that: the line that would
+  take it further is refused with 431 and the connection closed, before anything is routed or Expect: 100-continue is
+  answered, however short each line and however few they are. Whatever the server's own limits are set to, the
+  container is capped at 512 MiB of memory with no swap beyond it and at 256 processes and threads. Enforced at:
+  `theseed_server.app.HeaderLines.readline` (the bytes left of the block; `Handler.parse_request` answers with the
+  refusal's status) and `server/compose.yaml` (`mem_limit`, `memswap_limit`, `pids_limit`). Held by:
+  `server/seed-server/tests/test_server.py`
+  `HeaderLineTests.test_a_header_block_past_its_cap_is_refused_as_it_is_read` (a table of 11 cases, nothing read past
+  the cap), `HeaderBlockTests.test_a_header_block_past_its_cap_is_refused_on_the_wire` (5 cases and a control), and
+  `server/tests/test_run_scripts.py` `BundleFiles.test_the_container_is_bounded` (6 keys).
 
 ## NPC memory and saves (`theseed.memory`, `theseed.session`, `seed play`)
 
