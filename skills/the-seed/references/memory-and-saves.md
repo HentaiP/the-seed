@@ -72,8 +72,10 @@ when, where, who was on stage and the flags it established with their author-wri
 narrated, at most importance 4, **never** a fact the NPC holds), `told` (someone said it: kept as `X說：…`, **never** a
 fact the NPC holds), `inferred` (a conclusion of consolidation; it must cite the events it rests on in `evidence`) and
 `authored` (written by the pack's author; the set has it, but no pack format loads such events yet). A prompt labels
-them `親眼所見`, `敘事`, `有人說過`, `推論`, `作者設定`. An event's text is 1-500 visible characters; ids are `e-` and
-six to nine digits, per NPC.
+them `親眼所見`, `敘事`, `有人說過`, `推論`, `作者設定`. An event's text is 1-500 visible characters on one line: a line
+feed, a carriage return or any other line or paragraph break is refused when an event is made and when a ledger line is
+read (the line is then no event: it is backed up and dropped at the next consolidation), so no text can start a line, a
+heading included, of the core impressions. Ids are `e-` and six to nine digits, per NPC.
 
 ## Recall: what the writer is shown
 
@@ -128,7 +130,9 @@ consolidated by the rules version:
    engine confirmed: in practice the turns that set a flag) becomes a line under `## 親眼所見（引擎確認）`, a `told`
    one of importance 3 or more a line under `## 對人物的印象（他們說過的話，不是事實）`; a `narrated` event never
    enters the core; every line ends with the ids it rests on; a line without ids was written by hand and is kept
-   first, under `## 手寫`. The whole text, headings included, stays within the tier's cap.
+   first, under `## 手寫`. The whole text, headings included, stays within the tier's cap, and the core is written
+   only when every line under `## 親眼所見（引擎確認）` rests on `witnessed` events alone (the same check a model's
+   core would have to pass).
 
 The golden scenario `memory_companion` (小芮 as a `COMPANION`) produced this `core.md` and `consolidation.md` entry when
 its day ended: the player's claim that he killed the beast stays something he said, and the flag the engine confirmed

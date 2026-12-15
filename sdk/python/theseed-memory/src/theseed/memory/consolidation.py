@@ -13,8 +13,9 @@ The rules version (`plan_consolidation`), in order:
    `authored` and `inferred` ones lines of their own sections. A `narrated` event (prose a model wrote) never enters
    the core: it stays recallable as what was narrated. Every such line ends with the ids of the events it rests on; a
    line without them was written by hand and is kept as it is, first. The rebuilt core, headings and all, stays
-   within the tier's character cap (hand-written lines are kept even past it). Lines are separated by line feeds
-   alone: a text may hold another line or paragraph separator, which stays inside its line.
+   within the tier's character cap (hand-written lines are kept even past it). An event's text is one line (the event
+   refuses a line break of any kind), and is written on one line whatever it holds; every line under the
+   engine-confirmed heading rests on witnessed events alone (`confirmed_problem`), or the core is not written.
 
 The model version has its interface only: `model_core` answers NOT_USED, so the rules' core is the one kept. A model's
 core would have to pass `accept_model_core` (the structure above, the cap, at most half of the rules' lines deleted,
@@ -26,7 +27,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 
-from .events import MAX_FLAGS, ConsolidationReport, MemoryEvent, event_number
+from .events import LINE_BREAKS, MAX_FLAGS, ConsolidationReport, MemoryEvent, MemoryRuleError, event_number
 from .policy import TierRule
 from .ranking import compact, decay
 
@@ -80,15 +81,48 @@ def hand_lines(core: str) -> list[str]:
     return out
 
 
+def _one_line(text: str) -> str:
+    """`text` as one line of the core: every character a reader may take for a line break becomes a space (an event
+    holds none; this holds even for one that was forged past its own checks)."""
+    return "".join(" " if ch in LINE_BREAKS else ch for ch in text)
+
+
 def _item(event: MemoryEvent) -> tuple[str, str]:
     """(section, line) of one event in the core."""
+    text = _one_line(event.text)
     if event.origin == "witnessed":
-        return SECTION_FACTS, f"- {event.text}（{event.id}）"
+        return SECTION_FACTS, f"- {text}（{event.id}）"
     if event.origin == "told":
-        return SECTION_SAID, f"- {event.text}（{event.id}）"
+        return SECTION_SAID, f"- {text}（{event.id}）"
     if event.origin == "authored":
-        return SECTION_AUTHORED, f"- {event.text}（{event.id}）"
-    return SECTION_INFERRED, f"- {event.text}（{'、'.join(event.evidence)}）"
+        return SECTION_AUTHORED, f"- {text}（{event.id}）"
+    return SECTION_INFERRED, f"- {text}（{'、'.join(event.evidence)}）"
+
+
+def confirmed_problem(core: str, events: list[MemoryEvent]) -> str | None:
+    """Why the engine-confirmed section of `core` holds something the engine did not confirm (None when it does not):
+    the heading more than once, or a line under it that is not a "- " line resting on events of `events`, every one of
+    them witnessed. What a rules' core or a model's core must pass before it is written."""
+    known = {e.id: e for e in events}
+    section, seen = None, 0
+    for line in _lines(core):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped in CORE_HEADINGS:
+            section = stripped
+            seen += stripped == SECTION_FACTS
+            if seen > 1:
+                return "the engine-confirmed heading appears twice"
+            continue
+        if section != SECTION_FACTS:
+            continue
+        sources = _sources(stripped)
+        if not stripped.startswith("- ") or not sources:
+            return "a line under the engine-confirmed heading rests on no event"
+        if any(s not in known or known[s].origin != "witnessed" for s in sources):
+            return "a line under the engine-confirmed heading rests on something the engine did not witness"
+    return None
 
 
 def _qualifies(event: MemoryEvent) -> bool:
@@ -163,7 +197,11 @@ def build_core(events: list[MemoryEvent], old_core: str, cap: int) -> str:
     for section in (SECTION_FACTS, SECTION_SAID, SECTION_AUTHORED, SECTION_INFERRED):
         if section in sections:
             out += ["", section, *sections[section]]
-    return "\n".join(out) + "\n"
+    core = "\n".join(out) + "\n"
+    problem = confirmed_problem(core, events)
+    if problem is not None:                       # by construction never: a fact the engine did not confirm stops here
+        raise MemoryRuleError(f"the core impressions were not written: {problem}")
+    return core
 
 
 def plan_consolidation(npc_id: str, events: list[MemoryEvent], old_core: str, rule: TierRule, *, now_minute: int,
@@ -217,19 +255,15 @@ def accept_model_core(proposed: str, rules_core: str, events: list[MemoryEvent],
     the rules' lines gone."""
     if not isinstance(proposed, str) or len(proposed) > rule.max_core_chars:
         return False
+    if confirmed_problem(proposed, events) is not None:
+        return False
     known = {e.id: e for e in events}
-    section = None
     for line in _lines(proposed):
         stripped = line.strip()
-        if not stripped:
-            continue
-        if stripped in CORE_HEADINGS:
-            section = stripped
+        if not stripped or stripped in CORE_HEADINGS:
             continue
         sources = _sources(stripped)
         if not stripped.startswith("- ") or not sources or any(s not in known for s in sources):
-            return False
-        if section == SECTION_FACTS and any(known[s].origin != "witnessed" for s in sources):
             return False
     wanted = [line for line in _lines(rules_core) if line.startswith("- ")]
     gone = [line for line in wanted if line not in _lines(proposed)]

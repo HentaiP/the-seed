@@ -6,7 +6,8 @@ An event is a line of `events.jsonl`, written by the engine only (a model never 
      "origin": "witnessed", "kind": "scene", "text": "...", "actors": ["player", "npc-mw-ferry-girl"],
      "flags": ["mw_shallows_relit"], "importance": 6, "supersedes": null, "recalled": false}
 
-`origin` is a closed set: `witnessed` (what the engine itself confirmed while the NPC was in the validated cast: the
+`text` is one line (no character any reader takes for a line break, LINE_BREAKS): an event, made by the engine or read
+from a ledger, can never start a line of its own where it is written. `origin` is a closed set: `witnessed` (what the engine itself confirmed while the NPC was in the validated cast: the
 flags it established, with their author's trigger text, who was on stage, where; never a model's words), `narrated`
 (prose a model wrote about the scene: the planner's beat, the narration, the NPC's own lines; recallable as what was
 narrated, labelled so, weighing at most NARRATED_MAX_IMPORTANCE and never a fact the NPC holds), `told` (someone said
@@ -32,6 +33,9 @@ EVENT_ID_RE = re.compile(r"\Ae-\d{6,9}\Z")
 KIND_RE = re.compile(r"\A[a-z][a-z_]{0,31}\Z")
 ACTOR_RE = re.compile(r"\A[A-Za-z][A-Za-z0-9_\-]{0,63}\Z")
 MAX_TEXT_CHARS = 500
+#: What any reader may take for the end of a line (str.splitlines does): LF, CR, VT, FF, FS, GS, RS, NEL, LS and PS. An
+#: event's text holds none of them, so it can never start a line of its own wherever it is written.
+LINE_BREAKS = frozenset("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
 MAX_ACTORS = 16
 MAX_FLAGS = 8
 MAX_EVIDENCE = 32
@@ -95,6 +99,8 @@ class MemoryEvent:
         if (not isinstance(self.text, str) or len(self.text) > MAX_TEXT_CHARS or not has_visible_text(self.text)
                 or has_unpaired_surrogate(self.text)):
             raise MemoryRuleError(f"text is 1-{MAX_TEXT_CHARS} characters of valid, visible text")
+        if not LINE_BREAKS.isdisjoint(self.text):
+            raise MemoryRuleError("text is one line: no line or paragraph break of any kind")
         for label, values, limit, pattern in (("actors", self.actors, MAX_ACTORS, ACTOR_RE),
                                               ("flags", self.flags, MAX_FLAGS, None),
                                               ("evidence", self.evidence, MAX_EVIDENCE, EVENT_ID_RE)):
