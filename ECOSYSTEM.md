@@ -9,6 +9,7 @@
 | # | World Name | Topology | Ruleset | Repository / Live Demo |
 | :---: | :--- | :--- | :--- | :--- |
 | **#001** | **Floating 100-Floor Steel Tower (Fan World Pack)** | 100-Floor Vertical Tower | Zero-Magic Sword Skills + 5-Sense Physical Specs + Browser 3D | External Community World: [`waterdolphinkiller/sao-100-floors`](https://github.com/waterdolphinkiller/sao-100-floors) · [Live 3D Observatory](https://waterdolphinkiller.github.io/sao-100-floors/) |
+| **#002** | **Townplace（都市奇幻 Urban Fantasy）** | Archipelago（Townplace 主島＋神道島，尖沙咀示範城市） | Urban Fantasy 都市奇幻 · Social Crafting Settlement + Forkable City Base · Zero-Magic, No-Punishment Failure | [`kttcat/ProjectGO`](https://github.com/kttcat/ProjectGO) · [Townplace](https://kttcat.github.io/ProjectGO/townplace/) · [TST Demo](https://kttcat.github.io/ProjectGO/tst/) |
 
 ---
 

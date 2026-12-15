@@ -1,0 +1,31 @@
+# social_crafting_v1 — conversion profile (provisional, RFC)
+profile_id: social_crafting_v1
+version: 1
+status: provisional
+ruleset: social_crafting
+magic: none
+permadeath: none
+
+currency:
+  currency_id: settlement_tokens
+  display_name:
+    en: Settlement Tokens
+    zh-TW: 聚落代幣
+
+inbound:
+  avatar_identity: carry_over
+  display_name: carry_over
+  preserve_skill_proficiency_ratio: 0.85
+  skill_proficiency_cap: 1000
+  strip_world_exclusive_items: true
+  generic_materials: convert_at_face_value
+  combat_stats: reputation_tier_only
+
+outbound:
+  currency_conversion: receiving_world_rate
+  unspent_balance: stays_in_origin_world
+  crafted_items_provenance: [maker, city_pack, licence]
+
+compatibility:
+  unknown_fields: ignore
+  breaking_changes: new_profile_version

@@ -16,9 +16,12 @@
   <a href="./docs/REWARDS.md">🏅 建築師通行證</a>
   &nbsp;·&nbsp;
   <a href="./ECOSYSTEM.md">🌍 生態世界名錄</a>
+  &nbsp;·&nbsp;
+  <a href="https://discord.gg/B5aDevWKFs">💬 Discord 社群</a>
 </p>
 
 <p align="center">
+  <a href="https://discord.gg/B5aDevWKFs"><img src="https://img.shields.io/badge/Discord-加入開發者社群-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join Official Discord" /></a>
   <img src="https://img.shields.io/badge/License-MIT%20%2F%20CC%20BY--SA%204.0-2EE6A6?style=for-the-badge" alt="Dual License" />
   <img src="https://img.shields.io/badge/IP%20Firewall-100%25%20Trademark--Free-F5C451?style=for-the-badge" alt="100% Trademark-Free" />
   <img src="https://img.shields.io/badge/Runtime-Web3D%20PBR%20%2F%20Seed%20Nexus%20v1.0-3FE0FF?style=for-the-badge" alt="Web3D PBR & Seed Nexus" />
