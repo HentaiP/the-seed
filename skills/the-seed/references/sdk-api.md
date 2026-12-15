@@ -106,7 +106,9 @@ PackError 10 | world-pack.yaml: unknown key 'theme' (and 9 more errors)
   `sub(rel)`, `record_reads()` (keeps the SHA-256 of every file read: a save's pack lock).
 - `backend_name()` is `posix`, `windows` or `fallback` (a platform with neither: every component is looked at with
   lstat, a link on the way refused (on Windows any reparse point, a junction included), then the entry is opened by
-  name, with the race that implies).
+  name, with the race that implies). A listing without a descriptor (`scan_beneath`, `listdir` on the fallback) needs
+  a valid identity of the directory it lists, before and after; a root that is gone, is a link or cannot be looked at
+  raises OSError instead — never a listing of the working directory.
 - `load_zone(root, zone_rel, *, limits=ValidationLimits(), session=None)` returns a `Zone` or raises `PackError`
   (`errors`: the kept messages, `total`: all that were found). `validate_zone` is the same without raising
   (`ValidationResult`: `ok`, `errors`, `error_total`, `stopped`, `zone`). `root` may be a `PackRoot` or a path.

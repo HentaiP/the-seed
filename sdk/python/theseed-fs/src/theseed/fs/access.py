@@ -345,8 +345,12 @@ def scan_beneath(root, parts, meter: "Meter | None" = None) -> list[tuple[str, s
     charged to `meter` before it is looked at, and the listing is lazy: a directory of millions of entries stops at the
     budget (BudgetSpent) without ever being read into memory. On the windows backend the directory is listed through a
     handle of its own, reached the same way. The fallback looks at every component first (`_fallback_kind`: a link on
-    the way is refused), then lists by path, held to the directory it looked at in the same way. Raises OSError
-    (ValueError for a closed root)."""
+    the way is refused), then lists by path, held to the directory it looked at in the same way.
+
+    A scan lists exactly the directory whose identity was verified, or raises: without a descriptor it needs a valid
+    identity (device and inode) of the directory, before the listing and again after it. A directory that is gone, is
+    a link or cannot be looked at has none, and is an OSError, never a listing of the process working directory.
+    Raises OSError (ValueError for a closed root)."""
     _live(root)
     parts = _plain_parts(parts)
     if _pinned(root) and root.handle is not None:
@@ -363,13 +367,24 @@ def scan_beneath(root, parts, meter: "Meter | None" = None) -> list[tuple[str, s
                 info = os.fstat(fd)
                 held = (info.st_dev, info.st_ino)
         else:
-            if parts and _fallback_kind(_base(root), parts) != "dir":
-                raise NotADirectoryError(errno.ENOTDIR, "not a directory", str(path))
+            kind = _fallback_kind(_base(root), parts)           # the root itself is looked at too
+            if kind != "dir":
+                raise OSError(errno.ELOOP if kind == "link" else errno.ENOTDIR,
+                              "a link on the way is not followed" if kind == "link" else "not a directory",
+                              str(path))
             held = _directory_identity(path)
-        found = []
+            if held is None:                                     # gone, a link or inaccessible: nothing is listed
+                raise OSError(errno.ENOTDIR, "not a directory", str(path))
         if held is not None and _directory_identity(path) != held:
             raise OSError(errno.EXDEV, "the directory changed before it was listed", str(path))
-        with os.scandir(fd if held is None else path) as entries:
+        if held is None:
+            if fd is None:                                       # no descriptor either: never `os.scandir(None)`, the cwd
+                raise OSError(errno.EBADF, "the directory cannot be listed")
+            listing = fd
+        else:
+            listing = path
+        found = []
+        with os.scandir(listing) as entries:
             for entry in entries:
                 if meter is not None:
                     meter.entry()

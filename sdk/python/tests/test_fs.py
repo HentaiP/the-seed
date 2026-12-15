@@ -303,6 +303,86 @@ class FallbackTests(TempTree):
         self.assertEqual(pack.read_bytes("d/b.txt", limit=10), b"B")
 
 
+class FallbackScanTests(TempTree):
+    """The fallback lists a directory only when it is the directory whose identity was just verified: a root that is
+    gone or has turned into a link raises instead, and never a listing of the process working directory (the `None` a
+    scan without a descriptor or an identity would hand `os.scandir`)."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.tree(self.base / "pack", {"d/b.txt": "B", "in-pack.txt": "P"})
+        self.outside = self.tree(self.base / "outside", {"secret.txt": "S"})
+        patches = (mock.patch.object(_posix, "HAVE_DIR_FD", False),
+                   mock.patch.object(_windows, "available", lambda: False))
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.assertEqual(backend_name(), "fallback")
+        self.cwd = self.tree(self.base / "cwd", {"only-in-cwd.txt": "C"})
+        previous = os.getcwd()
+        os.chdir(self.cwd)                                      # a listing of nothing would be this directory's
+        self.addCleanup(os.chdir, previous)
+
+    def listed(self, root) -> list:
+        if isinstance(root, PackRoot):
+            return [tuple(entry) for entry in root.listdir()]
+        return [tuple(entry) for entry in fs.scan_beneath(root, ())]
+
+    def test_a_deleted_root_raises_instead_of_listing_the_working_directory(self):
+        pack = self.opened(self.root)
+        self.assertEqual((pack.backend, pack.fd), ("fallback", None))
+        self.assertEqual(self.listed(pack), [("d", "dir"), ("in-pack.txt", "file")])
+        shutil.rmtree(self.root)
+        for root in (pack, self.root):
+            with self.subTest(root=type(root).__name__), self.assertRaises(OSError):
+                self.listed(root)
+
+    @unittest.skipUnless(SYMLINKS, NO_SYMLINKS)
+    def test_a_root_that_became_a_link_raises_and_lists_neither_its_target_nor_the_working_directory(self):
+        pack = self.opened(self.root)
+        os.rename(self.root, self.base / "pack.moved")
+        os.symlink(self.outside, self.root, target_is_directory=True)
+        for root in (pack, self.root):
+            with self.subTest(root=type(root).__name__), self.assertRaises(OSError):
+                self.listed(root)
+
+    def test_a_root_replaced_by_another_directory_lists_that_directory_and_never_the_working_directory(self):
+        pack = self.opened(self.root)
+        shutil.rmtree(self.root)
+        self.tree(self.root, {"replacement.txt": "R"})
+        for root in (pack, self.root):
+            with self.subTest(root=type(root).__name__):
+                self.assertEqual(self.listed(root), [("replacement.txt", "file")])
+
+    @unittest.skipUnless(SYMLINKS, NO_SYMLINKS)
+    def test_a_subdirectory_that_is_gone_or_a_link_is_refused_by_a_scan(self):
+        for case in ("deleted", "a link"):
+            with self.subTest(case):
+                if case == "a link":
+                    os.symlink(self.outside, self.root / "d", target_is_directory=True)
+                else:
+                    shutil.rmtree(self.root / "d")
+                with self.assertRaises(OSError):
+                    fs.scan_beneath(self.root, ("d",))
+
+    def test_a_scan_never_hands_none_to_scandir(self):
+        calls = []
+        real = os.scandir
+
+        def spy(path=None):
+            calls.append(path)
+            return real(path)
+
+        pack = self.opened(self.root)
+        with mock.patch.object(os, "scandir", spy):
+            self.listed(pack)
+            self.listed(self.root)
+            fs.scan_beneath(pack, ("d",))
+        self.assertTrue(calls)
+        for path in calls:
+            self.assertIsNotNone(path)
+
+
 @unittest.skipUnless(POSIX and SYMLINKS, "descriptor-relative calls (and links)")
 class ListingWithoutDescriptorListingTests(TempTree):
     """Where a directory can be opened below a descriptor but not listed through one, scan_beneath still lists only a

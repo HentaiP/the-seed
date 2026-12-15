@@ -61,3 +61,16 @@ could break one must go through its choke point.
   modes, and the retried controls) and
   `SessionTests.test_a_planner_that_puts_someone_on_stage_who_may_not_appear_voids_the_turn_whatever_the_container`
   (5 cases and a retried control).
+
+## Filesystem and reports (`theseed.fs`, `theseed.probe`, `theseed.mcp`)
+
+- **A directory scan lists only the directory whose identity it verified.** Every `scan_beneath` lists exactly the
+  directory whose identity (device and inode) was verified before and after the listing; a descriptor is used only
+  when one was opened, and a pathname scan without a valid identity (a root that is deleted, is a link or cannot be
+  looked at) raises OSError instead of reaching `os.scandir(None)`, the process working directory. Enforced at:
+  `theseed.fs.access.scan_beneath` (the `held`/`fd` listing choice covers `PackRoot.listdir` and the exported helper).
+  Held by: `sdk/python/tests/test_fs.py`
+  `FallbackScanTests.test_a_deleted_root_raises_instead_of_listing_the_working_directory`,
+  `test_a_root_that_became_a_link_raises_and_lists_neither_its_target_nor_the_working_directory`,
+  `test_a_root_replaced_by_another_directory_lists_that_directory_and_never_the_working_directory`,
+  `test_a_scan_never_hands_none_to_scandir` (a table of root states for PackRoot and path roots).
