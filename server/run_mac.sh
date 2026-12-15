@@ -478,8 +478,10 @@ case $got in
         fi
         echo "token fingerprint: $(printf '%s' "$got" | shasum -a 256 | cut -c1-8) (the server's log shows the same)"
         echo "the token itself is in $token: read it there and send it as the header 'Authorization: Bearer <token>'" ;;
-    absent|unreadable)
+    absent)
         echo "the token is not there yet; see: docker compose -f $HERE/compose.yaml --env-file $ENV_FILE logs" >&2 ;;
+    unreadable)
+        echo "the token is there but belongs to the container's user; read it as that user or with sudo" >&2 ;;
     odd-secrets)
         printf '%s: %s is not a directory of its own (it is a link, or no directory at all), so nothing of it is read or shown: remove it, then stop the server (%s down) and start it again, and it makes a new token\n' \
             "$NAME" "$secrets" "$NAME" >&2

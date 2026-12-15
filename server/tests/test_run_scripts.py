@@ -828,6 +828,21 @@ class ShellScript(ScriptCase):
         self.check_started(code, out, err, calls, built=False)              # the fingerprint of what was judged
         self.assertNotIn(hashlib.sha256(other).hexdigest()[:8], out + err)
 
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root can read a file its mode keeps others from")
+    def test_a_token_that_is_there_but_cannot_be_read_is_not_reported_as_missing(self):
+        """A token that is there but cannot be read (its mode keeps the caller out) gets its own line: it belongs to the
+        container's user, to read as that user or with sudo, not that it is not there yet."""
+        secrets = self.dirs["data"] / "secrets"
+        secrets.mkdir(mode=0o700)
+        token = secrets / "token"
+        token.write_bytes(TOKEN)
+        token.chmod(0o000)
+        code, out, err, calls = self.run_script(self.start_args(), image="present", token=None)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("the token is there but belongs to the container's user; read it as that user or with sudo", err)
+        self.assertNotIn("not there yet", err)
+        self.assertNotIn("token fingerprint", out + err)
+
     # ------------------------------------------------------------------ macOS access control lists
 
     def acls(self) -> str:
