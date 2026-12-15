@@ -133,6 +133,30 @@ class ResponseTests(unittest.TestCase):
                                  '{"answers": {}, "answers": {"fog": {"yes": true}}}')
         self.assertEqual(decision.evaluate({"s": 1}, {"fog": QUESTIONS["fog"]})["status"], "error")
 
+    def test_the_decoder_enforces_the_nesting_limit_before_the_parser_runs(self):
+        """Nesting past MAX_RESPONSE_DEPTH is the decoder's own refusal (a bracket pre-scan outside strings), not the
+        parser's recursion limit: a parser without one (3.15) decodes a 100,000-deep array and the envelope would reach
+        a shape check as a list. `decode_strict`, and so an envelope read with `check=False`, refuses it as
+        UnusableResponse all the same; a value just past the bound is refused too, and the bound itself is allowed."""
+        from theseed.llm.replies import MAX_RESPONSE_DEPTH, decode_strict
+        deep = "[" * 100000 + "]" * 100000
+        for data in (deep, deep.encode()):
+            with self.subTest(kind=type(data).__name__):
+                with self.assertRaises(UnusableResponse) as caught:
+                    decode_strict(data)
+                self.assertEqual(str(caught.exception), "nesting is too deep")
+        with self.assertRaises(UnusableResponse):
+            decode_json_response(deep.encode(), check=False)
+        over = '{"a": ' + "[" * (MAX_RESPONSE_DEPTH + 1) + "]" * (MAX_RESPONSE_DEPTH + 1) + "}"
+        with self.assertRaises(UnusableResponse):
+            decode_strict(over)
+        with self.assertRaises(UnusableResponse):
+            decode_json_response(over.encode(), check=False)
+        within = "[" * MAX_RESPONSE_DEPTH + "]" * MAX_RESPONSE_DEPTH
+        self.assertEqual(decode_strict(within), json.loads(within))
+        self.assertEqual(decode_strict('{"a": "[{["}'), {"a": "[{["})                 # brackets inside text are text
+        self.assertEqual(decode_strict('{"a": "\\"[["}'), {"a": '"[['})             # ... and an escaped quote ends none
+
     def test_a_public_exception_carries_nothing_of_the_response_or_the_endpoint(self):
         s = self.SENTINEL
         cases = [("a key repeated in the envelope", '{"%s": 1, "%s": 2, "choices": []}' % (s, s), DuplicateKeyError),

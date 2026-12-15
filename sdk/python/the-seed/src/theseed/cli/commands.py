@@ -69,7 +69,7 @@ def _convert_avatar(path: Path, target: str) -> int:
     import errno
     import json
 
-    from theseed.core.text import safe_line
+    from theseed.core.text import json_nesting_exceeds, safe_line
     from theseed.fs import read_named
     from theseed.nexus import AvatarError, convert_checked
     try:
@@ -82,7 +82,10 @@ def _convert_avatar(path: Path, target: str) -> int:
                   file=sys.stderr)
         return 2
     try:
-        avatar = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_keys, parse_constant=_not_json)
+        text = data.decode("utf-8")
+        if json_nesting_exceeds(text):
+            raise ValueError("nesting is too deep")
+        avatar = json.loads(text, object_pairs_hook=_unique_keys, parse_constant=_not_json)
     except (UnicodeDecodeError, ValueError, RecursionError):
         print("seed nexus: the avatar file is not one valid JSON document (UTF-8, no repeated keys, no NaN)",
               file=sys.stderr)

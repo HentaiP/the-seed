@@ -25,10 +25,10 @@ import json
 
 from theseed.core.errors import DuplicateKeyError, MalformedResponse, UnusableResponse, WrappedTooDeep
 from theseed.core.numeric import parse_int
-from theseed.core.text import has_unpaired_surrogate
+from theseed.core.text import MAX_JSON_DEPTH, has_unpaired_surrogate, json_nesting_exceeds
 
 
-MAX_RESPONSE_DEPTH = 16      # nesting a decoded response may have; the schemas the engine sends are four levels deep at most
+MAX_RESPONSE_DEPTH = MAX_JSON_DEPTH      # nesting a decoded response may have; the schemas the engine sends are four levels deep at most
 MAX_WRAPPING = 8             # one-element arrays around a reply's object that are looked through to judge it
 MAX_BRACES_TRIED = 16        # braces after text before the object that a reply is read from, in turn, to find it
 
@@ -91,10 +91,14 @@ def _decoder() -> json.JSONDecoder:
 def decode_strict(data):
     """The JSON value of `data` (text, or bytes in a JSON encoding), as every model response is read, its envelope and
     its reply alike: a repeated key is DuplicateKeyError, an integer too long to read INVALID_NUMBER in its own field.
-    Invalid JSON is the decoder's JSONDecodeError (or a UnicodeDecodeError); nesting past the parser's limit a
-    RecursionError: the callers turn both into failures that carry nothing of `data`."""
+    Nesting past MAX_RESPONSE_DEPTH is UnusableResponse, refused by a bracket pre-scan of the text before the parser
+    runs, so the limit is the same on every Python version (a parser may have no recursion limit to hit); invalid JSON is
+    the decoder's JSONDecodeError (or a UnicodeDecodeError), which the callers turn into failures that carry nothing of
+    `data`."""
     if isinstance(data, (bytes, bytearray)):
         data = bytes(data).decode(json.detect_encoding(data), "surrogatepass")
+    if json_nesting_exceeds(data, MAX_RESPONSE_DEPTH):
+        raise UnusableResponse("nesting is too deep")
     return _decoder().decode(data)
 
 

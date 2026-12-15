@@ -83,6 +83,7 @@ from typing import Protocol, runtime_checkable
 
 from theseed.core.errors import BudgetSpent
 from theseed.core.ids import NAME_RE
+from theseed.core.text import json_nesting_exceeds
 from theseed.fs.saves import SaveRoot
 
 from .consolidation import (NOT_USED, cited, dependents, log_entry, model_core, plan_consolidation, plan_rewind,
@@ -224,6 +225,8 @@ def parse_ledger(npc_id: str, data: bytes) -> tuple[list[MemoryEvent], list[str]
         if not raw.strip():
             continue
         try:
+            if json_nesting_exceeds(raw):
+                raise ValueError("nesting is too deep")
             event = MemoryEvent.from_json(json.loads(raw, object_pairs_hook=_unique))
         except (ValueError, RecursionError):
             bad.append(raw)

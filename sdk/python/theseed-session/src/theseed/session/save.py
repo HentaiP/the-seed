@@ -35,6 +35,7 @@ from __future__ import annotations
 import json
 import re
 
+from theseed.core.text import json_nesting_exceeds
 from theseed.fs.saves import SaveRoot
 
 SAVE_SCHEMA = "the-seed/save/v1"
@@ -126,7 +127,10 @@ class SaveGame:
         except OSError as failure:
             raise SaveError(f"{WORLD_FILE} cannot be read ({failure.strerror or type(failure).__name__})") from None
         try:
-            save = json.loads(data.decode("utf-8"), object_pairs_hook=_unique, parse_constant=_not_json)
+            text = data.decode("utf-8")
+            if json_nesting_exceeds(text):
+                raise ValueError("nesting is too deep")
+            save = json.loads(text, object_pairs_hook=_unique, parse_constant=_not_json)
         except (UnicodeDecodeError, ValueError, RecursionError):
             save = None
         if not isinstance(save, dict) or set(save) - {DAY_KEY} != {"schema", "pack", "world", "turn"}:

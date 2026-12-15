@@ -21,8 +21,10 @@ import re
 import urllib.error
 import wave
 
+from theseed.core.text import json_nesting_exceeds
+
 from .contracts import Capability, EmbeddingCapability
-from .replies import _pairs_hook, parse_model_json
+from .replies import MAX_RESPONSE_DEPTH, _pairs_hook, parse_model_json
 
 
 class ScriptError(RuntimeError):
@@ -47,6 +49,8 @@ def parse_script(text: str) -> list[dict]:
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         try:
+            if json_nesting_exceeds(line, MAX_RESPONSE_DEPTH):
+                raise ValueError("nesting is too deep")
             entry = json.loads(line, object_pairs_hook=_pairs_hook)
         except (ValueError, RecursionError):
             entry = None

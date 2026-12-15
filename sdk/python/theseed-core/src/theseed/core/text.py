@@ -162,6 +162,42 @@ def replace_surrogates(text: str) -> str:
     return text if text.isascii() else _SURROGATE_RE.sub(chr(0xFFFD), text)
 
 
+#: The depth every untrusted JSON document read here may nest: far deeper than anything the Seed expects (a model
+#: response schema is four levels deep at most, a save snapshot five) and low enough that the limit is checked before
+#: the parser builds the structure. It is this explicit bound, not the json parser's recursion limit (which a version
+#: may not have: 3.15 decodes arbitrarily deep input), that keeps a deep document away from any code that walks it.
+MAX_JSON_DEPTH = 16
+
+
+def json_nesting_exceeds(text: str, limit: int = MAX_JSON_DEPTH) -> bool:
+    """Whether a JSON text opens more than `limit` arrays or objects at once: brackets are counted outside string
+    literals only (a bracket inside one is text, and an escaped character there is one character: `"\\""` closes
+    nothing), so `"[["` is not nesting. Iterative over the text, so the check cannot overflow; invalid JSON is scanned
+    like any text and the parser still judges it. The explicit depth guard of every JSON reader here, the same on
+    every Python version."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch == "[" or ch == "{":
+            depth += 1
+            if depth > limit:
+                return True
+        elif ch == "]" or ch == "}":
+            if depth:
+                depth -= 1
+    return False
+
+
 # The two joiners (ZWNJ, ZWJ) are format characters a pack may use: emoji sequences and the spelling of several scripts
 # (Persian, Indic) need them. They hide nothing: `visible_form` removes them with every other Cf character, so a marker,
 # a heading or an emptiness check is decided on the text without them.

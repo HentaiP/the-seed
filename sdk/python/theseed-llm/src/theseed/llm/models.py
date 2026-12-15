@@ -33,7 +33,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from theseed.core.numeric import finite_number
-from theseed.core.text import decoded_nodes
+from theseed.core.text import decoded_nodes, json_nesting_exceeds
 
 from .adapters import OpenAIEmbedding, OpenAISpeech, OpenAITranscription
 from .client import (BAD_KEY_VARIABLE, DEFAULT_MAX_TOKENS, KEY_VARIABLE, KEY_VARIABLE_RE, OpenAICompatible, bind_session,
@@ -41,7 +41,7 @@ from .client import (BAD_KEY_VARIABLE, DEFAULT_MAX_TOKENS, KEY_VARIABLE, KEY_VAR
 from .contracts import (UnconfiguredDecision, UnconfiguredEmbedding, UnconfiguredSpeech, UnconfiguredText,
                         UnconfiguredTranscription, is_configured)
 from .decision import DecisionHTTP, TextBackedDecision, TypedQuestionsHTTP
-from .replies import _pairs_hook, check_decoded_json
+from .replies import MAX_RESPONSE_DEPTH, _pairs_hook, check_decoded_json
 
 CAPABILITIES = ("text", "decision", "embedding", "speech", "transcription")
 _STAND_INS = {"text": UnconfiguredText, "decision": UnconfiguredDecision, "embedding": UnconfiguredEmbedding,
@@ -94,6 +94,8 @@ def parse_config(text: str) -> dict:
     if len(text.encode("utf-8", "replace")) > MAX_CONFIG_BYTES:
         raise ValueError(f"the models file is larger than {MAX_CONFIG_BYTES // 1024} KiB")
     try:
+        if json_nesting_exceeds(text, MAX_RESPONSE_DEPTH):
+            raise ValueError("nesting is too deep")
         config = json.loads(text, object_pairs_hook=_pairs_hook, parse_constant=_no_constant)
         check_decoded_json(config)
     except (ValueError, RecursionError):

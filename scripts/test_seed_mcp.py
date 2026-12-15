@@ -52,7 +52,7 @@ from theseed.fs import _posix as FS_POSIX, scratch as SCRATCH  # noqa: E402  (pa
 from theseed.mcp import stdio as STDIO, termination as TERM, tools as TOOLS  # noqa: E402,F401
 from theseed.core.ids import FLAG_SET_RE  # noqa: E402
 from theseed.core.limits import ValidationLimits  # noqa: E402
-from theseed.core.text import safe_line  # noqa: E402
+from theseed.core.text import json_nesting_exceeds, safe_line  # noqa: E402
 from theseed.core.types import Quest, Zone  # noqa: E402
 from theseed.pack import AuditReport, load_yaml, run_audit  # noqa: E402
 from theseed.pack.loader import MAX_FILE_BYTES as PACK_MAX_FILE_BYTES, load_zone_at  # noqa: E402
@@ -246,6 +246,8 @@ class Server:
 
     def send_raw(self, data: bytes) -> None:
         try:
+            if json_nesting_exceeds(data.decode("utf-8", "replace")):
+                raise ValueError("nesting is too deep")
             sent = json.loads(data)
         except (ValueError, RecursionError):
             sent = None                              # unreadable lines are answered without an id

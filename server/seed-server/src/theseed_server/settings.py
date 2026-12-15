@@ -15,6 +15,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from theseed.core.numeric import finite_number
+from theseed.core.text import json_nesting_exceeds
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
@@ -79,7 +80,10 @@ def read_config(path: Path) -> dict:
     if len(raw) > MAX_CONFIG_BYTES:
         raise ValueError(f"the configuration is larger than {MAX_CONFIG_BYTES // 1024} KiB")
     try:
-        data = json.loads(raw.decode("utf-8"), parse_constant=_not_json)
+        text = raw.decode("utf-8")
+        if json_nesting_exceeds(text):
+            raise ValueError("nesting is too deep")
+        data = json.loads(text, parse_constant=_not_json)
     except (UnicodeDecodeError, ValueError, RecursionError):
         raise ValueError("the configuration is not one JSON document (UTF-8)") from None
     if not isinstance(data, dict):

@@ -40,7 +40,7 @@ import urllib.request
 import uuid
 
 from theseed.core.errors import DuplicateKeyError, UnusableResponse
-from theseed.core.text import _short, decoded_nodes
+from theseed.core.text import _short, decoded_nodes, json_nesting_exceeds
 
 from .contracts import Capability
 from .replies import MAX_RESPONSE_DEPTH, REPEATED_KEY, _pairs_hook, check_decoded_json, decode_strict, parse_model_json
@@ -62,6 +62,8 @@ def parse_extra_body(text: str) -> dict:
     keys, and it may not set a request field the client controls (RESERVED_BODY_KEYS), because a silently
     replaced model, message list or temperature would make the run something other than what it reports."""
     try:
+        if json_nesting_exceeds(text, MAX_RESPONSE_DEPTH):
+            raise ValueError("nesting is too deep")
         extra = json.loads(text, object_pairs_hook=_pairs_hook)
     except ValueError as e:     # JSONDecodeError and DuplicateKeyError
         raise ValueError(f"not valid JSON ({_short(e)})") from None
@@ -508,16 +510,18 @@ def decode_json_response(data: bytes, *, check: bool = True):
     (`theseed.llm.replies.decode_strict`, which reads a completion's reply too). A key repeated anywhere in it is a
     DuplicateKeyError: the response is ambiguous, refused as it is, never a format failure a retry would answer (an
     envelope that repeats `content` could otherwise hide the copy a gatekeeper would refuse). Not JSON (or not text) is
-    a ValueError that quotes nothing; nesting past the parser's limit is an UnusableResponse, never a RecursionError; an
-    integer too long to read is INVALID_NUMBER in its own field (`parse_int`), never the end of the whole body; with
-    `check`, nesting past MAX_RESPONSE_DEPTH and text that is not valid Unicode are UnusableResponse too
-    (`check_decoded_json`). Every one of them is raised after the decoder's own error is gone: nothing of the body is
-    kept in a message, an attribute or a chained exception."""
+    a ValueError that quotes nothing; nesting past MAX_RESPONSE_DEPTH is an UnusableResponse, refused by the decoder's
+    bracket pre-scan on the text before the parser runs (whatever `check` says), never a RecursionError; an integer too
+    long to read is INVALID_NUMBER in its own field (`parse_int`), never the end of the whole body; with `check`, text
+    that is not valid Unicode is UnusableResponse too (`check_decoded_json`). Every one of them is raised after the
+    decoder's own error is gone: nothing of the body is kept in a message, an attribute or a chained exception."""
     value = failed = None
     try:
         value = decode_strict(data)
     except DuplicateKeyError:
         failed = DuplicateKeyError(REPEATED_KEY)
+    except UnusableResponse:
+        failed = UnusableResponse("nesting is too deep")
     except RecursionError:
         failed = UnusableResponse("nesting is too deep")
     except ValueError:
@@ -728,8 +732,9 @@ class OpenAICompatible(EndpointAdapter):
                 "temperature": self.temperature if temperature is None else temperature,
                 "response_format": {"type": "json_schema",
                                     "json_schema": {"name": name, "strict": True, "schema": schema}}}
-        # The envelope is not checked as a whole: only the content is used, and `parse_model_json` checks it while
-        # keeping the object it could decode, so that an unusable reply is still judged.
+        # The envelope is not checked as a whole (its nesting depth still is, by the decoder): only the content is used,
+        # and `parse_model_json` checks it while keeping the object it could decode, so that an unusable reply is still
+        # judged.
         data = self.endpoint.post_json("chat/completions", body, check=False)
         choices = data.get("choices") if isinstance(data, dict) else None
         message = choices[0].get("message") if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None

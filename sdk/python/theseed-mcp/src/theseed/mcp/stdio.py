@@ -34,6 +34,8 @@ import sys
 import traceback
 from typing import Any
 
+from theseed.core.text import json_nesting_exceeds
+
 from . import termination
 from .termination import TerminationSignal
 from .tools import (INSTRUCTIONS, MAX_ECHO_CHARS, MAX_RESULT_BYTES, SeedTools, StartupError, clip_chars)
@@ -249,6 +251,8 @@ class SeedServer(SeedTools):
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
             return None, self.error(None, -32700, "parse error: request is not valid UTF-8")
+        if json_nesting_exceeds(text):
+            return None, self.error(None, -32700, "parse error: request is not valid JSON")
         try:
             return json.loads(text, parse_constant=_reject_constant), None
         except _NonFiniteNumber:
