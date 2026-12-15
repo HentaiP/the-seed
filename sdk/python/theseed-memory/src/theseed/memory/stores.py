@@ -25,7 +25,10 @@ Vectors of the second lane are kept in the same cache, by event id and text, for
 budgets: a recall compares at most MAX_VECTOR_EVENTS events by vector (the best by keyword, then the newest), an NPC
 holds at most MAX_VECTOR_CELLS numbers (the vectors of other events go first), a vector has at most
 MAX_VECTOR_DIMENSIONS, and the embedding calls of a query are asked of its RecallBudget; past one, the recall is the
-keyword lane's, with a note. A directory of memory/ is listed up to MAX_MEMORY_ENTRIES entries.
+keyword lane's, with a note. A directory of memory/ is listed up to MAX_MEMORY_ENTRIES entries, and never made to hold
+more: every directory below memory/ is made under memory/.lock (the makers' lock), after the directory it goes in is
+listed again and found to have room for it, the lock file counted; past that the record is refused (MemoryRuleError),
+so a store opened later lists every directory an earlier one made.
 
 Every change of one NPC's files (an id given and the event appended, a consolidation, a forget, a zone reset) is made
 under the NPC's lock (`theseed.fs.SaveRoot.lock` on `.lock`): two stores on one save, in one process or in two, never give
@@ -105,6 +108,9 @@ LOG_ENTRY_RE = re.compile(r"(?m)^(?=## (?:整理：|忘記|區域重置：))")
 WINDOWS_DEVICE_STEMS = frozenset({"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)}
                                  | {f"LPT{i}" for i in range(1, 10)})
 ZONES_DIR = "zones"              # memory/zones/<zone_id>/<npc_id>/: the memory a zone owns (VENDOR)
+MAKERS = "memory/.lock"          # what every directory of memory/ is made under (never written)
+_FULL = ("{where} holds as many entries as a store lists ({limit}): no directory is made in it (a store opened later "
+         "could not read it)")
 
 
 @runtime_checkable
@@ -602,31 +608,52 @@ class SqliteStore(_StoreLogic):
     def _dir(self, place: str, create: bool) -> str | None:
         """`memory/<place>` once it is known to be that NPC's own directory (made, with its files, when `create`): every
         directory on the way is one (not a link, not a file), and none has a sibling whose name differs only in case
-        (some file systems would give the two one directory)."""
+        (some file systems would give the two one directory). What is missing is made under the makers' lock
+        (`_walk`), never past what a store lists of a directory."""
         rel = self._dirs.get(place)
         if rel is not None:
             return rel
-        parent, parts = "memory", place.split("/")
-        for depth, part in enumerate(parts):
+        rel = self._walk(place, make=False)
+        if rel is None and create:
+            self._writable()
+            if self.root.kind(MAKERS) is None and len(self._listing("memory")) + 1 > MAX_MEMORY_ENTRIES:
+                raise MemoryRuleError(_FULL.format(where="memory", limit=MAX_MEMORY_ENTRIES))   # no room for the lock
+            with self.root.lock(MAKERS):
+                rel = self._walk(place, make=True)
+        if rel is not None:
+            self._dirs[place] = rel
+        return rel
+
+    def _walk(self, place: str, *, make: bool) -> str | None:
+        """`memory/<place>`, each directory on the way listed and checked (`_dir`); a missing one None, or, with `make`
+        (the caller holds the makers' lock, memory/.lock, so the listing it is made after stays true), made when the
+        directory it goes in holds fewer than MAX_MEMORY_ENTRIES entries, the lock file counted (MemoryRuleError
+        otherwise: a store opened later lists every directory of memory/ in full). The NPC's files are made with its
+        directory."""
+        parent, made = "memory", False
+        for part in place.split("/"):
             entries = self._listing(parent)
             if any(e.name != part and e.name.casefold() == part.casefold() for e in entries):
                 raise MemoryRuleError("two ids that differ only in case cannot keep memories apart on every file system")
             found = next((e for e in entries if e.name == part), None)
             if found is None:
-                if not create:
+                if not make:
                     return None
-                break
-            if found.kind != "dir":
+                if len(entries) + 1 > MAX_MEMORY_ENTRIES:
+                    raise MemoryRuleError(_FULL.format(where=parent, limit=MAX_MEMORY_ENTRIES))
+                try:
+                    self.root.mkdir(f"{parent}/{part}")
+                    made = True
+                except FileExistsError:                  # made meanwhile by something that takes no lock
+                    if self.root.kind(f"{parent}/{part}") != "dir":
+                        raise MemoryRuleError("an NPC's memory directory is a directory, not a link or a file") from None
+            elif found.kind != "dir":
                 raise MemoryRuleError("an NPC's memory directory is a directory, not a link or a file")
             parent = f"{parent}/{part}"
-        rel = f"memory/{place}"
-        if not self.root.exists(rel):
-            self._writable()
-            self.root.makedirs(rel)
+        if made:
             for name in NPC_FILES:
-                self.root.append(f"{rel}/{name}", b"")       # empty and 0600
-        self._dirs[place] = rel
-        return rel
+                self.root.append(f"{parent}/{name}", b"")       # empty and 0600
+        return parent
 
     def _zone_places(self, zone_id: str) -> list[str]:
         """The places of the NPCs a zone keeps memory for: the directories below `memory/zones/<zone_id>/` named by an

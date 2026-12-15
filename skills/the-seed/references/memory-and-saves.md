@@ -111,7 +111,10 @@ sees memory**, and `--no-plan` sends none.
   make at most 16 embedding calls together (each recall at most 1 + 256 / 64 = 5). Past one of these the recall is lane
   1's alone, and the note says which: `（記憶：向量召回超過上限（本回合的嵌入呼叫），只用關鍵字）` or
   `（記憶：向量召回超過上限（向量維度），只用關鍵字）`. A directory of `memory/` is listed up to 4,096 entries; a larger
-  one is not read (a memory failure, noted as any other).
+  one is not read (a memory failure, noted as any other), and none is ever made larger: every directory below
+  `memory/` is made under `memory/.lock`, once the directory it goes in has been listed again and has room for it (the
+  lock file counted), so a record that would need one more directory where there is none is refused
+  (`MemoryRuleError`, a memory note of the turn) and a save opened later reads every NPC an earlier session made.
 - **Echoes:** what was recalled into a turn and then repeated in what the turn records is stored with
   `"recalled": true`: kept for the record, never recalled or consolidated again. A memory the core impressions already
   cite, within the part of the core the request carries (its first 1,200 characters), is not recalled a second time.
@@ -210,6 +213,7 @@ After the session above, `saves/one` held (modes as listed by the file system):
 ```text
 drwx------ saves/one
 drwx------ saves/one/memory
+-rw------- saves/one/memory/.lock
 drwx------ saves/one/memory/zones
 drwx------ saves/one/memory/zones/zone-001
 drwx------ saves/one/memory/zones/zone-001/npc-mw-ferry-girl
@@ -225,6 +229,7 @@ drwx------ saves/one/memory/zones/zone-001/npc-mw-ferry-girl
 | File | What it is |
 | :--- | :--- |
 | `world.json` | the save: schema, pack lock, world snapshot, turn count; replaced atomically after every line |
+| `memory/.lock` | what every directory below `memory/` is made under (never written) |
 | `memory/<npc_id>/` | one NPC's memory: a `COMPANION`'s or a `WORLD_UNIQUE`'s; a `VENDOR`'s is `memory/zones/<zone_id>/<npc_id>/` instead (the same files) |
 | `memory/<npc_id>/events.jsonl` | the ledger, one event per line, appended: **the source of truth** |
 | `memory/<npc_id>/core.md` | core impressions (consolidation writes it; a person may edit it) |

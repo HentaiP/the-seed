@@ -223,3 +223,14 @@ could break one must go through its choke point.
   `LogTrimTests.test_the_newest_entries_that_fit_are_kept` (a table of 6 logs x 4 limits, against the slow
   definition), `LogTrimTests.test_a_log_of_many_short_entries_is_cut_in_linear_time` (2 MiB of short entries),
   `LogTrimTests.test_a_change_cuts_the_log_it_writes_and_the_store_in_memory_does_too` (2 stores).
+- **No memory directory is made past what a store lists.** No directory below `memory/` is ever made to hold more
+  entries than a store lists of it (`MAX_MEMORY_ENTRIES`): every missing directory of an NPC's place (`zones`, a zone,
+  the NPC) is made under the makers' lock `memory/.lock`, after the directory it goes in has been listed again and
+  found to have room for it (the lock file counted, and room for the lock itself checked before it is made); a record
+  that would need one more directory where there is none is refused (`MemoryRuleError`) with nothing made, and two
+  makers at once never pass the limit, so a store opened later, at the exact threshold, reads every NPC an earlier one
+  made. Enforced at: `theseed.memory.stores.SqliteStore._walk` (under `SqliteStore._dir`). Held by:
+  `sdk/python/tests/test_memory.py` `DirectoryRoomTests.test_a_directory_is_filled_up_to_the_limit_and_never_past_it`
+  (3 cases: memory/, a zone's directory, memory/zones/; each reopened at the threshold),
+  `DirectoryRoomTests.test_a_full_directory_made_by_hand_takes_nothing_more`,
+  `DirectoryRoomTests.test_two_makers_at_once_never_pass_the_limit`.

@@ -663,7 +663,7 @@ class RecallTests(Stores):
                 for bad in ("../x", "memory/npc", "a b", "", "CON", "nul", None):
                     with self.assertRaises(MemoryRuleError):
                         store.recall(bad, RecallQuery("x", now_minute=0))
-        self.assertEqual(sorted(p.name for p in (self.save / "memory").iterdir()), [FERRY, WARDEN])
+        self.assertEqual(sorted(p.name for p in (self.save / "memory").iterdir()), [".lock", FERRY, WARDEN])
         self.assertEqual(sorted(p.name for p in (self.save / "memory" / FERRY).iterdir()),
                          [".lock", "consolidation.md", "core.md", "events.jsonl", "intents.jsonl", "next_id"])
 
@@ -1226,6 +1226,103 @@ class RecallBudgetTests(Stores):
         with mock.patch.object(STORES, "MAX_MEMORY_ENTRIES", 3), self.assertRaises(MemoryRuleError):
             store.recall(FERRY, RecallQuery("燈", now_minute=0))
         self.assertEqual(store.recall(FERRY, RecallQuery("燈", now_minute=0)), [])
+
+
+class DirectoryRoomTests(Stores):
+    """No directory of memory/ is ever made to hold more entries than a store lists (MAX_MEMORY_ENTRIES): a missing
+    directory of an NPC's place is made only under the lock that serializes the makers (memory/.lock, counted with the
+    rest), once its parent is listed again and holds fewer than that, and a record that would need one more is refused
+    (MemoryRuleError) with nothing made. A store opened later, at the exact threshold, reads every NPC an earlier one
+    made."""
+
+    def reopened(self, policy, npcs):
+        """A store opened afresh on the save: the texts of each NPC's ledger (it lists every directory on the way)."""
+        with SqliteStore(self.save, policy=policy) as again:
+            return {npc: [e.text for e in again.events(npc)] for npc in npcs}
+
+    def test_a_directory_is_filled_up_to_the_limit_and_never_past_it(self):
+        cases = [
+            ("companions in memory/", 4, None, lambda n: f"npc-c{n}"),
+            ("vendors in a zone's directory", 3, "zone-a", lambda n: f"npc-v{n}"),
+            ("zones in memory/zones/", 2, "each", lambda n: "npc-trader"),
+        ]
+        for label, limit, zone, npc_of in cases:
+            with self.subTest(label):
+                self.stores()
+                made, refused = [], None
+                with mock.patch.object(STORES, "MAX_MEMORY_ENTRIES", limit):
+                    for n in range(limit + 2):
+                        npc = npc_of(n)
+                        if zone is None:
+                            policy = TierPolicy({npc: "COMPANION"})
+                        else:
+                            policy = TierPolicy({npc: "VENDOR"}, {npc: zone if zone != "each" else f"zone-{n}"})
+                        with SqliteStore(self.save, policy=policy) as store:
+                            try:
+                                store.record(ev(f"第 {n} 件事。", npc=npc))
+                            except MemoryRuleError as failure:
+                                refused = str(failure)
+                                break
+                            made.append((policy, npc))
+                    self.assertIsNotNone(refused, "a directory was made past the limit")
+                    for top, _, files in os.walk(self.save / "memory"):
+                        if not Path(top).name.startswith("npc-"):
+                            self.assertLessEqual(len(os.listdir(top)), limit, top)
+                    for policy, npc in made:                            # reopened at the exact threshold
+                        self.assertEqual(len(self.reopened(policy, [npc])[npc]), 1, npc)
+
+    def test_a_full_directory_made_by_hand_takes_nothing_more(self):
+        self.stores()
+        memory = self.save / "memory"
+        for n in range(3):
+            (memory / f"npc-h{n}").mkdir(parents=True)
+        with mock.patch.object(STORES, "MAX_MEMORY_ENTRIES", 3):
+            with SqliteStore(self.save, policy=TierPolicy({"npc-new": "COMPANION", "npc-h0": "COMPANION"})) as store:
+                self.assertIsNotNone(store.record(ev("一件事。", npc="npc-h0")))     # an NPC that has its directory
+                with self.assertRaises(MemoryRuleError):
+                    store.record(ev("一件事。", npc="npc-new"))
+            self.assertEqual(sorted(os.listdir(memory)), ["npc-h0", "npc-h1", "npc-h2"])    # not even the lock
+            self.assertEqual(self.reopened(TierPolicy({"npc-h0": "COMPANION"}), ["npc-h0"]), {"npc-h0": ["一件事。"]})
+
+    def test_two_makers_at_once_never_pass_the_limit(self):
+        """Two stores (two sessions) make an NPC directory each when memory/ has room for one more: the second waits for
+        the first, lists memory/ again and is refused, whichever comes first."""
+        import threading
+        self.stores()
+        policy = TierPolicy({"npc-a": "COMPANION", "npc-b": "COMPANION", "npc-c": "COMPANION"})
+        with SqliteStore(self.save, policy=policy) as first:
+            first.record(ev("一件事。", npc="npc-a"))                               # memory/: .lock, npc-a
+        stores = [SqliteStore(self.save, policy=policy), SqliteStore(self.save, policy=policy)]
+        for store in stores:
+            self.addCleanup(store.close)
+        results = {}
+
+        def slowly(real):
+            def mkdir(rel):
+                import time
+                time.sleep(0.3)                          # the other maker is right behind
+                return real(rel)
+            return mkdir
+
+        def make(store, npc):
+            try:
+                store.record(ev("另一件事。", npc=npc))
+                results[npc] = "made"
+            except MemoryRuleError:
+                results[npc] = "refused"
+        with mock.patch.object(STORES, "MAX_MEMORY_ENTRIES", 3), \
+                mock.patch.object(stores[0].root, "mkdir", side_effect=slowly(stores[0].root.mkdir)), \
+                mock.patch.object(stores[1].root, "mkdir", side_effect=slowly(stores[1].root.mkdir)):
+            threads = [threading.Thread(target=make, args=(store, npc)) for store, npc in zip(stores, ("npc-b", "npc-c"))]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(60)
+            self.assertEqual(sorted(results.values()), ["made", "refused"])
+            self.assertLessEqual(len(os.listdir(self.save / "memory")), 3)
+            made = [npc for npc, result in results.items() if result == "made"]
+            self.assertEqual(self.reopened(policy, ["npc-a"] + made),
+                             {"npc-a": ["一件事。"], made[0]: ["另一件事。"]})
 
 
 class BoundedFilesTests(Stores):
