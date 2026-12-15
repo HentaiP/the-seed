@@ -549,6 +549,68 @@ class OwedDayCommandTests(CommandHarness):
                 self.assertEqual(saved.get("consolidated_day"), 0)                 # the end of day 0 was owed
 
 
+class FailedDayEndSaveCommandTests(CommandHarness):
+    """A world save that fails after the clock has ended a day leaves the memory as the save left it: the day is
+    consolidated only once the world save that succeeded covers its end, so the save resumed after the failure holds
+    the ledger, core.md and consolidation.md it held at the minute it was written."""
+
+    #: a second turn with 小芮 ending on the same told line, so the day's consolidation merges two events
+    AGAIN = [plan("小芮把篙橫在膝上", ["小芮"]),
+             scene("霧從水面漫上來，小芮把篙橫在膝上。", ["小芮"], [("小芮", "又是你。")])]
+    FIRST = ["小芮你好。", "小芮你好。", "/wait 30"]        # 25 → 85: the save before the day ends at 90
+
+    def setUp(self):
+        super().setUp()
+        persona = self.zone_dir / "personas" / "npc-mw-ferry-girl.md"        # a companion: her core is rebuilt
+        text = persona.read_bytes()
+        self.assertIn(b'tier: "VENDOR"', text)
+        persona.write_bytes(text.replace(b'tier: "VENDOR"', b'tier: "COMPANION"', 1))
+
+    @staticmethod
+    def memory(save: Path) -> dict[str, bytes]:
+        npc = save / "memory" / "npc-mw-ferry-girl"
+        return {name: (npc / name).read_bytes() for name in ("events.jsonl", "core.md", "consolidation.md")}
+
+    @staticmethod
+    def files(save: Path) -> dict[str, bytes]:
+        return {p.relative_to(save).as_posix(): p.read_bytes() for p in sorted(save.rglob("*")) if p.is_file()}
+
+    @unittest.skipUnless(POSIX and hasattr(os, "geteuid") and os.geteuid() != 0,
+                         "needs a save directory its owner cannot write to (POSIX, not root)")
+    def test_a_failed_day_ending_save_leaves_the_memory_as_the_save_left_it(self):
+        save = self.base / "save"
+        code, out, err = self.play(StubChat(self, SCRIPT[:4] + self.AGAIN), self.FIRST, "--memory", str(save))
+        self.assertEqual((code, err), (0, ""))
+        world = json.loads((save / "world.json").read_text(encoding="utf-8"))
+        self.assertEqual((world["turn"], world["world"]["minute"]), (3, 85))
+        before = self.memory(save)
+        os.chmod(save, 0o500)                                                   # world.json cannot be replaced now
+        try:
+            code, out, err = self.play(StubChat(self, []), ["/wait 10", "/wait 1"], "--memory", str(save))
+        finally:
+            os.chmod(save, 0o700)
+        self.assertEqual(code, 0)
+        self.assertIn("（存檔失敗：PermissionError）", err)
+        code, out, err = self.play(StubChat(self, []), [], "--memory", str(save))   # resume the save of minute 85
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(json.loads((save / "world.json").read_text(encoding="utf-8"))["world"]["minute"], 85)
+        self.assertEqual(self.memory(save), before)
+
+    def test_with_successful_saves_the_day_is_still_consolidated_as_one_play(self):
+        on, stopped = self.base / "on", self.base / "stopped"
+        code, out, err = self.play(StubChat(self, SCRIPT[:4] + self.AGAIN), self.FIRST + ["/wait 10", "/wait 1"],
+                                   "--memory", str(on))
+        self.assertEqual((code, err), (0, ""))
+        code, out, err = self.play(StubChat(self, SCRIPT[:4] + self.AGAIN), self.FIRST, "--memory", str(stopped))
+        self.assertEqual((code, err), (0, ""))
+        code, out, err = self.play(StubChat(self, []), ["/wait 10", "/wait 1"], "--memory", str(stopped))
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(self.files(stopped), self.files(on))                  # byte for byte as one play leaves it
+        self.assertIn("世界時間第 95 分", (stopped / "memory" / "npc-mw-ferry-girl" / "consolidation.md")
+                      .read_text(encoding="utf-8"))
+        self.assertEqual(json.loads((stopped / "world.json").read_text(encoding="utf-8"))["world"]["minute"], 96)
+
+
 class PreviewCommandTests(CommandHarness):
     """`seed preview --save DIR | --memory DIR`: the next turn of a save as it would be sent, and the save only read."""
 

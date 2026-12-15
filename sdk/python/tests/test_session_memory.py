@@ -651,8 +651,9 @@ class CommitPointTests(unittest.TestCase):
     def test_a_day_that_ends_in_a_turn_is_consolidated_only_after_the_world_save_of_that_turn(self):
         """Turn 3 repeats what turn 2 committed and its clock ends the day: nothing is consolidated before turn 3's
         world save, so when that save fails what turn 2 committed is still in the ledger (it was never merged into an
-        event of turn 3); the day is consolidated at the start of the next turn, and a wait that ends a day is
-        consolidated at the start of what comes after it as well."""
+        event of turn 3); the day is consolidated at the start of the first turn or wait after a world save that
+        succeeded covers its end, and a wait that ends a day is consolidated at the start of what comes after it as
+        well."""
         from unittest import mock
         said = "小芮，燈籠線是哪裡被撞熄的？"
         for kind, make in self.stores():
@@ -681,7 +682,10 @@ class CommitPointTests(unittest.TestCase):
                     with self.assertRaises(OSError):
                         game.write(s, self.lock)
                 self.assertEqual([e.line() for e in store.events(FERRY)], committed)  # as turn 2 left it
-                self.assertEqual(s.act(said).status, "committed")               # the next turn: consolidated first
+                self.assertEqual(s.act(said).status, "committed")               # the next turn: no save covers the day
+                self.assertEqual(len(s.memory_reports), reports)                # so nothing is consolidated yet
+                game.write(s, self.lock)                                        # this save holds the world past the day's end
+                s.advance(0)                                                    # the next look: consolidated first
                 self.assertEqual(len(s.memory_reports), reports + 1)
                 kept = {(e.turn, e.origin, e.kind, e.text) for e in store.events(FERRY)}
                 for line in committed:
@@ -690,6 +694,7 @@ class CommitPointTests(unittest.TestCase):
                 waited = len(s.memory_reports)
                 s.advance(90)                                                   # a wait that ends a day
                 self.assertEqual(len(s.memory_reports), waited)
+                game.write(s, self.lock)                                        # this save holds the world past its end
                 s.advance(1)
                 self.assertEqual(len(s.memory_reports), waited + 1)
 
@@ -794,11 +799,14 @@ class OwedDayTests(unittest.TestCase):
                          scene("霧散了，小芮把船停在淺灘邊。", ["小芮"], [("小芮", "今天水很平。")])]
                 resumed = Session(World(ZONE, seed=7), FakeText(self.NEXT + again), memory=self.store("sqlite", name, held),
                                   minutes_per_turn=10)
-                self.game(name).resume(resumed, self.lock)
+                game = self.game(name)
+                game.resume(resumed, self.lock)
                 self.assertEqual(resumed.consolidated_day, 1)                # the day the world is in
                 self.assertEqual(resumed.act("帶我去看。").status, "committed")
+                game.write(resumed, self.lock)                              # `seed play` saves after every line
                 self.assertEqual(resumed.memory_reports, [])
                 resumed.advance(90)                                         # day 1 ends: consolidated at what follows
+                game.write(resumed, self.lock)
                 self.assertEqual(resumed.act("再帶我去一次。").status, "committed")
                 self.assertEqual([r.npc_id for r in resumed.memory_reports], [FERRY])
 

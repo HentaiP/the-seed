@@ -92,6 +92,8 @@ class Session:
         self.memory_policy: TierPolicy | None = None
         self.memory_reports: list = []            # every consolidation report, in order
         self._day = world.phase()[2]              # the main cycle the last end-of-day check saw
+        self._saved = False                       # a save is this session's commit point (`saved`, `save_opened`)
+        self._saved_minute: int | None = None     # the world minute of the last save that succeeded (or was resumed)
         self._recalled: list[str] = []            # what was recalled into this turn's request: the echo guard
         if memory is not None:
             held = getattr(memory, "policy", None)
@@ -349,16 +351,40 @@ class Session:
         it (`resume`) owes exactly what this one owed."""
         return self._day
 
+    def save_opened(self) -> None:
+        """A save is this session's commit point and has no world yet (a new save): a day is consolidated only once a
+        world save that succeeded covers its end (`saved`)."""
+        self._saved = True
+        self._saved_minute = None
+
+    def saved(self, minute: int) -> None:
+        """A world save of this session succeeded (or a save was resumed) and holds the world at `minute`: a day
+        whose end that minute covers may be consolidated."""
+        self._saved = True
+        self._saved_minute = minute
+
+    def _covers(self, day: int) -> bool:
+        """Whether the last world save that succeeded holds the world in `day` or a later one: a day whose end it
+        covers may be consolidated. A session without a save consolidates as it always did; a save with nothing
+        written yet covers no day."""
+        if not self._saved:
+            return True
+        return (self._saved_minute is not None
+                and self._saved_minute // self.world.cycle_minutes() >= day)
+
     def _end_of_day(self, notes: list[str]) -> None:
         """When the world's main cycle has completed a loop since the last look, consolidate every NPC that keeps memory
         (a store skips one with nothing new). Called at the start of `act` and `advance` only: what a turn or a wait
         recorded is consolidated after the world save that commits it, so a consolidation never folds a committed
-        event into one of a turn whose world save may still fail. The last look is `consolidated_day`: this session's
-        own, or the one of the save it resumed."""
+        event into one of a turn whose world save may still fail; in a session with a save, a day is consolidated
+        only once the last world save that succeeded covers its end, so a failed save leaves no change behind. The
+        last look is `consolidated_day`: this session's own, or the one of the save it resumed."""
         day = self.world.phase()[2]
         if day <= self._day:
             self._day = day
             return
+        if self.remembers() and not self._covers(day):
+            return                         # the day is owed again at the next look once a save covers its end
         self._day = day
         if not self.remembers():
             return
@@ -427,6 +453,7 @@ class Session:
         self.last_outcome, self.last_plan, self._recalled = None, None, []
         day = self.world.phase()[2]
         self._day = day if consolidated_day is None else min(consolidated_day, day)
+        self.saved(self.world.minute)       # this session rests on a save: its world minute is one that succeeded
         return self.rewind_memory(turn)
 
     def _violation(self, text: str, prev: str) -> str | None:

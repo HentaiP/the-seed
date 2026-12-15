@@ -113,6 +113,9 @@ class SaveGame:
         save's memory holds of a later turn (a game whose world was never saved) is discarded (`Session.rewind_memory`);
         the notes of that."""
         self.turn = 0
+        opened = getattr(session, "save_opened", None)
+        if opened is not None:
+            opened()
         return session.rewind_memory(0)
 
     def read(self) -> dict:
@@ -165,6 +168,9 @@ class SaveGame:
                     failure.add_note(note)
             raise
         self.turn = session.turn
+        saved = getattr(session, "saved", None)
+        if saved is not None:
+            saved(session.world.minute)
 
     def _write(self, session, lock: dict) -> None:
         save = {"schema": SAVE_SCHEMA, "pack": lock, "world": session.world.snapshot(), "turn": session.turn,
