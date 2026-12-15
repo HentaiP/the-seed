@@ -13,9 +13,10 @@ whose id cannot be known: the 2025-11-25 schema makes the id optional but not nu
 everywhere else it is `"id": null`. `params.task` on a request is ignored: no `tasks` capability is declared, and the
 2025-11-25 task rules say a receiver without it processes the request normally.
 
-SIGTERM and SIGHUP end the server (exit status 143 or 129), and on Windows Ctrl+Break (SIGBREAK, exit status 149),
-through `theseed.mcp.termination`, after the scratch directory of a running call is removed; this module is the one place
-that names and installs them. Ctrl+C is Python's KeyboardInterrupt (exit status 130).
+SIGTERM, SIGHUP and SIGINT (Ctrl+C) end the server (exit status 143, 129 or 130), and on Windows Ctrl+Break (SIGBREAK,
+exit status 149), through `theseed.mcp.termination`: each waits while the scratch directory of a running call is made or
+removed, and that directory is removed before the server exits; this module is the one place that names and installs
+them. A server started with SIGINT ignored (a background job) keeps ignoring it, as Python does.
 
     seed-mcp --root .                 # installed (from a checkout: its templates and specs are served)
     seed-mcp --root . --checkout ~/the-seed     # installed anywhere else: name the checkout to serve
@@ -448,16 +449,21 @@ OVERSIZE = _Oversize()
 # --------------------------------------------------------------------------- entry point
 
 
-TERMINATION_SIGNALS = ("SIGTERM", "SIGHUP", "SIGBREAK")
+TERMINATION_SIGNALS = ("SIGTERM", "SIGHUP", "SIGINT", "SIGBREAK")
 
 
 def install_termination_handlers() -> None:
-    """Make SIGTERM and SIGHUP (and Ctrl+Break on Windows) raise (see _exit_on_signal): each would otherwise kill the
-    process with a scratch directory still on disk. The one place the server names a signal; one this platform does not
-    have is skipped."""
+    """Make SIGTERM, SIGHUP and SIGINT (and Ctrl+Break on Windows) raise (see _exit_on_signal), each deferred while the
+    scratch directory is made or removed: each would otherwise end the process with a scratch directory still on disk,
+    or cut its creation or its removal in half (Ctrl+C as Python's KeyboardInterrupt, wherever it lands). The one place
+    the server names a signal; one this platform does not have is skipped, and SIGINT is left as it is when the server
+    was started with it ignored (a background job, a supervisor that keeps Ctrl+C for itself), as Python leaves it."""
     for name in TERMINATION_SIGNALS:
         try:
-            signal.signal(getattr(signal, name), termination._exit_on_signal)
+            signum = getattr(signal, name)
+            if name == "SIGINT" and signal.getsignal(signum) is signal.SIG_IGN:
+                continue
+            signal.signal(signum, termination._exit_on_signal)
         except (AttributeError, ValueError):     # no such signal here, or not the main thread: nothing to install
             pass
 

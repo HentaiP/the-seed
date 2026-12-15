@@ -226,6 +226,19 @@ could break one must go through its choke point.
   `scripts/test_seed_mcp.py` `TestHostPathNeverShown.test_in_process` and `test_over_the_transport` (3 calls each on a
   real `--root` whose name holds U+3000, U+00A0 and U+200B: a zone that is not there, a zone and an audit through a
   link) and `test_every_spelling_of_every_place_is_replaced` (4 cases).
+- **A termination signal never cuts the scratch directory's creation or removal in half.** SIGTERM, SIGHUP and SIGINT
+  (Ctrl+C), and Ctrl+Break on Windows, are turned by the MCP server into one exception no handler swallows, only noted
+  while the scratch directory of a call is made or removed and raised once that section is over, so the directory is
+  removed and the server exits with 128 + the signal's number; a server started with SIGINT ignored (a background job)
+  keeps ignoring it, as Python does. Enforced at: `theseed.mcp.stdio.install_termination_handlers`
+  (`TERMINATION_SIGNALS`) and `theseed.mcp.termination` (`_exit_on_signal`, `_hold`, `_release`, around the creation
+  and the removal in `theseed.mcp.tools.private_scratch`). Held by: `scripts/test_seed_mcp.py`
+  `TestSigtermDeferral.test_every_termination_signal_the_server_installs_is_deferred_the_same_way` (SIGTERM, SIGHUP
+  and SIGINT x the creation and the removal: 6 cases, 4 on Windows),
+  `test_a_signal_the_server_was_started_ignoring_stays_ignored`,
+  `TestSignalsMidCall.test_a_signal_during_validation_exits_with_nothing_left_behind` (SIGTERM, SIGHUP and SIGINT sent
+  to a real server held in a call) and, on Windows, `sdk/python/tests/test_fs_windows.py`
+  `SignalTests.test_the_mcp_server_turns_ctrl_break_into_its_exit` (Ctrl+Break and Ctrl+C).
 
 ## Zone validity (`theseed.core`, `theseed.world`, `theseed.cli`, `theseed.probe`, `theseed.mcp`, the server)
 

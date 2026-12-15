@@ -1,11 +1,11 @@
 """Termination requests, and the sections of a call that hold them back.
 
 A transport that serves the tools installs `_exit_on_signal` as the handler of its termination signals
-(`theseed.mcp.stdio` does it for SIGTERM and SIGHUP). The handler turns the signal into TerminationSignal wherever the
-main thread is, unless a section that must not be cut in half is open (creating or removing the scratch directory,
-`theseed.mcp.tools.private_scratch`): then it only notes the signal, and the section raises it once it closes. Whatever
-became of that exception, `_terminating` keeps the request, for the serve loop to look at between messages. No signal is
-named or installed here.
+(`theseed.mcp.stdio` does it for SIGTERM, SIGHUP and SIGINT, and Ctrl+Break on Windows). The handler turns the signal
+into TerminationSignal wherever the main thread is, unless a section that must not be cut in half is open (creating or
+removing the scratch directory, `theseed.mcp.tools.private_scratch`): then it only notes the signal, and the section
+raises it once it closes. Whatever became of that exception, `_terminating` keeps the request, for the serve loop to
+look at between messages. No signal is named or installed here.
 """
 
 from __future__ import annotations

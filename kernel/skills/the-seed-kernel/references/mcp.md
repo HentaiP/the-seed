@@ -22,8 +22,9 @@ python scripts/seed_mcp.py --root .
   `--checkout`, or it exits 2 with one line naming that option.
 - A `--root` that does not exist: `seed_mcp: --root 'no-such-pack' cannot be used: not found` (exit 2). stdout carries
   protocol messages only; diagnostics go to stderr.
-- SIGTERM and SIGHUP end it (exit 143 or 129; on Windows Ctrl+Break, 149) after a running call's scratch directory is
-  removed; Ctrl+C is 130.
+- SIGTERM, SIGHUP and SIGINT (Ctrl+C) end it (exit 143, 129 or 130; on Windows Ctrl+Break, 149) after a running
+  call's scratch directory is removed, and none of them cuts its creation or removal in half; a server started with
+  SIGINT ignored (a background job) keeps ignoring it.
 
 A client configuration (the command is any Python 3.11+ interpreter; on Windows the launcher `py` with `-3.11` works):
 

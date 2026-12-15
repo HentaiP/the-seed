@@ -3551,6 +3551,60 @@ class TestSigtermDeferral(unittest.TestCase):
             os.fstat(seen[0])                                   # in place of the signal, as asserted above)
         self.assertTrue((self.spool / "half-written").exists())
 
+    def server_handlers(self) -> list[str]:
+        """Install the server's own termination handlers (put back when the test ends), SIGINT first at its default as
+        an interactive Ctrl+C finds it (a background job inherits it ignored); the names of the signals installed."""
+        names = [name for name in ("SIGTERM", "SIGHUP", "SIGINT", "SIGBREAK") if hasattr(signal, name)]
+        saved = {name: signal.getsignal(getattr(signal, name)) for name in names}
+        self.addCleanup(lambda: [signal.signal(getattr(signal, name), handler) for name, handler in saved.items()])
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        STDIO.install_termination_handlers()
+        return [name for name in names if name != "SIGBREAK"]
+
+    def test_every_termination_signal_the_server_installs_is_deferred_the_same_way(self):
+        """SIGINT (Ctrl+C) as well as SIGTERM and SIGHUP: with the server's own handlers, each one is only noted while
+        the scratch directory is made or removed, so neither step is cut in half; the call then ends with it, its exit
+        status 128 + the signal's number, and nothing is left."""
+        made_by = SCRATCH.WindowsScratch if SCRATCH._windows_scratch() else M.Scratch
+        real_make = made_by.make.__func__
+        owner, name = (FS_WINDOWS, "remove_tree") if SCRATCH._windows_scratch() else (SCRATCH, "_empty_directory")
+        real_empty = getattr(owner, name)
+        for signame in self.server_handlers():
+            signum = getattr(signal, signame)
+
+            def make_then_signal(cls, *args, signum=signum):
+                scratch = real_make(cls, *args)
+                signal.raise_signal(signum)              # the directory exists, nothing owns it yet
+                return scratch
+
+            def signal_then_empty(fd, signum=signum):
+                signal.raise_signal(signum)              # in the middle of the removal
+                return real_empty(fd)
+            for moment, patch in (("creation", mock.patch.object(made_by, "make", classmethod(make_then_signal))),
+                                  ("removal", mock.patch.object(owner, name, signal_then_empty))):
+                with self.subTest(signal=signame, moment=moment):
+                    try:
+                        with patch, self.assertRaises(M.TerminationSignal) as caught:
+                            with M.private_scratch() as scratch:
+                                scratch.write(["file"], b"x")
+                    except KeyboardInterrupt:
+                        self.fail(f"{signame} during the {moment} was not deferred: it cut the section in half")
+                    self.assertEqual(caught.exception.code, 128 + signum)
+                    self.assert_spool_empty()
+                    self.assert_quiescent()
+                    TERM._terminating = None
+
+    def test_a_signal_the_server_was_started_ignoring_stays_ignored(self):
+        """A server started with SIGINT ignored (a background job, a supervisor that keeps Ctrl+C for itself) keeps
+        ignoring it, as Python does; the other termination signals are installed as ever."""
+        names = [name for name in ("SIGTERM", "SIGHUP", "SIGINT", "SIGBREAK") if hasattr(signal, name)]
+        saved = {name: signal.getsignal(getattr(signal, name)) for name in names}
+        self.addCleanup(lambda: [signal.signal(getattr(signal, name), handler) for name, handler in saved.items()])
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        STDIO.install_termination_handlers()
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.SIG_IGN)
+        self.assertIs(signal.getsignal(signal.SIGTERM), TERM._exit_on_signal)
+
     def test_a_signal_in_the_body_unwinds_immediately_and_cleans_up(self):
         with self.assertRaises(M.TerminationSignal):
             with M.private_scratch() as scratch:
@@ -3661,7 +3715,8 @@ class TestSigtermDeferral(unittest.TestCase):
 #: directory, --root, the marker file, "module.function" (seed_mcp, or tools for theseed.mcp.tools) and how many calls
 #: pass first.
 HOLD_AT = """
-import pathlib, sys, time
+import pathlib, signal, sys, time
+signal.signal(signal.SIGINT, signal.default_int_handler)     # as an interactive Ctrl+C finds it, not as a job's
 sys.dont_write_bytecode = True
 sys.path.insert(0, sys.argv[1])
 import seed_mcp as M
@@ -3682,7 +3737,8 @@ sys.exit(M.main(["--root", sys.argv[2]]))
 
 @unittest.skipIf(WINDOWS, POSIX_SIGNALS)
 class TestSignalsMidCall(unittest.TestCase):
-    """A real SIGTERM or SIGHUP, delivered while a call is held at a known point: the call cannot finish first."""
+    """A real SIGTERM, SIGHUP or SIGINT, delivered while a call is held at a known point: the call cannot finish
+    first."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="seed-mcp-term2-")
@@ -3703,7 +3759,7 @@ class TestSignalsMidCall(unittest.TestCase):
 
     def interrupt(self, target: str, passed: int, request: dict, scratch_has: str) -> None:
         """Hold `request` at `target` (after `passed` calls went through), send each signal in turn, check the outcome."""
-        for signum in (signal.SIGTERM, signal.SIGHUP):
+        for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
             with self.subTest(signal.Signals(signum).name):
                 self.marker.unlink(missing_ok=True)
                 launch = [sys.executable, "-c", HOLD_AT, str(HERE), str(self.root), str(self.marker), target, str(passed)]

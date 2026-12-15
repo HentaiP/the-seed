@@ -409,11 +409,17 @@ class SignalTests(WindowsTree):
         self.assertEqual(done.returncode, 128 + 21, done.stderr)
 
     def test_the_mcp_server_turns_ctrl_break_into_its_exit(self):
-        done = self.run_child("import signal, sys\nfrom theseed.mcp import stdio, termination\n"
-                              "stdio.install_termination_handlers()\n"
-                              "try:\n    signal.raise_signal(signal.SIGBREAK)\n"
-                              "except termination.TerminationSignal as exc:\n    sys.exit(exc.code)\nsys.exit(3)\n")
-        self.assertEqual(done.returncode, 128 + 21, done.stderr)
+        """Ctrl+Break, and Ctrl+C (SIGINT, from its default as a console gives it), each through the server's own
+        handler: its exit status, 128 + the signal's number."""
+        for name, number in (("SIGBREAK", 21), ("SIGINT", 2)):
+            with self.subTest(name):
+                done = self.run_child("import signal, sys\nfrom theseed.mcp import stdio, termination\n"
+                                      "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
+                                      "stdio.install_termination_handlers()\n"
+                                      f"try:\n    signal.raise_signal(signal.{name})\n"
+                                      "except termination.TerminationSignal as exc:\n    sys.exit(exc.code)\n"
+                                      "except KeyboardInterrupt:\n    sys.exit(4)\nsys.exit(3)\n")
+                self.assertEqual(done.returncode, 128 + number, done.stderr)
 
 
 class OutputTests(WindowsTree):
