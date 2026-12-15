@@ -21,15 +21,16 @@ with the query and are used through their protocols.
 
 from .consolidation import (FACT_IMPORTANCE, IMPRESSION_IMPORTANCE, NOT_USED, accept_model_core, build_core, cited,
                             confirmed_problem, model_core, plan_consolidation)
-from .events import (LINE_BREAKS, MAX_TEXT_CHARS, ORIGIN_LABELS, ORIGINS, ConsolidationReport, MemoryConflict, MemoryEvent,
-                     MemoryRuleError, RecallQuery, Recalled, Recollection)
+from .events import (LINE_BREAKS, MAX_EMBEDDING_CALLS, MAX_TEXT_CHARS, ORIGIN_LABELS, ORIGINS, ConsolidationReport,
+                     MemoryConflict, MemoryEvent, MemoryRuleError, RecallBudget, RecallBudgetSpent, RecallQuery, Recalled,
+                     Recollection)
 from .policy import TIER_RULES, TIERS, TierPolicy, TierRule, zone_id_of
 from .ranking import bm25, compact, cosine, decay, is_echo, keyword_scores, query_tokens, tokens, unigrams
 from .stores import InMemoryStore, MemoryStore, SqliteStore, check_npc_id, parse_ledger
 
 __all__ = ["ConsolidationReport", "FACT_IMPORTANCE", "IMPRESSION_IMPORTANCE", "InMemoryStore", "LINE_BREAKS",
-           "MAX_TEXT_CHARS",
-           "MemoryConflict", "MemoryEvent", "MemoryRuleError", "MemoryStore", "NOT_USED", "ORIGINS", "ORIGIN_LABELS", "RecallQuery",
+           "MAX_EMBEDDING_CALLS", "MAX_TEXT_CHARS",
+           "MemoryConflict", "MemoryEvent", "MemoryRuleError", "MemoryStore", "NOT_USED", "ORIGINS", "ORIGIN_LABELS", "RecallBudget", "RecallBudgetSpent", "RecallQuery",
            "Recalled", "Recollection", "SqliteStore", "TIERS", "TIER_RULES", "TierPolicy", "TierRule",
            "accept_model_core", "bm25", "build_core", "check_npc_id", "cited", "compact", "confirmed_problem", "cosine", "decay", "is_echo",
            "keyword_scores", "model_core", "parse_ledger", "plan_consolidation", "query_tokens", "tokens", "unigrams",

@@ -703,6 +703,106 @@ def forge_index(path: Path, ledger: bytes, rows: list) -> None:
     connection.close()
 
 
+class Wide:
+    """An embedding whose vectors have `dimensions` numbers (all alike, so they cost little to make), counting the
+    texts of every call."""
+
+    def __init__(self, dimensions: int):
+        self.dimensions, self.calls = dimensions, []
+
+    def capabilities(self):
+        from theseed.llm import EmbeddingCapability
+        return EmbeddingCapability(configured=True, dimensions=self.dimensions, model_id=f"wide-{self.dimensions}")
+
+    def embed(self, texts):
+        self.calls.append(len(texts))
+        row = [1.0] * self.dimensions
+        return [row for _ in texts]
+
+
+class RecallBudgetTests(Stores):
+    """The second lane works within budgets, whatever the ledger and the endpoint: at most MAX_VECTOR_EVENTS events
+    (the best by keyword, then the newest) are compared by vector, an NPC holds at most MAX_VECTOR_CELLS numbers of
+    vectors, a vector has at most MAX_VECTOR_DIMENSIONS, and one turn makes at most so many embedding calls
+    (RecallBudget); past one, the recall is the keyword lane's, with a note."""
+
+    def filled(self, store, count: int):
+        events = [ev(f"第 {n} 天，燈籠線又熄了一段。", minute=n) for n in range(count)]
+        if isinstance(store, InMemoryStore):
+            for event in events:
+                store.record(event)
+            return
+        store.record(events[0])
+        ledger = self.save / "memory" / FERRY / "events.jsonl"
+        lines = "".join(replace(event, id=f"e-{n + 1:06d}").line() for n, event in enumerate(events[1:], 1))
+        ledger.write_bytes(ledger.read_bytes() + lines.encode("utf-8"))
+
+    @staticmethod
+    def cells(store) -> int:
+        if isinstance(store, InMemoryStore):
+            held = store._vector_store.get(store._place(FERRY), (None, {}))[1]
+        else:
+            held = store._indexes[store._place(FERRY)].vectors
+        return sum(len(vector) for _, vector in held.values())
+
+    def test_a_recall_embeds_a_bounded_number_of_events_in_a_bounded_number_of_calls(self):
+        for label, store in self.stores(TierPolicy({FERRY: "COMPANION"})):
+            with self.subTest(label):
+                self.filled(store, 2000)
+                embedding = FakeEmbedding(16, "vec")
+                found = store.recall(FERRY, RecallQuery("燈籠線 第 1999 天", now_minute=3000, embedding=embedding))
+                self.assertTrue(found)
+                self.assertEqual(found.notes, [])
+                self.assertLessEqual(len(embedding.calls), 1 + STORES.MAX_VECTOR_EVENTS // STORES.EMBED_BATCH)
+                self.assertLessEqual(sum(len(c) for c in embedding.calls), 1 + STORES.MAX_VECTOR_EVENTS)
+                self.assertLessEqual(self.cells(store), STORES.MAX_VECTOR_EVENTS * 16)
+
+    def test_wide_vectors_are_held_within_the_cells_budget(self):
+        self.assertEqual((STORES.MAX_VECTOR_EVENTS, STORES.MAX_VECTOR_CELLS, STORES.MAX_VECTOR_DIMENSIONS),
+                         (256, 1 << 20, 16_384))
+        for label, store in self.stores(TierPolicy({FERRY: "COMPANION"})):
+            with self.subTest(label):
+                self.filled(store, 300)
+                wide = Wide(16_384)
+                found = store.recall(FERRY, RecallQuery("燈籠線", now_minute=3000, embedding=wide))
+                self.assertTrue(found)
+                self.assertLessEqual(self.cells(store), STORES.MAX_VECTOR_CELLS)
+                self.assertLessEqual(sum(wide.calls), 1 + STORES.MAX_VECTOR_CELLS // 16_384)
+                again = Wide(16_384)                                       # the next recall: the cache serves
+                store.recall(FERRY, RecallQuery("燈籠線", now_minute=3000, embedding=again))
+                self.assertEqual(again.calls, [1])
+
+    def test_past_a_budget_the_recall_is_the_keyword_lanes_with_a_note(self):
+        from theseed.memory import RecallBudget
+        for label, store in self.stores(TierPolicy({FERRY: "COMPANION", WARDEN: "COMPANION"})):
+            with self.subTest(label):
+                self.filled(store, 40)
+                store.record(ev("燈籠線的油快沒了。", npc=WARDEN))
+                plain = [r.event.id for r in store.recall(FERRY, RecallQuery("燈籠線", now_minute=3000))]
+                huge = Wide(STORES.MAX_VECTOR_DIMENSIONS + 1)
+                found = store.recall(FERRY, RecallQuery("燈籠線", now_minute=3000, embedding=huge))
+                self.assertEqual(([r.event.id for r in found], huge.calls), (plain, [1]))     # the query alone
+                self.assertEqual(found.notes, ["（記憶：向量召回超過上限（向量維度），只用關鍵字）"])
+                turn = RecallBudget(embedding_calls=2)                             # one turn, two NPCs
+                embedding = FakeEmbedding(16, "vec")
+                query = RecallQuery("燈籠線", now_minute=3000, embedding=embedding, budget=turn)
+                first = store.recall(FERRY, query)
+                self.assertEqual(first.notes, [])
+                second = store.recall(WARDEN, query)
+                self.assertEqual(second.notes, ["（記憶：向量召回超過上限（本回合的嵌入呼叫），只用關鍵字）"])
+                self.assertEqual([r.text for r in second], ["燈籠線的油快沒了。"])
+                self.assertEqual(len(embedding.calls), 2)
+        self.assertEqual(RecallBudget().left, 16)                                 # MAX_EMBEDDING_CALLS a turn
+
+    def test_a_memory_directory_is_listed_within_a_bound(self):
+        _, store = self.stores()[1]
+        for n in range(5):
+            (self.save / "memory" / f"npc-x{n}").mkdir(parents=True)
+        with mock.patch.object(STORES, "MAX_MEMORY_ENTRIES", 3), self.assertRaises(MemoryRuleError):
+            store.recall(FERRY, RecallQuery("燈", now_minute=0))
+        self.assertEqual(store.recall(FERRY, RecallQuery("燈", now_minute=0)), [])
+
+
 class BoundedFilesTests(Stores):
     """Every file a change writes is one its reader takes back: the backup in consolidation.md keeps what fits and
     says how much it left out, and a ledger or a core that would be larger than it is read back with is not written,

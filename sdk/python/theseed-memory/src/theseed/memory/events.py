@@ -47,6 +47,33 @@ class MemoryRuleError(ValueError):
     """An event, a query or a stored line that breaks a rule of the memory format; the message names the rule."""
 
 
+MAX_EMBEDDING_CALLS = 16       # what one turn's recalls may ask of the Embedding, every NPC of the turn together
+
+
+class RecallBudgetSpent(RuntimeError):
+    """A budget of the second recall lane would be passed (`what` says which, as a note may say it): the recall goes on
+    with the keyword lane alone."""
+
+    def __init__(self, what: str):
+        super().__init__(what)
+        self.what = what
+
+
+class RecallBudget:
+    """What one turn's recalls may spend on the second lane: at most `embedding_calls` calls of the Embedding, every NPC
+    of the turn together (MAX_EMBEDDING_CALLS unless given). A store asks it before every call (`spend`); the session
+    gives every turn one of its own, in its RecallQuery."""
+
+    def __init__(self, embedding_calls: int = MAX_EMBEDDING_CALLS):
+        self.left = _int(embedding_calls, "embedding_calls", 0)
+
+    def spend(self) -> None:
+        """Take one embedding call, or raise RecallBudgetSpent when none is left."""
+        if self.left <= 0:
+            raise RecallBudgetSpent("本回合的嵌入呼叫")
+        self.left -= 1
+
+
 class MemoryConflict(RuntimeError):
     """A memory file changed while a store was changing it (something that takes no lock, such as a person editing
     core.md): nothing was written; the change can be made again."""
@@ -164,7 +191,8 @@ class RecallQuery:
     names on stage); `now_minute` is the world clock the decay counts from, `half_life` the world minutes after which a
     memory weighs half. At most `limit` memories and `max_chars` characters of them come back. The optional second lane:
     `embedding` (an Embedding) adds the vectors' cosine similarity, `decision` (a Decision) picks among the best
-    `candidates` the engine lists; either one failing leaves the first lane's answer."""
+    `candidates` the engine lists; either one failing leaves the first lane's answer. `budget` (a RecallBudget) is what
+    the recalls of one turn may spend together on embedding calls; without one, a recall is bounded by its own."""
 
     text: str
     now_minute: int
@@ -174,6 +202,7 @@ class RecallQuery:
     candidates: int = 8
     embedding: object = None
     decision: object = None
+    budget: RecallBudget | None = None
 
     def __post_init__(self):
         if not isinstance(self.text, str):
@@ -183,6 +212,8 @@ class RecallQuery:
         _int(self.max_chars, "max_chars", 1, 20_000)
         _int(self.half_life, "half_life", 1)
         _int(self.candidates, "candidates", 1, 64)
+        if self.budget is not None and not isinstance(self.budget, RecallBudget):
+            raise MemoryRuleError("a query's budget is a RecallBudget")
 
 
 @dataclass(frozen=True)

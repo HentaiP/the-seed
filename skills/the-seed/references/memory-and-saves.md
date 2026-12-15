@@ -98,6 +98,13 @@ sees memory**, and `--no-plan` sends none.
 - **Lane 2 (optional):** with an embedding model, relevance becomes `kw / (1 + kw) + max(0, cosine)`; with a decision
   model, the engine lists the best 8 candidates and asks one `yes_no` question each
   (`記憶 <id> 和此刻的場面有關嗎？`); only the "yes" ones are kept. Either failing leaves lane 1's answer and a note.
+- **Lane 2's budgets:** a recall compares at most 256 events by vector (the best by keyword, then the newest), and
+  fewer when vectors are long: an NPC holds at most 1,048,576 numbers of vectors (8 MiB; with 16,384 numbers a vector,
+  64 events), the vectors of other events going first. A vector has at most 16,384 numbers, and the recalls of one turn
+  make at most 16 embedding calls together (each recall at most 1 + 256 / 64 = 5). Past one of these the recall is lane
+  1's alone, and the note says which: `（記憶：向量召回超過上限（本回合的嵌入呼叫），只用關鍵字）` or
+  `（記憶：向量召回超過上限（向量維度），只用關鍵字）`. A directory of `memory/` is listed up to 4,096 entries; a larger
+  one is not read (a memory failure, noted as any other).
 - **Echoes:** what was recalled into a turn and then repeated in what the turn records is stored with
   `"recalled": true`: kept for the record, never recalled or consolidated again. A memory the core impressions already
   cite, within the part of the core the request carries (its first 1,200 characters), is not recalled a second time.

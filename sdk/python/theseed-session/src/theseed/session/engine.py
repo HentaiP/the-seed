@@ -23,7 +23,7 @@ from theseed.core.text import _jsonable, dump_json, has_visible_text
 from theseed.llm.client import DECODE_ERRORS, TRANSPORT_ERRORS, bind_session, error_category, new_session_id
 from theseed.llm.contracts import is_configured
 from theseed.llm.replies import unwrap
-from theseed.memory import RecallQuery, TierPolicy, cited
+from theseed.memory import RecallBudget, RecallQuery, TierPolicy, cited
 from theseed.world.state import LAST_REPLY_CHARS, World, canonical_speaker, speakable
 
 from .gate import (clean_line, magic_violations, normalize_names, plan_schema, render_turn, shape_schema, too_similar,
@@ -269,9 +269,12 @@ class Session:
     # ------------------------------------------------------------------ memory
 
     def _recall_query(self, text: str, lanes: bool) -> RecallQuery:
+        """The query of one turn's recalls, every NPC of the turn asked with it: with the second lane, one RecallBudget
+        for all of them (the embedding calls of the whole turn)."""
         return RecallQuery(text, now_minute=self.world.minute, half_life=max(1, self.world.cycle_minutes()),
                            embedding=getattr(self.models, "embedding", None) if lanes else None,
-                           decision=getattr(self.models, "decision", None) if lanes else None)
+                           decision=getattr(self.models, "decision", None) if lanes else None,
+                           budget=RecallBudget() if lanes else None)
 
     def _recall(self, ids: list[str], text: str, lanes: bool, notes: list[str] | None) -> str:
         """The memory block of the NPCs `ids` (those that keep memory) for one writer request, recalled for `text`, and

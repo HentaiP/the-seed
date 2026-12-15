@@ -380,6 +380,29 @@ class SecondLaneTests(unittest.TestCase):
             for message in call["messages"]:
                 self.assertNotIn("水下的秘術", message["content"])
 
+    def test_one_turn_asks_all_its_recalls_with_one_budget_of_embedding_calls(self):
+        """Every NPC of a turn is recalled with one RecallBudget (the turn's embedding calls, all of them together), and
+        every turn has one of its own."""
+        from theseed.memory import MAX_EMBEDDING_CALLS, RecallBudget
+        budgets = []
+
+        class Watching(InMemoryStore):
+            def recall(self, npc_id, query):
+                budgets.append((npc_id, query.budget))
+                return super().recall(npc_id, query)
+        store = Watching(policy=TierPolicy({FERRY: "COMPANION", WARDEN: "COMPANION"}))
+        s, _ = session(RELIGHT + MEET + ASK, memory=store, models=lambda m: ModelSet(text=m, embedding=FakeEmbedding(16)))
+        s.act("我帶燈油去淺灘把燈點亮。")                                    # nobody on stage: no recall
+        s.act("小芮，你今天要撐船嗎？")
+        s.act("燈籠線是在哪裡被撞熄的？")
+        self.assertEqual([npc for npc, _ in budgets], [FERRY, WARDEN, FERRY])
+        first, second = {id(b) for _, b in budgets[:2]}, {id(b) for _, b in budgets[2:]}
+        self.assertEqual((len(first), len(second)), (1, 1))                 # one budget for the turn's NPCs
+        self.assertNotEqual(first, second)                                  # and a new one each turn
+        self.assertTrue(all(isinstance(b, RecallBudget) for _, b in budgets))
+        self.assertEqual(budgets[0][1].left, MAX_EMBEDDING_CALLS)           # nothing to recall yet: nothing spent
+        self.assertLess(budgets[2][1].left, MAX_EMBEDDING_CALLS)            # spent by the recall of that turn
+
     def test_a_dry_run_recalls_with_the_first_lane_only(self):
         store = InMemoryStore()
         embedding, chooser = FakeEmbedding(16), FakeDecision()

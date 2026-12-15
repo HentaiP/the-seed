@@ -19,7 +19,11 @@ from the validated, bounded ledger the first time the NPC is asked about and aga
 the one it was built from (a ledger that only grew is indexed from where it was; any other change, from nothing). Every
 result of a search is resolved against that NPC's own validated, recallable events of the ledger by its id, and what a
 search or the vector cache reads is bounded by them. An `index.sqlite` an earlier version left in a save is never opened.
-Vectors of the second lane are kept in the same cache, by event id and text, for the life of the store.
+Vectors of the second lane are kept in the same cache, by event id and text, for the life of the store, within
+budgets: a recall compares at most MAX_VECTOR_EVENTS events by vector (the best by keyword, then the newest), an NPC
+holds at most MAX_VECTOR_CELLS numbers (the vectors of other events go first), a vector has at most
+MAX_VECTOR_DIMENSIONS, and the embedding calls of a query are asked of its RecallBudget; past one, the recall is the
+keyword lane's, with a note. A directory of memory/ is listed up to MAX_MEMORY_ENTRIES entries.
 
 Every change of one NPC's files (an id given and the event appended, a consolidation, a forget, a zone reset) is made
 under the NPC's lock (`theseed.fs.SaveRoot.lock` on `.lock`): two stores on one save, in one process or in two, never give
@@ -53,15 +57,17 @@ import re
 import sqlite3
 import threading
 import warnings
+from array import array
 from dataclasses import dataclass, field, replace
 from typing import Protocol, runtime_checkable
 
+from theseed.core.errors import BudgetSpent
 from theseed.core.ids import NAME_RE
 from theseed.fs.saves import SaveRoot
 
 from .consolidation import NOT_USED, dependents, log_entry, model_core, plan_consolidation, reset_entry, without_events
-from .events import (ConsolidationReport, MemoryConflict, MemoryEvent, MemoryRuleError, RecallQuery, Recalled,
-                     Recollection, event_id, event_number)
+from .events import (ConsolidationReport, MemoryConflict, MemoryEvent, MemoryRuleError, RecallBudgetSpent, RecallQuery,
+                     Recalled, Recollection, event_id, event_number)
 from .policy import TierPolicy, rule_for
 from .ranking import bm25, combine, cosine, decay, keyword_scores, query_tokens, split_query, tokens, unigrams, weight
 
@@ -80,6 +86,10 @@ LOG_TRIMMED = "（更早的整理紀錄已截去）\n\n"
 MAX_ENTRY_BYTES = MAX_LOG_BYTES - len(LOG_TRIMMED.encode("utf-8"))   # one entry: what a trimmed log always has room for
 EMBED_BATCH = 64
 MAX_QUERY_TOKENS = 200
+MAX_VECTOR_EVENTS = 256          # events of one recall compared by vector: the best by keyword, then the newest
+MAX_VECTOR_CELLS = 1 << 20       # numbers of vectors an NPC holds (8 MiB): fewer events are compared when they are long
+MAX_VECTOR_DIMENSIONS = 16_384   # numbers of one vector
+MAX_MEMORY_ENTRIES = 4096        # entries of one directory of memory/ that are listed
 COUNTER = "next_id"
 COUNTER_RE = re.compile(r"\A([1-9][0-9]{0,8})\n?\Z")     # the counter as it is written: a number, a line feed
 MAX_EVENT_NUMBER = 999_999_999                             # e- and nine digits
@@ -250,7 +260,10 @@ class _StoreLogic:
         notes: list[str] = []
         if _configured(query.embedding):
             try:
-                similarity = self._similarity(place, query, events)
+                similarity = self._similarity(place, query, events, relevance)
+            except RecallBudgetSpent as spent:    # a budget would be passed: the first lane's answer stands
+                notes.append(f"（記憶：向量召回超過上限（{spent.what}），只用關鍵字）")
+                similarity = None
             except Exception as failure:          # the second lane is optional: the first one's answer stands
                 notes.append(f"（記憶：向量召回失敗（{_category(failure)}），只用關鍵字）")
                 similarity = None
@@ -280,13 +293,25 @@ class _StoreLogic:
             out.append(Recalled(events[key], scores[key], tuple(lanes.get(key, ["keyword"]))))
         return Recollection(out, notes)
 
-    def _similarity(self, place: str, query: RecallQuery, events: dict[str, MemoryEvent]) -> dict[str, float]:
-        model = query.embedding
+    def _similarity(self, place: str, query: RecallQuery, events: dict[str, MemoryEvent],
+                    relevance: dict[str, float]) -> dict[str, float]:
+        """The cosine similarity of the query's vector to the vectors of at most MAX_VECTOR_EVENTS events (the best by
+        keyword relevance, then the newest), and no more than an NPC may hold of MAX_VECTOR_CELLS numbers; every
+        embedding call asked of the query's budget first. RecallBudgetSpent when a budget would be passed."""
+        model, budget = query.embedding, query.budget
+        if budget is not None:
+            budget.spend()
         (vector,) = model.embed([query.text])
+        dimensions = len(vector)
+        if not 1 <= dimensions <= MAX_VECTOR_DIMENSIONS:
+            raise RecallBudgetSpent("向量維度")
+        room = min(MAX_VECTOR_EVENTS, MAX_VECTOR_CELLS // dimensions)
+        chosen = sorted(events, key=lambda k: (relevance.get(k, 0.0), events[k].world_minute, event_number(k)),
+                        reverse=True)[:room]
         info = model.capabilities()
-        version = (str(getattr(info, "model_id", "")), len(vector))
-        vectors = self._vectors(place, version, events, model)
-        return {key: cosine(vector, vectors[key]) for key in events if key in vectors}
+        version = (str(getattr(info, "model_id", "")), dimensions)
+        vectors = self._vectors(place, version, events, chosen, model, budget)
+        return {key: cosine(vector, vectors[key]) for key in chosen if key in vectors}
 
     @staticmethod
     def _decide(query: RecallQuery, ranked: list[str], events: dict[str, MemoryEvent], lanes: dict, notes: list[str]):
@@ -391,6 +416,35 @@ class _StoreLogic:
         return {e.id: e for e in self._ledger(place) if e.recallable}
 
 
+def _embedded(cache: dict, events: dict[str, MemoryEvent], keys: list[str], model, dimensions: int,
+              budget) -> dict[str, array]:
+    """The vectors of the events `keys` (of `events`): from `cache` (id -> (text, vector)) when it holds one made of the
+    same text, else made now in batches of EMBED_BATCH, every call asked of `budget` first. The cache holds at most
+    MAX_VECTOR_CELLS numbers: the vectors of other events go first, the oldest first (the caller asks for no more than
+    fit). Each vector is kept as 8-byte floats."""
+    held = {key: vector for key in keys for text, vector in [cache.get(key, ("", None))]
+            if vector is not None and events[key].text == text}
+    missing = [key for key in keys if key not in held]
+    total = sum(len(vector) for _, vector in cache.values())
+    for key in [k for k in cache if k not in held]:
+        if total + len(missing) * dimensions <= MAX_VECTOR_CELLS:
+            break
+        total -= len(cache.pop(key)[1])
+    for start in range(0, len(missing), EMBED_BATCH):
+        batch = missing[start:start + EMBED_BATCH]
+        if budget is not None:
+            budget.spend()
+        made = model.embed([events[k].text for k in batch])
+        if len(made) != len(batch):
+            raise ValueError("the embedding returned another number of vectors than texts")
+        for key, vector in zip(batch, made):
+            if len(vector) != dimensions:
+                raise ValueError("the embedding changed size between calls")
+            held[key] = array("d", vector)
+            cache[key] = (events[key].text, held[key])
+    return held
+
+
 class InMemoryStore(_StoreLogic):
     """Every NPC's memory in this process only (tests, tools): the same rules as SqliteStore, nothing on disk."""
 
@@ -430,19 +484,13 @@ class InMemoryStore(_StoreLogic):
     def _keyword(self, place: str, wanted: list[str], events: dict[str, MemoryEvent]) -> dict[str, float]:
         return keyword_scores(wanted, {key: e.text for key, e in events.items()})
 
-    def _vectors(self, place: str, version: tuple, events: dict[str, MemoryEvent], model) -> dict[str, list[float]]:
-        held_version, held = self._vector_store.get(place, (None, {}))
+    def _vectors(self, place: str, version: tuple, events: dict[str, MemoryEvent], keys: list[str], model,
+                 budget) -> dict[str, array]:
+        held_version, cache = self._vector_store.get(place, (None, {}))
         if held_version != version:                      # another model or size: rebuilt, never mixed
-            held = {}
-        missing = [key for key in events if key not in held]
-        for start in range(0, len(missing), EMBED_BATCH):
-            batch = missing[start:start + EMBED_BATCH]
-            for key, vector in zip(batch, model.embed([events[k].text for k in batch])):
-                if len(vector) != version[1]:
-                    raise ValueError("the embedding changed size between calls")
-                held[key] = list(vector)
-        self._vector_store[place] = (version, held)
-        return held
+            cache = {}
+        self._vector_store[place] = (version, cache)
+        return _embedded(cache, events, keys, model, version[1], budget)
 
     def _state(self, place: str):
         if place not in self._events and place not in self._cores:
@@ -519,7 +567,7 @@ class SqliteStore(_StoreLogic):
             return rel
         parent, parts = "memory", place.split("/")
         for depth, part in enumerate(parts):
-            entries = self.root.listdir(parent)
+            entries = self._listing(parent)
             if any(e.name != part and e.name.casefold() == part.casefold() for e in entries):
                 raise MemoryRuleError("two ids that differ only in case cannot keep memories apart on every file system")
             found = next((e for e in entries if e.name == part), None)
@@ -542,8 +590,16 @@ class SqliteStore(_StoreLogic):
     def _zone_places(self, zone_id: str) -> list[str]:
         """The places of the NPCs a zone keeps memory for: the directories below `memory/zones/<zone_id>/` named by an
         NPC id (anything else there is no NPC's memory, and is left as it is)."""
-        return [f"{ZONES_DIR}/{zone_id}/{entry.name}" for entry in self.root.listdir(f"memory/{ZONES_DIR}/{zone_id}")
+        return [f"{ZONES_DIR}/{zone_id}/{entry.name}" for entry in self._listing(f"memory/{ZONES_DIR}/{zone_id}")
                 if entry.kind == "dir" and _is_npc_id(entry.name)]
+
+    def _listing(self, rel: str):
+        """The entries of a directory of memory/, at most MAX_MEMORY_ENTRIES of them (MemoryRuleError past that: the
+        listing stops there, nothing more of it is read)."""
+        try:
+            return self.root.listdir(rel, limit=MAX_MEMORY_ENTRIES)
+        except BudgetSpent:
+            raise MemoryRuleError(f"{rel} holds more than {MAX_MEMORY_ENTRIES} entries: it is not read") from None
 
     @contextlib.contextmanager
     def _changing(self, place: str, *, create: bool = False):
@@ -761,27 +817,16 @@ class SqliteStore(_StoreLogic):
         scores = bm25(wanted, {key: text.split() for key, text in rows})
         return {key: score for key, score in scores.items() if key in hits}
 
-    def _vectors(self, place: str, version: tuple, events: dict[str, MemoryEvent], model) -> dict[str, list[float]]:
-        """The vectors of `events` (ids of the ledger only): the ones held for the same text and model, the others made
-        now, in batches. Another model or size starts the cache afresh, never mixed."""
+    def _vectors(self, place: str, version: tuple, events: dict[str, MemoryEvent], keys: list[str], model,
+                 budget) -> dict[str, array]:
+        """The vectors of the events `keys` (ids of the ledger only): the ones held for the same text and model, the
+        others made now, in batches, within the NPC's cells (`_embedded`). Another model or size starts the cache
+        afresh, never mixed."""
         with self._mutex:
             index = self._held(place, events)
         if index.stamp != version:
             index.stamp, index.vectors = version, {}
-        held = {key: vector for key, (text, vector) in index.vectors.items()
-                if key in events and events[key].text == text}
-        missing = [key for key in events if key not in held]
-        for start in range(0, len(missing), EMBED_BATCH):
-            batch = missing[start:start + EMBED_BATCH]
-            made = model.embed([events[k].text for k in batch])
-            if len(made) != len(batch):
-                raise ValueError("the embedding returned another number of vectors than texts")
-            for key, vector in zip(batch, made):
-                if len(vector) != version[1]:
-                    raise ValueError("the embedding changed size between calls")
-                held[key] = list(vector)
-                index.vectors[key] = (events[key].text, held[key])
-        return held
+        return _embedded(index.vectors, events, keys, model, version[1], budget)
 
     def _files(self, rel: str) -> tuple[bytes, bytes, bytes]:
         return (self._ledger_bytes(rel), self._read(rel, CORE, MAX_CORE_BYTES), self._read(rel, LOG, MAX_LOG_BYTES * 2))
