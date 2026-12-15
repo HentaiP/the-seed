@@ -74,3 +74,10 @@ could break one must go through its choke point.
   `test_a_root_that_became_a_link_raises_and_lists_neither_its_target_nor_the_working_directory`,
   `test_a_root_replaced_by_another_directory_lists_that_directory_and_never_the_working_directory`,
   `test_a_scan_never_hands_none_to_scandir` (a table of root states for PackRoot and path roots).
+- **Report collision identity terminates at the first root with no existing parent.** `report_identity` stops climbing
+  when a directory is its own parent (an unavailable drive or share, the POSIX root, a relative anchor) and raises
+  `UnsafeReportPath` instead of splitting it forever. Enforced at: `theseed.fs.reports.report_identity`. Held by:
+  `kernel/runtime/test_boundary_probe.py`
+  `ReportWriteTests.test_collision_identity_stops_at_a_root_with_no_existing_ancestor` (a table of five directories
+  under a bounded filesystem) and `sdk/python/tests/test_fs_windows.py`
+  `ReportTests.test_report_identity_ends_at_an_unavailable_drive_or_share` (a real unavailable drive and share).

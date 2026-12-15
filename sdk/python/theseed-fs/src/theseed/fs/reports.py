@@ -147,7 +147,9 @@ def report_identity(directory: str, name: str) -> tuple:
     every name of one file is one destination: other capitals where the file system does not tell them apart, a hard
     link. One that does not exist yet is its directory's identity and its name, folded (case and Unicode normalisation),
     so two names a file system might take for one are one, wherever it would tell them apart; a directory that does not
-    exist yet either is named by its nearest existing parent's identity plus the names still to be made, folded too."""
+    exist yet either is named by its nearest existing parent's identity plus the names still to be made, folded too.
+    A directory with no existing ancestor at all (an unavailable drive or share, a root that is its own parent) is
+    UnsafeReportPath: the climb stops at that root instead of splitting it forever."""
     try:
         info = os.lstat(os.path.join(directory, name))
     except OSError:
@@ -156,7 +158,10 @@ def report_identity(directory: str, name: str) -> tuple:
         return "file", info.st_dev, info.st_ino
     missing: list[str] = []
     while not os.path.isdir(directory):
-        directory, tail = os.path.split(directory)
+        parent, tail = os.path.split(directory)
+        if parent == directory:            # a root that is its own parent (an unavailable drive or share, or a relative
+            raise UnsafeReportPath("the report destination's directory has no existing ancestor")   # anchor): stop
+        directory = parent
         missing.insert(0, tail)
     found = os.stat(directory)
     return "new", found.st_dev, found.st_ino, tuple(_folded(part) for part in missing), _folded(name)

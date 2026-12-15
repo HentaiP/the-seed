@@ -2887,6 +2887,28 @@ class ReportWriteTests(unittest.TestCase):
         self.assertNotEqual(new, B.report_identity(*B.report_target(self.base / "new" / "r.md", self.pack)))
         self.assertFalse((self.base / "new").exists())                           # asking creates nothing
 
+    def test_collision_identity_stops_at_a_root_with_no_existing_ancestor(self):
+        """`report_identity` climbs to the nearest existing directory and stops there with UnsafeReportPath when there
+        is none: an unavailable drive or share, a root that is its own parent, a relative anchor. A bounded filesystem
+        (isdir always false, failing the test past the bound) proves the climb terminates."""
+        for directory in ("Q:\\no-such-drive\\dir", "\\\\server\\share\\dir", "/", "relative", ""):
+            with self.subTest(directory=directory):
+                seen = []
+
+                def nowhere(path):
+                    seen.append(path)
+                    if len(seen) > 32:
+                        raise AssertionError("report_identity did not stop climbing")
+                    return False
+
+                with mock.patch("os.path.isdir", nowhere):
+                    with self.assertRaises(B.UnsafeReportPath):
+                        B.report_identity(directory, "seed-identity-test.md")
+                self.assertLessEqual(len(seen), 32)
+        # a directory above an existing one still resolves to that ancestor's identity and the names to be made
+        found = B.report_identity(str(self.base / "missing" / "deeper"), "r.md")
+        self.assertEqual((found[0], found[3], found[4]), ("new", ("missing", "deeper"), "r.md"))
+
     def test_two_spellings_of_one_file_are_refused_before_the_first_model_call(self):
         pack, zone = self._pack()
         (self.base / "out").mkdir()

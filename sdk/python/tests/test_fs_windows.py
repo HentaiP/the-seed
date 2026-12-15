@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -361,6 +362,20 @@ class ReportTests(WindowsTree):
         reports.write_report(target, "第二版\n", boundary=self.base)
         self.assertEqual(target.read_bytes(), "第二版\n".encode())
         self.assertEqual(sorted(p.name for p in target.parent.iterdir()), ["out.md"])
+
+    def test_report_identity_ends_at_an_unavailable_drive_or_share(self):
+        """A drive letter this machine does not have and an SMB share that is not there (checked to fail fast, not to
+        wait on a network answer): the climb stops at the root that is its own parent instead of splitting it forever."""
+        absent = [letter for letter in "ZYXWVUTSRQPONMLKJIHGFEDCBA" if not os.path.exists(letter + ":\\")]
+        if not absent:
+            self.skipTest("every drive letter is present here")
+        for directory in (absent[0] + ":\\seed-no-such-dir\\deeper",
+                          "\\\\127.0.0.1\\seed-no-such-share-xyz\\dir"):
+            with self.subTest(directory=directory):
+                started = time.monotonic()
+                with self.assertRaises(reports.UnsafeReportPath):
+                    reports.report_identity(directory, "r.md")
+                self.assertLess(time.monotonic() - started, 5)
 
     def test_a_junction_swapped_in_after_the_check_is_refused_by_the_walk(self):
         folder = self.base / "a"
