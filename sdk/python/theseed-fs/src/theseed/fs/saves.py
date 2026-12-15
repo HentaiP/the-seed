@@ -62,6 +62,8 @@ _APPEND = os.O_WRONLY | os.O_APPEND | os.O_CREAT | _NOFOLLOW | _CLOEXEC | _NONBL
 _LOCK = os.O_RDWR | os.O_CREAT | _NOFOLLOW | _CLOEXEC | _NONBLOCK | _BINARY
 LOCK_TIMEOUT = 10.0          # seconds a lock is waited for before TimeoutError
 _LOCK_POLL = 0.02
+#: os.link never follows a link at its source where the platform can say so (linkat without AT_SYMLINK_FOLLOW).
+_LINK_AS_IT_IS = {"follow_symlinks": False} if os.link in os.supports_follow_symlinks else {}
 
 
 def _refused(kind: str | None, name: str) -> OSError:
@@ -466,7 +468,10 @@ class SaveRoot(PackRoot):
         """Create the file `rel` holding `data`, exclusively and whole: `data` goes to a new private temporary file
         first, which then gets the name only if nothing has that name yet (FileExistsError otherwise; the temporary is
         removed either way). A reader finds no file or all of it, never a part, and of two writers exactly one
-        succeeds. POSIX: a hard link of the temporary (linkat); Windows: a rename that replaces nothing."""
+        succeeds. POSIX: a hard link of the temporary (linkat, never following a link at the temporary's name), which
+        must then be the very file written: a temporary swapped meanwhile (for a link, for another file) never keeps
+        the name, which is taken back (OSError ESTALE); Windows: a rename, through the handle of the file written,
+        that replaces nothing."""
         self._live()
         parts = _plain_parts(rel)
         if not parts:
@@ -518,9 +523,16 @@ class SaveRoot(PackRoot):
             try:
                 _write_all(fd, data)
                 os.fsync(fd)
+                # EEXIST when the name is taken. The temporary is linked by its name, so the name is then looked at as
+                # itself: it must be the file this descriptor wrote, not what a writer of the directory put there.
+                os.link(at(temporary), at(name), src_dir_fd=dfd, dst_dir_fd=dfd, **_LINK_AS_IT_IS)
+                named, written = os.stat(at(name), dir_fd=dfd, follow_symlinks=False), os.fstat(fd)
+                if (named.st_dev, named.st_ino) != (written.st_dev, written.st_ino):
+                    os.unlink(at(name), dir_fd=dfd)
+                    raise OSError(errno.ESTALE, "the file written was replaced before it got its name; nothing was "
+                                  "published", name)
             finally:
                 os.close(fd)
-            os.link(at(temporary), at(name), src_dir_fd=dfd, dst_dir_fd=dfd)      # EEXIST when the name is taken
         finally:
             if temporary is not None:
                 try:

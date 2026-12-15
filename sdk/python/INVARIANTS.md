@@ -162,6 +162,16 @@ could break one must go through its choke point.
   names, each compared with its refusal of `..`), `test_the_fallback_refuses_it_the_same_way` (the same on the
   fallback), `test_every_operation_on_a_path_refuses_it_with_its_own_refusal` (20 operations x 6 names on POSIX, 17 on
   Windows, 7 again on the fallback), `test_a_name_that_is_undecodable_bytes_is_still_a_name`.
+- **A published name is given only to the file that was written.** `publish` writes a private temporary and gives the
+  name to it alone: on POSIX (and the fallback) by a hard link of the temporary's name that never follows a link
+  there, after which the name must be the very file the temporary's descriptor wrote; one a writer of the directory
+  swapped in meanwhile (a link, a hard link, another file) never keeps the name, which is taken back (OSError ESTALE,
+  never FileExistsError: nothing was published), and nothing else gets a name from it; on Windows the rename goes
+  through the handle of the file written. Enforced at: `theseed.fs.saves.SaveRoot.publish` (`_LINK_AS_IT_IS` and the
+  identity check after the link). Held by: `sdk/python/tests/test_saves.py`
+  `PublishSwapTests.test_a_temporary_swapped_before_it_gets_the_name_never_gets_it` (2 backends x 4 swaps: a link to a
+  file outside, a link to a file in the save, a hard link to a file outside, another file; and the control that
+  publishes).
 
 ## Zone validity (`theseed.core`, `theseed.world`, `theseed.cli`, `theseed.probe`, `theseed.mcp`, the server)
 

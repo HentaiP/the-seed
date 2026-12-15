@@ -424,6 +424,82 @@ class PublishTests(TempSave):
                     self.assertEqual((where / "d" / "e").read_bytes(), b"data")
 
 
+@unittest.skipIf(WINDOWS, "the windows backend gives the name through the handle of the file it wrote: no name is linked")
+class PublishSwapTests(TempSave):
+    """`publish` gives the name only to the file it wrote. On POSIX the name is a hard link of the temporary, made by the
+    temporary's name: one swapped meanwhile by a writer of the directory (for a link, or for another file) never keeps
+    the name, and a link there is never followed to the file it points to, not even for a moment (a file that writer
+    put there itself, a hard link included, it could have named so itself: it is taken back)."""
+
+    def setUp(self):
+        super().setUp()
+        self.outside = self.base / "outside"
+        self.outside.mkdir()
+        self.real_link = os.link                              # the swap's own links are not the ones publish makes
+
+    def swap(self, where: Path, how: str) -> None:
+        """Replace the one temporary file in `where` as `how` says."""
+        (temporary,) = [p for p in where.iterdir() if p.name.startswith(SAVES.TEMP_PREFIX)]
+        temporary.unlink()
+        if how == "a link to a file outside":
+            os.symlink(self.victim, temporary)
+        elif how == "a link to a file in the save":
+            (where / "other").write_bytes(b"EVIL")
+            os.symlink(where / "other", temporary)
+        elif how == "a hard link to a file outside":
+            self.real_link(self.victim, temporary)
+        else:                                                     # a file of another writer's own
+            temporary.write_bytes(b"EVIL")
+
+    def test_a_temporary_swapped_before_it_gets_the_name_never_gets_it(self):
+        swaps = ["a link to a file outside", "a link to a file in the save", "a hard link to a file outside",
+                 "another file"]
+        for backend, patches in (("this system", ()), ("fallback", fallback())):
+            for how in swaps + ["nothing"]:
+                with self.subTest(backend=backend, swap=how):
+                    where = self.base / f"{backend}-{how}".replace(" ", "-")
+                    self.victim = self.outside / where.name             # a victim of its own for every case
+                    self.victim.write_bytes(b"EVIL")
+                    for patch in patches:
+                        patch.start()
+                    try:
+                        save = self.opened(where, create=True)
+                        save.makedirs("secrets")
+                        real_write, real_link, linked = SAVES._write_all, self.real_link, []
+
+                        def write_then_swap(fd, data):
+                            real_write(fd, data)
+                            if how != "nothing":
+                                self.swap(where / "secrets", how)
+
+                        def link(src, dst, **kw):             # what the name is the moment it is given
+                            real_link(src, dst, **kw)
+                            linked.append(os.stat(dst, dir_fd=kw.get("dst_dir_fd"), follow_symlinks=False))
+                        with mock.patch.object(SAVES, "_write_all", side_effect=write_then_swap), \
+                                mock.patch("os.link", side_effect=link):
+                            if how == "nothing":
+                                save.publish("secrets/token", b"mine")
+                            else:
+                                with self.assertRaises(OSError) as caught:
+                                    save.publish("secrets/token", b"mine")
+                                self.assertNotIsInstance(caught.exception, FileExistsError)
+                    finally:
+                        for patch in patches:
+                            patch.stop()
+                    victim = os.stat(self.victim)
+                    self.assertEqual(victim.st_nlink, 1)                             # no other name is left to it
+                    if how.startswith("a link"):                                   # nor was a link ever followed to it
+                        for entry in linked:
+                            self.assertNotEqual((entry.st_dev, entry.st_ino), (victim.st_dev, victim.st_ino))
+                    left = sorted(p.name for p in (where / "secrets").iterdir() if p.name != "other")
+                    if how == "nothing":
+                        self.assertEqual(left, ["token"])
+                        self.assertEqual((where / "secrets" / "token").read_bytes(), b"mine")
+                    else:
+                        self.assertEqual(left, [], "the name was given, or a temporary was left")
+                    self.assertEqual(self.victim.read_bytes(), b"EVIL")
+
+
 def link_directory(target: Path, link: Path) -> None:
     """`link` made a link to the directory `target`: a symbolic link, or on Windows a junction (no privilege needed)."""
     if WINDOWS:
