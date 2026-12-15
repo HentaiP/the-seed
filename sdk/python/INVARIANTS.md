@@ -367,18 +367,36 @@ could break one must go through its choke point.
   `Server.handle_error`, and `RpcSession.dispatch`. Held by: `server/seed-server/tests/test_server.py`
   `FailureTests.test_a_failure_while_a_request_is_handled_is_one_line_and_a_clean_end` (a table of 6 cases),
   `FailureTests.test_a_call_that_fails_unexpectedly_is_answered_as_stdio_answers_it_and_logged_in_one_line` (2 cases).
-- **The token file is the token, byte for byte.** The token file is read as it is and never trimmed: a file with
-  anything around the token (a line end, a space) or anything that is no token (32 to 256 of A-Z, a-z, 0-9, _ and -)
-  stops the start, and the run scripts and `check_server.py` take the file by the same rule, printing a fingerprint,
-  or sending the token, only for a file that is the token alone; so the fingerprint a script prints is always the one
-  the server's log shows. Enforced at: `theseed_server.token.load_or_create` (`TOKEN_RE` on the whole file),
-  `server/run_linux.sh` and `server/run_mac.sh` (`is_token`), `server/run_windows.ps1` (the fingerprint block, which
-  hashes the bytes it judged), `server/check_server.py` (`TOKEN_RE`). Held by:
+- **The token file is the token, byte for byte, read once from the file itself.** The token file is read as it is and
+  never trimmed: a file with anything around the token (a line end, a space) or anything that is no token (32 to 256
+  of A-Z, a-z, 0-9, _ and -) stops the start, and the run scripts and `check_server.py` take the file by the same
+  rule, printing a fingerprint, or sending the token, only for a file that is the token alone; so the fingerprint a
+  script prints is always the one the server's log shows. Each of them reads the token once, 257 bytes at most, and
+  judges and hashes (or sends) those very bytes, never a second read. The container writes below the data directory
+  and may have put anything at `DATA/secrets` or its token by then, so every reader takes both as themselves: the
+  secrets directory must be a directory and the token a regular file, neither of them a link (on Windows, any reparse
+  point), and anything else there (a link to a file of the host, a FIFO, a directory) is the reader's failure, with
+  nothing of it, or of what a link leads to, read, hashed, shown or sent, and a FIFO found there never opened. The
+  shell scripts read in the secrets directory that was looked at (its device and inode checked) through one open file
+  whose device and inode are those of the token that was looked at, so a link put in place of either meanwhile is
+  never read; a FIFO put in the token's place in the instant between that look and the open can make the read wait,
+  never read anything but what the container writes to it. `run_windows.ps1` and `check_server.py` on Windows read
+  through one handle of the token itself (opened without following a reparse point at it) that must be a file and no
+  reparse point, and whose final path must be the token's own, so nothing is read through a junction or a link at the
+  secrets directory; `check_server.py` on POSIX opens the token's directory and then the token without following a
+  link at either and without blocking. Enforced at: `theseed_server.token.load_or_create` (`TOKEN_RE` on the whole
+  file), `server/run_linux.sh` and `server/run_mac.sh` (`read_token`, `is_token`), `server/run_windows.ps1`
+  (`Read-Token` and the fingerprint block), `server/check_server.py` (`read_token`, `TOKEN_RE`). Held by:
   `server/seed-server/tests/test_server.py` `TokenTests.test_a_token_file_is_the_token_alone_byte_for_byte` (a table
   of 16 cases), `CheckServerTests.test_a_token_file_with_anything_around_the_token_is_refused_before_anything_is_sent`
-  (13 cases), and `server/tests/test_run_scripts.py`
-  `ScriptCase.test_a_token_file_is_shown_only_when_it_is_the_token_alone` (16 cases for each script, with
-  powershell.exe 5.1 on Windows).
+  (13 cases), `CheckServerTests.test_a_token_file_that_is_not_a_file_of_its_own_is_never_read` (5 cases on POSIX, a
+  FIFO among them, and 6 on Windows, junctions among them; a missing file), and `server/tests/test_run_scripts.py`
+  `ScriptCase.test_a_token_file_is_shown_only_when_it_is_the_token_alone` (16 cases for each script),
+  `ScriptCase.test_a_token_that_is_not_a_file_of_its_own_is_never_read` (7 cases for each shell script, FIFOs among
+  them; 5 for `run_windows.ps1`, junctions among them),
+  `ShellScript.test_a_token_or_secrets_swapped_while_it_is_read_is_never_read` (2 swaps, made by a stand-in stat right
+  after the look, for each script), `ShellScript.test_the_fingerprint_is_of_the_bytes_that_were_judged` (the file
+  changed right after the read, for each script), with powershell.exe 5.1 on Windows.
 - **`check_server.py` sends the token to a loopback address alone.** The token goes over plain HTTP, readable on its
   way, so a `--host` that is not a loopback address as written (`127.0.0.0/8` or `::1`, an IPv4-mapped `127.x.y.z`
   too, one pair of brackets allowed) is refused as a usage error (exit 2) before the token file is read, a name looked

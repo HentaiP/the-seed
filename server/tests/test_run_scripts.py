@@ -77,6 +77,27 @@ def answer(code, out=(), err=()):
     sys.exit(code)
 
 
+def act(kind, *paths):
+    # one step of what the container may do below the data directory once the token is there (it writes there)
+    if kind == "remove":
+        if os.path.islink(paths[0]) or os.path.isfile(paths[0]):
+            os.unlink(paths[0])
+        else:
+            import shutil
+            shutil.rmtree(paths[0])
+    elif kind == "write":
+        Path(paths[0]).write_bytes(TOKEN)
+    elif kind == "mkdir":
+        os.mkdir(paths[0])
+    elif kind == "fifo":
+        os.mkfifo(paths[0])
+    elif kind == "link":
+        os.symlink(paths[0], paths[1], target_is_directory=os.path.isdir(paths[0]))
+    elif kind == "junction":
+        import _winapi
+        _winapi.CreateJunction(paths[0], paths[1])
+
+
 if argv[:2] == ["image", "inspect"]:
     if plan.get("image") == "present":
         answer(0, out=["[{}]"])
@@ -94,6 +115,8 @@ if argv[:1] == ["compose"] and "-f" in options and rest:
             Path(plan["token"]).parent.mkdir(parents=True, exist_ok=True)
             held = plan.get("token_bytes")          # what the token file holds, as Latin-1 text; the token by default
             Path(plan["token"]).write_bytes(held.encode("latin-1") if held is not None else TOKEN)
+            for step in plan.get("then", []):
+                act(*step)
         answer(plan.get("up", 0), err=["", " Network the-seed_default  Created", "",
                                        " Container the-seed-seed-server-1  Started"])
     if rest[0] == "ps":
@@ -220,6 +243,41 @@ class ScriptCase(unittest.TestCase):
         """A new name for the directory `target` that the file system resolves (a link), or None when none can be
         made here."""
         raise NotImplementedError
+
+    def tampered(self, outside: Path) -> dict:
+        """label -> (the steps, the stand-in's `act`, by which the container puts something else in place of the
+        secrets directory or the token once the token is there; what the refusal says it is). `outside` is a directory
+        of the host's elsewhere that holds a token-shaped file named token."""
+        raise NotImplementedError
+
+    @staticmethod
+    def release(fifo: Path) -> None:
+        """Let go of a reader that may wait on the FIFO `fifo` (one a script left behind): open it for writing, then
+        close it, so the reader sees its end."""
+        try:
+            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        except (OSError, AttributeError):
+            pass                                    # no one is reading it, or no FIFO here
+
+    def clear_secrets(self) -> None:
+        """Take away whatever is at DATA/secrets, never through a link or a junction there; a reader that waits on a
+        FIFO there is let go first."""
+        def remove(path: str) -> None:
+            info = os.lstat(path)
+            if stat.S_ISFIFO(info.st_mode):
+                self.release(Path(path))
+            surrogate = getattr(info, "st_file_attributes", 0) & 0x400          # a junction or a link (Windows)
+            if stat.S_ISDIR(info.st_mode) and not surrogate:
+                for child in os.listdir(path):
+                    remove(os.path.join(path, child))
+                os.rmdir(path)
+            elif stat.S_ISDIR(info.st_mode):
+                os.rmdir(path)
+            else:
+                os.unlink(path)
+        secrets = self.dirs["data"] / "secrets"
+        if os.path.lexists(secrets):
+            remove(str(secrets))
 
     # ------------------------------------------------------------------ what every script does
 
@@ -361,6 +419,38 @@ class ScriptCase(unittest.TestCase):
                 self.assertEqual(code, 0, out + err)
                 self.assertIn(f"token fingerprint: {hashlib.sha256(content.encode()).hexdigest()[:8]}", out)
 
+    def test_a_token_that_is_not_a_file_of_its_own_is_never_read(self):
+        """Once the server is up, the container may have put anything in place of the secrets directory or of the token
+        (it writes there): the token is read only from a regular file that is no link, in a secrets directory that is
+        no link, through one handle of it. Anything else is the script's failure, and nothing of it, or of what a link
+        there leads to, is read, hashed or shown; a FIFO is never waited on."""
+        outside = self.root / "outside"
+        outside.mkdir()
+        elsewhere = b"e" * 40                               # a token-shaped file of the host's
+        (outside / "token").write_bytes(elsewhere)
+        hidden = hashlib.sha256(elsewhere).hexdigest()[:8]
+        for label, (steps, said) in self.tampered(outside).items():
+            with self.subTest(label):
+                try:
+                    code, out, err, calls = self.run_script(self.start_args(), image="present", timeout=60,
+                                                            then=[[s[0], *map(str, s[1:])] for s in steps])
+                    self.assertEqual(code, 1, out + err)
+                    self.assertIn(said, err)
+                    self.assertIn("nothing of it is read or shown", err)
+                    self.assertNotIn("token fingerprint", out + err)
+                    self.assertNotIn(hidden, out + err)
+                    self.assertNotIn("Authorization", out + err)
+                    self.assertEqual(calls[-1]["argv"][:2], ["inspect", "--format"])     # started, then refused
+                finally:
+                    self.clear_secrets()
+                    for path in outside.iterdir():
+                        if stat.S_ISFIFO(path.lstat().st_mode):
+                            self.release(path)
+                            path.unlink()
+        self.assertEqual((outside / "token").read_bytes(), elsewhere)
+        code, out, err, calls = self.run_script(self.start_args(), image="present")     # the control
+        self.check_started(code, out, err, calls, built=False)
+
     def test_a_stray_env_file_beside_compose_yaml_is_never_read(self):
         """docker compose reads a .env beside its compose file unless it is given another env file: one planted in the
         bundle could make the container run as root, rename the project or change the image. Every compose call of the
@@ -408,8 +498,8 @@ class ScriptCase(unittest.TestCase):
                "4294967296", "9999999999", "99999999999", "18446744073709551616")
 
     def test_a_user_or_group_that_is_not_one_from_1_to_2147483647_starts_nothing(self):
-        """The container's user and group are each 1 to 2147483647 in ASCII digits without a leading zero (0 is root, and
-        Docker takes no larger one), checked next to the port, before anything is looked at, changed or started:
+        """The container's user and group are each 1 to 2147483647 in ASCII digits without a leading zero (0 is root,
+        and Docker takes no larger one), checked next to the port, before anything is looked at, changed or started:
         Docker would refuse a larger one only after the protect option had changed the data directory."""
         self.open_up(self.dirs["data"])                      # what the protect option would change: it stays as it is
         before = self.exposure(self.dirs["data"])
@@ -491,6 +581,24 @@ class ShellScript(ScriptCase):
         link = self.root / "alias"
         link.symlink_to(target, target_is_directory=True)
         return link
+
+    def tampered(self, outside):
+        secrets = self.dirs["data"] / "secrets"
+        token = secrets / "token"
+        file, directory = "is not a file of its own", "is not a directory of its own"
+        return {
+            "the token replaced by a FIFO": ([("remove", token), ("fifo", token)], file),
+            "the token replaced by a link to a file elsewhere":
+                ([("remove", token), ("link", outside / "token", token)], file),
+            "the token replaced by a link to a file beside it":
+                ([("write", secrets / "real"), ("remove", token), ("link", "real", token)], file),
+            "the token replaced by a link to a FIFO elsewhere":
+                ([("fifo", outside / "fifo"), ("remove", token), ("link", outside / "fifo", token)], file),
+            "the token replaced by a directory": ([("remove", token), ("mkdir", token)], file),
+            "the secrets directory replaced by a link to a directory elsewhere":
+                ([("remove", secrets), ("link", outside, secrets)], directory),
+            "the secrets directory replaced by a file": ([("remove", secrets), ("write", secrets)], directory),
+        }
 
     def protect_baseline(self):
         self.dirs["data"].chmod(0o700)
@@ -639,6 +747,60 @@ class ShellScript(ScriptCase):
         code, out, err, calls = self.run_script(self.protect_args(self.start_args()), image="present")
         self.assertEqual(code, 0, out + err)
         self.assertEqual(self.mode(), 0o700)
+
+    def test_a_token_or_secrets_swapped_while_it_is_read_is_never_read(self):
+        """The token is read from the secrets directory that was looked at (its device and inode checked once the read
+        runs in it) through one open file whose device and inode are those of the token that was looked at: a link put
+        in place of either between the look and the read (here, by a stand-in stat right after it answered for that
+        look) is never read, and nothing of what it leads to is hashed or shown."""
+        outside = self.root / "outside"
+        outside.mkdir()
+        elsewhere = b"e" * 40
+        (outside / "token").write_bytes(elsewhere)
+        hidden = hashlib.sha256(elsewhere).hexdigest()[:8]
+        secrets = os.path.realpath(self.dirs["data"]) + "/secrets"
+        mark = self.state / "swapped"
+        cases = {        # label -> (the path the look names, the swap made right after it)
+            "the token, once it was looked at": ("token", f'mv token token.was && ln -s "{outside}/token" token'),
+            "the secrets directory, once it was looked at":
+                (secrets, f'mv "{secrets}" "{secrets}.was" && ln -s "{outside}" "{secrets}"'),
+        }
+        for label, (looked, swap) in cases.items():
+            with self.subTest(label):
+                self.stand_in("stat", '"$REAL" "$@"; status=$?\nfor last; do :; done\n'
+                                      'case " $* " in *" -L "*) ;; *) '
+                                      f'if [ "$last" = "{looked}" ] && [ ! -e "{mark}" ]; '
+                                      f'then : > "{mark}"; {swap}; fi ;; esac\nexit $status')
+                try:
+                    code, out, err, calls = self.run_script(self.start_args(), image="present")
+                    self.assertTrue(mark.exists())                          # the swap was made
+                    self.assertEqual(code, 1, out + err)
+                    self.assertIn("changed while the token was read", err)
+                    self.assertIn("nothing of it is read or shown", err)
+                    self.assertNotIn("token fingerprint", out + err)
+                    self.assertNotIn(hidden, out + err)
+                finally:
+                    (self.state / "stat").unlink()
+                    mark.unlink(missing_ok=True)
+                    self.clear_secrets()
+                    if os.path.lexists(secrets + ".was"):
+                        shutil.rmtree(secrets + ".was")
+        code, out, err, calls = self.run_script(self.start_args(), image="present")         # the control
+        self.check_started(code, out, err, calls, built=False)
+
+    def test_the_fingerprint_is_of_the_bytes_that_were_judged(self):
+        """The token is read once, and the fingerprint is of the very bytes that were judged: the file changed right
+        after that read (here, by a stand-in tr once it has done its work) never changes what is shown."""
+        token = self.dirs["data"] / "secrets" / "token"
+        other = b"o" * 50
+        mark = self.state / "changed"
+        self.stand_in("tr", '"$REAL" "$@"; status=$?\n'
+                            f'if [ -e "{token}" ] && [ ! -e "{mark}" ]; then : > "{mark}"; '
+                            f'printf %s "{other.decode()}" > "{token}"; fi\nexit $status')
+        code, out, err, calls = self.run_script(self.start_args(), image="present")
+        self.assertTrue(mark.exists())                                      # the file was changed after the read
+        self.check_started(code, out, err, calls, built=False)              # the fingerprint of what was judged
+        self.assertNotIn(hashlib.sha256(other).hexdigest()[:8], out + err)
 
     # ------------------------------------------------------------------ macOS access control lists
 
@@ -929,26 +1091,6 @@ class ShellScript(ScriptCase):
         elif what == "directory":
             place.mkdir()
 
-    @staticmethod
-    def release(fifo: Path) -> None:
-        """Let go of a reader that may wait on the FIFO `fifo` (one a script left behind): open it for writing, then
-        close it, so the reader sees its end."""
-        try:
-            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
-        except OSError:
-            pass                                    # no one is reading it
-
-    def clear_secrets(self) -> None:
-        secrets = self.dirs["data"] / "secrets"
-        if secrets.is_dir() and not secrets.is_symlink():
-            for path in secrets.iterdir():
-                if stat.S_ISFIFO(path.lstat().st_mode):
-                    self.release(path)
-        if secrets.is_symlink() or secrets.is_file():
-            secrets.unlink()
-        elif secrets.exists():
-            shutil.rmtree(secrets)
-
     def test_a_secrets_directory_or_token_that_is_not_itself_is_refused_before_anything_is_looked_at(self):
         """Before the start, the secrets directory and its token are looked at as themselves: one that is a link (to
         anywhere), or that is no directory, no regular file (a FIFO, a directory), is refused with the command that
@@ -1069,6 +1211,29 @@ class PowerShellScript(ScriptCase):
         link = self.root / "alias"                      # a junction: made without any privilege
         subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, check=True)
         return link
+
+    def tampered(self, outside):
+        secrets = self.dirs["data"] / "secrets"
+        token = secrets / "token"
+        file = "is not a file of its own"
+        cases = {
+            "the secrets directory replaced by a junction to a directory elsewhere":
+                ([("remove", secrets), ("junction", outside, secrets)], file),
+            "the token replaced by a junction to a directory elsewhere":
+                ([("remove", token), ("junction", outside, token)], file),
+            "the token replaced by a directory": ([("remove", token), ("mkdir", token)], file),
+        }
+        probe = self.root / "probe-link"
+        try:
+            os.symlink(outside / "token", probe)
+        except OSError:
+            return cases                            # a link needs the symbolic link privilege, which is not held here
+        probe.unlink()
+        cases["the token replaced by a link to a file elsewhere"] = (
+            [("remove", token), ("link", outside / "token", token)], file)
+        cases["the secrets directory replaced by a link to a directory elsewhere"] = (
+            [("remove", secrets), ("link", outside, secrets)], file)
+        return cases
 
     def protect_baseline(self):
         """data/ yours alone, whatever it inherited or was given before (explicit entries of the test's readers too)."""
@@ -1449,9 +1614,8 @@ class PowerShellScript(ScriptCase):
             cases[label] = (str(junction), data)
         for label, (packs_path, data_path) in cases.items():
             with self.subTest(label):
-                code, out, err, calls = self.run_script([], image="present", extra={"SEED_PACKS": packs_path,
-                                                                                    "SEED_CONFIG": str(self.dirs["config"]),
-                                                                                    "SEED_DATA": data_path})
+                env = {"SEED_PACKS": packs_path, "SEED_CONFIG": str(self.dirs["config"]), "SEED_DATA": data_path}
+                code, out, err, calls = self.run_script([], image="present", extra=env)
                 self.assertEqual(code, 2, out + err)
                 self.assertIn("control character", err)
                 self.assertIn("nothing was started", err)

@@ -1396,6 +1396,71 @@ class CheckServerTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertEqual([auth for _, _, auth in seen if auth], [])              # never sent
 
+    def test_a_token_file_that_is_not_a_file_of_its_own_is_never_read(self):
+        """The container writes below the data directory and may put anything at secrets/ or its token, so
+        check_server.py takes the token file and the directory it is in as themselves: a token that is a link (to
+        anywhere), a FIFO (never waited on) or a directory, or a directory of it that is a link or a junction, is
+        refused before any request is made, and nothing of what it leads to is read or sent."""
+        sys.path.insert(0, str(HERE.parents[1]))
+        import check_server
+        base = Path(tempfile.mkdtemp(prefix="seed-check-"))
+        self.addCleanup(shutil.rmtree, base, True)
+        outside = base / "outside"
+        outside.mkdir()
+        (outside / "token").write_bytes(b"e" * 40)                # token-shaped: it would be sent, were it read
+        cases = {}                                                  # label -> the token file given
+
+        def case(label: str, make) -> None:
+            data = base / f"data-{len(cases)}"
+            (data / "secrets").mkdir(parents=True)
+            try:
+                make(data / "secrets")
+            except OSError as failure:                             # a link needs a privilege on Windows
+                with self.subTest(label):
+                    self.skipTest(f"it cannot be made here ({failure.strerror})")
+                return
+            cases[label] = data / "secrets" / "token"
+        case("the token is a link to a file elsewhere", lambda s: (s / "token").symlink_to(outside / "token"))
+        case("the token is a link to a token beside it", lambda s: ((s / "real").write_bytes(b"t" * 43),
+                                                                    (s / "token").symlink_to("real")))
+        case("the token is a directory", lambda s: (s / "token").mkdir())
+
+        def linked(secrets: Path) -> None:
+            secrets.rmdir()
+            secrets.symlink_to(outside, target_is_directory=True)
+        case("its directory is a link to a directory elsewhere", linked)
+        if WINDOWS:
+            import _winapi
+
+            def junction(secrets: Path) -> None:
+                secrets.rmdir()
+                _winapi.CreateJunction(str(outside), str(secrets))
+            case("its directory is a junction to a directory elsewhere", junction)
+            case("the token is a junction to a directory elsewhere",
+                 lambda s: _winapi.CreateJunction(str(outside), str(s / "token")))
+        else:
+            case("the token is a FIFO", lambda s: os.mkfifo(s / "token"))
+        port, seen = self.fake((200, b"ok\n"), 401)
+        for label, token in cases.items():
+            with self.subTest(label):
+                done = subprocess.run([sys.executable, str(HERE.parents[1] / "check_server.py"), "--port", str(port),
+                                       "--token-file", str(token)], capture_output=True, timeout=60)
+                out = done.stdout.decode("utf-8", "replace")
+                self.assertEqual(done.returncode, 1, out + done.stderr.decode("utf-8", "replace"))
+                self.assertIn("is not a file of its own", out)
+                self.assertIn("nothing was sent", out)
+                self.assertEqual(seen, [])                                              # nothing was asked
+        missing = base / "nowhere" / "token"
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(check_server.main(["--port", str(port), "--token-file", str(missing)]), 1)
+        self.assertIn("cannot be read", out.getvalue())
+        self.assertEqual(seen, [])
+        token = base / "token"
+        token.write_bytes(b"t" * 43)
+        with contextlib.redirect_stdout(io.StringIO()):                               # the control: it is sent
+            check_server.main(["--port", str(port), "--token-file", str(token)])
+        self.assertIn("Bearer " + "t" * 43, [auth for _, _, auth in seen])
+
     #: --host values that are no loopback address as written (a name among them, localhost too: none is looked up)
     NOT_LOOPBACK = ("192.0.2.1", "10.0.0.1", "0.0.0.0", "::", "::ffff:192.0.2.1", "fe80::1", "[192.0.2.1]",
                     "localhost", "LOCALHOST", "localhost.", "example.invalid", "127.1", "2130706433", "0x7f000001",

@@ -108,7 +108,16 @@ a request refused before then gets its final answer and no `100`.
   alone, so it is always the one the log shows, and any other file is its failure (exit 1, nothing of it shown:
   `run_linux.sh: /path/to/data/secrets/token holds no usable token (the token alone: 32 to 256 of A-Z, a-z, 0-9, _ and
   -, with nothing around it, not even a line end), so nothing of it is shown: remove it, then stop the server
-  (run_linux.sh down) and start it again, and it makes a new one`).
+  (run_linux.sh down) and start it again, and it makes a new one`). Each of them reads the token once, 257 bytes at
+  most, and judges and hashes (or sends) those very bytes. The container writes below the data directory and may have
+  put anything at `secrets/` or its token by then, so each reads the file itself: `secrets` must be a directory and the
+  token a regular file, neither a link (on Windows, any reparse point); anything else (a link to a file of the host, a
+  FIFO, a directory) is its failure (`run_linux.sh: /path/to/data/secrets/token is not a file of its own (it is a link,
+  a FIFO, a device or a directory), so nothing of it is read or shown: ...`), with nothing of it, or of what a link
+  leads to, read, hashed, shown or sent. The shell scripts read in the `secrets` directory that was looked at, through
+  one open file whose device and inode are those of the token that was looked at; `run_windows.ps1` and
+  `check_server.py` on Windows read through one handle of the token itself whose final path must be the token's own;
+  `check_server.py` on POSIX opens the directory and the token without following a link and without blocking.
 - Send it as `Authorization: Bearer <token>`; it is compared in constant time.
 - To rotate it, delete the file and restart. A file that holds no usable token stops the start with:
   `secrets/token below the data directory holds no usable token (the token alone: 32 to 256 of A-Z, a-z, 0-9, _ and -,
@@ -134,7 +143,9 @@ Exit 0 only when every step answered as it should. Unless `/health` answered `20
 was refused with `401`, it stops there (`FAIL stopped before the token was sent: this is not a healthy seed-server`),
 so the token never goes to something else listening on the port. It reads the token file as the server does, and a
 file with anything around the token is refused before any request is made (`FAIL ... holds no usable token (...):
-nothing was sent`). `--port` (default 8765), `--host` and `--zone` (default `zones/zone-001`) adjust it. The token goes
+nothing was sent`), as is a token that is a link, a FIFO or a directory, or one in a directory that is a link or a
+junction (`FAIL ... is not a file of its own (...): nothing of it was read, nothing was sent`). `--port` (default
+8765), `--host` and `--zone` (default `zones/zone-001`) adjust it. The token goes
 over plain HTTP, so `--host` (default `127.0.0.1`) must be a loopback address as written: `127.0.0.0/8` or `::1` (an
 IPv4-mapped `::ffff:127.x.y.z` too, one pair of brackets allowed), judged by the text alone, so a name, `localhost`
 included, is never looked up and never counts. Any other host is refused before the token file is read, a name looked

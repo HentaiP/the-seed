@@ -44,7 +44,9 @@
 # may have refused one others could read, which must never be used again). The fingerprint is printed only for a token
 # file that holds the token alone, as the server takes it (32 to 256 of A-Z, a-z, 0-9, _ and -, nothing around it, not
 # even a line end), so it is always the one the server's log shows; any other file is the script's failure, with
-# nothing of it shown. -Down runs docker compose down --remove-orphans: it needs none of the three directories, which
+# nothing of it shown. The token is read once, through one handle of the token file itself, and the fingerprint is of
+# those bytes: a token that is a junction, a link or a directory, or one reached through a junction or a link at the
+# secrets directory, is the script's failure, and nothing it leads to is read. -Down runs docker compose down --remove-orphans: it needs none of the three directories, which
 # may be gone.
 #
 # Windows PowerShell 5.1 turns what a native command writes to stderr into error records once its output is redirected,
@@ -501,29 +503,74 @@ for ($try = 0; $try -lt 90; $try++) {
     if ($status -in @("healthy", "unhealthy", "gone")) { break }
     Start-Sleep -Seconds 1
 }
-$token = Join-Path $DataPath "secrets\token"
+function Stop-Token([string]$Why) {
+    Stop-Script "$TokenPath $Why, so nothing of it is read or shown: remove the secrets directory ($SecretsPath), then stop the server (-Down) and start it again, and it makes a new token" 1
+}
+
+function Read-Token {
+    # The first 257 bytes of the token, read once through one handle of the token file itself; $null when it is not
+    # there. Once the server is up the container may have put anything in place of the secrets directory or of the
+    # token (it writes there), and a junction or a link may lead anywhere on this host. So the handle is opened without
+    # following a reparse point at the token (FILE_FLAG_OPEN_REPARSE_POINT; FILE_FLAG_BACKUP_SEMANTICS, so that a
+    # directory opens as what it is), it is read only when it is a file that is no reparse point, and only when its
+    # final path is the token's own: one that went through a junction or a link at the secrets directory is not.
+    # FILE_GENERIC_READ, every sharing mode, OPEN_EXISTING.
+    $handle = [SeedRun.FinalPath]::CreateFileW($TokenPath, 0x120089, 7, [IntPtr]::Zero, 3, 0x02200000, [IntPtr]::Zero)
+    if ($handle.IsInvalid) {
+        $code = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
+        if ($code -eq 2 -or $code -eq 3) { return $null }              # not there: the token, or the secrets directory
+        Stop-Token "cannot be opened (error $code)"
+    }
+    $stream = $null
+    try {
+        $information = New-Object SeedRun.FinalPath+FileInformation
+        if (-not [SeedRun.FinalPath]::GetFileInformationByHandle($handle, [ref]$information) -or
+                ($information.Attributes -band 0x410) -ne 0) {          # a directory (0x10), a reparse point (0x400)
+            Stop-Token "is not a file of its own (it is a junction, a link or another reparse point, or a directory)"
+        }
+        $buffer = New-Object System.Text.StringBuilder 32768
+        $length = [SeedRun.FinalPath]::GetFinalPathNameByHandleW($handle, $buffer, 32768, 0)
+        if ($length -eq 0 -or $length -ge 32768 -or
+                -not [string]::Equals($buffer.ToString(), "\\?\$TokenPath", [System.StringComparison]::OrdinalIgnoreCase)) {
+            Stop-Token "is not a file of its own in the secrets directory (a junction or a link led elsewhere)"
+        }
+        $stream = New-Object System.IO.FileStream($handle, [System.IO.FileAccess]::Read)
+        $read = New-Object byte[] 257
+        $count = 0
+        while ($count -lt 257) {
+            $got = $stream.Read($read, $count, 257 - $count)
+            if ($got -le 0) { break }
+            $count += $got
+        }
+        $bytes = New-Object byte[] $count
+        [System.Array]::Copy($read, $bytes, $count)
+        return ,$bytes                      # the comma keeps the array whole, an empty one included
+    } finally {
+        if ($null -ne $stream) { $stream.Dispose() } else { $handle.Dispose() }
+    }
+}
+
 Write-Output "seed-server: $status, MCP at http://127.0.0.1:$($env:SEED_PORT)/mcp"
 if ($status -ne "healthy") {
     # it may have refused its token (one others could read must never be used again): nothing of the token is shown
     [Console]::Error.WriteLine("the server did not become healthy; see its log: docker compose -f $Compose --env-file $EnvFile logs")
     exit 1
 }
-if (Test-Path -LiteralPath $token -PathType Leaf) {
-    # The token file holds the token alone, as the server takes it: 32 to 256 of A-Z, a-z, 0-9, _ and -, nothing around
-    # it, not even a line end (the server refuses anything else). Only such a file's fingerprint is shown, hashed from
-    # the bytes that were judged, and it is then the one the server's log shows.
-    $bytes = [byte[]]@()                # assigned, never the output of a statement: that would unroll an empty array
-    if ((Get-Item -LiteralPath $token).Length -le 256) { $bytes = [System.IO.File]::ReadAllBytes($token) }
-    if ([System.Text.Encoding]::ASCII.GetString($bytes) -cnotmatch '\A[A-Za-z0-9_-]{32,256}\z') {
-        [Console]::Error.WriteLine("${Name}: $token holds no usable token (the token alone: 32 to 256 of A-Z, a-z, 0-9, _ and -, with nothing around it, not even a line end), so nothing of it is shown: remove it, then stop the server (-Down) and start it again, and it makes a new one")
-        exit 1
-    }
-    $hasher = [System.Security.Cryptography.SHA256]::Create()
-    try { $digest = $hasher.ComputeHash($bytes) } finally { $hasher.Dispose() }
-    $fingerprint = (($digest | ForEach-Object { $_.ToString("x2") }) -join "").Substring(0, 8)
-    Write-Output "token fingerprint: $fingerprint (the server's log shows the same)"
-    Write-Output "the token itself is in ${token}: read it there and send it as the header 'Authorization: Bearer <token>'"
-} else {
+$bytes = Read-Token
+if ($null -eq $bytes) {
     [Console]::Error.WriteLine("the token is not there yet; see: docker compose -f $Compose --env-file $EnvFile logs")
+    exit 0
 }
+# The token file holds the token alone, as the server takes it: 32 to 256 of A-Z, a-z, 0-9, _ and -, nothing around it,
+# not even a line end (the server refuses anything else). Only such a file's fingerprint is shown, hashed from the very
+# bytes that were read and judged, and it is then the one the server's log shows.
+if ([System.Text.Encoding]::ASCII.GetString($bytes) -cnotmatch '\A[A-Za-z0-9_-]{32,256}\z') {
+    [Console]::Error.WriteLine("${Name}: $TokenPath holds no usable token (the token alone: 32 to 256 of A-Z, a-z, 0-9, _ and -, with nothing around it, not even a line end), so nothing of it is shown: remove it, then stop the server (-Down) and start it again, and it makes a new one")
+    exit 1
+}
+$hasher = [System.Security.Cryptography.SHA256]::Create()
+try { $digest = $hasher.ComputeHash($bytes) } finally { $hasher.Dispose() }
+$fingerprint = (($digest | ForEach-Object { $_.ToString("x2") }) -join "").Substring(0, 8)
+Write-Output "token fingerprint: $fingerprint (the server's log shows the same)"
+Write-Output "the token itself is in ${TokenPath}: read it there and send it as the header 'Authorization: Bearer <token>'"
 exit 0

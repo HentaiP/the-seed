@@ -31,9 +31,13 @@
 # refused one others could read, which must never be used again). The fingerprint is printed only for a token file
 # that holds the token alone, as the server takes it (32 to 256 of A-Z, a-z, 0-9, _ and -, nothing around it, not even
 # a line end), so it is always the one the server's log shows; any other file is the script's failure, with nothing of
-# it shown. Every docker compose call names the bundle's compose.env as its env file, so a .env beside compose.yaml is
-# never read (it could set the user to root or rename the project). `down` runs docker compose down --remove-orphans:
-# it needs none of the three directories, which may be gone by then.
+# it shown. The token is read once, 257 bytes at most, and the fingerprint is of that one read; it is read from the
+# file itself (the container writes there and may have put anything in its place): DATA/secrets must be a directory
+# and the token a regular file, neither a link, and the read runs in the secrets directory that was looked at, through
+# one open file whose device and inode are those of the token that was looked at, so nothing a link leads to is ever
+# read, hashed or shown. Every docker compose call names the bundle's compose.env as its env file, so a .env beside
+# compose.yaml is never read (it could set the user to root or rename the project). `down` runs docker compose down
+# --remove-orphans: it needs none of the three directories, which may be gone by then.
 set -eu
 unset CDPATH     # every cd below goes where it says: a CDPATH would send a relative one elsewhere and print where it went
 HERE=$(cd "$(dirname "$0")" && pwd -P)
@@ -218,8 +222,12 @@ done
 # same directory, or of one above it (a bind mount), is that directory still.
 if stat -L -c '%d:%i' / >/dev/null 2>&1; then
     identity() { stat -L -c '%d:%i' "$1"; }     # GNU stat
+    itself() { stat -c '%d:%i' "$1"; }          # of what the path names itself: a link there is not followed
+    opened() { stat -c '%d:%i' -; }             # of what standard input is open on
 else
     identity() { stat -L -f '%d:%i' "$1"; }     # BSD stat (macOS)
+    itself() { stat -f '%d:%i' "$1"; }
+    opened() { stat -f '%d:%i'; }               # no operand: standard input
 fi
 chain() {     # chain DIR: the identity of DIR and of every directory above it, one a line; fails when one cannot be read
     d=$1
@@ -407,30 +415,71 @@ while [ "$tries" -lt 90 ]; do
     tries=$((tries + 1))
     sleep 1
 done
-# The token file holds the token alone, as the server takes it: 32 to 256 of A-Z, a-z, 0-9, _ and -, nothing around it,
-# not even a line end (the server refuses anything else). Only such a file's fingerprint is shown, and it is then the
-# one the server's log shows.
-is_token() {     # is_token FILE
-    size=$(wc -c < "$1" | tr -d ' \t') || return 1
-    case $size in ''|*[!0123456789]*|????*) return 1 ;; esac
-    [ "$size" -ge 32 ] && [ "$size" -le 256 ] || return 1
-    others=$(LC_ALL=C tr -d 'A-Za-z0-9_-' < "$1" | wc -c | tr -d ' \t') || return 1
-    [ "$others" = 0 ]
+# The token is read once, from the file itself, and that one read is what is judged and hashed. Once the server is up
+# the container may have put anything in place of the secrets directory or of the token (it writes there): a link may
+# lead to a file of this host, and a FIFO would hold the read forever. So the secrets directory must be a directory and
+# the token a regular file, neither of them a link; the read runs in the secrets directory that was looked at (its
+# device and inode checked), through one open file whose device and inode are those of the token that was looked at,
+# and takes 257 bytes at most, each byte that is no token character read as a dot. Whatever is put in their place
+# meanwhile is never read.
+read_token() {     # read_token DIR: "token:" and what was read of DIR/token, or absent, unreadable, odd or changed
+    seen_dir=$(itself "$1" 2>/dev/null) || { echo changed; return 0; }
+    (
+        cd "$1" 2>/dev/null || { echo changed; exit 0; }
+        [ "$(identity . 2>/dev/null)" = "$seen_dir" ] || { echo changed; exit 0; }
+        if [ ! -e token ] && [ ! -L token ]; then echo absent; exit 0; fi
+        if [ -L token ] || [ ! -f token ]; then echo odd; exit 0; fi
+        [ -r token ] || { echo unreadable; exit 0; }
+        seen=$(itself token 2>/dev/null) || { echo changed; exit 0; }
+        exec < token
+        [ "$(opened 2>/dev/null)" = "$seen" ] || { echo changed; exit 0; }
+        printf 'token:'
+        head -c 257 | LC_ALL=C tr -c 'A-Za-z0-9_-' '.'
+    )
 }
-token="$SEED_DATA/secrets/token"
+# The token alone, as the server takes it: 32 to 256 of A-Z, a-z, 0-9, _ and -, nothing around it, not even a line end
+# (the server refuses anything else). Only such a file's fingerprint is shown, and it is then the one the server's log
+# shows.
+is_token() {     # is_token TEXT: TEXT, as read_token read it (a byte that is no token character as a dot), is a token
+    case $1 in *.*) return 1 ;; esac
+    [ "${#1}" -ge 32 ] && [ "${#1}" -le 256 ]
+}
+token="$secrets/token"
 echo "seed-server: $status, MCP at http://127.0.0.1:$SEED_PORT/mcp"
 if [ "$status" != healthy ]; then
     # it may have refused its token (one others could read must never be used again): nothing of the token is shown
     echo "the server did not become healthy; see its log: docker compose -f $HERE/compose.yaml --env-file $ENV_FILE logs" >&2
     exit 1
 fi
-if [ ! -r "$token" ]; then
-    echo "the token is not there yet; see: docker compose -f $HERE/compose.yaml --env-file $ENV_FILE logs" >&2
-elif ! is_token "$token"; then
-    printf '%s: %s holds no usable token (the token alone: 32 to 256 of A-Z, a-z, 0-9, _ and -, with nothing around it, not even a line end), so nothing of it is shown: remove it, then stop the server (%s down) and start it again, and it makes a new one\n' \
-        "$NAME" "$token" "$NAME" >&2
-    exit 1
+if [ -L "$secrets" ] || { [ -e "$secrets" ] && [ ! -d "$secrets" ]; }; then
+    got=odd-secrets
+elif [ ! -e "$secrets" ]; then
+    got=absent
 else
-    echo "token fingerprint: $(shasum -a 256 < "$token" | cut -c1-8) (the server's log shows the same)"
-    echo "the token itself is in $token: read it there and send it as the header 'Authorization: Bearer <token>'"
+    got=$(read_token "$secrets") || got=changed
 fi
+case $got in
+    token:*)
+        got=${got#token:}
+        if ! is_token "$got"; then
+            printf '%s: %s holds no usable token (the token alone: 32 to 256 of A-Z, a-z, 0-9, _ and -, with nothing around it, not even a line end), so nothing of it is shown: remove it, then stop the server (%s down) and start it again, and it makes a new one\n' \
+                "$NAME" "$token" "$NAME" >&2
+            exit 1
+        fi
+        echo "token fingerprint: $(printf '%s' "$got" | shasum -a 256 | cut -c1-8) (the server's log shows the same)"
+        echo "the token itself is in $token: read it there and send it as the header 'Authorization: Bearer <token>'" ;;
+    absent|unreadable)
+        echo "the token is not there yet; see: docker compose -f $HERE/compose.yaml --env-file $ENV_FILE logs" >&2 ;;
+    odd-secrets)
+        printf '%s: %s is not a directory of its own (it is a link, or no directory at all), so nothing of it is read or shown: remove it, then stop the server (%s down) and start it again, and it makes a new token\n' \
+            "$NAME" "$secrets" "$NAME" >&2
+        exit 1 ;;
+    odd)
+        printf '%s: %s is not a file of its own (it is a link, a FIFO, a device or a directory), so nothing of it is read or shown: remove it, then stop the server (%s down) and start it again, and it makes a new one\n' \
+            "$NAME" "$token" "$NAME" >&2
+        exit 1 ;;
+    *)
+        printf '%s: %s or the token in it changed while the token was read (it is not what was looked at), so nothing of it is read or shown: remove the secrets directory, then stop the server (%s down) and start it again, and it makes a new token\n' \
+            "$NAME" "$secrets" "$NAME" >&2
+        exit 1 ;;
+esac
