@@ -111,8 +111,13 @@ case $port in
     *) if [ "$port" -le 65535 ]; then port_ok=1; else port_ok=0; fi ;;
 esac
 if [ "$port_ok" = 0 ]; then
-    printf '%s: SEED_PORT must be a port number from 1 to 65535 (ASCII digits, no leading zero), not '"'"'%s'"'"'; nothing was started.\n' \
-        "$NAME" "$port" >&2
+    if has_control "$port"; then
+        printf '%s: SEED_PORT must be a port number from 1 to 65535 (ASCII digits, no leading zero); the value holds a control character (a line break, a tab or another of U+0000 to U+001F, or U+007F) and is not shown; nothing was started.\n' \
+            "$NAME" >&2
+    else
+        printf '%s: SEED_PORT must be a port number from 1 to 65535 (ASCII digits, no leading zero), not '"'"'%s'"'"'; nothing was started.\n' \
+            "$NAME" "$port" >&2
+    fi
     exit 2
 fi
 
@@ -137,8 +142,13 @@ for pair in "SEED_UID=$uid" "SEED_GID=$gid"; do
         *) id_ok=1 ;;
     esac
     if [ "$id_ok" = 0 ]; then
-        printf '%s: %s must be a number from 1 to 2147483647 (ASCII digits, no leading zero; 0 is root), not '"'"'%s'"'"'; nothing was started.\n' \
-            "$NAME" "${pair%%=*}" "$value" >&2
+        if has_control "$value"; then
+            printf '%s: %s must be a number from 1 to 2147483647 (ASCII digits, no leading zero; 0 is root); the value holds a control character (a line break, a tab or another of U+0000 to U+001F, or U+007F) and is not shown; nothing was started.\n' \
+                "$NAME" "${pair%%=*}" >&2
+        else
+            printf '%s: %s must be a number from 1 to 2147483647 (ASCII digits, no leading zero; 0 is root), not '"'"'%s'"'"'; nothing was started.\n' \
+                "$NAME" "${pair%%=*}" "$value" >&2
+        fi
         exit 2
     fi
 done

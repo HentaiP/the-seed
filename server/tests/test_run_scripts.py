@@ -525,6 +525,32 @@ class ScriptCase(unittest.TestCase):
                 self.assertEqual(code, 0, out + err)
                 self.assertEqual((calls[-3]["env"]["SEED_UID"], calls[-3]["env"]["SEED_GID"]), (value, value))
 
+    def test_a_control_character_in_a_refused_port_or_id_is_not_shown(self):
+        """A SEED_PORT or container user or group holding a control character (U+0000 to U+001F, or U+007F) is refused
+        with a message that says so and prints none of the value; nothing is started."""
+        for value in ("80\n", "80\r", "80\t", "80\x01", "80\x1b", "80\x1f", "80\x7f"):
+            with self.subTest(port=value):
+                code, out, err, calls = self.run_script(self.start_args(), extra={"SEED_PORT": value})
+                self.assertEqual(code, 2, out + err)
+                self.assertIn("SEED_PORT", err)
+                self.assertIn("holds a control character", err)
+                self.assertIn("nothing was started", err)
+                self.assertNotIn("not '", err)
+                self.assertIsNone(re.search(r"[\x00-\x09\x0b\x0c\x0e-\x1f\x7f]", out + err))
+                self.assertEqual(calls, [])
+        for which in ("uid", "gid"):
+            for value in ("1\n", "1\r", "1\t", "1\x01", "1\x1b", "1\x1f", "1\x7f"):
+                with self.subTest(which=which, value=value):
+                    args, env = self.id_options(**{which: value})
+                    code, out, err, calls = self.run_script([*self.start_args(), *args], extra=env)
+                    self.assertEqual(code, 2, out + err)
+                    self.assertIn("must be a number from 1 to 2147483647", err)
+                    self.assertIn("holds a control character", err)
+                    self.assertIn("nothing was started", err)
+                    self.assertNotIn("not '", err)
+                    self.assertIsNone(re.search(r"[\x00-\x09\x0b\x0c\x0e-\x1f\x7f]", out + err))
+                    self.assertEqual(calls, [])
+
     def test_down_needs_no_port_either(self):
         """Stopping publishes nothing: a SEED_PORT the environment holds, usable or not, is replaced by a placeholder
         compose accepts, as the mount variables are."""

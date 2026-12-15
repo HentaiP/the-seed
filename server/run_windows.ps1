@@ -143,6 +143,9 @@ if ($Down) {
 # some only after the data directory was changed, and take others for another port (0 for any free one, 080 for 80).
 $Port = if ($env:SEED_PORT) { $env:SEED_PORT } else { "8765" }
 if ($Port -cnotmatch '\A[1-9][0-9]{0,4}\z' -or [int]$Port -gt 65535) {
+    if ($Port -match '[\x00-\x1f\x7f]') {
+        Stop-Script "SEED_PORT must be a port number from 1 to 65535 (ASCII digits, no leading zero); the value holds a control character (a line break, a tab or another of U+0000 to U+001F, or U+007F) and is not shown; nothing was started"
+    }
     Stop-Script "SEED_PORT must be a port number from 1 to 65535 (ASCII digits, no leading zero), not '$Port'; nothing was started"
 }
 
@@ -156,6 +159,9 @@ foreach ($pair in @(@("Uid", $Uid, "SEED_UID"), @("Gid", $Gid, "SEED_GID"))) {
     $label, $value, $variable = $pair
     if (-not $PSBoundParameters.ContainsKey($label)) { continue }
     if ($value -cnotmatch '\A[1-9][0-9]{0,9}\z' -or [long]$value -gt 2147483647) {   # \z: $ would let a final line feed through
+        if ($value -match '[\x00-\x1f\x7f]') {
+            Stop-Script "-$label must be a number from 1 to 2147483647 (ASCII digits, no leading zero; 0 is root); the value holds a control character (a line break, a tab or another of U+0000 to U+001F, or U+007F) and is not shown; nothing was started"
+        }
         Stop-Script "-$label must be a number from 1 to 2147483647 (ASCII digits, no leading zero; 0 is root), not '$value'; nothing was started"
     }
     $ids[$variable] = $value
