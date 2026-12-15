@@ -74,15 +74,19 @@ could break one must go through its choke point.
   `SessionTests.test_a_planner_that_puts_someone_on_stage_who_may_not_appear_voids_the_turn_whatever_the_container`
   (5 cases and a retried control).
 - **A proposal after text is judged too.** A reply whose start decodes to no object (text before it: prose, a code
-  fence, a list number) is read once more from its first brace, for the gatekeeper only: the object found there is the
-  candidate, judged before the reply's shape, so an illegal flag or a name the cast does not allow in it voids the turn
-  without a retry (the planner, the writer with and without a plan), and the reply is still malformed, retried when the
-  candidate is legal. Enforced at: `theseed.llm.replies.parse_model_json` (through `_after_text`). Held by:
-  `sdk/python/tests/test_session.py`
-  `SessionTests.test_a_reply_with_text_before_its_object_is_judged_and_never_retried_for_what_it_proposes` (4 forms x
+  fence, a list number, a placeholder in braces), or to an empty object followed by other text, is read again from each
+  brace in turn after its start, up to MAX_BRACES_TRIED (16) of them, for the gatekeeper only: the first object that
+  holds something is the candidate (an empty object, a brace no object decodes from and a structure too deep to decode
+  are passed over), judged before the reply's shape, so an illegal flag or a name the cast does not allow in it voids
+  the turn without a retry (the planner, the writer with and without a plan), and the reply is still malformed,
+  retried when the candidate is legal. Past the bound the reply is the plain decoding failure, retried like any other
+  (each retry gatekept); each brace tried reads at most the rest of the reply. Enforced at:
+  `theseed.llm.replies.parse_model_json` (through `_after_text`). Held by: `sdk/python/tests/test_session.py`
+  `SessionTests.test_a_reply_with_text_before_its_object_is_judged_and_never_retried_for_what_it_proposes` (6 forms x
   5 calls, and the legal control of each form) and `sdk/python/tests/test_llm.py`
   `FakeTests.test_an_object_after_text_is_found_from_the_first_brace_and_judged` (7 forms, 4 replies with no object,
-  one too deep).
+  one too deep) and `FakeTests.test_an_object_after_text_is_looked_for_from_each_brace_in_turn_up_to_its_bound` (8
+  replies whose object is found, the last at the 16th brace; 3 whose object is not).
 
 ## The legacy command line (`seed_runtime.py`, `nexus_convert.py`)
 

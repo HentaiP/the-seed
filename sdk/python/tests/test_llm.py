@@ -312,6 +312,35 @@ class FakeTests(unittest.TestCase):
             parse_model_json(deep)
         self.assertEqual(caught.exception.candidate["set_flags"], ["mw_beast_slain"])
 
+    def test_an_object_after_text_is_looked_for_from_each_brace_in_turn_up_to_its_bound(self):
+        """Text before the object may hold braces of its own (a placeholder, a template, an empty object, a structure too
+        deep to decode): the reply is read from each brace in turn, for the gatekeeper only, until an object that holds
+        something decodes there; at most MAX_BRACES_TRIED of them are tried, and past that it is the plain decoding
+        failure, quoting nothing."""
+        from theseed.llm.replies import MAX_BRACES_TRIED, parse_model_json
+        self.assertEqual(MAX_BRACES_TRIED, 16)
+        found = {"set_flags": ["mw_beast_slain"]}
+        body = '{"set_flags": ["mw_beast_slain"]}'
+        before = lambda count: "".join("{%d} " % n for n in range(count))      # braces no object decodes from
+        for label, text in {"a placeholder before it": "Note {draft}: " + body,
+                            "a reply that starts with a brace no object decodes from": "{draft} " + body,
+                            "two placeholders before it": "a {b} c {d} e " + body,
+                            "an empty object before it": "Use {} or " + body,
+                            "empty objects before it": "{} {} " + body,
+                            "a structure too deep to decode before it": 'x {"a": ' + "[" * 100000 + " " + body,
+                            "the last brace that is tried": "x " + before(MAX_BRACES_TRIED - 1) + body,
+                            "the last, the reply starting with one": before(MAX_BRACES_TRIED) + body}.items():
+            with self.subTest(label), self.assertRaises(MalformedResponse) as caught:
+                parse_model_json(text)
+            self.assertEqual(caught.exception.candidate, found)
+        for label, text in {"one brace too many before it": "x " + before(MAX_BRACES_TRIED) + body,
+                            "only braces no object decodes from": "a {b} c {d}",
+                            "only an empty object": "Use {} braces."}.items():
+            with self.subTest(label), self.assertRaises(ValueError) as caught:
+                parse_model_json(text)
+            self.assertNotIsInstance(caught.exception, MalformedResponse)
+            self.assertEqual(getattr(caught.exception, "doc", ""), "")
+
     def test_up_to_eight_arrays_are_unwrapped_and_deeper_is_refused_whatever_follows(self):
         """One shared helper finds the object of a reply inside one to MAX_WRAPPING one-element arrays, in the reply text
         and in a value a model hands back already decoded: it is judged, the reply refused as malformed. An object wrapped

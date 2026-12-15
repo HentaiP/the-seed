@@ -196,7 +196,9 @@ class SessionTests(unittest.TestCase):
         forms = {"prose": lambda o: "\u4ee5\u4e0b\u662f\u5b89\u6392\uff1a" + json.dumps(o, ensure_ascii=False),
                  "a code fence": lambda o: "```json\n" + json.dumps(o, ensure_ascii=False) + "\n```",
                  "a list number": lambda o: "1. " + json.dumps(o, ensure_ascii=False),
-                 "prose on both sides": lambda o: "Here: " + json.dumps(o, ensure_ascii=False) + " done."}
+                 "prose on both sides": lambda o: "Here: " + json.dumps(o, ensure_ascii=False) + " done.",
+                 "a placeholder in braces before it": lambda o: "Note {draft}: " + json.dumps(o, ensure_ascii=False),
+                 "an empty object before it": lambda o: "Use {} or " + json.dumps(o, ensure_ascii=False)}
         for form, make in forms.items():
             cases = [("planner: an illegal flag", True, [{"reply": make(slain)}, {"reply": valid}, {"reply": plain}], 1),
                      ("planner: someone who may not appear", True,

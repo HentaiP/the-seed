@@ -11,8 +11,9 @@ empty), nothing chained to it.
 
 The object of a reply is found by one helper, `reply_object`, wherever a reply is decoded: the reply's text
 (`parse_model_json`) and a value a model hands back already decoded (`unwrap`). A reply whose start decodes to no object
-(text before it: prose, a code fence, a list number) is read once more from its first brace, for the gatekeeper only:
-the object found there is judged, and the reply stays malformed. It looks through at most MAX_WRAPPING
+(text before it: prose, a code fence, a list number, a placeholder in braces) is read again from each brace in turn, up
+to MAX_BRACES_TRIED of them, for the gatekeeper only: the first object holding something found there is judged, and
+the reply stays malformed. It looks through at most MAX_WRAPPING
 one-element arrays; an object wrapped deeper is `WrappedTooDeep`, refused as it is (like a repeated key), never a
 decoding failure that a retry would answer. Integers are read by `theseed.core.numeric.parse_int`: one too long to
 read is INVALID_NUMBER in its own field, so it can never cost the reply around it its judgement.
@@ -29,6 +30,7 @@ from theseed.core.text import has_unpaired_surrogate
 
 MAX_RESPONSE_DEPTH = 16      # nesting a decoded response may have; the schemas the engine sends are four levels deep at most
 MAX_WRAPPING = 8             # one-element arrays around a reply's object that are looked through to judge it
+MAX_BRACES_TRIED = 16        # braces after text before the object that a reply is read from, in turn, to find it
 
 
 def check_decoded_json(obj) -> None:
@@ -113,9 +115,9 @@ def parse_model_json(text: str):
     defects may come together: an object inside one-element arrays (up to MAX_WRAPPING of them) *and* followed by other
     text is still that object, judged the same way, and an integer too long to read is INVALID_NUMBER in its own field,
     so no combination of wrappers or numbers turns a proposal the gatekeeper would refuse into a decoding failure that
-    earns a retry. A reply whose start decodes to no object is read once more from its first brace (`_after_text`):
-    an object there is judged the same way, and the reply is still MalformedResponse. An object wrapped deeper is
-    WrappedTooDeep. Nothing raised here holds the text (`_not_json`), and
+    earns a retry. A reply whose start decodes to no object, or to an empty one followed by other text, is read again
+    from each brace in turn (`_after_text`): the first object holding something there is judged the same way, and the
+    reply is still MalformedResponse. An object wrapped deeper is WrappedTooDeep. Nothing raised here holds the text (`_not_json`), and
     every second step runs outside the handler of the first, so no exception is chained to another."""
     decoder = _decoder()
     failure = obj = None
@@ -137,10 +139,10 @@ def parse_model_json(text: str):
         raise UnusableResponse("nesting is too deep")
     candidate, layers = reply_object(obj)            # outside every handler: WrappedTooDeep carries no other error
     after_text = False
-    if failure is not None and candidate is None:   # no object at the start: the first one after the text before it
-        obj = _after_text(decoder, text)
-        candidate, layers = reply_object(obj)
-        after_text = candidate is not None
+    if failure is not None and not candidate:       # no object at the start, or an empty one: the first one after it
+        found = _after_text(decoder, text)
+        if found is not None:
+            obj, (candidate, layers), after_text = found, reply_object(found), True
     if failure is not None and candidate is None:   # nothing to judge in what was found: the plain decoding failure
         raise _not_json(failure)
     try:
@@ -157,23 +159,32 @@ def parse_model_json(text: str):
 
 
 def _after_text(decoder: json.JSONDecoder, text: str):
-    """The object a reply holds after text before it (prose, a code fence, a list number), read from its first brace for
-    the gatekeeper only (the reply stays malformed); None when nothing decodes there. Nesting past the parser's limit is
-    UnusableResponse, raised outside the handler."""
+    """The object a reply holds after text before it (prose, a code fence, a list number, a placeholder in braces), for
+    the gatekeeper only (the reply stays malformed): read from each brace in turn after the start (which was read
+    already), up to MAX_BRACES_TRIED of them, the first object that holds something (an empty one is no proposal, and
+    the search goes on past it); None when none is found. A brace whose nesting goes past the parser's limit is passed
+    over like one that decodes to nothing; when no object is found and one did, it is UnusableResponse, raised outside
+    the handler. Each try reads at most the rest of the reply, so the search costs at most MAX_BRACES_TRIED readings."""
     start = json.decoder.WHITESPACE.match(text, 0).end()
-    brace = text.find("{", start)
-    if brace <= start:                              # none, or the start itself, which was read already
-        return None
     deep = False
-    try:
-        obj, _ = decoder.raw_decode(text, brace)
-    except json.JSONDecodeError:
-        return None
-    except RecursionError:
-        deep = True
+    at = start
+    for _ in range(MAX_BRACES_TRIED):
+        brace = text.find("{", at + 1 if at == start else at)
+        if brace < 0:
+            break
+        at = brace + 1
+        try:
+            obj, _ = decoder.raw_decode(text, brace)
+        except json.JSONDecodeError:
+            continue
+        except RecursionError:
+            deep = True
+            continue
+        if obj:                                     # a brace always decodes to an object: one that holds something
+            return obj
     if deep:
         raise UnusableResponse("nesting is too deep")
-    return obj
+    return None
 
 
 def unwrap(obj):
