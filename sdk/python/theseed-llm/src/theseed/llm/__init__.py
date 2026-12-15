@@ -33,13 +33,13 @@ from .decision import (MAX_CRITERIA, MAX_DECISION_BYTES, Answer, DecisionHTTP, D
                        criteria_keys, criteria_pairs, decision_schema, read_typed_answers)
 from .fakes import FakeEmbedding, FakeSpeech, FakeText, FakeTranscription, ScriptError, parse_script, silent_wav
 from .models import CAPABILITIES, ModelSet, parse_config
-from .replies import MAX_RESPONSE_DEPTH, check_decoded_json, parse_model_json, unwrap
+from .replies import MAX_RESPONSE_DEPTH, MAX_WRAPPING, check_decoded_json, parse_model_json, reply_object, unwrap
 
 __all__ = ["Answer", "CAPABILITIES", "Capability", "CloneSpeech", "DECODE_ERRORS", "DEFAULT_MAX_TOKENS", "Decision",
            "DecisionHTTP", "DecisionInputError", "DecisionResult", "Embedding", "EmbeddingCapability", "Endpoint",
            "EndpointAdapter", "FakeDecision", "FakeEmbedding", "FakeSpeech", "FakeText", "FakeTranscription",
            "KEY_VARIABLE", "MAX_AUDIO_BYTES", "MAX_CRITERIA", "MAX_DECISION_BYTES", "MAX_HEADERS", "MAX_HEADER_BYTES",
-           "MAX_RESPONSE_BYTES", "MAX_RESPONSE_DEPTH", "ModelSet", "NotConfigured", "OpenAICompatible",
+           "MAX_RESPONSE_BYTES", "MAX_RESPONSE_DEPTH", "MAX_WRAPPING", "ModelSet", "NotConfigured", "OpenAICompatible",
            "OpenAIEmbedding", "OpenAISpeech", "OpenAITranscription", "Question", "RESERVED_BODY_KEYS",
            "RESERVED_HEADERS", "SESSION_PLACEHOLDER", "ScriptError", "Speech", "TRANSPORT_ERRORS", "TextBackedDecision",
            "TextGeneration", "Transcription", "TypedQuestionsHTTP", "USER_AGENT", "UnconfiguredDecision",
@@ -47,5 +47,5 @@ __all__ = ["Answer", "CAPABILITIES", "Capability", "CloneSpeech", "DECODE_ERRORS
            "bind_session", "check_decoded_json", "check_extra_body", "check_headers", "check_request", "check_result",
            "check_user_agent", "criteria_keys", "criteria_pairs", "decision_schema", "decode_json_response",
            "encode_multipart", "error_category", "is_configured", "new_session_id", "parse_config", "parse_extra_body",
-           "parse_header_options", "parse_model_json", "parse_script", "read_typed_answers", "request_parameters",
-           "resolve_api_key", "sanitize_endpoint", "silent_wav", "unwrap"]
+           "parse_header_options", "parse_model_json", "parse_script", "read_typed_answers", "reply_object",
+           "request_parameters", "resolve_api_key", "sanitize_endpoint", "silent_wav", "unwrap"]

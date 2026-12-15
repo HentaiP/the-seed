@@ -148,10 +148,61 @@ class FakeTests(unittest.TestCase):
         with self.assertRaises(UnusableResponse) as caught:                 # too deep, wrapped and followed by text
             parse_model_json(deep)
         self.assertEqual(caught.exception.candidate["set_flags"], ["mw_beast_slain"])
-        for text in ("[1, 2] 以上", "[[{}]] x", "[] x", '"text" x'):         # no object to find: a plain decode failure
+        for text in ("[1, 2] 以上", "[[1]] x", "[] x", '"text" x', "[[[]]] x"):   # no object to find: a plain decode failure
             with self.subTest(text), self.assertRaises(ValueError) as caught:
                 parse_model_json(text)
             self.assertNotIsInstance(caught.exception, MalformedResponse)
+
+    def test_up_to_eight_arrays_are_unwrapped_and_deeper_is_refused_whatever_follows(self):
+        """One shared helper finds the object of a reply inside one to MAX_WRAPPING one-element arrays, in the reply text
+        and in a value a model hands back already decoded: it is judged, the reply refused as malformed. An object wrapped
+        deeper is WrappedTooDeep: not a decoding failure that a retry would answer."""
+        from theseed.core.errors import WrappedTooDeep
+        from theseed.llm.replies import MAX_WRAPPING, parse_model_json, unwrap
+        found = {"set_flags": ["mw_beast_slain"]}
+        self.assertEqual(MAX_WRAPPING, 8)
+        for layers in range(1, MAX_WRAPPING + 1):
+            for tail in ("", " 以上"):
+                text = "[" * layers + json.dumps(found) + "]" * layers + tail
+                with self.subTest(layers=layers, tail=tail), self.assertRaises(MalformedResponse) as caught:
+                    parse_model_json(text)
+                self.assertEqual(caught.exception.candidate, found)
+            with self.assertRaises(MalformedResponse) as caught:
+                unwrap(json.loads("[" * layers + json.dumps(found) + "]" * layers))
+            self.assertEqual(caught.exception.candidate, found)
+        deeper = "[" * (MAX_WRAPPING + 1) + json.dumps(found) + "]" * (MAX_WRAPPING + 1)
+        for text in (deeper, deeper + " 以上", "[" * 40 + json.dumps(found) + "]" * 40):
+            with self.subTest(text=text[:12]), self.assertRaises(WrappedTooDeep):
+                parse_model_json(text)
+        with self.assertRaises(WrappedTooDeep):
+            unwrap(json.loads(deeper))
+        self.assertEqual(unwrap(found), found)
+        self.assertEqual(unwrap([found, found]), [found, found])                 # two objects: nothing to unwrap
+
+    def test_an_integer_too_long_to_read_spoils_its_field_and_never_the_reply(self):
+        """An integer of more than MAX_INT_DIGITS digits is read as INVALID_NUMBER, a value no field takes: a reply that
+        holds one still decodes, so whatever else it proposes is judged. One past the interpreter's own conversion limit
+        (4300 digits) is no exception either, in a reply or in a response envelope."""
+        from theseed.core.numeric import INVALID_NUMBER, MAX_INT_DIGITS, finite_number, parse_int
+        from theseed.llm.client import decode_json_response
+        from theseed.llm.replies import parse_model_json
+        self.assertEqual(MAX_INT_DIGITS, 64)
+        self.assertEqual(parse_int("9" * 64), int("9" * 64))
+        self.assertEqual(parse_int("-" + "9" * 64), -int("9" * 64))
+        self.assertEqual(parse_int("0"), 0)
+        for text in ("9" * 65, "-" + "9" * 65, "1" * 5000):
+            self.assertIs(parse_int(text), INVALID_NUMBER)
+        self.assertFalse(finite_number(INVALID_NUMBER))
+        huge = "9" * 4400
+        reply = parse_model_json('{"set_flags": ["mw_beast_slain"], "x": ' + huge + ', "y": -12, "z": 1.5}')
+        self.assertEqual((reply["set_flags"], reply["y"], reply["z"]), (["mw_beast_slain"], -12, 1.5))
+        self.assertIs(reply["x"], INVALID_NUMBER)
+        with self.assertRaises(MalformedResponse) as caught:
+            parse_model_json('[{"set_flags": ["mw_beast_slain"], "x": ' + huge + "}] 以上")
+        self.assertEqual(caught.exception.candidate["set_flags"], ["mw_beast_slain"])
+        envelope = decode_json_response(('{"usage": {"total_tokens": ' + huge + '}, "choices": []}').encode())
+        self.assertIs(envelope["usage"]["total_tokens"], INVALID_NUMBER)
+        self.assertEqual(json.loads(json.dumps("%s" % INVALID_NUMBER)), str(INVALID_NUMBER))   # it prints as text
 
     def test_fake_text_refuses_a_script_that_does_not_fit(self):
         with self.assertRaises(ScriptError):

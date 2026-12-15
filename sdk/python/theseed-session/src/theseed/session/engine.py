@@ -17,7 +17,7 @@ import inspect
 import json
 from dataclasses import dataclass
 
-from theseed.core.errors import DuplicateKeyError, MalformedResponse, UnusableResponse
+from theseed.core.errors import DuplicateKeyError, MalformedResponse, UnusableResponse, WrappedTooDeep
 from theseed.core.sections import SEC_NOTE, SEC_PLAN
 from theseed.core.text import _jsonable, dump_json, has_visible_text
 from theseed.llm.client import DECODE_ERRORS, TRANSPORT_ERRORS, bind_session, error_category, new_session_id
@@ -216,6 +216,9 @@ class Session:
                                        ("on_stage",))
             except DuplicateKeyError:
                 notes.append("（規劃輸出損壞：JSON 物件含重複的鍵）")
+                return "refused"
+            except WrappedTooDeep:                       # what it holds cannot be judged: refused as it is
+                notes.append("（規劃輸出損壞：JSON 物件包在太多層陣列裡，無法判讀）")
                 return "refused"
             except (MalformedResponse, UnusableResponse) as e:  # judge the object that was found, then reject the response
                 plan, malformed = normalize_names(self.world, e.candidate, ("on_stage",)), True
@@ -434,6 +437,9 @@ class Session:
                 raw = normalize_names(self.world, unwrap(self.llm.chat_json(msgs, schema, "turn")), ("present", "dialogue"))
             except DuplicateKeyError:
                 notes.append("（敘事輸出損壞：JSON 物件含重複的鍵）")
+                return self._discard(notes)
+            except WrappedTooDeep:          # what it holds cannot be judged: refused as it is, never retried
+                notes.append("（敘事輸出損壞：JSON 物件包在太多層陣列裡，無法判讀）")
                 return self._discard(notes)
             except MalformedResponse as e:  # judge the inner object, then reject the wrapper
                 raw, malformed = normalize_names(self.world, e.candidate, ("present", "dialogue")), True

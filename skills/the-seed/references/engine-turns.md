@@ -51,6 +51,7 @@ validated `on_stage`: the writer's `present` can only narrow who speaks, and nev
 | the planner puts someone on stage who may not appear | void, no retry | `⛔ 守門拒絕規劃（安排了不得登場的人物），本回合作廢` |
 | the writer proposes a flag in plan mode | void, no retry | `⛔ 守門拒絕（set_flags（計畫模式下敘事者不得提案旗標）），本回合作廢` |
 | a reply object repeats a JSON key | void, no retry | `（敘事輸出損壞：JSON 物件含重複的鍵）` (planner: `（規劃輸出損壞：JSON 物件含重複的鍵）`) |
+| a reply's object sits inside more than eight one-element arrays | void, no retry | `（敘事輸出損壞：JSON 物件包在太多層陣列裡，無法判讀）` (planner: `（規劃輸出損壞：JSON 物件包在太多層陣列裡，無法判讀）`) |
 | the plan breaks the schema | retried | `（規劃格式不符 schema，要求重寫）` |
 | the writer's reply is not one JSON object | retried | `（引擎退回：上一段輸出格式不正確，請照 schema 重新輸出）` |
 | the writer's reply breaks the schema | retried | `（引擎退回：上一段輸出不符合 schema（必填欄位、未知欄位、人物名單或選項數），請重新輸出）` |
@@ -59,9 +60,12 @@ validated `on_stage`: the writer's `present` can only narrow who speaks, and nev
 
 Two more prose checks retry the same way; their notes are built by `Session._violation` and begin
 `（引擎退回：上一段出現了魔法描寫（` (magic in a world without it) and `（引擎退回：這段和上一回合幾乎相同` (a near
-repeat). A reply wrapped in an array, followed by other text, too deeply nested or holding invalid Unicode (one of these
-or several at once) is a format failure, but the object found inside it is judged for flags and cast first: a wrapper
-cannot hide a rejected proposal, nor turn it into a decoding failure that earns a retry.
+repeat). A reply wrapped in one-element arrays (up to eight), followed by other text, too deeply nested or holding
+invalid Unicode (one of these or several at once) is a format failure, but the object found inside it is judged for
+flags and cast first: a wrapper cannot hide a rejected proposal, nor turn it into a decoding failure that earns a retry.
+An integer of more than 64 digits is read as a value no field takes, so it is a format problem of its own field and
+never a reason to lose the object around it. An object inside more than eight one-element arrays is not looked for:
+the reply is refused as one that repeats a key is (above).
 
 A discarded turn changes nothing (no flag, no history, no time, no memory) and says why. `TurnResult.cause` is
 `"refused"` (the gatekeeper) or `"service"` (the last attempt could not reach the model), and the first line differs:

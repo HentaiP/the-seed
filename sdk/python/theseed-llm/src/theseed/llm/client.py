@@ -30,6 +30,7 @@ import urllib.request
 import uuid
 
 from theseed.core.errors import UnusableResponse
+from theseed.core.numeric import parse_int
 from theseed.core.text import _short, decoded_nodes
 
 from .contracts import Capability
@@ -309,10 +310,11 @@ _NOT_JSON = object()
 
 def decode_json_response(data: bytes, *, check: bool = True):
     """The JSON value of a response body. Not JSON (or not UTF-8) is a ValueError that quotes nothing; nesting past the
-    parser's limit is an UnusableResponse, never a RecursionError; with `check`, nesting past MAX_RESPONSE_DEPTH and text
+    parser's limit is an UnusableResponse, never a RecursionError; an integer too long to read is INVALID_NUMBER in its
+    own field (`parse_int`), never the end of the whole body; with `check`, nesting past MAX_RESPONSE_DEPTH and text
     that is not valid Unicode are UnusableResponse too (`check_decoded_json`)."""
     try:
-        value = json.loads(data)
+        value = json.loads(data, parse_int=parse_int)
     except RecursionError:
         raise UnusableResponse("nesting is too deep") from None
     except ValueError:          # the decoder's message is not carried on: the error is raised after the block

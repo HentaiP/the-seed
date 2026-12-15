@@ -103,6 +103,46 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual(len(model.calls), len(script) - (2 if label == "planner" else 1))   # one try, no retry
                 self.assertEqual((session.world.snapshot(), session.turn), (before, 0))
 
+    def test_a_proposal_is_judged_however_deep_its_wrapping_and_however_long_its_numbers(self):
+        """The object of a reply is found inside up to eight one-element arrays, followed by other text or not, and an
+        integer too long to read spoils its own field only: an illegal proposal in such a reply discards the turn on the
+        first answer, and the valid answer after it is never asked for. Wrapped deeper than that, the reply cannot be
+        judged and is refused as a repeated key is: no retry either. The state is unchanged every time."""
+        from theseed.llm import FakeText
+        import json as _json
+        slain = {**PLAN, "on_stage": [], "set_flags": ["mw_beast_slain"]}
+        valid = {**PLAN, "on_stage": [], "set_flags": []}
+        plain = {**SCENE, "present": [], "dialogue": []}
+        huge = "9" * 4400                                       # past the integer conversion limit of the interpreter
+
+        def wrapped(obj, layers: int, tail: str = "", number: bool = False) -> str:
+            text = _json.dumps(obj, ensure_ascii=False)
+            if number:
+                text = text[:-1] + ', "x": ' + huge + "}"
+            return "[" * layers + text + "]" * layers + tail
+        forms = {"two arrays, then text": dict(layers=2, tail=" 以上是這回合的安排。"),
+                 "eight arrays": dict(layers=8),
+                 "nine arrays": dict(layers=9),
+                 "nine arrays, then text": dict(layers=9, tail=" 以上"),
+                 "a 4400-digit number": dict(layers=0, number=True),
+                 "a 4400-digit number in two arrays, then text": dict(layers=2, tail=" 以上", number=True)}
+        for form, shape in forms.items():
+            cases = [("planner", True, [{"reply": wrapped(slain, **shape)}, {"reply": valid}, {"reply": plain}], 1),
+                     ("writer without a plan", False, [{"reply": wrapped({**plain, "set_flags": ["mw_beast_slain"]}, **shape)},
+                                                     {"reply": {**plain, "set_flags": []}}], 1),
+                     ("writer with a plan", True, [{"reply": valid},
+                                                  {"reply": wrapped({**plain, "set_flags": ["mw_shallows_relit"]}, **shape)},
+                                                  {"reply": plain}], 2)]
+            for label, plan_mode, script, calls in cases:
+                with self.subTest(form=form, call=label):
+                    model = FakeText(script)
+                    session = Session(world(), model, plan=plan_mode)
+                    before = session.world.snapshot()
+                    result = session.act("我把水獸殺了。")
+                    self.assertEqual((result.status, result.cause), ("discarded", "refused"), result.notes)
+                    self.assertEqual(len(model.calls), calls, result.notes)                  # one try, no retry
+                    self.assertEqual((session.world.snapshot(), session.turn, session.history), (before, 0, []))
+
     def test_a_turn_the_model_service_failed_says_so_and_not_that_it_broke_a_rule(self):
         cases = [("planner never answers", (refused(), refused()), "service"),
                  ("writer never answers", (PLAN, TimeoutError("timed out"), refused()), "service"),

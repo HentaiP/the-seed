@@ -56,7 +56,7 @@ for _src in sorted(_SDK.glob("*/src"), reverse=True):
     if str(_src) not in sys.path:
         sys.path.insert(0, str(_src))
 
-from theseed.core.errors import BudgetSpent, DuplicateKeyError, MalformedResponse, UnusableResponse  # noqa: E402,F401
+from theseed.core.errors import BudgetSpent, DuplicateKeyError, MalformedResponse, UnusableResponse, WrappedTooDeep  # noqa: E402,F401
 from theseed.core.ids import FLAG_SET_RE, NAME, NAME_RE  # noqa: E402,F401
 from theseed.core.limits import Diagnostics, Meter, ValidationLimits, _file_scope, _nerr  # noqa: E402,F401
 from theseed.core.sections import (ENGINE_SECTIONS, PERSONA_FORBIDDEN_TAGS, SEC_FLAGS, SEC_NOTE,  # noqa: E402,F401

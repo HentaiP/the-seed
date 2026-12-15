@@ -26,9 +26,15 @@ class DuplicateKeyError(ValueError):
     """A JSON object repeated a key: the response is ambiguous and treated as corrupt."""
 
 
+class WrappedTooDeep(ValueError):
+    """A response whose object sits inside more one-element arrays than a decoder unwraps (`MAX_WRAPPING` of
+    `theseed.llm.replies`). It is not judged, and it is no format failure either: like a repeated key it is refused as it
+    is, so a proposal hidden that deep can never earn a second attempt."""
+
+
 class MalformedResponse(ValueError):
     """The response is not a bare JSON object, but a complete object can be identified inside it
-    (wrapped in a one-element array, or followed by trailing text). The gatekeeper still judges
+    (wrapped in one-element arrays, or followed by trailing text). The gatekeeper still judges
     `candidate` so a wrapper cannot hide a rejected flag; the response itself is rejected."""
 
     def __init__(self, why: str, candidate: dict):
@@ -40,8 +46,8 @@ class UnusableResponse(ValueError):
     """The response is JSON, but nothing can be done with it safely: it nests deeper than the parser (or any code that
     walks the result) can follow, or it holds text that is not valid Unicode. It is a format failure like any other
     (`DECODE_ERRORS`): the call is retried or ends as an error, the run goes on. The class is the whole message; nothing
-    of the response is quoted. When an object was decoded, `candidate` is that object (the inner one of a one-element
-    array): the gatekeeper judges its flag and cast proposals first, as for `MalformedResponse`, so being unusable can
+    of the response is quoted. When an object was decoded, `candidate` is that object (the inner one of one-element
+    arrays): the gatekeeper judges its flag and cast proposals first, as for `MalformedResponse`, so being unusable can
     never hide a proposal it would have rejected. It is for judging only: it is never echoed or stored."""
 
     def __init__(self, why: str, candidate: dict | None = None):

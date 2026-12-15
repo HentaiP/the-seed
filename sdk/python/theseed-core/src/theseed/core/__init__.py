@@ -6,9 +6,10 @@ Data types of a validated zone (`Phase`, `Npc`, `Quest`, `Persona`, `Zone`), the
 network or YAML access happens here.
 """
 
-from .errors import BudgetSpent, DuplicateKeyError, MalformedResponse, PackError, UnusableResponse
+from .errors import BudgetSpent, DuplicateKeyError, MalformedResponse, PackError, UnusableResponse, WrappedTooDeep
 from .ids import FLAG_SET_RE, NAME, NAME_RE
 from .limits import Diagnostics, Meter, ValidationLimits
+from .numeric import INVALID_NUMBER, MAX_INT_DIGITS, finite_number, parse_int
 from .sections import (ENGINE_SECTIONS, MEMORY_SECTIONS, PERSONA_FORBIDDEN_TAGS, SEC_FLAGS, SEC_MEMORY,
                        SEC_MEMORY_RULE, SEC_NOTE, SEC_OPENING, SEC_OUTCOME, SEC_PERSONA, SEC_PERSONA_RULE, SEC_PLACES,
                        SEC_PLAN, SEC_PLAYER, SEC_QUESTS, SEC_RELATED, SEC_ROSTER, SEC_STATE)
@@ -18,11 +19,11 @@ from .text import (ALLOWED_FORMAT, bounded_repr, decoded_nodes, decoded_strings,
 from .types import Npc, Persona, Phase, Quest, ValidationResult, Zone
 
 __all__ = [
-    "ALLOWED_FORMAT", "BudgetSpent", "Diagnostics", "DuplicateKeyError", "ENGINE_SECTIONS", "FLAG_SET_RE",
-    "MEMORY_SECTIONS", "MalformedResponse", "Meter", "NAME", "NAME_RE", "Npc", "PERSONA_FORBIDDEN_TAGS", "PackError",
+    "ALLOWED_FORMAT", "BudgetSpent", "Diagnostics", "DuplicateKeyError", "ENGINE_SECTIONS", "FLAG_SET_RE", "INVALID_NUMBER",
+    "MAX_INT_DIGITS", "MEMORY_SECTIONS", "MalformedResponse", "Meter", "NAME", "NAME_RE", "Npc", "PERSONA_FORBIDDEN_TAGS", "PackError",
     "Persona", "Phase", "Quest", "SEC_FLAGS", "SEC_MEMORY", "SEC_MEMORY_RULE", "SEC_NOTE", "SEC_OPENING", "SEC_OUTCOME", "SEC_PERSONA", "SEC_PERSONA_RULE", "SEC_PLACES",
     "SEC_PLAN", "SEC_PLAYER", "SEC_QUESTS", "SEC_RELATED", "SEC_ROSTER", "SEC_STATE", "UnusableResponse",
-    "ValidationLimits", "ValidationResult", "Zone", "bounded_repr", "decoded_nodes", "decoded_strings", "display_text", "dump_json",
-    "format_characters", "has_unpaired_surrogate", "has_visible_text", "reject_format_characters", "replace_surrogates",
+    "ValidationLimits", "ValidationResult", "WrappedTooDeep", "Zone", "bounded_repr", "decoded_nodes", "decoded_strings", "display_text", "dump_json",
+    "finite_number", "format_characters", "has_unpaired_surrogate", "has_visible_text", "parse_int", "reject_format_characters", "replace_surrogates",
     "report_text", "safe_line", "strip_format_characters", "visible_form",
 ]
