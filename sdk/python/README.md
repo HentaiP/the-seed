@@ -117,3 +117,5 @@ python tests/golden/run_golden.py            # 黃金回合：mistweir 的腳本
 ```
 
 測試全部離線：模型一律用 `Fake*` 或本機 `http.server` 樁（`test_llm_http.py` 對每一條網路規則各有一個測試）。黃金回合裡 `memory_*` 是開啟記憶的情境；其餘情境就是記憶關閉的引擎，它們的檔案不得改變。
+
+安全與正確性的不變式列在 [`INVARIANTS.md`](INVARIANTS.md)：每一條寫成一句話、只在一個地方執行，並由一張案例表的測試守住。改到其中任何一條相關的程式時，先找到它的測試，讓新情況先在測試裡失敗，再改程式。
