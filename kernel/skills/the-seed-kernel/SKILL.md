@@ -1,9 +1,14 @@
 ---
-name: the-seed
-description: Build, check and run worlds with The Seed, the open world-kernel SDK in this repository - world packs (zones, NPC cards, quests, personas) and their validation and audits, the turn engine (seed play / seed preview), its MCP and HTTP servers, model endpoints, NPC memory and saves, and the knowledge-boundary probe. Use it whenever a task writes or validates a Seed world pack, runs seed, seed-mcp or seed-server, configures models for them, or changes code under sdk/python or server/.
+name: the-seed-kernel
+description: The kernel layer of The Seed (this repository) - world packs (zones, NPC cards, quests, personas) and their validation and audits, the turn engine (seed play / seed preview), its MCP and HTTP servers, model endpoints, NPC memory and saves, and the knowledge-boundary probe. Use it whenever a task writes or validates a Seed world pack, runs seed, seed-mcp or seed-server, configures models for them, or changes code under sdk/python or server/.
 ---
 
-# The Seed
+# The Seed — kernel
+
+This skill covers **the kernel layer only**: world packs and their validation, the turn engine, the Python SDK,
+the MCP and HTTP servers, model endpoints, NPC memory and saves, and the knowledge-boundary probe. The other layers —
+`systems/`, `engine/web3d/`, `nexus/` — are still being built by the community; each is meant to get its own skill
+beside it when it is ready (one skill per layer, owned by that layer).
 
 This skill describes The Seed SDK as the code at version 0.1.0 behaves (`the-seed/0.1.0`). Every command shown here
 was run, every output quoted was printed by such a run (against local stand-ins where a model would be needed), and
@@ -34,7 +39,7 @@ in **saves**, and samples whether NPCs keep their knowledge limits with a **know
 
 | I want to ... | Do this | Read |
 | :--- | :--- | :--- |
-| start a zone | `python skills/the-seed/scripts/new_zone.py --pack mypack --zone-id zone-001 --name 霧港`, or the MCP tool `scaffold_zone` | [world-pack-format.md](references/world-pack-format.md) |
+| start a zone | `python kernel/skills/the-seed-kernel/scripts/new_zone.py --pack mypack --zone-id zone-001 --name 霧港`, or the MCP tool `scaffold_zone` | [world-pack-format.md](references/world-pack-format.md) |
 | know what a field may hold | look it up | [world-pack-format.md](references/world-pack-format.md) |
 | check one zone | `seed validate mypack/zones/zone-001 --pack-root mypack` | [validation-errors.md](references/validation-errors.md) |
 | check a whole pack (CI) | `seed audit mypack --strict` | [validation-errors.md](references/validation-errors.md) |
@@ -85,7 +90,7 @@ and nothing goes through a link (on Windows through any junction or other repars
 the pack. What it makes is yours alone (0700 and 0600; on Windows an owner-only access list).
 
 ```bash
-python skills/the-seed/scripts/new_zone.py --pack mypack --zone-id zone-001 --name 霧港
+python kernel/skills/the-seed-kernel/scripts/new_zone.py --pack mypack --zone-id zone-001 --name 霧港
 ```
 
 ```text

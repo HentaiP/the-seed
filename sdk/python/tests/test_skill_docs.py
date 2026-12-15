@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The agent skill in skills/the-seed/ says what the code does: its frontmatter, links, commands, quoted validation
+"""The agent skill in kernel/skills/the-seed-kernel/ says what the code does: its frontmatter, links, commands, quoted validation
 messages and characters are held to the repository, and its helper script is run.
 
     python sdk/python/tests/test_skill_docs.py
@@ -37,7 +37,7 @@ import yaml
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
-SKILL = REPO / "skills" / "the-seed"
+SKILL = REPO / "kernel" / "skills" / "the-seed-kernel"
 SDK_SOURCES = sorted(p for p in (REPO / "sdk" / "python").glob("*/src/theseed/**/*.py") if "__pycache__" not in p.parts)
 for _src in sorted(HERE.parent.glob("*/src"), reverse=True) + [REPO / "server" / "seed-server" / "src"]:
     if str(_src) not in sys.path:

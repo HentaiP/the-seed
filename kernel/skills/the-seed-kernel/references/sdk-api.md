@@ -2,7 +2,7 @@
 
 Source: `sdk/python/*/src/theseed/`. Every example below is a script that was run from the repository root with the
 SDK installed (`sdk/python/dev-install.sh`); the output under it is what it printed. The longer, Chinese-language
-overview is [`sdk/python/README.md`](../../../sdk/python/README.md).
+overview is [`sdk/python/README.md`](../../../../sdk/python/README.md).
 
 ## The packages
 

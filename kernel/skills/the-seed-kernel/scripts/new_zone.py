@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Scaffold a zone on disk from the repository's templates: the MCP `scaffold_zone` tool, written out and validated.
 
-    python skills/the-seed/scripts/new_zone.py --pack PACK --zone-id ZONE_ID --name NAME [--en-name EN_NAME]
+    python kernel/skills/the-seed-kernel/scripts/new_zone.py --pack PACK --zone-id ZONE_ID --name NAME [--en-name EN_NAME]
 
 The files come from `theseed.mcp.tools.SeedTools` (the code `seed-mcp` serves), so the zone, NPC, quest and flag ids and
 every edit of the templates follow that tool's rules, not rules of this script: its refusals are printed as they are.
@@ -29,7 +29,7 @@ import sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-REPO = Path(__file__).resolve().parents[3]
+REPO = Path(__file__).resolve().parents[4]
 
 try:
     import theseed.mcp.tools  # noqa: F401

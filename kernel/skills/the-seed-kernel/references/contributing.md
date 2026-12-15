@@ -1,7 +1,7 @@
 # Contributing code to the SDK
 
 What a change must keep true, and how to show that it does. The general contribution guide (roles, the PR checklist,
-AI disclosure) is [`CONTRIBUTING.md`](../../../CONTRIBUTING.md) with [`AI_COLLABORATION.md`](../../../AI_COLLABORATION.md);
+AI disclosure) is [`CONTRIBUTING.md`](../../../../CONTRIBUTING.md) with [`AI_COLLABORATION.md`](../../../../AI_COLLABORATION.md);
 this page is the SDK's part.
 
 ## Where things are
@@ -19,7 +19,7 @@ scripts/validate_world.py, nexus_convert.py, generate_nexus_card.py   repository
 server/                                            seed-server, its image, compose file, run scripts and tests
 tests/golden/                                      golden turns: run_golden.py, scenarios.py, adapter.py, mistweir/*.json
 templates/                                         the templates packs are written from
-skills/the-seed/                                   this skill (tested by sdk/python/tests/test_skill_docs.py)
+kernel/skills/the-seed-kernel/                     this skill (tested by sdk/python/tests/test_skill_docs.py)
 .github/workflows/validate.yml                     CI
 ```
 
@@ -122,7 +122,8 @@ start without `--checkout`. It ends with `install check passed`. `SEED_WHEELHOUS
   (PEP 701), `type` statements and generic syntax; 3.11 does not. The same test class checks every file on any
   interpreter.
 - **No trademarked names** in core paths: `scripts/validate_world.py` scans `kernel/`, `nexus/`, `systems/`,
-  `engine/`, `templates/`, `rfcs/`, `sdk/`, `tests/`, `server/`, `skills/` and the governance documents.
+  `engine/`, `templates/`, `rfcs/`, `sdk/`, `tests/`, `server/` (this skill is under `kernel/`) and the governance
+  documents.
 - **Commit messages** are conventional and say what the change does: `fix(server): ...`, `feat(llm): ...`,
   `test(mcp): ...`, `docs(skill): ...`.
 - **Keep this skill true.** A change to a command, an option, a message or a behaviour it describes updates it in the

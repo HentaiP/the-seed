@@ -1,8 +1,8 @@
 # Personas and the knowledge-boundary probe
 
 Source: `theseed.pack.loader.parse_persona` (the format), `theseed.session` (how personas reach the writer) and
-`theseed.probe.boundary` (the probe). Template: [`templates/persona.md`](../../../templates/persona.md); the example
-is [`kernel/runtime/examples/mistweir/zones/zone-001/personas/npc-mw-ferry-girl.md`](../../../kernel/runtime/examples/mistweir/zones/zone-001/personas/npc-mw-ferry-girl.md).
+`theseed.probe.boundary` (the probe). Template: [`templates/persona.md`](../../../../templates/persona.md); the example
+is [`kernel/runtime/examples/mistweir/zones/zone-001/personas/npc-mw-ferry-girl.md`](../../../../kernel/runtime/examples/mistweir/zones/zone-001/personas/npc-mw-ferry-girl.md).
 
 ## Two files per character
 

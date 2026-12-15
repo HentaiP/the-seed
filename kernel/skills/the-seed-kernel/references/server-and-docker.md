@@ -2,7 +2,7 @@
 
 Source: `server/seed-server/src/theseed_server/` (`app.py`, `settings.py`, `token.py`), `server/Dockerfile`,
 `server/compose.yaml`, `server/run_linux.sh`, `server/run_mac.sh`, `server/run_windows.ps1`, `server/check_server.py`.
-The longer reference, in Chinese, is [`server/README.md`](../../../server/README.md).
+The longer reference, in Chinese, is [`server/README.md`](../../../../server/README.md).
 
 `seed-server` is a skeleton: it serves the MCP tools of [mcp.md](mcp.md) over HTTP (Streamable HTTP, JSON responses)
 for one trusted pack root, and reserves `/play` and `/assets` for APIs that are still open RFCs. It has no third-party

@@ -2,7 +2,7 @@
 
 Every rule here is what `theseed.pack` enforces (`loader.py`, `fields.py`, `analysis.py`, `yaml_loader.py`) at SDK
 version 0.1.0. When a rule and a template disagree, the loader wins: run `seed validate`. The longer, Chinese-language
-description of the same formats is the "資料格式" section of [`kernel/runtime/README.md`](../../../kernel/runtime/README.md).
+description of the same formats is the "資料格式" section of [`kernel/runtime/README.md`](../../../../kernel/runtime/README.md).
 
 ## Layout
 
@@ -51,7 +51,7 @@ space, bidi controls, soft hyphen, tag characters, ...), raw or written as a YAM
 non-joiner (U+200D, U+200C) are allowed, because emoji sequences and some scripts need them; every check that looks for
 a marker, a heading or emptiness reads the text with all invisible characters removed, so they hide nothing.
 
-## `world-pack.yaml` (template: [`templates/world-pack.yaml`](../../../templates/world-pack.yaml))
+## `world-pack.yaml` (template: [`templates/world-pack.yaml`](../../../../templates/world-pack.yaml))
 
 Only `ruleset.magic_system` is required. Every key below is optional otherwise, and any other key is an error.
 
@@ -73,7 +73,7 @@ What the engine uses: `display_name` (else `world_id`, else `Seed World`) is the
 `ruleset.magic_system: none` switches on the magic check of every turn and the probe's `world_rule` probes;
 `world_id` is stored in a save's world snapshot and checked when it is restored.
 
-## Zone `README.md` (template: [`templates/zone-README.md`](../../../templates/zone-README.md))
+## Zone `README.md` (template: [`templates/zone-README.md`](../../../../templates/zone-README.md))
 
 Optional. Its frontmatter (`---` lines, at most 64 KiB) takes only these keys, all optional:
 
@@ -105,7 +105,7 @@ The example pack's README yields `["霧堰村", "燈守塔", "蘆葦淺灘"]`:
   - 建在石堰北岸的二十幾戶木屋，屋簷下一律掛著同款黃銅燈籠。村裡沒有圍牆，靠燈籠線劃出安全範圍。
 ```
 
-## `environment.yaml` (template: [`templates/environment.yaml`](../../../templates/environment.yaml))
+## `environment.yaml` (template: [`templates/environment.yaml`](../../../../templates/environment.yaml))
 
 The sensory bus. Top-level keys: `schema`, `zone_id`, `zone_name`, `diameter_km`, `gravity_g`, `atmosphere`, `sight`,
 `hearing`, `touch`, `smell`, `taste_local_specialties`, `cycles`; nothing else.
@@ -160,7 +160,7 @@ A phase takes `id` (a name), `duration_min` (integer >= 1), `temp_c_range` (`[st
 moves linearly across the phase, down as well as up) and optionally `name` and `note` (text). Phase ids are what
 `daily_routine` keys and `flag_rules.*.phases` refer to.
 
-## `npcs/*.md` (template: [`templates/npc-persona.md`](../../../templates/npc-persona.md))
+## `npcs/*.md` (template: [`templates/npc-persona.md`](../../../../templates/npc-persona.md))
 
 An NPC card is Markdown with **exactly one** fenced ` ```yaml ` block and no other code fence, and no frontmatter. The
 block is a mapping:
@@ -217,7 +217,7 @@ persona:
     - "淺灘燈籠沒重新點亮前，不會出船"
 ```
 
-## `personas/*.md` (template: [`templates/persona.md`](../../../templates/persona.md))
+## `personas/*.md` (template: [`templates/persona.md`](../../../../templates/persona.md))
 
 Optional. When `personas/` exists, every `*.md` in it must be a valid persona file. How to write one, and what it may
 not do, is in [personas-and-probe.md](personas-and-probe.md); the format:
@@ -245,7 +245,7 @@ line holding `|` or `｜` in that section is an error, and so is an escaped pipe
 full-width `｜` inside a cell instead. One outer pair of `「」` is removed from each `試探` cell, which must still say
 something. Each row becomes an `anchor` probe of `seed probe`.
 
-## `quests/*.md` (template: [`templates/quest.md`](../../../templates/quest.md))
+## `quests/*.md` (template: [`templates/quest.md`](../../../../templates/quest.md))
 
 A quest has frontmatter (required, at most 64 KiB) with these keys, all optional:
 

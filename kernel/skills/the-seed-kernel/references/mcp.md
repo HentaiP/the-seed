@@ -2,7 +2,7 @@
 
 Source: `theseed.mcp` (`tools.py`: the eight tools, no transport; `stdio.py`: JSON-RPC 2.0 over stdin/stdout). The same
 tools are served over HTTP by `seed-server` (see [server-and-docker.md](server-and-docker.md)), byte for byte the same
-answers. The longer reference, in Chinese, is [`docs/MCP.md`](../../../docs/MCP.md).
+answers. The longer reference, in Chinese, is [`docs/MCP.md`](../../../../docs/MCP.md).
 
 The server is offline: no network, no subprocess, nothing written except a private scratch directory that
 `validate_zone_files` uses and removes. All paths are relative to `--root`, the pack root you trust.
@@ -107,7 +107,7 @@ JSON object, so a client that reads only text can use them; `structuredContent` 
 
 The ids come from `zone_id` alone: NPC `npc-<zone_id>-keeper`, quest `q-<zone_id>-intro`, flag `<zone_id>` with `-`
 replaced by `_` plus `_intro_done` (`z_` in front when it starts with a digit). `name` and `en_name` may not contain
-`=`. The files are template text: replace it with your own. `skills/the-seed/scripts/new_zone.py` writes them to disk
+`=`. The files are template text: replace it with your own. `kernel/skills/the-seed-kernel/scripts/new_zone.py` writes them to disk
 through `theseed.fs.SaveRoot` (exclusively, never through a link or a junction; see [SKILL.md](../SKILL.md)).
 
 `validate_zone_files` with the scaffold's `files` and `world_pack` answered `ok: true`. With `smell:` renamed to

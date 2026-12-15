@@ -2,7 +2,7 @@
 
 `kernel/runtime/` 與 `scripts/` 的參考實作，拆成十一個各自獨立的套件（distribution），共用 `theseed` 命名空間（PEP 420：`src/theseed/` 底下沒有 `__init__.py`）。只依賴標準函式庫與 PyYAML，需要 Python 3.11+。全部套件同一個版號（現在是 `0.1.0`）。
 
-給 AI 代理（與人）的完整操作說明在 [`skills/the-seed/SKILL.md`](../../skills/the-seed/SKILL.md)（世界包格式、驗證訊息、回合引擎、模型設定、記憶與存檔、MCP、伺服器、貢獻規則；`tests/test_skill_docs.py` 對照程式檢查它）。
+給 AI 代理（與人）的完整操作說明在 [`kernel/skills/the-seed-kernel/SKILL.md`](../../kernel/skills/the-seed-kernel/SKILL.md)（世界包格式、驗證訊息、回合引擎、模型設定、記憶與存檔、MCP、伺服器、貢獻規則；`tests/test_skill_docs.py` 對照程式檢查它）。
 
 | 套件 | 模組 | 負責 |
 | :--- | :--- | :--- |
