@@ -56,7 +56,10 @@ def open_beneath(root, parts, directory: bool = False, create: bool = False, dir
             except FileNotFoundError:
                 if not (create and want_dir):
                     raise
-                os.mkdir(part, dir_mode, dir_fd=fd)
+                try:
+                    os.mkdir(part, dir_mode, dir_fd=fd)
+                except FileExistsError:     # made by someone else meanwhile: opened as found (a link is still refused)
+                    pass
                 nxt = os.open(part, flags, dir_fd=fd)
             os.close(fd)
             fd = nxt

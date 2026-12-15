@@ -8,10 +8,12 @@
 # Packs is the world-pack root (read only at /packs), Config a directory that may hold server.json (read only at /config),
 # Data the one writable directory (/data: the token, later the saves). All three must already exist: every missing one is
 # listed and nothing is started. Data keeps the token, and on Docker Desktop a file the container writes there takes the
-# directory's own access list, so Data must be yours alone: an entry that lets anyone but you, SYSTEM and Administrators
-# read it (Everyone, Users, Authenticated Users, ...) is refused with the one icacls command that fixes it (by SID, so it
-# works in any language: inherited entries off, explicit ones of those readers removed, full control for you, SYSTEM and
-# Administrators), and -ProtectData runs that command first. The paths are handed to Docker Desktop as /c/...
+# directory's own access list, so Data must be yours alone, and so must Data\secrets and Data\secrets\token when they
+# are there already: an allow entry that lets anyone but you, SYSTEM and Administrators read or change one of them
+# (Everyone, Users, Authenticated Users, ...; a write-only one counts) is refused with the icacls commands that fix it (by
+# SID, so they work in any language: for Data inherited entries off, explicit ones of those accounts removed, full
+# control for you, SYSTEM and Administrators; for the secrets directory or the token with entries of its own, /reset
+# back to what it inherits from Data), and -ProtectData runs them first. The paths are handed to Docker Desktop as /c/...
 # (C:\... converted). The image is built from this checkout when it is not there yet (SEED_IMAGE names it), the container
 # is published on 127.0.0.1:SEED_PORT (default 8765), and the token's fingerprint is printed with where to read the token
 # itself. -Down runs docker compose down --remove-orphans: it needs none of the three directories, which may be gone.
@@ -116,24 +118,28 @@ if ($missing.Count -gt 0) {
     exit 2
 }
 
-# Data keeps the token: nobody but you, SYSTEM and Administrators may read it or what it will hold.
+# Data keeps the token: nobody but you, SYSTEM and Administrators may read or change it, what it holds, or the token.
 $DataPath = (Resolve-Path -LiteralPath $Data).ProviderPath
 $Me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $Grants = @("*${Me}:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F")
+$SecretsPath = Join-Path $DataPath "secrets"
+$TokenPath = Join-Path $SecretsPath "token"
+# What lets an account read or change a file or what a directory holds: read, write and append data (list, add a file,
+# add a directory), delete a child, delete, change the access list or the owner, and the generic rights that include
+# one of them (all, write, read).
+$Reach = 0x1 -bor 0x2 -bor 0x4 -bor 0x40 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000 -bor 0x40000000 -bor [int]::MinValue
 
-function Get-OtherReaders([string]$Path) {
-    # Who else an Allow entry of $Path's access list lets read (ReadData, generic read or generic all), the directory
-    # itself or what it will hold, besides you, SYSTEM, Administrators and CREATOR OWNER (whoever creates a file there:
-    # you): one object per SID, Explicit when one of its entries is the directory's own rather than inherited.
+function Get-Others([string]$Path) {
+    # Who else an Allow entry of $Path's access list lets read or change it ($Reach), $Path itself or what it will hold,
+    # besides you, SYSTEM, Administrators and CREATOR OWNER (whoever creates a file there: you): one object per SID,
+    # Explicit when one of its entries is $Path's own rather than inherited (as every entry is once inheritance is off).
     $mine = @($Me, "S-1-5-18", "S-1-5-32-544", "S-1-3-0")
     $found = [ordered]@{}
     $rules = (Get-Acl -LiteralPath $Path).GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
     foreach ($rule in $rules) {
         if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { continue }
-        $rights = [int]$rule.FileSystemRights
-        $reads = (($rights -band 1) -ne 0) -or (($rights -band 0x10000000) -ne 0) -or (($rights -band [int]::MinValue) -ne 0)
         $sid = $rule.IdentityReference.Value
-        if (-not $reads -or ($mine -contains $sid)) { continue }
+        if ((([int]$rule.FileSystemRights) -band $Reach) -eq 0 -or ($mine -contains $sid)) { continue }
         $found[$sid] = ($found.Contains($sid) -and $found[$sid]) -or (-not $rule.IsInherited)
     }
     return ,@($found.Keys | ForEach-Object { [pscustomobject]@{ Sid = $_; Explicit = $found[$_] } })
@@ -147,30 +153,60 @@ function Get-AccountName([string]$Sid) {
     }
 }
 
-try {
-    $others = Get-OtherReaders $DataPath
-} catch {
-    Stop-Script "the access list of $DataPath cannot be read ($($_.Exception.GetType().Name)); nothing was started"
+function Format-Command([string[]]$Arguments) {
+    return "icacls " + (($Arguments | ForEach-Object { if ($_ -like "/*") { $_ } else { "`"$_`"" } }) -join " ")
 }
-if ($others.Count -gt 0) {
-    # /inheritance:r drops the inherited entries, /remove:g the directory's own entries for those readers (when it has
-    # any), /grant:r gives you, SYSTEM and Administrators full control; what Data already holds inherits the result.
-    $removals = @($others | Where-Object { $_.Explicit } | ForEach-Object { "*$($_.Sid)" })
-    $arguments = @($DataPath, "/inheritance:r")
-    if ($removals.Count -gt 0) { $arguments += @("/remove:g") + $removals }
-    $arguments += @("/grant:r") + $Grants
-    $Fix = "icacls " + (($arguments | ForEach-Object { if ($_ -like "/*") { $_ } else { "`"$_`"" } }) -join " ")
+
+function Get-Exposure {
+    # Data, and the secrets directory and the token when they are there already, each with whoever else may read or
+    # change it and the icacls arguments that make it yours alone: for Data /inheritance:r drops the inherited entries,
+    # /remove:g its own entries for those accounts (when it has any), /grant:r gives you, SYSTEM and Administrators full
+    # control; for the secrets directory or the token with entries of its own (every entry is its own once its
+    # inheritance is off) /reset puts back what it inherits from Data, and one whose others are all inherited follows
+    # the fix above it (no arguments).
+    $exposed = @()
+    foreach ($path in @($DataPath, $SecretsPath, $TokenPath)) {
+        if ($path -ne $DataPath -and -not (Test-Path -LiteralPath $path)) { continue }
+        try {
+            $others = Get-Others $path
+        } catch {
+            Stop-Script "the access list of $path cannot be read ($($_.Exception.GetType().Name)); nothing was started"
+        }
+        if ($others.Count -eq 0) { continue }
+        $arguments = @()
+        if ($path -eq $DataPath) {
+            $removals = @($others | Where-Object { $_.Explicit } | ForEach-Object { "*$($_.Sid)" })
+            $arguments = @($path, "/inheritance:r")
+            if ($removals.Count -gt 0) { $arguments += @("/remove:g") + $removals }
+            $arguments += @("/grant:r") + $Grants
+        } elseif (@($others | Where-Object { $_.Explicit }).Count -gt 0) {
+            $arguments = @($path, "/reset")
+        }
+        $exposed += [pscustomobject]@{ Path = $path; Others = $others; Arguments = $arguments }
+    }
+    return ,$exposed
+}
+
+$exposed = Get-Exposure
+if ($exposed.Count -gt 0) {
+    $fixes = @($exposed | Where-Object { $_.Arguments.Count -gt 0 })
     if (-not $ProtectData) {
-        $who = ($others | ForEach-Object { "$(Get-AccountName $_.Sid) ($($_.Sid))" }) -join ", "
-        [Console]::Error.WriteLine("${Name}: $DataPath lets others read what it holds ($who), and the token is kept there; nothing was started.")
-        [Console]::Error.WriteLine("Make it yours alone (you, SYSTEM and Administrators) with this one command, or run again with -ProtectData:")
-        [Console]::Error.WriteLine("  $Fix")
+        foreach ($item in $exposed) {
+            $who = ($item.Others | ForEach-Object { "$(Get-AccountName $_.Sid) ($($_.Sid))" }) -join ", "
+            [Console]::Error.WriteLine("${Name}: $($item.Path) lets others read or change it ($who), and the token is kept there; nothing was started.")
+        }
+        $these = if ($fixes.Count -eq 1) { "this one command" } else { "these commands, in this order" }
+        [Console]::Error.WriteLine("Make it yours alone (you, SYSTEM and Administrators) with $these, or run again with -ProtectData:")
+        foreach ($item in $fixes) { [Console]::Error.WriteLine("  $(Format-Command $item.Arguments)") }
         exit 2
     }
-    $code = Invoke-Native icacls $arguments -Quiet
-    if ($code -ne 0) { Stop-Script "icacls could not change the access list of $DataPath (exit code $code); nothing was started" }
-    if ((Get-OtherReaders $DataPath).Count -gt 0) { Stop-Script "$DataPath still lets others read it after icacls; nothing was started" }
-    Write-Output "${Name}: made $DataPath yours alone: $Fix"
+    foreach ($item in $fixes) {
+        $code = Invoke-Native icacls $item.Arguments -Quiet
+        if ($code -ne 0) { Stop-Script "icacls could not change the access list of $($item.Path) (exit code $code); nothing was started" }
+    }
+    $left = Get-Exposure
+    if ($left.Count -gt 0) { Stop-Script "$($left[0].Path) still lets others read or change it after icacls; nothing was started" }
+    foreach ($item in $fixes) { Write-Output "${Name}: made $($item.Path) yours alone: $(Format-Command $item.Arguments)" }
 }
 Assert-Docker
 

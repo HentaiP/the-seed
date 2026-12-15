@@ -254,7 +254,10 @@ The lamp warden has no persona: AMBIENT, so `record` returned `None` and kept no
   (returns the warnings; raises `PackChanged`, whose `changes` lists the files, or `SaveError`).
   `pack_lock(reads)` turns `PackRoot.record_reads()` into the lock.
 - `SaveRoot.open(path, *, create=False)` is the one writable root: directories 0700, files 0600, atomic replace
-  (`write_atomic`), append, no links followed.
+  (`write_atomic`), append (a file with more than one hard link is refused before it is changed), `lock(rel, *,
+  timeout)` (a cross-process lock file), `publish(rel, data)` (a new file, whole and exclusive: `FileExistsError` when
+  the name is taken), `read_private(rel, *, limit)` (`PermissionError` unless the file and its directories are this
+  user's alone), no links followed.
 
 ## Models: `theseed.llm`
 

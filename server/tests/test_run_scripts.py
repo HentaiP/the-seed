@@ -394,6 +394,54 @@ class PowerShellScript(ScriptCase):
         self.assertFalse(readers(inside) & {EVERYONE, USERS, AUTHENTICATED})   # what it held before follows
         self.assertFalse(readers(self.dirs["data"] / "secrets" / "token") & {EVERYONE, USERS, AUTHENTICATED})
 
+    def test_a_data_directory_others_can_change_starts_nothing(self):
+        """An entry that lets others write, delete or re-permission what Data holds is refused as a reading one is."""
+        for sid, rights in ((USERS, "(OI)(CI)W"), (AUTHENTICATED, "(OI)(CI)(DC)"), (EVERYONE, "(WDAC)")):
+            with self.subTest(sid=sid, rights=rights):
+                self.protect_baseline()
+                icacls(str(self.dirs["data"]), "/grant", f"*{sid}:{rights}")
+                self.refused(sid, self.fix(sid))
+
+    def test_a_secrets_directory_or_token_others_can_use_starts_nothing(self):
+        """Data is yours alone but the secrets directory or the token already in it is not (an entry of its own, or its
+        inheritance off): refused with the /reset that gives it back what it inherits from Data."""
+        secrets = self.dirs["data"] / "secrets"
+        secrets.mkdir()
+        token = secrets / "token"
+        token.write_bytes(TOKEN)
+        for path, change, sid in ((secrets, ["/grant", f"*{EVERYONE}:(OI)(CI)R"], EVERYONE),
+                                  (token, ["/grant", f"*{USERS}:W"], USERS),
+                                  (token, ["/inheritance:d", "/grant", f"*{AUTHENTICATED}:M"], AUTHENTICATED)):
+            with self.subTest(path=path.name, change=change):
+                icacls(str(path), *change)
+                try:
+                    before = readers(path)
+                    code, out, err, calls = self.run_script(self.start_args())
+                    self.assertEqual(code, 2, out + err)
+                    self.assertIn(f"{path} lets others read or change it", err)
+                    self.assertIn(f"({sid})", err)
+                    self.assertIn(f'\n  icacls "{path}" /reset\n', err.replace("\r\n", "\n"))
+                    self.assertNotIn(f'icacls "{self.dirs["data"]}"', err)          # Data itself is fine
+                    self.assertEqual(calls, [])
+                    self.assertEqual(readers(path), before)                         # nothing was changed
+                finally:
+                    icacls(str(path), "/reset")
+        self.assertEqual(self.run_script(self.start_args(), image="present")[0], 0)
+
+    def test_protect_data_makes_the_secrets_yours_alone_too(self):
+        data = self.shared_data()                                        # Everyone, inherited
+        secrets = data / "secrets"
+        secrets.mkdir()
+        token = secrets / "token"
+        token.write_bytes(TOKEN)
+        icacls(str(token), "/inheritance:d", "/grant", f"*{USERS}:M")    # entries of its own, inheritance off
+        code, out, err, calls = self.run_script([*self.start_args(), "-ProtectData"])
+        self.check_started(code, out, err, calls)
+        self.assertIn("made " + str(data) + " yours alone: " + self.fix(), out)
+        self.assertIn(f'made {token} yours alone: icacls "{token}" /reset', out)
+        for path in (data, secrets, token):
+            self.assertFalse(readers(path) & {EVERYONE, USERS, AUTHENTICATED}, path)
+
     def test_protect_data_does_not_go_with_down(self):
         code, _, err, calls = self.run_script(["-Down", "-ProtectData"])
         self.assertEqual(code, 2)

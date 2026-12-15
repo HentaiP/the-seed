@@ -216,6 +216,14 @@ if _LOADED:        # pragma: no cover - exercised on Windows only
         _advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW, wintypes.BOOL, ctypes.c_void_p,
         wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.ULONG))
 
+    class ACL_SIZE_INFORMATION(ctypes.Structure):
+        _fields_ = [("AceCount", wintypes.DWORD), ("AclBytesInUse", wintypes.DWORD), ("AclBytesFree", wintypes.DWORD)]
+
+    _GetAclInformation = _prototype(_advapi32.GetAclInformation, wintypes.BOOL, ctypes.c_void_p, ctypes.c_void_p,
+                                    wintypes.DWORD, ctypes.c_int)
+    _GetAce = _prototype(_advapi32.GetAce, wintypes.BOOL, ctypes.c_void_p, wintypes.DWORD,
+                         ctypes.POINTER(ctypes.c_void_p))
+
     # ------------------------------------------------------------------ errors
 
     _STATUS_ERRNO = {0xC0000034: errno.ENOENT, 0xC000003A: errno.ENOENT, 0xC0000056: errno.ENOENT,
@@ -355,27 +363,85 @@ if _LOADED:        # pragma: no cover - exercised on Windows only
 
     _SECURITY: dict[bool, ctypes.c_void_p] = {}
 
-    def current_user_sid() -> str:
-        """The SID of the user this process runs as, as a string."""
+    def _sid_text(sid: int) -> str:
+        text = ctypes.c_void_p()
+        if not _ConvertSidToStringSidW(sid, ctypes.byref(text)):
+            raise _last_error()
+        try:
+            return ctypes.wstring_at(text.value)
+        finally:
+            _LocalFree(text)
+
+    def _token_sid(info_class: int) -> str:
+        """The SID a token information class of this process names first (TokenUser, TokenOwner), as a string."""
         token = wintypes.HANDLE()
         if not _OpenProcessToken(_GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(token)):
             raise _last_error()
         try:
             size = wintypes.DWORD()
-            _GetTokenInformation(token, TokenUser, None, 0, ctypes.byref(size))
+            _GetTokenInformation(token, info_class, None, 0, ctypes.byref(size))
             buffer = ctypes.create_string_buffer(size.value)
-            if not _GetTokenInformation(token, TokenUser, buffer, size, ctypes.byref(size)):
+            if not _GetTokenInformation(token, info_class, buffer, size, ctypes.byref(size)):
                 raise _last_error()
-            sid = ctypes.c_void_p.from_buffer(buffer).value
-            text = ctypes.c_void_p()
-            if not _ConvertSidToStringSidW(sid, ctypes.byref(text)):
-                raise _last_error()
-            try:
-                return ctypes.wstring_at(text.value)
-            finally:
-                _LocalFree(text)
+            return _sid_text(ctypes.c_void_p.from_buffer(buffer).value)
         finally:
             _CloseHandle(token)
+
+    def current_user_sid() -> str:
+        """The SID of the user this process runs as, as a string."""
+        return _token_sid(TokenUser)
+
+    TokenOwner = 4
+    INHERIT_ONLY_ACE = 0x08
+    _ALLOW_TYPES = {0, 9}                       # ACCESS_ALLOWED_ACE, ACCESS_ALLOWED_CALLBACK_ACE: the SID at offset 8
+    _OBJECT_ALLOW_TYPES = {5, 11}               # their object forms: never on a file system, refused if they are
+    #: What lets another account read or change a file or what a directory holds: read, write and append data, delete,
+    #: change the access list or the owner, and the generic rights that include them.
+    _REACH = (0x0001 | 0x0002 | 0x0004 | 0x00010000 | 0x00040000 | 0x00080000 | 0x10000000 | 0x40000000
+              | 0x80000000)
+    _TRUSTED = {"S-1-5-18", "S-1-5-32-544"}    # SYSTEM, Administrators
+
+    def privacy_problem(handle: Handle) -> str | None:
+        """Why what `handle` is open on is not this user's alone (None when it is): owned by another account than the
+        user or the owner this process gives what it makes, no access list at all, or an allow entry that lets an
+        account other than those, SYSTEM and Administrators read or change it."""
+        descriptor = ctypes.c_void_p()
+        owner, group, dacl, sacl = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+        with reopen(handle, READ_CONTROL | FILE_READ_ATTRIBUTES) as readable:
+            code = _GetSecurityInfo(readable.value, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                    ctypes.byref(owner), ctypes.byref(group), ctypes.byref(dacl), ctypes.byref(sacl),
+                                    ctypes.byref(descriptor))
+        if code:
+            raise _error(_WIN32_ERRNO.get(code), code)
+        try:
+            mine = {current_user_sid(), _token_sid(TokenOwner)}
+            found = _sid_text(owner.value)
+            if found not in mine:
+                return f"it is owned by another account ({found})"
+            if not dacl.value:
+                return "it has no access list, which lets everyone in"
+            size = ACL_SIZE_INFORMATION()
+            if not _GetAclInformation(dacl.value, ctypes.byref(size), ctypes.sizeof(size), 2):     # AclSizeInformation
+                raise _last_error()
+            for index in range(size.AceCount):
+                ace = ctypes.c_void_p()
+                if not _GetAce(dacl.value, index, ctypes.byref(ace)):
+                    raise _last_error()
+                kind, flags = ctypes.c_ubyte.from_address(ace.value).value, ctypes.c_ubyte.from_address(ace.value + 1).value
+                if flags & INHERIT_ONLY_ACE:
+                    continue
+                if kind in _OBJECT_ALLOW_TYPES:
+                    return "its access list holds an object entry"
+                if kind not in _ALLOW_TYPES:
+                    continue
+                if not wintypes.DWORD.from_address(ace.value + 4).value & _REACH:
+                    continue
+                who = _sid_text(ace.value + 8)
+                if who not in mine | _TRUSTED:
+                    return f"its access list lets {who} read or change it"
+            return None
+        finally:
+            _LocalFree(descriptor)
 
     def private_security(directory: bool):
         """A security descriptor whose protected DACL grants the current user alone full access (inherited by what is
@@ -602,17 +668,21 @@ if _LOADED:        # pragma: no cover - exercised on Windows only
     def read(start: Handle, parts, limit: int) -> bytes:
         """At most `limit + 1` bytes of the regular file `start/parts...` (see open_file)."""
         with open_file(start, parts) as handle:
-            chunks, got, want = [], 0, limit + 1
-            buffer = ctypes.create_string_buffer(min(max(want, 1), 1 << 20))
-            while got < want:
-                count = wintypes.DWORD()
-                if not _ReadFile(handle.value, buffer, min(len(buffer), want - got), ctypes.byref(count), None):
-                    raise _last_error(parts[-1])
-                if not count.value:
-                    break
-                chunks.append(buffer.raw[:count.value])
-                got += count.value
-            return b"".join(chunks)
+            return read_open(handle, limit, parts[-1])
+
+    def read_open(handle: Handle, limit: int, name: str = "") -> bytes:
+        """At most `limit + 1` bytes of the file `handle` is open on, from where its position is."""
+        chunks, got, want = [], 0, limit + 1
+        buffer = ctypes.create_string_buffer(min(max(want, 1), 1 << 20))
+        while got < want:
+            count = wintypes.DWORD()
+            if not _ReadFile(handle.value, buffer, min(len(buffer), want - got), ctypes.byref(count), None):
+                raise _last_error(name)
+            if not count.value:
+                break
+            chunks.append(buffer.raw[:count.value])
+            got += count.value
+        return b"".join(chunks)
 
     # ------------------------------------------------------------------ writing below an open directory
 
@@ -663,9 +733,10 @@ if _LOADED:        # pragma: no cover - exercised on Windows only
         return _NtSetInformationFile(handle.value, ctypes.byref(status_block), ctypes.byref(data), ctypes.sizeof(data),
                                      info_class)
 
-    def rename_over(handle: Handle, name: str) -> None:
+    def rename_over(handle: Handle, name: str, *, replace: bool = True) -> None:
         """Rename the file open as `handle` to `name` in the directory it is in, replacing what is there (a bare name:
-        the rename never leaves that directory). POSIX semantics where the file system has them."""
+        the rename never leaves that directory). POSIX semantics where the file system has them. Without `replace` an
+        entry of that name stays and the rename fails (FileExistsError): a name given exclusively."""
         encoded = check_name(name).encode("utf-16-le", "surrogatepass")
         offset = FILE_RENAME_INFORMATION.FileName.offset
         buffer = (ctypes.c_char * max(offset + len(encoded), ctypes.sizeof(FILE_RENAME_INFORMATION)))()
@@ -673,8 +744,9 @@ if _LOADED:        # pragma: no cover - exercised on Windows only
         info.RootDirectory, info.FileNameLength = None, len(encoded)
         ctypes.memmove(ctypes.addressof(buffer) + offset, encoded, len(encoded))
         status = None
-        for info_class, flags in ((FileRenameInformationEx, FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_POSIX_SEMANTICS),
-                                  (FileRenameInformation, 1)):
+        for info_class, flags in ((FileRenameInformationEx,
+                                   (FILE_RENAME_REPLACE_IF_EXISTS if replace else 0) | FILE_RENAME_POSIX_SEMANTICS),
+                                  (FileRenameInformation, 1 if replace else 0)):
             info.Flags = flags
             status = _set_information(handle, info_class, buffer)
             if status >= 0:

@@ -148,6 +148,76 @@ class TokenTests(Running):
             self.start()
         self.assertNotIn("short", str(caught.exception))
 
+    def test_two_first_starts_at_once_agree_on_one_token(self):
+        """Two servers started together on a new data directory: one token is published, exclusively, and the other
+        start reads it back instead of writing its own over it."""
+        from theseed.fs import SaveRoot
+        made, barrier, real = [], threading.Barrier(2), tokens.secrets.token_urlsafe
+
+        def together(size):
+            value = real(size)
+            barrier.wait(10)                    # both have read "no token yet" and made one before either is written
+            return value
+        results = []
+
+        def start():
+            with SaveRoot.open(self.base / "data", create=True) as data:
+                results.append(tokens.load_or_create(data))
+        with mock.patch.object(tokens.secrets, "token_urlsafe", side_effect=together):
+            threads = [threading.Thread(target=start) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(30)
+        self.assertEqual(len(results), 2)
+        written = (self.base / "data" / "secrets" / "token").read_text(encoding="ascii")
+        self.assertEqual({token for token, _ in results}, {written})            # one token, the one in the file
+        self.assertEqual(sorted(fresh for _, fresh in results), [False, True])  # one made it, one read it
+        self.assertEqual(sorted(p.name for p in (self.base / "data" / "secrets").iterdir()), ["token"])
+
+    @unittest.skipIf(WINDOWS, "POSIX modes and owners (the Windows ACL test is below)")
+    def test_a_token_others_could_read_or_change_is_refused(self):
+        self.start()
+        self.server.server_close()
+        self.app.close()
+        token_file = self.base / "data" / "secrets" / "token"
+        for path, mode in ((token_file, 0o644), (token_file, 0o620), (token_file.parent, 0o755), (token_file.parent, 0o770)):
+            with self.subTest(path=path.name, mode=oct(mode)):
+                before = stat.S_IMODE(path.stat().st_mode)
+                path.chmod(mode)
+                try:
+                    with self.assertRaises(tokens.TokenError) as caught:
+                        start(Settings(root=EXAMPLE, data=self.base / "data", checkout=REPO, port=0).check(), log=io.StringIO())
+                finally:
+                    path.chmod(before)
+                self.assertIn("private", str(caught.exception))
+                self.assertNotIn(token_file.read_text(encoding="ascii"), str(caught.exception))
+        with mock.patch("os.geteuid", return_value=os.geteuid() + 1):          # another user's token
+            with self.assertRaises(tokens.TokenError):
+                start(Settings(root=EXAMPLE, data=self.base / "data", checkout=REPO, port=0).check(), log=io.StringIO())
+
+    @unittest.skipUnless(WINDOWS, "a Windows access list")
+    def test_a_token_whose_access_list_lets_others_in_is_refused(self):
+        self.start()
+        self.server.server_close()
+        self.app.close()
+        token_file = self.base / "data" / "secrets" / "token"
+        for grant in ("*S-1-1-0:R", "*S-1-5-32-545:W", "*S-1-5-11:M", "*S-1-1-0:(WDAC)"):
+            with self.subTest(grant=grant):
+                subprocess.run(["icacls", str(token_file), "/grant", grant], capture_output=True, check=True)
+                try:
+                    with self.assertRaises(tokens.TokenError) as caught:
+                        start(Settings(root=EXAMPLE, data=self.base / "data", checkout=REPO, port=0).check(), log=io.StringIO())
+                    self.assertIn("private", str(caught.exception))
+                finally:
+                    subprocess.run(["icacls", str(token_file), "/remove:g", grant.split(":")[0]], capture_output=True,
+                                   check=True)
+        server, app, made = start(Settings(root=EXAMPLE, data=self.base / "data", checkout=REPO, port=0).check(),
+                                  log=io.StringIO())                            # private again: used
+        server.server_close()
+        app.close()
+        self.assertFalse(made)
+
     def test_the_comparison_takes_the_whole_token(self):
         self.assertTrue(tokens.matches("a" * 40, "a" * 40))
         for given in (None, "", "a" * 39, "a" * 41, "b" + "a" * 39, "a" * 40 + "é"):

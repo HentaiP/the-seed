@@ -364,6 +364,143 @@ class PinnedSaveTests(TempSave):
         self.assertEqual(list(decoy.iterdir()), [])
 
 
+WINDOWS = os.name == "nt"
+
+
+def fallback():
+    """The patches that make SaveRoot.open choose the fallback backend."""
+    return (mock.patch.object(_posix, "HAVE_DIR_FD", False), mock.patch.object(_windows, "available", lambda: False))
+
+
+class PublishTests(TempSave):
+    """`publish` gives a name exclusively and whole: never over what is there, never a part of the data."""
+
+    def check(self, save: SaveRoot, where: Path) -> None:
+        save.publish("secrets/token", b"first")
+        self.assertEqual(save.read_bytes("secrets/token", limit=10), b"first")
+        with self.assertRaises(FileExistsError):
+            save.publish("secrets/token", b"second")
+        self.assertEqual((where / "secrets" / "token").read_bytes(), b"first")             # never replaced
+        self.assertEqual(sorted(p.name for p in (where / "secrets").iterdir()), ["token"])  # no temporary left
+        if SYMLINKS:
+            os.symlink(self.base / "elsewhere", where / "secrets" / "dangling")
+            with self.assertRaises(FileExistsError):
+                save.publish("secrets/dangling", b"x")
+            self.assertFalse(os.path.lexists(self.base / "elsewhere"))              # nothing written through it
+
+    def test_a_name_is_published_once(self):
+        self.check(self.opened(self.base / "save", create=True), self.base / "save")
+
+    def test_the_fallback_backend_publishes_once_too(self):
+        patches = fallback()
+        with patches[0], patches[1]:
+            save = self.opened(self.base / "save", create=True)
+            self.assertEqual(save.backend, "fallback")
+            self.check(save, self.base / "save")
+
+    def test_a_directory_made_by_someone_else_meanwhile_is_used(self):
+        """Two writers making the same new directory at once: the one that finds it made opens it as found."""
+        real = os.mkdir
+
+        def raced(path, *args, **kw):
+            real(path, *args, **kw)             # the other writer was first
+            return real(path, *args, **kw)      # FileExistsError
+        for name, patches in (("this system", ()), ("fallback", fallback())):
+            with self.subTest(backend=name):
+                where = self.base / name
+                for patch in patches:
+                    patch.start()
+                try:
+                    save = self.opened(where, create=True)
+                    with mock.patch("os.mkdir", side_effect=raced):
+                        if save.handle is None:
+                            save.write_atomic("a/b/c", b"data")
+                            save.publish("d/e", b"data")
+                finally:
+                    for patch in patches:
+                        patch.stop()
+                if save.handle is None:
+                    self.assertEqual((where / "a" / "b" / "c").read_bytes(), b"data")
+                    self.assertEqual((where / "d" / "e").read_bytes(), b"data")
+
+
+class PrivateReadTests(TempSave):
+    """`read_private` reads a file only while it and its directories are this user's alone."""
+
+    def made(self, where: Path) -> SaveRoot:
+        save = self.opened(where, create=True)
+        save.publish("secrets/token", b"secret")
+        return save
+
+    @unittest.skipIf(WINDOWS, "POSIX owners and modes (the Windows access list test is below)")
+    def test_a_file_or_directory_others_may_use_is_refused(self):
+        for name, patches in (("this system", ()), ("fallback", fallback())):
+            for target, bad in (("secrets/token", 0o640), ("secrets/token", 0o602), ("secrets", 0o750),
+                                ("secrets", 0o701)):
+                with self.subTest(backend=name, target=target, mode=oct(bad)):
+                    where = self.base / f"{name}-{target.replace('/', '-')}-{bad:o}"
+                    for patch in patches:
+                        patch.start()
+                    try:
+                        save = self.made(where)
+                        self.assertEqual(save.read_private("secrets/token", limit=10), b"secret")
+                        (where / target).chmod(bad)
+                        with self.assertRaises(PermissionError) as caught:
+                            save.read_private("secrets/token", limit=10)
+                        self.assertIn(target, str(caught.exception))
+                        self.assertIn(f"{bad:04o}", str(caught.exception))
+                        with mock.patch("os.geteuid", return_value=os.geteuid() + 1):
+                            with self.assertRaises(PermissionError) as caught:
+                                save.read_private("secrets/token", limit=10)
+                            self.assertIn("owned by another user", str(caught.exception))
+                    finally:
+                        for patch in patches:
+                            patch.stop()
+                        (where / target).chmod(0o700 if target == "secrets" else 0o600)
+
+    @unittest.skipUnless(WINDOWS, "a Windows access list")
+    def test_an_access_list_that_lets_others_in_is_refused(self):
+        import subprocess
+        save = self.made(self.base / "save")
+        for target in ("secrets", "secrets/token"):
+            grants = ["*S-1-1-0:R", "*S-1-5-32-545:W", "*S-1-5-11:M", "*S-1-1-0:(WDAC)"]
+            if target == "secrets":
+                grants.append("*S-1-5-32-545:(OI)(IO)F")
+            for grant in grants:
+                with self.subTest(target=target, grant=grant):
+                    path = str(self.base / "save" / target)
+                    subprocess.run(["icacls", path, "/grant", grant], capture_output=True, check=True)
+                    try:
+                        if "(IO)" in grant:         # inherit-only: it gives nothing on the directory itself
+                            self.assertEqual(save.read_private("secrets/token", limit=10), b"secret")
+                            continue
+                        with self.assertRaises(PermissionError) as caught:
+                            save.read_private("secrets/token", limit=10)
+                        self.assertIn(target, str(caught.exception))
+                    finally:
+                        subprocess.run(["icacls", path, "/remove:g", grant.split(":")[0]], capture_output=True,
+                                       check=True)
+        self.assertEqual(save.read_private("secrets/token", limit=10), b"secret")
+
+    def test_what_is_not_a_private_regular_file_is_not_read(self):
+        save = self.made(self.base / "save")
+        with self.assertRaises(FileNotFoundError):
+            save.read_private("secrets/missing", limit=10)
+        with self.assertRaises(OSError) as caught:
+            save.read_private("secrets/token", limit=3)
+        self.assertEqual(caught.exception.errno, errno.EFBIG)
+        (self.base / "save" / "secrets" / "dir").mkdir(mode=0o700)
+        with self.assertRaises(OSError):
+            save.read_private("secrets/dir", limit=10)
+        if SYMLINKS:
+            os.symlink(self.base / "save" / "secrets" / "token", self.base / "save" / "secrets" / "link")
+            with self.assertRaises(OSError):
+                save.read_private("secrets/link", limit=10)
+            os.symlink(self.base / "save" / "secrets", self.base / "save" / "linked")
+            with self.assertRaises(OSError):
+                save.read_private("linked/token", limit=10)
+
+
 class FallbackSaveTests(TempSave):
     """Without descriptor-relative calls the same operations are made by path, every component looked at first."""
 

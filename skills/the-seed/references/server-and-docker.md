@@ -72,8 +72,17 @@ request body`. Every error answer closes the connection, so bytes left unread ar
 
 ## The token
 
-- Made on the first start (`secrets.token_urlsafe(32)`, 43 characters), written to `DATA/secrets/token` through
-  `SaveRoot` (directory 0700, file 0600; on Windows an owner-only DACL), reused on every later start.
+- Made on the first start (`secrets.token_urlsafe(32)`, 43 characters), written whole to a temporary file through
+  `SaveRoot` (directory 0700, file 0600; on Windows an owner-only DACL) and published as `DATA/secrets/token` only if
+  no token is there yet (`SaveRoot.publish`: a hard link on POSIX, a rename that replaces nothing on Windows). Of two
+  servers started at once on a new data directory one token wins; the other start reads it back.
+- Reused on every later start only while it is private (`SaveRoot.read_private`): on POSIX the file and `secrets/`
+  owned by the server's uid with no permission for group or others (`mode & 077 == 0`); on Windows owned by the current
+  user, with no allow entry that lets anyone but the user, SYSTEM and Administrators read or change them. Otherwise
+  the start stops (exit 2), without the token, with: `secrets/token below the data directory is not private to the
+  server's user (secrets/token: its group or others have permissions on it (mode 0644)): make it yours alone (the
+  directory 0700 and the file 0600; on Windows nobody but you, SYSTEM and Administrators), or remove it and a new one is
+  made on the next start`.
 - The file holds the token alone, without a line end, so its SHA-256 is the fingerprint; the log and the run scripts
   show its first 8 hex digits and never the token.
 - Send it as `Authorization: Bearer <token>`; it is compared in constant time.
@@ -178,11 +187,13 @@ The directories can also come from `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` (
 
    With `--protect-data` the script runs that command first: `run_linux.sh: made /path/to/data yours alone: chmod 700
    '/path/to/data'`. On Windows (Docker Desktop, where a file the container writes takes the folder's access list),
-   `run_windows.ps1` refuses a Data folder whose access list lets anyone but you, SYSTEM and Administrators read it,
-   names who, and prints one `icacls` command that fixes it, written with SIDs so it works in any language:
-   `icacls "<data>" /inheritance:r /grant:r "*<your SID>:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"`
-   (with `/remove:g` for readers that have entries of the folder's own). `-ProtectData` runs it, checks again, then
-   starts.
+   `run_windows.ps1` refuses a Data folder, or a `secrets` folder or token already in it, whose access list lets
+   anyone but you, SYSTEM and Administrators read or change it (read, write, append, delete, change its access list or
+   owner; a write-only entry counts too), names who, and prints the `icacls` commands that fix it, written with SIDs so
+   they work in any language: `icacls "<data>" /inheritance:r /grant:r "*<your SID>:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F"
+   "*S-1-5-32-544:(OI)(CI)F"` (with `/remove:g` for accounts that have entries of the folder's own), and
+   `icacls "<path>" /reset` for the `secrets` folder or the token when it has entries of its own (or its inheritance
+   off). `-ProtectData` runs them in that order, checks again, then starts.
 3. Builds the image from this checkout when `SEED_IMAGE` (default `the-seed/seed-server:0.1.0`) is not there yet.
 4. Runs `docker compose -f server/compose.yaml up -d` (port `SEED_PORT`, default 8765; on Windows the paths become the
    `/c/...` form Docker Desktop shares), waits for the health check, then prints the token's fingerprint and where to

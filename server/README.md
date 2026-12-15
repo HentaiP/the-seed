@@ -38,7 +38,7 @@ seed-server --root kernel/runtime/examples/mistweir --data ./seed-data
 - `--checkout`：提供範本與規格的 the-seed checkout（不是從 checkout 安裝時必給，同 `seed-mcp --checkout`）。
 - `--host`／`--port`：預設 `127.0.0.1:8765`。只在明確指定時才綁其他位址（容器裡是 `0.0.0.0`，由 compose 只發佈到主機的 `127.0.0.1`）。
 - `--config FILE`：JSON 設定檔，鍵只能是 `host`、`port`、`max_body_bytes`、`max_concurrency`、`max_connections`、`request_timeout_seconds`、`read_timeout_seconds`、`max_sessions`、`session_idle_seconds`、`health_cache_seconds`、`health_timeout_seconds`、`allowed_origins`；其他鍵一律拒收。命令列選項優先於設定檔。
-- `SIGTERM`、`SIGINT`、`SIGHUP`（Windows 是 Ctrl+Break）：不再接新請求，正在跑的跑完，結束碼 128 + 訊號編號。啟動失敗（根目錄不能用、token 檔壞了、設定不對）是 stderr 一行、結束碼 2。
+- `SIGTERM`、`SIGINT`、`SIGHUP`（Windows 是 Ctrl+Break）：不再接新請求，正在跑的跑完，結束碼 128 + 訊號編號。啟動失敗（根目錄不能用、token 檔壞了或不是私有的、設定不對）是 stderr 一行、結束碼 2。
 
 ## 路由
 
@@ -52,7 +52,7 @@ seed-server --root kernel/runtime/examples/mistweir --data ./seed-data
 
 ## 認證與限制
 
-- **token**：第一次啟動時產生（`secrets.token_urlsafe(32)`），寫進 `<data>/secrets/token`，之後每次啟動沿用。檔案裡只有 token 本身（沒有換行），所以檔案的 SHA-256 就是它的指紋；日誌與啟動腳本只顯示指紋的前 8 個十六進位字，從不顯示 token。請求以 `Authorization: Bearer <token>` 帶上，比對用固定時間的 `hmac.compare_digest`。換 token：刪掉檔案再重啟。
+- **token**：第一次啟動時產生（`secrets.token_urlsafe(32)`），先完整寫進一個暫存檔，再以「名稱還沒被占用才成立」的方式發布成 `<data>/secrets/token`（`SaveRoot.publish`：POSIX 是硬連結，Windows 是不取代任何東西的改名）：兩個伺服器同時在新的 data 目錄第一次啟動，只有一個的 token 成立，另一個讀回那一個。之後每次啟動沿用，但只在它仍是私有的時候（`SaveRoot.read_private`）：POSIX 上 token 與 `secrets` 目錄都屬於伺服器的使用者、群組與其他人沒有任何權限（`mode & 077` 為 0）；Windows 上都屬於目前使用者，存取清單沒有讓你、`SYSTEM`、`Administrators` 以外的人讀取或修改的允許項目。不是私有的就不啟動（結束碼 2），那一行說出哪裡不私有、怎麼修（改回只有你能用，或刪掉讓下次啟動重新產生），不印 token。檔案裡只有 token 本身（沒有換行），所以檔案的 SHA-256 就是它的指紋；日誌與啟動腳本只顯示指紋的前 8 個十六進位字，從不顯示 token。請求以 `Authorization: Bearer <token>` 帶上，比對用固定時間的 `hmac.compare_digest`。換 token：刪掉檔案再重啟。
 - **Origin**：帶 `Origin` 標頭的請求（瀏覽器發出的）除非該來源在 `allowed_origins` 裡，一律 `403`，防 DNS rebinding；所有路由都一樣（`/health` 也是），而且在其他檢查之前。
 - **請求的邊界**：一個請求到哪裡結束，從不含糊：帶任何 `Transfer-Encoding` 的一律 `411`；`Content-Length` 不只一個、或不是純 ASCII 數字（`+2`、`2_0`、全形或其他文字的數字都算）的一律 `400`；會直接回答的無本文路由（`GET`／`HEAD /health`、`DELETE /mcp`）帶了本文就 `400`；任何錯誤回答都關閉連線，所以沒讀的位元組不會被當成下一個請求。
 - **大小**：先看 `Content-Length`：沒有就 `411`，超過 `max_body_bytes`（預設 1 MiB，與 stdio 一行的上限相同）就 `413`，本文一個位元組都不讀。`Content-Type` 必須是 `application/json`（否則 `415`），`Accept` 必須允許 `application/json`（否則 `406`）。
@@ -98,16 +98,16 @@ server/run_linux.sh down          # 停止並移除容器（run_mac.sh down；Wi
 
 三支腳本做同樣的事：**先檢查三個掛載來源，缺的全部列出來後停下**（結束碼 2，什麼都不啟動）；**再檢查 data 目錄是不是只有你能讀**（見下）；映像不存在就從這個 checkout 建（`SEED_IMAGE` 可以改名字）；`docker compose up -d`；等健康檢查有結果；最後印出 token 的指紋與 token 檔的位置（`<data>/secrets/token`，自己去讀，當成 `Authorization: Bearer <token>` 送出）。Windows 版把 `C:\…` 轉成 Docker Desktop 用的 `/c/…`。埠預設 8765，用 `SEED_PORT` 改。想先試試看：把 `kernel/runtime/examples/mistweir` 當成 packs 掛進去，`/health` 就會是 `ok`。
 
-**data 目錄必須只有你能讀。** token 放在 data 裡。容器裡的 token 是 0600、所在目錄 0700，但那是容器裡的權限：在 Docker Desktop for Windows 上，容器寫出的檔案在主機上直接沿用資料夾的存取清單（ACL），資料夾開放給誰，token 就開放給誰（實測過 `Everyone` 完全控制）。所以啟動前會先檢查：
+**data 目錄必須只有你能讀寫。** token 放在 data 裡。容器裡的 token 是 0600、所在目錄 0700，但那是容器裡的權限：在 Docker Desktop for Windows 上，容器寫出的檔案在主機上直接沿用資料夾的存取清單（ACL），資料夾開放給誰，token 就開放給誰（實測過 `Everyone` 完全控制）。所以啟動前會先檢查：
 
 - Linux／macOS：data 目錄的權限若讓群組或其他人能進入或讀取（`mode & 077` 不是 0），就拒絕啟動，結束碼 2，並印出修正它的那一行：`chmod 700 '<data>'`。加 `--protect-data` 時腳本自己先執行這一行再啟動。
-- Windows：data 目錄的 ACL 若有任何允許項目讓你、`SYSTEM`、`Administrators` 以外的人讀取（`Everyone`、`Users`、`Authenticated Users` 等等；繼承來的、只套用到之後建立的檔案的也算），就拒絕啟動，結束碼 2，並印出修正它的那一行：`icacls "<data>" /inheritance:r /grant:r "*<你的 SID>:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"`（用 SID 而不是帳戶名稱，任何語言的 Windows 都能用；資料夾裡已經有的檔案會跟著改用新的繼承）。加 `-ProtectData` 時腳本自己先執行這一行，再檢查一次才啟動。
+- Windows：data 目錄的 ACL，以及已經存在的 `secrets` 目錄與 token 檔的 ACL，若有任何允許項目讓你、`SYSTEM`、`Administrators` 以外的人讀取或修改（讀、寫、附加、刪除、改存取清單或擁有者；只能寫的也算；`Everyone`、`Users`、`Authenticated Users` 等等；繼承來的、只套用到之後建立的檔案的也算），就拒絕啟動，結束碼 2，並依序印出修正它們的指令：data 目錄是 `icacls "<data>" /inheritance:r /grant:r "*<你的 SID>:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"`（用 SID 而不是帳戶名稱，任何語言的 Windows 都能用；資料夾裡已經有的檔案會跟著改用新的繼承）；`secrets` 目錄或 token 檔有自己的項目（或關掉了繼承）時是 `icacls "<那個路徑>" /reset`，改回從 data 繼承。加 `-ProtectData` 時腳本自己依序執行這些指令，再檢查一次才啟動。
 
 **停止：** `run_linux.sh down`、`run_mac.sh down`、`run_windows.ps1 -Down` 執行 `docker compose -f server/compose.yaml down --remove-orphans`。compose 檔裡三個掛載變數是必填的，直接下 `docker compose down` 會因為沒設定它們而失敗；停止模式會自己給它們一個值（停止時不掛載任何東西，所以不必是真的目錄），三個目錄就算已經刪掉了也停得下來。
 
 **Windows PowerShell 5.1：** 輸出被轉向時（例如從別的程式或遠端執行），5.1 會把原生指令寫到 stderr 的每一行變成錯誤紀錄，在 `$ErrorActionPreference = "Stop"` 之下第一行就會讓腳本中止；docker 的建置與 compose 進度、還有「No such image」都寫在 stderr。所以 `run_windows.ps1` 的每一個原生指令（docker、icacls）都經過 `Invoke-Native`／`Get-NativeOutput`：只在那一次呼叫改用 `Continue`，stderr 照原文印出，成功與否只看結束碼；`Stop` 只留給 PowerShell 自己的 cmdlet。
 
-`server/tests/test_run_scripts.py` 用一個假的 `docker`（照真的 docker 的方式寫 stderr、照測試指定的結束碼結束）跑三支腳本：缺掛載、data 權限（Linux／macOS 的 mode，Windows 的 ACL，含 `-ProtectData` 之後資料夾裡原有的檔案）、建置與啟動的順序和參數、建置或啟動失敗、不健康、停止模式（三個目錄都刪掉了也一樣）。Windows 上用 `powershell.exe`（5.1）跑，有安裝 `pwsh` 也跑一次；CI 的三個平台都會跑它。
+`server/tests/test_run_scripts.py` 用一個假的 `docker`（照真的 docker 的方式寫 stderr、照測試指定的結束碼結束）跑三支腳本：缺掛載、data 權限（Linux／macOS 的 mode，Windows 的 ACL：讀取與修改、已經存在的 `secrets` 目錄與 token，含 `-ProtectData` 之後資料夾裡原有的檔案）、建置與啟動的順序和參數、建置或啟動失敗、不健康、停止模式（三個目錄都刪掉了也一樣）。Windows 上用 `powershell.exe`（5.1）跑，有安裝 `pwsh` 也跑一次；CI 的三個平台都會跑它。
 
 起來之後可以從主機檢查一遍（只用標準庫）：`python server/check_server.py --token-file <data>/secrets/token`（`--port` 預設 8765）會問 `/health`、確認沒帶 token 的請求被拒（這兩步沒照預期就停下，不會把 token 送給埠上的其他東西）、開一個 session、列出工具、驗證 `zones/zone-001`，全部照預期才是結束碼 0。CI 的 docker 工作就是這樣檢查映像的，另外也確認缺掛載來源與 data 開放給別人時都不會啟動，最後刪掉三個目錄再用 `run_linux.sh down` 停止。
 
@@ -118,4 +118,4 @@ python server/seed-server/tests/test_server.py
 python server/tests/test_run_scripts.py
 ```
 
-全部離線，伺服器在測試行程裡綁 `127.0.0.1` 的隨機埠：token 的產生與權限、每條路由的認證、健康檢查的語意、`501`、大小／型別／長度的拒收、session 的規則、並行與逾時、連線上限，以及與 stdio 逐位元組相同的回答。SDK 這邊的 `sdk/python/tests/test_import_direction.py` 另外檢查 SDK 沒有任何模組 import 伺服器或伺服器的依賴。
+全部離線，伺服器在測試行程裡綁 `127.0.0.1` 的隨機埠：token 的產生（兩個同時第一次啟動也只有一個）與私有檢查、每條路由的認證、健康檢查的語意、`501`、大小／型別／長度的拒收、session 的規則、並行與逾時、連線上限，以及與 stdio 逐位元組相同的回答。SDK 這邊的 `sdk/python/tests/test_import_direction.py` 另外檢查 SDK 沒有任何模組 import 伺服器或伺服器的依賴。

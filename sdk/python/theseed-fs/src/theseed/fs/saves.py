@@ -14,6 +14,13 @@ before a byte is written. A replace never changes the file it replaces, so it ne
 exclusive lock on a lock file while a block runs, across processes (flock on POSIX, a locked byte on Windows): what
 `theseed.memory` takes around every change of one NPC's files.
 
+`publish(rel, data)` makes a file that must not be replaced once it is there (the server's token): `data` is written
+whole to a new temporary file, which then gets the name only if nothing has it yet (a hard link on POSIX, a rename that
+replaces nothing on Windows), so a reader sees no file or all of it and of two writers at once exactly one succeeds.
+`read_private(rel)` reads a file only while it and the directories down to it are this user's alone (POSIX: owned by
+this user, no permission for group or others; Windows: owned by this user, no allow entry for anyone but the user,
+SYSTEM and Administrators). A directory another writer makes at the same moment is taken as found, never as an error.
+
 Everything a save holds is written through this class: `world.json` (`theseed.session`) and the NPC memory directories
 (`theseed.memory`). Nothing in a save is opened by a path handed out (`theseed.memory` keeps its search index in memory).
 
@@ -121,6 +128,17 @@ def _unlock(fd: int) -> None:
     fcntl.flock(fd, fcntl.LOCK_UN)
 
 
+def _posix_privacy(info: os.stat_result) -> str | None:
+    """Why a file or directory (its stat) is not this user's alone, None when it is: owned by another user, or with a
+    permission bit for its group or for others."""
+    if info.st_uid != os.geteuid():
+        return f"it is owned by another user (uid {info.st_uid})"
+    mode = stat.S_IMODE(info.st_mode)
+    if mode & 0o077:
+        return f"its group or others have permissions on it (mode {mode:04o})"
+    return None
+
+
 def _write_all(fd: int, data: bytes) -> None:
     view = memoryview(data)
     while view:
@@ -132,7 +150,7 @@ class SaveRoot(PackRoot):
     """A writable directory, opened once; everything below it is reached from it (see the module docstring).
 
     It reads like a PackRoot (`read_bytes`, `listdir`, `exists`, `kind`, `is_dir`) and adds the writes: `makedirs`,
-    `write_atomic`, `append`, `remove`, and `lock`. Paths are `/`-separated
+    `write_atomic`, `append`, `remove`, `lock` and `publish`, and the guarded read `read_private`. Paths are `/`-separated
     and relative to the root; `..`, `.`, empty components and separators are refused (OSError EINVAL). Close it when done
     (it is a context manager)."""
 
@@ -195,7 +213,10 @@ class SaveRoot(PackRoot):
             except FileNotFoundError:
                 if not create:
                     raise
-                os.mkdir(here, DIR_MODE)
+                try:
+                    os.mkdir(here, DIR_MODE)
+                except FileExistsError:     # made by someone else meanwhile: looked at as found
+                    pass
                 kind = _kind_of(os.lstat(here))
             if kind != "dir":
                 raise _refused(kind, part)
@@ -422,6 +443,131 @@ class SaveRoot(PackRoot):
                 _unlock(fd)
         finally:
             os.close(fd)
+
+    def publish(self, rel, data: bytes) -> None:
+        """Create the file `rel` holding `data`, exclusively and whole: `data` goes to a new private temporary file
+        first, which then gets the name only if nothing has that name yet (FileExistsError otherwise; the temporary is
+        removed either way). A reader finds no file or all of it, never a part, and of two writers exactly one
+        succeeds. POSIX: a hard link of the temporary (linkat); Windows: a rename that replaces nothing."""
+        self._live()
+        parts = _plain_parts(rel)
+        if not parts:
+            raise OSError(errno.EINVAL, "a file name is needed")
+        name = parts[-1]
+        if self.handle is not None:
+            with self._handle(parts[:-1], True) as directory:
+                for _ in range(16):
+                    try:
+                        created = _windows.create_file(directory, TEMP_PREFIX + os.urandom(6).hex() + ".tmp",
+                                                       private=True)
+                    except FileExistsError:
+                        continue
+                    break
+                else:
+                    raise OSError(errno.EEXIST, "cannot create a temporary file in the save directory")
+                fd = _windows.as_fd(created, os.O_WRONLY)
+                named = False
+                try:
+                    _write_all(fd, data)
+                    os.fsync(fd)
+                    _windows.rename_over(_windows.fd_handle(fd), name, replace=False)
+                    named = True
+                finally:
+                    if not named:
+                        try:
+                            _windows.delete(_windows.fd_handle(fd))
+                        except OSError:
+                            pass
+                    os.close(fd)
+            return
+        directory = None if self.fd is not None else self._fallback_dirs(parts[:-1], True)
+        dfd = self._dir(parts[:-1], True) if self.fd is not None else None
+
+        def at(entry: str):
+            return entry if dfd is not None else directory / entry
+        temporary = None
+        try:
+            for _ in range(16):
+                candidate = TEMP_PREFIX + os.urandom(6).hex() + ".tmp"
+                try:
+                    fd = os.open(at(candidate), _CREATE, FILE_MODE, dir_fd=dfd)
+                except FileExistsError:
+                    continue
+                temporary = candidate
+                break
+            else:
+                raise OSError(errno.EEXIST, "cannot create a temporary file in the save directory")
+            try:
+                _write_all(fd, data)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.link(at(temporary), at(name), src_dir_fd=dfd, dst_dir_fd=dfd)      # EEXIST when the name is taken
+        finally:
+            if temporary is not None:
+                try:
+                    os.unlink(at(temporary), dir_fd=dfd)
+                except OSError:
+                    pass
+            if dfd is not None:
+                os.close(dfd)
+
+    def read_private(self, rel, *, limit: int) -> bytes:
+        """The bytes of the regular file `rel` (at most `limit`, EFBIG otherwise), when it and every directory between
+        the root and it are this user's alone: on POSIX owned by this user with no permission for group or others, on
+        Windows owned by this user (or the owner this process gives what it makes) with no allow entry for anyone but
+        the user, SYSTEM and Administrators. PermissionError (its strerror says what is not private) otherwise."""
+        self._live()
+        parts = _plain_parts(rel)
+        if not parts:
+            raise OSError(errno.EINVAL, "a file name is needed")
+
+        def refuse(depth: int, problem: str | None) -> None:
+            if problem:
+                raise PermissionError(errno.EACCES, f"{'/'.join(parts[:depth])}: {problem}")
+        if self.handle is not None:                 # one walk: each directory looked at is the one the next is in
+            directory = _windows.reopen(self.handle)
+            try:
+                for depth, part in enumerate(parts[:-1], 1):
+                    below = _windows.walk(directory, [part])
+                    directory.close()
+                    directory = below
+                    refuse(depth, _windows.privacy_problem(directory))
+                with _windows.open_file(directory, [parts[-1]]) as handle:
+                    refuse(len(parts), _windows.privacy_problem(handle))
+                    data = _windows.read_open(handle, limit, parts[-1])
+            finally:
+                directory.close()
+        elif self.fd is None:                       # the fallback: every component looked at with lstat, then read
+            here = self.path
+            for depth, part in enumerate(parts, 1):
+                here = here / part
+                refuse(depth, _posix_privacy(os.lstat(here)))
+            return self.read_bytes(rel, limit=limit)
+        else:                                       # one walk by descriptor, each step fstat-ed as opened
+            base = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+            dfd = open_beneath(self, (), directory=True)
+            try:
+                for depth, part in enumerate(parts[:-1], 1):
+                    below = os.open(part, base | os.O_DIRECTORY, dir_fd=dfd)
+                    os.close(dfd)
+                    dfd = below
+                    refuse(depth, _posix_privacy(os.fstat(dfd)))
+                fd = os.open(parts[-1], base | getattr(os, "O_NONBLOCK", 0), dir_fd=dfd)
+            finally:
+                os.close(dfd)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    raise OSError(errno.EINVAL, "not a regular file")
+                refuse(len(parts), _posix_privacy(info))
+                with os.fdopen(fd, "rb", closefd=False) as f:
+                    data = f.read(limit + 1)
+            finally:
+                os.close(fd)
+        if len(data) > limit:
+            raise OSError(errno.EFBIG, f"larger than {limit} bytes")
+        return data
 
     def read_text(self, rel, *, limit: int) -> str:
         """The UTF-8 text of the regular file `rel`, at most `limit` bytes of it (OSError EFBIG when it is larger;

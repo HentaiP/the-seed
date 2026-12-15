@@ -1,10 +1,14 @@
 """The bearer token: made on the first start, kept in `<data>/secrets/token`, shown only by its fingerprint.
 
-The token is written through `theseed.fs.SaveRoot` (the directory 0700, the file 0600, by an atomic replace, never
-through a link; on Windows the same through an owner-only DACL) and read back the same way on every later start. The
-file holds the token and nothing else (no line end), so `sha256(<the file>)` is the token's fingerprint: what the log
-and the run scripts print is its first 8 hexadecimal digits, never the token itself. Requests are compared with it in
-constant time.
+The token is published through `theseed.fs.SaveRoot` (the directory 0700, the file 0600, never through a link; on
+Windows the same through an owner-only DACL) exclusively: it is written whole to a temporary file that gets the name
+only if no token is there yet, so of two servers started at once on a new data directory one publishes its token and
+the other reads that one back. On every later start it is read back only while it and its directory are the server's
+alone (POSIX: owned by the server's user, no permission for group or others; Windows: owned by this user, no access
+entry for anyone but the user, SYSTEM and Administrators): a token that others could read, change or replace is not a
+secret any more, and the start stops with a TokenError saying how to make it private again. The file holds the token
+and nothing else (no line end), so `sha256(<the file>)` is the token's fingerprint: what the log and the run scripts
+print is its first 8 hexadecimal digits, never the token itself. Requests are compared with it in constant time.
 """
 
 from __future__ import annotations
@@ -31,13 +35,26 @@ def fingerprint(token: str) -> str:
 
 
 def load_or_create(data: SaveRoot) -> tuple[str, bool]:
-    """(token, made now): the token of `data`, made (and written privately) when there is none yet."""
-    try:
-        raw = data.read_bytes(TOKEN_FILE, limit=512)
-    except FileNotFoundError:
-        token = secrets.token_urlsafe(TOKEN_BYTES)
-        data.write_atomic(TOKEN_FILE, token.encode("ascii"))
-        return token, True
+    """(token, made now): the token of `data` when it is private, or one made and published exclusively when there is
+    none yet (another start's, when it published first). TokenError when it is there but not private, or no token."""
+    for _ in range(2):
+        try:
+            raw = data.read_private(TOKEN_FILE, limit=512)
+        except FileNotFoundError:
+            token = secrets.token_urlsafe(TOKEN_BYTES)
+            try:
+                data.publish(TOKEN_FILE, token.encode("ascii"))
+            except FileExistsError:             # another start published its token first: that one is the token
+                continue
+            return token, True
+        except PermissionError as failure:
+            raise TokenError(f"{TOKEN_FILE} below the data directory is not private to the server's user "
+                             f"({failure.strerror}): make it yours alone (the directory 0700 and the file 0600; on "
+                             "Windows nobody but you, SYSTEM and Administrators), or remove it and a new one is made on "
+                             "the next start") from None
+        break
+    else:
+        raise TokenError(f"{TOKEN_FILE} below the data directory could not be published or read: start again")
     try:
         token = raw.decode("ascii").strip()
     except UnicodeDecodeError:
