@@ -297,8 +297,9 @@ flag_rules:                              # from the example pack
 rules apply in its own zone.
 
 A rule must be a mapping (an unconditional rule is `{}`), and one flag's rule may be defined in one quest only (other
-quests may still declare the same flag with `world_flag.<name> = true`). The number of NPCs a turn may put on stage is
-the largest `npc_present` list of the zone, and at least 3. `templates/quest.md` shows `flag_rules` as a commented-out,
+quests may still declare the same flag with `world_flag.<name> = true`). In planner mode the number of NPCs the plan
+may put on stage is the largest `npc_present` list of the zone, and at least 3; without a planner (`--no-plan`) the
+cast is every NPC who may appear now, with no such cap. `templates/quest.md` shows `flag_rules` as a commented-out,
 optional block.
 
 ## Rules across files

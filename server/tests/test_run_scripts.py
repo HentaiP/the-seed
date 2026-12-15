@@ -1817,6 +1817,15 @@ class BundleFiles(unittest.TestCase):
                 self.assertNotEqual(text, dockerfile) if not files else self.assertNotEqual(files, {})
                 self.assertTrue(unpinned_build_inputs(text, lambda name: files.get(name) or read(name)), label)
 
+    def test_the_readme_records_the_plain_open_of_the_token_in_its_known_limits(self):
+        """`server/README.md`, 已知限制: the shell launchers read the token with a plain open, so a FIFO swapped in by a
+        process inside the data directory can make them wait."""
+        text = (SERVER / "README.md").read_text(encoding="utf-8")
+        limits = text.split("## 已知限制", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("FIFO", limits)
+        self.assertIn("open", limits)
+        self.assertIn("token", limits)
+
     def test_the_health_check_asks_the_server_itself_never_a_proxy(self):
         """The image's health check asks the server's /health on the container's loopback directly: a proxy named by the
         container's environment (docker passes its client's proxy settings on) is never asked, so it can neither answer

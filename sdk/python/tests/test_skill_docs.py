@@ -221,10 +221,10 @@ def _parts(node) -> list[str | None]:
     return [None]
 
 
-def message_templates() -> list[re.Pattern]:
+def message_templates(sources: list[Path] | None = None) -> list[re.Pattern]:
     """Every string the SDK's source can write, as a pattern: its literal text, and any text where the code fills in."""
     patterns = {}
-    for path in SDK_SOURCES:
+    for path in (SDK_SOURCES if sources is None else sources):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
             if isinstance(node, (ast.Constant, ast.JoinedStr, ast.BinOp)):
                 parts = _parts(node)
@@ -335,6 +335,32 @@ class SkillDocs(unittest.TestCase):
         problems, checked = message_problems(table, message_templates())
         self.assertEqual(checked, 2)
         self.assertEqual(problems, ["the SDK writes no message like 'npcs/a.md: the card is too sad'"])
+
+    def test_the_world_pack_format_scopes_the_cast_cap_to_the_planner(self):
+        """`world-pack-format.md`: the cast cap (the largest `npc_present` list, at least 3) is the planner's `on_stage`
+        limit; without a planner (`--no-plan`) the writer may put every NPC who may appear now on stage."""
+        text = (SKILL / "references" / "world-pack-format.md").read_text(encoding="utf-8")
+        self.assertIn("In planner mode the number of NPCs", text)
+        self.assertIn("without a planner (`--no-plan`) the cast is every NPC who may appear now", " ".join(text.split()))
+
+    def test_the_probe_evidence_rule_applies_to_judge_verdicts_alone(self):
+        """`personas-and-probe.md`: the quote requirement is the judge's; a deterministic precheck FAIL (an empty reply,
+        an out-of-world word, magic the runtime rejects) carries no quote."""
+        text = (SKILL / "references" / "personas-and-probe.md").read_text(encoding="utf-8")
+        flat = " ".join(text.split())
+        self.assertIn("The evidence rule (judge-issued verdicts):", flat)
+        self.assertIn("every `PASS` and every `FAIL` the judge gives must quote the turn", flat)
+        self.assertIn("A `FAIL` from a deterministic precheck", flat)
+        self.assertIn("carries no quote", flat)
+
+    def test_the_token_message_quoted_in_the_troubleshooting_table_is_the_server_s_message(self):
+        """`SKILL.md` quotes the message of a token file holding no usable token as the server writes it, its
+        parenthetical included (or `...` in its place)."""
+        token_source = REPO / "server" / "seed-server" / "src" / "theseed_server" / "token.py"
+        rows = [m for m in quoted_messages((SKILL / "SKILL.md").read_text(encoding="utf-8"))
+                if "holds no usable token" in m]
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(any(t.fullmatch(rows[0]) for t in message_templates([token_source])), rows[0])
 
     def test_the_scaffold_answer_quoted_in_the_mcp_reference_is_the_one_the_tool_gives(self):
         """references/mcp.md shows how an answer of `scaffold_zone` begins (zone-002, 霧港): a change to a template or

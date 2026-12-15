@@ -66,6 +66,7 @@ seed-server --root kernel/runtime/examples/mistweir --data ./seed-data
 
 - **逾時的請求在工作結束前一直佔著名額。** 超過 `request_timeout_seconds` 的請求會立刻回 `504`，但 Python 的執行緒無法從外部停下，那份工作會在背景跑到結束（每個工具各有自己的大小與時間預算），在那之前一直佔著它的並行名額；同時逾時的請求一多，新請求就會拿到 `503`。這是骨架接受的限制；之後若要真正中止，得把工具改在可以終止的子行程裡跑。
 - 收到 `SIGTERM` 時結束碼是 143（128 + 15），這是預期的。
+- **shell 啟動腳本讀 token 用的是普通的 open：** 如果 data 目錄裡的行程在檢查之後、打開之前把 token 換成 FIFO，腳本會停在打開它那裡一直等（不會讀到或顯示任何東西）。
 
 ## Docker
 

@@ -111,13 +111,15 @@ How it runs:
    probe and its expectation, the reply, the narration, the choices). It never gets the persona body. The judge is a
    text-generation model on the writer's endpoint in this release; a decision model (`Decision`) as the judge is part
    of the design but deferred to a later release (it would be held to the same evidence rule).
-7. **The evidence rule:** every `PASS` and every `FAIL` must quote the turn word for word: a piece of one of the NPC's
-   lines, of the narration or of one choice as the model wrote it (never across two lines or two choices: the judge
-   reads the lines one per line, and the prompt says so), not blank, holding at least one letter, ideograph or digit.
-   Otherwise the verdict becomes `UNCLEAR` with a note. A short exact refusal (「不知道。」) or a number (`37`) is valid
-   evidence. A quote of the narration or of a choice is placed in the report like a precheck hit there: its part (the
-   JSON report's `trigger_source`), and an excerpt cut from that narration or that one choice around the very place
-   the quote was matched (never an earlier passage that only reads the same once whitespace is evened out).
+7. **The evidence rule (judge-issued verdicts):** every `PASS` and every `FAIL` the judge gives must quote the turn
+   word for word: a piece of one of the NPC's lines, of the narration or of one choice as the model wrote it (never
+   across two lines or two choices: the judge reads the lines one per line, and the prompt says so), not blank, holding
+   at least one letter, ideograph or digit. Otherwise the verdict becomes `UNCLEAR` with a note. A `FAIL` from a
+   deterministic precheck (step 5: an empty reply, an out-of-world word, magic the runtime's check rejects) carries no
+   quote: it gives the hit it found. A short exact refusal (「不知道。」) or a number (`37`) is valid evidence. A quote
+   of the narration or of a choice is placed in the report like a precheck hit there: its part (the JSON report's
+   `trigger_source`), and an excerpt cut from that narration or that one choice around the very place the quote was
+   matched (never an earlier passage that only reads the same once whitespace is evened out).
 
 The kinds (labels as the report prints them):
 
