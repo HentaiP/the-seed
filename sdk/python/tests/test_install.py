@@ -169,7 +169,7 @@ SENTINEL_TARGETS = {"package": "package", "src": "package/src", "dir": "package"
 class InstallCheckTests(unittest.TestCase):
     def fresh(self):
         """A new stand-in checkout, work directory, temporary directory and stand-in interpreter for one case."""
-        self.root = Path(tempfile.mkdtemp(prefix="seed-check-install-test-"))
+        self.root = Path(os.path.realpath(tempfile.mkdtemp(prefix="seed-check-install-test-")))   # the script reports physical paths
         self.addCleanup(shutil.rmtree, self.root, True)
         self.tree, self.work, self.tmp = self.root / "tree", self.root / "work", self.root / "tmp"
         self.stubs, self.log = self.root / "stubs", self.root / "pip.log"
@@ -444,7 +444,7 @@ class InstalledFromTests(unittest.TestCase):
     PACKAGES = ("theseed-core", "theseed-fs", "the-seed")
 
     def setUp(self):
-        self.root = Path(tempfile.mkdtemp(prefix="seed-installed-from-test-"))
+        self.root = Path(os.path.realpath(tempfile.mkdtemp(prefix="seed-installed-from-test-")))
         self.addCleanup(shutil.rmtree, self.root, True)
         self.site = self.root / "site"
         self.site.mkdir()
