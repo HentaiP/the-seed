@@ -524,7 +524,7 @@ class PrivateReadTests(TempSave):
         for target in ("secrets", "secrets/token"):
             grants = ["*S-1-1-0:R", "*S-1-5-32-545:W", "*S-1-5-11:M", "*S-1-1-0:(WDAC)"]
             if target == "secrets":
-                grants.append("*S-1-5-32-545:(OI)(IO)F")
+                grants += ["*S-1-5-32-545:(OI)(IO)F", "*S-1-5-32-545:(DC)"]     # (DC): delete what it holds, the token too
             for grant in grants:
                 with self.subTest(target=target, grant=grant):
                     path = str(self.base / "save" / target)

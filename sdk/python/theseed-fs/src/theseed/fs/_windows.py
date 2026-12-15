@@ -395,9 +395,10 @@ if _LOADED:        # pragma: no cover - exercised on Windows only
     INHERIT_ONLY_ACE = 0x08
     _ALLOW_TYPES = {0, 9}                       # ACCESS_ALLOWED_ACE, ACCESS_ALLOWED_CALLBACK_ACE: the SID at offset 8
     _OBJECT_ALLOW_TYPES = {5, 11}               # their object forms: never on a file system, refused if they are
-    #: What lets another account read or change a file or what a directory holds: read, write and append data, delete,
-    #: change the access list or the owner, and the generic rights that include them.
-    _REACH = (0x0001 | 0x0002 | 0x0004 | 0x00010000 | 0x00040000 | 0x00080000 | 0x10000000 | 0x40000000
+    #: What lets another account read or change a file or what a directory holds: read, write and append data (list,
+    #: add a file, add a directory), delete a child (whatever the child's own list says), delete, change the access list
+    #: or the owner, and the generic rights that include them.
+    _REACH = (0x0001 | 0x0002 | 0x0004 | 0x0040 | 0x00010000 | 0x00040000 | 0x00080000 | 0x10000000 | 0x40000000
               | 0x80000000)
     _TRUSTED = {"S-1-5-18", "S-1-5-32-544"}    # SYSTEM, Administrators
 
