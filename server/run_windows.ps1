@@ -30,7 +30,8 @@
 # inherited from the environment are not used, and every docker compose call names the bundle's compose.env as its env
 # file, so a .env beside compose.yaml is never read. The paths are handed to Docker Desktop as /c/... (C:\... converted).
 # The image is built from this checkout when it is not there yet (SEED_IMAGE names it), the container is published on
-# 127.0.0.1:SEED_PORT (default 8765); once it is healthy the token's fingerprint is printed with where to read the token
+# 127.0.0.1:SEED_PORT (default 8765; 1 to 65535 in ASCII digits without a leading zero, anything else is refused before
+# anything is looked at); once it is healthy the token's fingerprint is printed with where to read the token
 # itself, and otherwise where its log is, nothing of the token (it may have refused one others could read, which must
 # never be used again). The fingerprint is printed only for a token file that holds the token alone, as the server
 # takes it (32 to 256 of A-Z, a-z, 0-9, _ and -, nothing around it, not even a line end), so it is always the one the
@@ -118,11 +119,20 @@ if ($Down) {
     $env:SEED_PACKS = "/nonexistent/seed-packs"
     $env:SEED_CONFIG = "/nonexistent/seed-config"
     $env:SEED_DATA = "/nonexistent/seed-data"
+    $env:SEED_PORT = "8765"                   # it publishes nothing either: one the environment holds may be no port
     $env:SEED_IMAGE = $Image
     $code = Invoke-Native docker @("compose", "-f", $Compose, "--env-file", $EnvFile, "down", "--remove-orphans")
     if ($code -ne 0) { Stop-Script "docker compose down failed (exit code $code)" $code }
     Write-Output "seed-server: stopped and removed (docker compose down)"
     exit 0
+}
+
+# The port the server is published on, 127.0.0.1:PORT: 1 to 65535 in ASCII digits without a leading zero, 8765 when
+# SEED_PORT is unset or empty. Anything else is refused before anything is looked at or changed: compose would refuse
+# some only after the data directory was changed, and take others for another port (0 for any free one, 080 for 80).
+$Port = if ($env:SEED_PORT) { $env:SEED_PORT } else { "8765" }
+if ($Port -cnotmatch '\A[1-9][0-9]{0,4}\z' -or [int]$Port -gt 65535) {
+    Stop-Script "SEED_PORT must be a port number from 1 to 65535 (ASCII digits, no leading zero), not '$Port'; nothing was started"
 }
 
 $missing = @()
@@ -239,7 +249,7 @@ $ids = @{ "SEED_UID" = "10001"; "SEED_GID" = "10001" }
 foreach ($pair in @(@("Uid", $Uid, "SEED_UID"), @("Gid", $Gid, "SEED_GID"))) {
     $label, $value, $variable = $pair
     if (-not $PSBoundParameters.ContainsKey($label)) { continue }
-    if ($value -notmatch '^[1-9][0-9]{0,9}$') {
+    if ($value -cnotmatch '\A[1-9][0-9]{0,9}\z') {         # \z: $ would let a final line feed through
         Stop-Script "-$label must be a number other than 0 (root), not '$value'; nothing was started"
     }
     $ids[$variable] = $value
@@ -415,7 +425,7 @@ function ConvertTo-DockerPath([string]$Path) {
 $env:SEED_PACKS = ConvertTo-DockerPath $Packs
 $env:SEED_CONFIG = ConvertTo-DockerPath $Config
 $env:SEED_DATA = ConvertTo-DockerPath $Data
-if (-not $env:SEED_PORT) { $env:SEED_PORT = "8765" }
+$env:SEED_PORT = $Port
 $env:SEED_IMAGE = $Image
 
 if ((Invoke-Native docker @("image", "inspect", $Image) -Quiet) -ne 0) {

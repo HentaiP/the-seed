@@ -16,7 +16,8 @@
 # --protect-data runs that chmod first (after every check above). The image is built from this checkout when it is not
 # there yet (SEED_IMAGE names it), the container runs as you (so the token is yours to read), or as SEED_UID:SEED_GID
 # when they are given, and never as root: run as root, the script needs SEED_UID and SEED_GID, neither 0. It is
-# published on 127.0.0.1:SEED_PORT (default 8765); once it is healthy the token's fingerprint is printed with where to
+# published on 127.0.0.1:SEED_PORT (default 8765; 1 to 65535 in ASCII digits without a leading zero, anything else is
+# refused before anything is looked at); once it is healthy the token's fingerprint is printed with where to
 # read the token itself, and otherwise where its log is, nothing of the token (it may have refused one others could
 # read, which must never be used again). The fingerprint is printed only for a token file that holds the token alone,
 # as the server takes it (32 to 256 of A-Z, a-z, 0-9, _ and -, nothing around it, not even a line end), so it is
@@ -69,16 +70,32 @@ if [ "$count" -eq 1 ] && [ "$first" = down ]; then
     fi
     need_docker
     # compose reads the whole file, and its three mounts are required variables; down mounts nothing, so any absolute
-    # path satisfies them (the directories may be gone by now)
+    # path satisfies them (the directories may be gone by now), and it publishes nothing, so the port is a placeholder
+    # too (one the environment holds may not be a port at all)
     status=0
     SEED_PACKS=/nonexistent/seed-packs SEED_CONFIG=/nonexistent/seed-config SEED_DATA=/nonexistent/seed-data \
-        SEED_IMAGE=$IMAGE docker compose -f "$HERE/compose.yaml" --env-file "$ENV_FILE" down --remove-orphans || status=$?
+        SEED_PORT=8765 SEED_IMAGE=$IMAGE docker compose -f "$HERE/compose.yaml" --env-file "$ENV_FILE" down \
+        --remove-orphans || status=$?
     if [ "$status" -ne 0 ]; then
         echo "$NAME: docker compose down failed (exit code $status)" >&2
         exit "$status"
     fi
     echo "seed-server: stopped and removed (docker compose down)"
     exit 0
+fi
+
+# The port the server is published on, 127.0.0.1:PORT: 1 to 65535 in ASCII digits without a leading zero, 8765 when
+# SEED_PORT is unset or empty. Anything else is refused before anything is looked at or changed: compose would refuse
+# some only after the data directory was changed, and take others for another port (0 for any free one, 080 for 80).
+port=${SEED_PORT:-8765}
+case $port in
+    *[!0123456789]*|0*|??????*) port_ok=0 ;;
+    *) if [ "$port" -le 65535 ]; then port_ok=1; else port_ok=0; fi ;;
+esac
+if [ "$port_ok" = 0 ]; then
+    printf '%s: SEED_PORT must be a port number from 1 to 65535 (ASCII digits, no leading zero), not '"'"'%s'"'"'; nothing was started.\n' \
+        "$NAME" "$port" >&2
+    exit 2
 fi
 
 PACKS=${first:-${SEED_PACKS:-}}
@@ -250,7 +267,7 @@ need_docker
 
 SEED_UID=$uid
 SEED_GID=$gid
-SEED_PORT=${SEED_PORT:-8765}
+SEED_PORT=$port
 SEED_IMAGE=$IMAGE
 export SEED_PACKS SEED_CONFIG SEED_DATA SEED_UID SEED_GID SEED_PORT SEED_IMAGE
 

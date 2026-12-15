@@ -348,6 +348,40 @@ class ScriptCase(unittest.TestCase):
         self.assertEqual([(c["argv"], c["env_file"], c["env"]["COMPOSE_PROJECT_NAME"]) for c in calls],
                          [(self.compose("down", "--remove-orphans"), str(server / "compose.env"), None)])
 
+    def test_a_port_that_is_not_one_from_1_to_65535_starts_nothing(self):
+        """SEED_PORT is 1 to 65535 in ASCII digits without a leading zero (8765 when it is unset or empty): anything
+        else is refused before anything is looked at, changed or started. compose would refuse some only after the data
+        directory was changed, and take others for another port (0 for any free one, 080 for 80)."""
+        self.open_up(self.dirs["data"])                      # what the protect option would change: it stays as it is
+        before = self.exposure(self.dirs["data"])
+        for value in ("0", "00", "080", "65536", "99999", "123456", "-1", "+80", "80a", " 80", "80 ", "8765:8765",
+                      "1.2.3.4:80", "0x50", "1e3", "８０", "80\n"):
+            with self.subTest(port=value):
+                code, out, err, calls = self.run_script(self.protect_args(self.start_args()),
+                                                        extra={"SEED_PORT": value})
+                self.assertEqual(code, 2, out + err)
+                self.assertIn("SEED_PORT must be a port number from 1 to 65535", err)
+                self.assertIn("nothing was started", err)
+                self.assertEqual(calls, [])
+                self.assertEqual(self.exposure(self.dirs["data"]), before)
+        self.protect_baseline()
+        for value, published in (("", "8765"), ("1", "1"), ("65535", "65535"), ("9000", "9000")):
+            with self.subTest(port=value):
+                code, out, err, calls = self.run_script(self.start_args(), extra={"SEED_PORT": value}, image="present")
+                self.assertEqual(code, 0, out + err)
+                self.assertEqual(calls[-3]["env"]["SEED_PORT"], published)
+                self.assertIn(f"MCP at http://127.0.0.1:{published}/mcp", out)
+
+    def test_down_needs_no_port_either(self):
+        """Stopping publishes nothing: a SEED_PORT the environment holds, usable or not, is replaced by a placeholder
+        compose accepts, as the mount variables are."""
+        for value in ("not-a-port", "0", "9000"):
+            with self.subTest(port=value):
+                code, out, err, calls = self.run_script(self.down_args(), extra={"SEED_PORT": value})
+                self.assertEqual(code, 0, out + err)
+                self.assertEqual([(c["argv"], c["env"]["SEED_PORT"]) for c in calls],
+                                 [(self.compose("down", "--remove-orphans"), "8765")])
+
     def test_down_needs_none_of_the_directories(self):
         for path in self.dirs.values():
             shutil.rmtree(path)
@@ -834,7 +868,7 @@ class PowerShellScript(ScriptCase):
                                                 extra={"SEED_UID": "0"}, image="present")
         up = self.check_started(code, out, err, calls, built=False)
         self.assertEqual((up["env"]["SEED_UID"], up["env"]["SEED_GID"]), ("1000", "1001"))
-        for args in (["-Uid", "0"], ["-Gid", "0"], ["-Uid", "x1"], ["-Uid", "007"]):
+        for args in (["-Uid", "0"], ["-Gid", "0"], ["-Uid", "x1"], ["-Uid", "007"], ["-Uid", "1000\n"], ["-Gid", "1001\n"]):
             with self.subTest(args=args):
                 code, _, err, calls = self.run_script([*self.start_args(), *args])
                 self.assertEqual(code, 2)

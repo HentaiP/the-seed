@@ -346,6 +346,17 @@ could break one must go through its choke point.
   `server/tests/test_run_scripts.py` `BundleFiles.test_everything_the_build_takes_from_outside_is_pinned_by_hash` (the
   bundle's files, and a table of 10 ways of breaking it, each caught),
   `BundleFiles.test_compose_never_pulls_the_image`.
+- **The published port is one number from 1 to 65535.** `SEED_PORT` is 1 to 65535 in ASCII digits without a leading
+  zero (8765 when it is unset or empty); anything else is refused by each run script before anything is looked at,
+  changed or started (compose takes 0 for any free port and 080 for 80, and refuses other values only after the data
+  directory was changed), and the stop mode replaces whatever `SEED_PORT` the environment holds with a placeholder. On
+  Windows `-Uid` and `-Gid` are matched to their very end as well (`$` would let a final line feed through). Enforced
+  at: `server/run_linux.sh` and `server/run_mac.sh` (the `port` check before the mount checks; `SEED_PORT=8765` in
+  `down`), `server/run_windows.ps1` (the `$Port` check; `-Down`; the `-Uid`/`-Gid` check). Held by:
+  `server/tests/test_run_scripts.py` `ScriptCase.test_a_port_that_is_not_one_from_1_to_65535_starts_nothing` (17
+  refused and 4 accepted values, for each script), `ScriptCase.test_down_needs_no_port_either` (3 cases),
+  `PowerShellScript.test_inherited_uid_and_gid_are_dropped_and_root_is_refused` (6 refused values; powershell.exe
+  5.1).
 
 ## NPC memory and saves (`theseed.memory`, `theseed.session`, `seed play`)
 
