@@ -157,7 +157,10 @@ When the world's main cycle has completed a loop (in a turn, or in a `/wait`), e
 events (new since the store's last consolidation of it: a new process looks once more, and finds nothing to change) is
 consolidated by the rules version, at the start of the next turn or `/wait`: after the world save of the turn or wait
 that ended the day, never before it, so a consolidation never folds a committed event into one of a turn whose world
-save may still fail:
+save may still fail. The save keeps the last day whose end was handled (`consolidated_day` in `world.json`), so a game
+stopped right after the turn or `/wait` that ended a day consolidates that day at the start of the next turn or
+`/wait` once it is resumed, exactly as it would have had it gone on (a save that holds no such day counts the day its
+world is in as handled):
 
 1. echoes (`recalled: true`) go;
 2. an event that a later one of equal or higher trust `supersedes` goes (`witnessed` and `authored`, then `inferred`,
@@ -244,7 +247,7 @@ drwx------ saves/one/memory/zones/zone-001/npc-mw-ferry-girl
 
 | File | What it is |
 | :--- | :--- |
-| `world.json` | the save: schema, pack lock, world snapshot, turn count; replaced atomically after every line |
+| `world.json` | the save: schema, pack lock, world snapshot, turn count, the last day whose end was handled; replaced atomically after every line |
 | `memory/.lock` | what every directory below `memory/` is made under (never written) |
 | `memory/<npc_id>/` | one NPC's memory: a `COMPANION`'s or a `WORLD_UNIQUE`'s; a `VENDOR`'s is `memory/zones/<zone_id>/<npc_id>/` instead (the same files) |
 | `memory/<npc_id>/events.jsonl` | the ledger, one event per line, appended: **the source of truth** |
@@ -292,7 +295,8 @@ separate directories and are refused.
   ],
   "last_reply": "淺灘邊，一個褲管捲到小腿的女孩撐著竹篙靠岸，篙尾的刻痕在燈光下一道一道清清楚楚。\n\n小芮：「你看那三根斷掉的燈桿——水面上還有撞痕，對吧？就是那一段。」\n\n你可以：謝謝她／問她水獸的事"
  },
- "turn": 4
+ "turn": 4,
+ "consolidated_day": 0
 }
 ```
 
@@ -335,11 +339,12 @@ A save that cannot be resumed stops with `the save cannot be resumed: <reason>` 
 | Reason | Meaning |
 | :--- | :--- |
 | `world.json cannot be read (<reason>)` | the file is there but unreadable (or a link) |
-| `world.json is not a save of this format (one JSON object: schema, pack, world, turn)` | not JSON, repeated keys, NaN, or other keys |
+| `world.json is not a save of this format (one JSON object: schema, pack, world, turn, consolidated_day)` | not JSON, repeated keys, NaN, or other keys (`consolidated_day` may be missing: a save written before it was kept) |
 | `world.json is not a the-seed/save/v1 save` | another schema |
 | `world.json: pack must be {"files": {path: "sha256:<hex>"}}` | a malformed lock |
 | `world.json: world must be a world snapshot` | `world` is not an object |
 | `world.json: turn must be an integer that is not negative` | a bad turn count |
+| `world.json: consolidated_day must be an integer that is not negative` | a bad day (one past the day the world is in is taken as that day: a pack whose days grew longer) |
 | `the save does not fit this zone: <rule>` | the snapshot fails a restore rule, for example `the snapshot is of another world or zone` |
 
 A write that fails during play is reported as `（存檔失敗：<category>）` and play goes on; the last save stays whole, and

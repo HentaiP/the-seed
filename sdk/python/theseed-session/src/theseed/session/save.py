@@ -3,7 +3,13 @@
     {"schema": "the-seed/save/v1",
      "pack": {"files": {"world-pack.yaml": "sha256:…", "zones/zone-001/environment.yaml": "sha256:…", …}},
      "world": {…World.snapshot()…},
-     "turn": 12}
+     "turn": 12,
+     "consolidated_day": 3}
+
+`consolidated_day` is the last day of the world's main cycle whose end the session had handled
+(`Session.consolidated_day`): a day that ended in the last line before the save is consolidated at the start of the next
+turn or wait of the game that resumes it, exactly as it would have been had the game gone on. A save without it (written
+before it was kept) counts the day its world is in as handled.
 
 `pack` locks a save to the pack it was played with: the SHA-256 of every pack file the zone load read
 (`theseed.fs.PackRoot.record_reads`), by its path below the pack root. On resume the zone is loaded again and the two
@@ -33,6 +39,8 @@ from theseed.fs.saves import SaveRoot
 
 SAVE_SCHEMA = "the-seed/save/v1"
 WORLD_FILE = "world.json"
+#: The key of the last day whose end was handled; a save may lack it (written before it was kept).
+DAY_KEY = "consolidated_day"
 MAX_SAVE_BYTES = 1024 * 1024
 DIGEST_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
 PATH_RE = re.compile(r"\A[^/\x00]+(/[^/\x00]+)*\Z")
@@ -108,8 +116,8 @@ class SaveGame:
         return session.rewind_memory(0)
 
     def read(self) -> dict:
-        """The save, checked (SaveError otherwise): exactly its four keys, this schema, a lock of paths and digests, a
-        world snapshot object and a turn count."""
+        """The save, checked (SaveError otherwise): exactly its four keys and, when it keeps one, `consolidated_day`, this
+        schema, a lock of paths and digests, a world snapshot object, a turn count and a day that is not negative."""
         try:
             data = self.root.read_bytes(WORLD_FILE, limit=MAX_SAVE_BYTES)
         except OSError as failure:
@@ -118,8 +126,9 @@ class SaveGame:
             save = json.loads(data.decode("utf-8"), object_pairs_hook=_unique, parse_constant=_not_json)
         except (UnicodeDecodeError, ValueError, RecursionError):
             save = None
-        if not isinstance(save, dict) or set(save) != {"schema", "pack", "world", "turn"}:
-            raise SaveError(f"{WORLD_FILE} is not a save of this format (one JSON object: schema, pack, world, turn)")
+        if not isinstance(save, dict) or set(save) - {DAY_KEY} != {"schema", "pack", "world", "turn"}:
+            raise SaveError(f"{WORLD_FILE} is not a save of this format (one JSON object: schema, pack, world, turn, "
+                            f"{DAY_KEY})")
         if save["schema"] != SAVE_SCHEMA:
             raise SaveError(f"{WORLD_FILE} is not a {SAVE_SCHEMA} save")
         files = save["pack"].get("files") if isinstance(save["pack"], dict) and set(save["pack"]) == {"files"} else None
@@ -131,6 +140,9 @@ class SaveGame:
         turn = save["turn"]
         if isinstance(turn, bool) or not isinstance(turn, int) or turn < 0:
             raise SaveError(f"{WORLD_FILE}: turn must be an integer that is not negative")
+        day = save.get(DAY_KEY, 0)
+        if isinstance(day, bool) or not isinstance(day, int) or day < 0:
+            raise SaveError(f"{WORLD_FILE}: {DAY_KEY} must be an integer that is not negative")
         return save
 
     def write(self, session, lock: dict) -> None:
@@ -155,7 +167,8 @@ class SaveGame:
         self.turn = session.turn
 
     def _write(self, session, lock: dict) -> None:
-        save = {"schema": SAVE_SCHEMA, "pack": lock, "world": session.world.snapshot(), "turn": session.turn}
+        save = {"schema": SAVE_SCHEMA, "pack": lock, "world": session.world.snapshot(), "turn": session.turn,
+                DAY_KEY: session.consolidated_day}
         try:
             data = (json.dumps(save, ensure_ascii=False, indent=1, allow_nan=False) + "\n").encode("utf-8")
         except (UnicodeEncodeError, ValueError, TypeError, RecursionError) as failure:
@@ -168,10 +181,10 @@ class SaveGame:
         self.root.write_atomic(WORLD_FILE, data)
 
     def resume(self, session, lock: dict, *, accept_pack_change: bool = False) -> list[str]:
-        """Set `session` to the saved state (`Session.resume`: its memory brought back to the save's turn); the warnings
-        of an accepted pack change, then the notes of the memory. A changed pack raises PackChanged unless
-        `accept_pack_change`; a snapshot that does not fit the zone raises SaveError (and nothing changes, the memory
-        included)."""
+        """Set `session` to the saved state (`Session.resume`: its memory brought back to the save's turn, the days after
+        the save's `consolidated_day` owed); the warnings of an accepted pack change, then the notes of the memory. A
+        changed pack raises PackChanged unless `accept_pack_change`; a snapshot that does not fit the zone raises
+        SaveError (and nothing changes, the memory included)."""
         save = self.read()
         changes = lock_changes(save["pack"], lock)
         snapshot = save["world"]
@@ -187,7 +200,7 @@ class SaveGame:
                     snapshot = {**snapshot, "flags": [f for f in flags if f not in gone]}
                     warnings += [f"flag {name} is no longer declared: it is dropped" for name in gone]
         try:
-            notes = session.resume(snapshot, save["turn"])
+            notes = session.resume(snapshot, save["turn"], save.get(DAY_KEY))
         except ValueError as failure:
             raise SaveError(f"the save does not fit this zone: {failure}") from None
         self.turn = save["turn"]

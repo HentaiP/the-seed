@@ -38,7 +38,8 @@ player's line
    reply (its last 600 characters are kept for the place lookup), both histories grow, the turn counter goes up, the
    NPCs on stage that keep memory record the turn (what the engine confirmed as `witnessed`, the beat and their lines
    as `narrated`, what was said to them as `told`: [memory-and-saves.md](memory-and-saves.md)), and the clock moves
-   on; a day that ended is consolidated at the start of the next turn or `/wait`, after this turn's world save. The
+   on; a day that ended is consolidated at the start of the next turn or `/wait`, after this turn's world save (the
+   save keeps the last day whose end was handled, so a game stopped right then consolidates it when resumed). The
    world save `seed play` writes after the turn is the commit point of that memory: a turn whose world save fails, or
    that a resumed save does not hold, is not remembered (its events are discarded; see "The world save is the commit
    point" there).

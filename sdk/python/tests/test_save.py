@@ -119,8 +119,9 @@ class SaveGameTests(TempPack):
         game.write(session, lock)
         self.assertTrue(game.exists())
         data = json.loads((self.base / "save" / "world.json").read_text(encoding="utf-8"))
-        self.assertEqual(list(data), ["schema", "pack", "world", "turn"])
-        self.assertEqual((data["schema"], data["turn"], data["world"]), (SAVE_SCHEMA, 2, session.world.snapshot()))
+        self.assertEqual(list(data), ["schema", "pack", "world", "turn", "consolidated_day"])
+        self.assertEqual((data["schema"], data["turn"], data["world"], data["consolidated_day"]),
+                         (SAVE_SCHEMA, 2, session.world.snapshot(), 0))
         self.assertEqual(data["pack"], lock)
         if POSIX:
             self.assertEqual(stat.S_IMODE((self.base / "save" / "world.json").stat().st_mode), 0o600)
@@ -229,7 +230,8 @@ class SaveGameTests(TempPack):
                json.dumps({**good, "pack": {"files": {"world-pack.yaml": "md5:x"}}}),
                json.dumps({**good, "pack": {"files": {"../x": "sha256:" + "0" * 64}}}),
                json.dumps({**good, "world": {**good["world"], "zone_id": "zone-999"}}),
-               json.dumps({**good, "world": []})]
+               json.dumps({**good, "world": []}),
+               *(json.dumps({**good, "consolidated_day": day}) for day in (-1, True, 1.0, "0", None, [0]))]
         for text in bad:
             with self.subTest(text[:40]):
                 root.write_atomic("world.json", text.encode())
@@ -500,6 +502,51 @@ class CommitPointCommandTests(CommandHarness):
         self.assertEqual(self.play(stub, ["燈桿在哪？"], "--memory", str(save))[0], 0)
         new = [int(e["id"][2:]) for e in self.ledger(save) if e["turn"] == 3]
         self.assertTrue(new and min(new) >= past)
+
+
+class OwedDayCommandTests(CommandHarness):
+    """`seed play --memory` stopped right after the line that ended a day (a turn, or a /wait) and run again on the same
+    save: the day is consolidated at the start of the next line, and the save ends up byte for byte as one `seed play`
+    that played every line without stopping leaves it."""
+
+    NEXT = [plan("小芮帶玩家去看撞痕", ["小芮"]),
+            scene("小芮撐船帶玩家到第三根燈桿下。", ["小芮"], [("小芮", "就是這裡，蘆葦還倒著。")])]
+    #: how a day ends: (--start-minute, the lines after the opening turn); the main cycle is 90 minutes and a turn 10
+    ENDINGS = {"a turn": ("65", ["小芮你好。", "燈桿在哪？"]),        # 65, 75, 85: the third turn ends day 0
+               "a wait": ("25", ["小芮你好。", "/wait 60"])}         # 25, 35, then 45 + 60
+
+    def setUp(self):
+        super().setUp()
+        persona = self.zone_dir / "personas" / "npc-mw-ferry-girl.md"        # a companion: her core is rebuilt
+        text = persona.read_bytes()
+        self.assertIn(b'tier: "VENDOR"', text)
+        persona.write_bytes(text.replace(b'tier: "VENDOR"', b'tier: "COMPANION"', 1))
+
+    def run_lines(self, save: Path, start: str, lines: list[str], replies: list):
+        script = self.base / "lines.txt"
+        script.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        code, out, err = self.seed("play", str(self.zone_dir), "--pack-root", str(self.pack), "--base-url",
+                                   StubChat(self, replies).url, "--model", "m", "--script", str(script),
+                                   "--start-minute", start, "--minutes-per-turn", "10", "--memory", str(save))
+        self.assertEqual((code, err), (0, ""), out)
+
+    @staticmethod
+    def files(save: Path) -> dict:
+        return {p.relative_to(save).as_posix(): p.read_bytes() for p in sorted(save.rglob("*")) if p.is_file()}
+
+    def test_a_day_ended_by_the_last_line_before_a_stop_is_consolidated_when_play_goes_on(self):
+        for ending, (start, lines) in self.ENDINGS.items():
+            with self.subTest(ending):
+                replies = SCRIPT[:2 + 2 * sum(not line.startswith("/") for line in lines)]   # the opening, then each turn
+                went_on, stopped = self.base / f"on-{start}", self.base / f"stopped-{start}"
+                self.run_lines(went_on, start, lines + ["帶我去看。"], replies + self.NEXT)
+                core = went_on / "memory" / "npc-mw-ferry-girl" / "core.md"
+                self.assertIn("對人物的印象", core.read_text(encoding="utf-8"))       # the day was consolidated
+                self.run_lines(stopped, start, lines, replies)                     # stopped right after the day ended
+                saved = json.loads((stopped / "world.json").read_text(encoding="utf-8"))
+                self.run_lines(stopped, start, ["帶我去看。"], self.NEXT)          # and run again
+                self.assertEqual(self.files(stopped), self.files(went_on))
+                self.assertEqual(saved.get("consolidated_day"), 0)                 # the end of day 0 was owed
 
 
 class PreviewCommandTests(CommandHarness):

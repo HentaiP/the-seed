@@ -77,7 +77,8 @@ class Session:
     request is what it was without one); a store without a tier policy takes this zone's. `act()` plays a turn and
     returns a TurnResult; `preview()` returns the requests a turn would send, without sending anything; `advance()`
     moves the clock outside a turn; `resume()` sets the session to a saved state. A day that ended (in a turn or a wait)
-    is consolidated at the start of the next `act()` or `advance()`, after the world save of what ended it.
+    is consolidated at the start of the next `act()` or `advance()`, after the world save of what ended it; a save keeps
+    the last day whose end was handled (`consolidated_day`), so a session resumed from it owes what this one owed.
     `session_id` is a random id made for this session alone: a model whose extra headers hold `{session}` sends it in
     every request of this session (`theseed.llm.bind_session`; the session uses that model's copy for it).
     """
@@ -341,11 +342,19 @@ class Session:
                 notes.append(f"（記憶：{names.get(event.npc_id, event.npc_id)}本回合沒有寫入記憶"
                              f"（{error_category(failure)}））")
 
+    @property
+    def consolidated_day(self) -> int:
+        """The last day (loop of the world's main cycle) whose end was handled: a day after it that has ended is
+        consolidated at the start of the next `act()` or `advance()`. What a save keeps, so that a session resumed from
+        it (`resume`) owes exactly what this one owed."""
+        return self._day
+
     def _end_of_day(self, notes: list[str]) -> None:
         """When the world's main cycle has completed a loop since the last look, consolidate every NPC that keeps memory
         (a store skips one with nothing new). Called at the start of `act` and `advance` only: what a turn or a wait
         recorded is consolidated after the world save that commits it, so a consolidation never folds a committed
-        event into one of a turn whose world save may still fail."""
+        event into one of a turn whose world save may still fail. The last look is `consolidated_day`: this session's
+        own, or the one of the save it resumed."""
         day = self.world.phase()[2]
         if day <= self._day:
             self._day = day
@@ -397,19 +406,27 @@ class Session:
         self.world.advance(minutes)
         return notes
 
-    def resume(self, snapshot: dict, turn: int) -> list[str]:
+    def resume(self, snapshot: dict, turn: int, consolidated_day: int | None = None) -> list[str]:
         """Set the session to a saved state: the world restored from `snapshot` (ValueError when it does not fit, and
         nothing changes) and `turn` turns played. What the session held of the turns it played before (both histories,
         the planner's last text, the last plan and outcome, what was recalled) belongs to a timeline that is gone and is
-        dropped; the day the world is in counts as already looked at; and the memory is brought back to that save, what
-        it holds of a later turn discarded (`rewind_memory`). The notes of the memory (none when nothing went)."""
+        dropped. `consolidated_day` is the save's last day whose end was handled (`consolidated_day`): a day after it
+        that has ended (the last line before the save ended it) is consolidated at the start of the next `act()` or
+        `advance()`, as it would have been had the session that wrote the save gone on; without one (a save that holds
+        none), or past the day the world is in (a pack whose days grew longer), the day the world is in counts as
+        handled. And the memory is brought back to that save, what it holds of a later turn discarded
+        (`rewind_memory`). The notes of the memory (none when nothing went)."""
         if isinstance(turn, bool) or not isinstance(turn, int) or turn < 0:
             raise ValueError("turn must be an integer that is not negative")
+        if consolidated_day is not None and (isinstance(consolidated_day, bool) or not isinstance(consolidated_day, int)
+                                             or consolidated_day < 0):
+            raise ValueError("consolidated_day must be an integer that is not negative")
         self.world.restore(snapshot)
         self.turn = turn
         self.history, self.planner_history, self.planner_recent = [], [], ""
         self.last_outcome, self.last_plan, self._recalled = None, None, []
-        self._day = self.world.phase()[2]
+        day = self.world.phase()[2]
+        self._day = day if consolidated_day is None else min(consolidated_day, day)
         return self.rewind_memory(turn)
 
     def _violation(self, text: str, prev: str) -> str | None:

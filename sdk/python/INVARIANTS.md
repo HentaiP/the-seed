@@ -589,6 +589,23 @@ could break one must go through its choke point.
   `CommitPointTests.test_a_day_that_ends_in_a_turn_is_consolidated_only_after_the_world_save_of_that_turn` (2 stores:
   a turn and a wait), `EndOfDayTests`; the golden scenarios `memory_vendor` and `memory_companion` (the consolidation
   in the step after the wait that ended the day, every request the same).
+- **A day a save owes is consolidated when the save is resumed.** A save keeps the last day whose end its session had
+  handled (`consolidated_day` in `world.json`), and a session resumed from it starts from that day: a day the last
+  turn or wait before the save ended is consolidated at the start of the next `act()` or `advance()` of the resumed
+  session, so a game stopped after any line and resumed leaves the memory exactly as playing on would. A save that
+  holds no such day (written before it was kept), or one past the day its world is in (a pack whose days grew longer),
+  counts the world's day as handled; a day that is not a whole number from 0 is no save (SaveError). Enforced at:
+  `theseed.session.save.SaveGame._write` (it writes `Session.consolidated_day`), `SaveGame.read` (the check) and
+  `SaveGame.resume`, through `theseed.session.engine.Session.resume` (`consolidated_day`). Held by:
+  `sdk/python/tests/test_session_memory.py`
+  `OwedDayTests.test_a_day_that_ended_before_the_save_is_consolidated_when_the_save_is_resumed` (2 stores x a day
+  ended by a turn and by a wait, each against the session that went on: ledger, core and log),
+  `OwedDayTests.test_a_save_that_holds_no_day_counts_the_day_its_world_is_in_as_handled` (4 saves);
+  `sdk/python/tests/test_save.py`
+  `OwedDayCommandTests.test_a_day_ended_by_the_last_line_before_a_stop_is_consolidated_when_play_goes_on` (`seed
+  play` stopped after a day-ending turn and after a day-ending `/wait`, then run again: the save byte for byte as one
+  uninterrupted play) and `SaveGameTests.test_a_save_that_is_not_one_is_refused` (6 days that are no whole number
+  from 0 among its cases).
 - **A refused play changes no save.** `seed play` (and `seed_runtime.py`) checks its text model and reads `--script`
   before a save is opened, made or resumed: a command refused for either (no configured text model; a script that is
   missing, not UTF-8 or larger than MAX_SCRIPT_BYTES) exits 2 having made no save directory, written nothing into one

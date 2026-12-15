@@ -181,10 +181,13 @@ The refused turn never called the writer: the script's third entry was the last 
 - `act(player_input, *, advance=True)` returns a `TurnResult`: `status` (`committed` or `discarded`), `text`,
   `flags_set`, `notes`, `world_snapshot`, `cause` (`refused`, `service` or None), `committed`, `render()`.
 - `preview(player_input)` returns `{"planner": {"messages", "schema"} | None, "writer": {"messages", "schema"},
-  "note"}` and sends nothing. `advance(minutes)` moves the clock outside a turn; `resume(snapshot, turn)` sets a saved
-  state, drops what the session held of the turns it played (histories, last plan and outcome, recall) and brings its
-  memory back to `turn` (`rewind_memory(turn)`: what the store holds of a later turn is discarded, the world save
-  being the commit point); both return the notes of the memory (how many memories went, or what could not be done).
+  "note"}` and sends nothing. `advance(minutes)` moves the clock outside a turn; `resume(snapshot, turn,
+  consolidated_day=None)` sets a saved state, drops what the session held of the turns it played (histories, last plan
+  and outcome, recall), owes the end of every day after `consolidated_day` (consolidated at the start of the next `act`
+  or `advance`; None, or a day past the world's, counts the world's day as handled) and brings its memory back to
+  `turn` (`rewind_memory(turn)`: what the store holds of a later turn is discarded, the world save being the commit
+  point); both return the notes of the memory (how many memories went, or what could not be done).
+  `consolidated_day` (a property) is the last day whose end was handled: what a save keeps.
   `session_id` is the id `{session}` headers send. `World(zone, seed=0, start_minute=0)` refuses a start minute that is
   not a whole number of at least 0 (`ValueError`).
 
@@ -272,7 +275,9 @@ The lamp warden has no persona: AMBIENT, so `record` returned `None` and kept no
 - `SaveGame(root)`: `exists()`, `read()`, `write(session, lock)`, `resume(session, lock, *, accept_pack_change=False)`
   (returns the warnings, the memory's notes last; raises `PackChanged`, whose `changes` lists the files, or
   `SaveError`), `start(session)` (a new save, no `world.json` yet: the memory is brought back to turn 0) and
-  `saved_turn()`. The world save is the commit point of memory: a `write` that fails discards what the session's
+  `saved_turn()`. A save keeps the session's `consolidated_day`, and `resume` hands it back, so a day the last line
+  before the save ended is consolidated in the resumed game as it would have been. The world save is the commit point
+  of memory: a `write` that fails discards what the session's
   memory holds of a turn later than the save on disk, and raises the failure as it was, the notes of that added to it
   (`__notes__`).
   `pack_lock(reads)` turns `PackRoot.record_reads()` into the lock.

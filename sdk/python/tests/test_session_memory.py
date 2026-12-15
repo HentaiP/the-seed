@@ -675,6 +675,116 @@ class CommitPointTests(unittest.TestCase):
                 s.advance(1)
                 self.assertEqual(len(s.memory_reports), waited + 1)
 
+
+class OwedDayTests(unittest.TestCase):
+    """A day that ended in the last turn or wait before a save is consolidated at the start of the next turn or wait of
+    the session that resumes the save, exactly as it would have been had the session gone on: the save keeps the last day
+    whose end was handled (`consolidated_day`), and a session resumed from it owes the days after it. A save that holds
+    no such day counts the day its world is in as handled."""
+
+    POLICY = {FERRY: "COMPANION"}                       # a companion's core is rebuilt when her day is consolidated
+    LINES = ("點燈。", "小芮，你今天要撐船嗎？", "燈籠線是哪裡被撞熄的？")
+    NEXT = [plan("小芮帶玩家去看撞痕", ["小芮"]),
+            scene("小芮撐船帶玩家到第三根燈桿下。", ["小芮"], [("小芮", "就是這裡，蘆葦還倒著。")])]
+    #: how the day ends: (the minute play starts at, the wait after the lines or None); the main cycle is 90 minutes
+    ENDINGS = {"a turn": (65, None), "a wait": (25, 40)}
+
+    def setUp(self):
+        from theseed.fs import SaveRoot
+        from theseed.session.save import SaveGame
+        self.SaveRoot, self.SaveGame = SaveRoot, SaveGame
+        self.base = Path(tempfile.mkdtemp(prefix="theseed-owed-day-"))
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.lock = {"files": {}}
+
+    def game(self, name: str):
+        root = self.SaveRoot.open(self.base / name, create=True)
+        self.addCleanup(root.close)
+        return self.SaveGame(root)
+
+    def store(self, kind: str, name: str, held: dict):
+        """The store of save `name`: in memory, one object for every session of that save; on disk, a new one each time
+        (the one before it closed), as a new process would open it."""
+        if kind == "memory":
+            return held.setdefault(name, InMemoryStore(policy=TierPolicy(dict(self.POLICY))))
+        if name in held:
+            held.pop(name).close()
+        store = held[name] = SqliteStore(self.base / name, policy=TierPolicy(dict(self.POLICY)))
+        self.addCleanup(store.close)
+        return store
+
+    def until_the_day_ends(self, store, game, ending: str) -> Session:
+        """The lines (and the wait) of `ending` played as `seed play` plays them, the save written after each."""
+        start, wait = self.ENDINGS[ending]
+        s = Session(World(ZONE, seed=7, start_minute=start), FakeText(RELIGHT + MEET + ASK + self.NEXT), memory=store,
+                    minutes_per_turn=10)
+        for line in self.LINES:
+            self.assertEqual(s.act(line).status, "committed")
+            game.write(s, self.lock)
+        if wait is not None:
+            s.advance(wait)
+            game.write(s, self.lock)
+        self.assertEqual(s.world.phase()[2], 1)                         # the line or the wait ended day 0
+        self.assertEqual(s.memory_reports, [])                          # and nothing was consolidated yet
+        return s
+
+    @staticmethod
+    def memory(store) -> tuple:
+        return [e.line() for e in store.events(FERRY)], store.core(FERRY), store.log(FERRY)
+
+    def test_a_day_that_ended_before_the_save_is_consolidated_when_the_save_is_resumed(self):
+        for kind in ("memory", "sqlite"):
+            for ending in self.ENDINGS:
+                with self.subTest(kind, ending=ending):
+                    held: dict = {}
+                    went_on = self.until_the_day_ends(self.store(kind, f"on-{kind}-{ending}", held),
+                                                      self.game(f"on-{kind}-{ending}"), ending)
+                    self.assertEqual(went_on.act("帶我去看。").status, "committed")    # consolidated first
+                    self.assertEqual([r.npc_id for r in went_on.memory_reports], [FERRY])
+                    self.assertIn("對人物的印象", went_on.memory.core(FERRY))      # what the day left in her core
+
+                    name = f"resumed-{kind}-{ending}"
+                    saved = self.until_the_day_ends(self.store(kind, name, held), self.game(name), ending)
+                    self.assertEqual(json.loads((self.base / name / "world.json").read_text(encoding="utf-8"))
+                                     ["consolidated_day"], 0)                 # the end of day 0 is owed
+                    resumed = Session(World(ZONE, seed=7, start_minute=0), FakeText(self.NEXT),
+                                      memory=self.store(kind, name, held), minutes_per_turn=10)
+                    self.assertEqual(self.game(name).resume(resumed, self.lock), [])
+                    self.assertEqual((resumed.turn, resumed.world.minute), (saved.turn, saved.world.minute))
+                    self.assertEqual(resumed.act("帶我去看。").status, "committed")
+                    self.assertEqual([r.npc_id for r in resumed.memory_reports], [FERRY])
+                    self.assertEqual(self.memory(resumed.memory), self.memory(went_on.memory))
+                    self.assertEqual(resumed.world.snapshot(), went_on.world.snapshot())
+
+    def test_a_save_that_holds_no_day_counts_the_day_its_world_is_in_as_handled(self):
+        """A save written before the day was kept (no `consolidated_day`), and one whose day is past the day its world is
+        in (a pack whose days became longer): nothing is owed, and the next turn consolidates nothing; a day that ends
+        after it is consolidated as usual."""
+        for value in (None, 1, 7, 10 ** 30):
+            with self.subTest(consolidated_day=value):
+                name = f"old-{value}"
+                held: dict = {}
+                self.until_the_day_ends(self.store("sqlite", name, held), self.game(name), "a turn")
+                path = self.base / name / "world.json"
+                save = json.loads(path.read_text(encoding="utf-8"))
+                if value is None:
+                    del save["consolidated_day"]
+                else:
+                    save["consolidated_day"] = value
+                path.write_text(json.dumps(save, ensure_ascii=False), encoding="utf-8")
+                again = [plan("小芮又帶玩家去一次", ["小芮"]),
+                         scene("霧散了，小芮把船停在淺灘邊。", ["小芮"], [("小芮", "今天水很平。")])]
+                resumed = Session(World(ZONE, seed=7), FakeText(self.NEXT + again), memory=self.store("sqlite", name, held),
+                                  minutes_per_turn=10)
+                self.game(name).resume(resumed, self.lock)
+                self.assertEqual(resumed.consolidated_day, 1)                # the day the world is in
+                self.assertEqual(resumed.act("帶我去看。").status, "committed")
+                self.assertEqual(resumed.memory_reports, [])
+                resumed.advance(90)                                         # day 1 ends: consolidated at what follows
+                self.assertEqual(resumed.act("再帶我去一次。").status, "committed")
+                self.assertEqual([r.npc_id for r in resumed.memory_reports], [FERRY])
+
+
 class FailingMemory(InMemoryStore):
     def __init__(self, broken: str):
         super().__init__()
