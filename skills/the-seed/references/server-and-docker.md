@@ -189,7 +189,9 @@ The directories can also come from `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` (
    what each directory and every directory above it is (device and inode with `stat`; on Windows the volume serial
    number and file id along the final path), never by how it is spelled: a link, a junction, an 8.3 name or another
    mount of the same directory (a bind mount) is that directory still. Through the writable `/data` the container could
-   change what it may only read.
+   change what it may only read. Only those directories are compared, never what lies below the pack root or the
+   config directory: a directory inside one of them that is mounted again on its own somewhere else (a bind mount of
+   that directory alone) and given as data is not recognised, so never give one.
 
    ```text
    run_linux.sh: the data directory /srv/seed and the packs directory /srv/seed/packs overlap: the writable mount may neither lie inside a read-only one nor hold one; nothing was started.
