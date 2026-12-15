@@ -10,6 +10,7 @@ longer changes anything fails too, so the list cannot go stale.
 
 from __future__ import annotations
 
+import os
 import re
 import sys
 import tempfile
@@ -203,7 +204,7 @@ def main() -> int:
     for case in cases.CASES:
         with tempfile.TemporaryDirectory(prefix="seed-compat-") as tmp:
             try:
-                compare(case, cases.places_in(Path(tmp)))
+                compare(case, cases.places_in(Path(os.path.realpath(tmp))))     # the long spelling the command prints
             except Different as difference:
                 failed += 1
                 print(f"✗ {case.name}: {difference}")
