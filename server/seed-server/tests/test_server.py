@@ -1248,6 +1248,7 @@ class FailureTests(Running):
                 (mock.patch.object(served.DeadlineReader, "__init__", self.raising(RuntimeError)), get, "/health",
                  "closed", "the connection failed: RuntimeError"),
         }
+        unread = {"while the request is read", "while the connection is set up, before any request"}
         self.start()
         body = json.dumps(call(2, "list_templates", note=self.MARK)).encode()
         for label, (failing, method, path, expected, line) in cases.items():
@@ -1259,16 +1260,24 @@ class FailureTests(Running):
                 with mock.patch("sys.stderr", new_callable=io.StringIO) as stderr, failing:
                     with socket.create_connection(("127.0.0.1", self.port), timeout=30) as s:
                         s.sendall(data)
-                        answer = b""
-                        while chunk := s.recv(65536):
-                            answer += chunk
+                        answer, reset = b"", False
+                        try:
+                            while chunk := s.recv(65536):
+                                answer += chunk
+                        except (ConnectionResetError, ConnectionAbortedError):
+                            # Windows resets a connection closed with the request unread, and may drop what came first
+                            if not (WINDOWS and label in unread):
+                                raise
+                            reset = True
                 logged = self.log.getvalue()[before:]
                 self.assertEqual(stderr.getvalue(), "")                        # no traceback, nothing at all
                 self.assertIn(line, logged)
                 self.assertNotIn("Traceback", logged)
                 self.assertNotIn(self.MARK, logged)
                 self.assertNotIn(self.MARK.encode(), answer)
-                if expected == 500:
+                if reset:
+                    pass                                                        # the log above is what is left
+                elif expected == 500:
                     self.assertTrue(answer.startswith(b"HTTP/1.1 500 "), answer[:80])
                     self.assertTrue(answer.endswith(b"\r\n\r\n500 internal error: the request could not be answered\n"),
                                     answer[-80:])
