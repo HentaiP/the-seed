@@ -11,7 +11,11 @@
 | `quest.md` | 任務範本；選填的 `flag_rules`（旗標的成立條件）以註解示範 |
 | `boss.md` / `skill.yaml` / `item.md` / `guild.md` / `audio.md` | 首領、技能、物品、公會、音訊 |
 
-`cycles`、`aliases`、`appears_when`、`flag_rules` 是執行層的選填欄位，現在都在範本裡：以註解示範，不取消註解就和以前一樣（向下相容），取消註解的範例同樣是合格的寫法。它們依照外部世界包 World #001 的 RFC-0002 中已被接受的提案加入；格式、驗證規則與完整範例見 [`kernel/runtime/README.md`](../kernel/runtime/README.md)。
+## 選填欄位
+
+`cycles`、`aliases`、`appears_when`、`flag_rules` 是執行層的選填欄位，現在都在範本裡：以註解示範，不取消註解就和以前一樣（向下相容），取消註解的範例同樣是合格的寫法。
+
+它們依照外部世界包 World #001 的 RFC-0002 中已被接受的提案加入；格式、驗證規則與完整範例見 [`kernel/runtime/README.md`](../kernel/runtime/README.md)。
 
 ## `persona.md` — 敘事層的搭檔
 
@@ -20,4 +24,10 @@
 - `npc-persona.md` 產出 **NPC 卡**（`<zone>/npcs/*.md`）：引擎讀的檔案，決定誰能登場；知道什麼、不能越過哪條線，則是敘事者照提示詞遵守的邊界（模型執行，由 `boundary_probe` 抽樣檢查，引擎不讀台詞）。衝突時具有最終效力。
 - `persona.md` 產出 **人格檔案**（`<zone>/personas/*.md`，選填）：敘事者讀的檔案，寫這個人怎麼想、怎麼說話、什麼會讓他動搖，外加一張給驗收用的「測試錨點」表。
 
-兩者以 `npc_id` 對應（一個 NPC 最多一份人格檔案）。衝突時一律以 NPC 卡為準：人格檔案不能讓角色知道 `does_not_know` 的事、不能讓他在 `appears_when` 成立前登場、也不能讓任何旗標成立。格式、驗證規則與知識邊界試探（`kernel/runtime/boundary_probe.py`）見 [`kernel/runtime/README.md`](../kernel/runtime/README.md)。
+兩者以 `npc_id` 對應（一個 NPC 最多一份人格檔案）。**衝突時一律以 NPC 卡為準**，人格檔案：
+
+- 不能讓角色知道 `does_not_know` 的事。
+- 不能讓他在 `appears_when` 成立前登場。
+- 也不能讓任何旗標成立。
+
+格式、驗證規則與知識邊界試探（`kernel/runtime/boundary_probe.py`）見 [`kernel/runtime/README.md`](../kernel/runtime/README.md)。
