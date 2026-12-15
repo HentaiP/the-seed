@@ -161,6 +161,51 @@ def raw_server(case: unittest.TestCase, answer: bytes) -> int:
     return server.getsockname()[1]
 
 
+def slow_server(case: unittest.TestCase, pieces: list[bytes], pause: float) -> int:
+    """A local TCP server (127.0.0.1) that reads one request whole, then sends `pieces` one after another with `pause`
+    seconds before each, and closes; it stops early when the client has gone away. Its port."""
+    import socket
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(4)
+    case.addCleanup(server.close)
+
+    def serve():
+        try:
+            connection, _ = server.accept()
+        except OSError:
+            return
+        with connection:
+            connection.settimeout(10)
+            data = b""
+            while b"\r\n\r\n" not in data:
+                chunk = connection.recv(65536)
+                if not chunk:
+                    return
+                data += chunk
+            head, _, body = data.partition(b"\r\n\r\n")
+            length = re.search(rb"(?im)^content-length:\s*(\d+)", head)
+            while length and len(body) < int(length.group(1)):
+                chunk = connection.recv(65536)
+                if not chunk:
+                    return
+                body += chunk
+            for piece in pieces:
+                time.sleep(pause)
+                try:
+                    connection.sendall(piece)
+                except OSError:                      # the client gave up: nothing more to send
+                    return
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    case.addCleanup(thread.join, 30)
+    return server.getsockname()[1]
+
+
+def bytewise(data: bytes) -> list[bytes]:
+    return [data[i:i + 1] for i in range(len(data))]
+
+
 class NetworkRuleTests(unittest.TestCase):
     """Every rule of the shared client, as one adapter or another meets it."""
 
@@ -372,6 +417,74 @@ class NetworkRuleTests(unittest.TestCase):
         self.assertEqual(error_category(caught.exception), "URLError (ConnectionRefusedError)")
         self.assertIsNone(caught.exception.__context__)
         self.assert_quiet(caught.exception, secret)
+
+    def test_a_request_ends_at_its_timeout_however_slowly_the_answer_comes(self):
+        """The timeout is one deadline for the whole request, not a limit on each read: an endpoint that answers a few
+        bytes at a time, each piece well inside the timeout, is cut off at the deadline wherever it is in its answer
+        (the status line, the headers, a body with a length, a chunked body, a body that ends with the connection),
+        through the client and through an adapter; an answer that is slow but whole within the timeout still comes."""
+        text = b'"' + b"x" * 30 + b'"'                                    # valid JSON: a slow answer would be accepted
+        chunked = b"".join(b"1\r\n" + byte + b"\r\n" for byte in bytewise(text)) + b"0\r\n\r\n"
+        status = bytewise(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n") + [b"{}"]
+        headers = [b"HTTP/1.1 200 OK\r\n"] + [b"X-Drip-%d: 1\r\n" % n for n in range(30)] + [b"Content-Length: 2\r\n\r\n{}"]
+        length = [b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(text)] + bytewise(text)
+        chunks = [b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"] + [chunked[i:i + 6]
+                                                                              for i in range(0, len(chunked), 6)]
+        closing = [b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"] + bytewise(text)
+        timeout, pause = 0.6, 0.12                       # every piece comes well inside the timeout: 30 of them do not
+
+        def post(port):
+            return Endpoint(f"http://127.0.0.1:{port}/v1", timeout=timeout).post_json("x", {"q": 1})
+
+        def embed(port):
+            return OpenAIEmbedding(f"http://127.0.0.1:{port}/v1", "e", timeout=timeout).embed(["a"])
+
+        def chat(port):
+            return OpenAICompatible(f"http://127.0.0.1:{port}/v1", "m", timeout=timeout).chat_json([], {}, "t")
+        cases = [("the status line, a byte at a time", status, post), ("the headers, a line at a time", headers, post),
+                 ("a body with a length, a byte at a time", length, post),
+                 ("a chunked body, a chunk at a time", chunks, post),
+                 ("a body until the connection closes, a byte at a time", closing, post),
+                 ("the headers, through the embedding adapter", headers, embed),
+                 ("a body with a length, through the text adapter", length, chat)]
+        for label, pieces, call in cases:
+            with self.subTest(label):
+                port = slow_server(self, pieces, pause)
+                started = time.monotonic()
+                with self.assertRaises(urllib.error.URLError) as caught:
+                    call(port)
+                elapsed = time.monotonic() - started
+                self.assertLess(elapsed, timeout + 1.0, "the answer was waited for past the timeout")
+                self.assertIn("TimeoutError", error_category(caught.exception))
+                self.assertIsNone(caught.exception.__context__)
+        with self.subTest("a slow connection, then a request the endpoint never reads"):
+            import socket
+            server = socket.socket()
+            server.bind(("127.0.0.1", 0))
+            server.listen(4)
+            self.addCleanup(server.close)
+            held = []                                           # accepted and never read: the send fills the buffers
+            accepting = threading.Thread(target=lambda: held.append(server.accept()[0]), daemon=True)
+            accepting.start()
+            self.addCleanup(lambda: [connection.close() for connection in held])
+            real = socket.create_connection
+
+            def slow_connect(*args, **kwargs):
+                time.sleep(0.8)                                  # most of the time goes in connecting
+                return real(*args, **kwargs)
+            started = time.monotonic()
+            with mock.patch("socket.create_connection", slow_connect), \
+                    self.assertRaises(urllib.error.URLError) as caught:
+                Endpoint(f"http://127.0.0.1:{server.getsockname()[1]}/v1", timeout=1.0).post(
+                    "x", b"x" * (64 << 20), "application/octet-stream")
+            self.assertLess(time.monotonic() - started, 1.6, "the send was given a whole timeout of its own")
+            self.assertIn("TimeoutError", error_category(caught.exception))
+        for label, pieces, limit in (("slow but whole within the timeout", bytewise(b"HTTP/1.1 200 OK\r\n")
+                                      + [b"Content-Length: 2\r\n\r\n", b"{", b"}"], 3.0),
+                                     ("at once", [b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"], 0.6)):
+            with self.subTest(label):
+                port = slow_server(self, pieces, 0.05 if len(pieces) > 1 else 0)
+                self.assertEqual(Endpoint(f"http://127.0.0.1:{port}/v1", timeout=limit).post_json("x", {}), {})
 
     def test_the_key_comes_from_a_seed_variable_only(self):
         with mock.patch.dict(os.environ, {"SEED_LLM_API_KEY": "a", "SEED_VOICE_KEY": "b", "OPENAI_API_KEY": "c"}, clear=True):

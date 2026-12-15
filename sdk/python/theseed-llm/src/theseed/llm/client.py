@@ -3,7 +3,10 @@
 Every adapter that talks to a model service (`OpenAICompatible` here, the embedding, speech, transcription and decision
 adapters elsewhere in this package) sends its requests through an `Endpoint`, and these are its rules: requests go to the
 configured endpoint only, built from its parsed parts (scheme, authority, path and query; userinfo and a fragment are
-refused when the endpoint is configured); redirects are refused; proxies from the environment are ignored; the key comes
+refused when the endpoint is configured); redirects are refused; proxies from the environment are ignored; the timeout is
+one deadline for the whole request (connecting, sending, the status line, the headers and every byte of the body each
+wait only for what is left of it), never a limit on each read that an answer dripped a few bytes at a time would
+stretch without end; the key comes
 from SEED_LLM_API_KEY or another variable named SEED_<NAME> (`resolve_api_key`), and is sent as a bearer token and never
 shown; every request says `User-Agent: the-seed/<version>` (`USER_AGENT`) unless a `user_agent` replaces it, never the
 library's own; extra headers (`check_headers`) are sent as configured, never shown, and `{session}` in one of their
@@ -18,6 +21,8 @@ from __future__ import annotations
 
 import copy
 import email.message
+import errno
+import functools
 import http.client
 import io
 import ipaddress
@@ -26,6 +31,7 @@ import math
 import os
 import re
 import secrets
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -337,6 +343,98 @@ class _QuietErrors(urllib.request.HTTPDefaultErrorHandler):
         raise _settled_error(code, "HTTP error")
 
 
+def _time_left(deadline: float) -> float:
+    """The seconds left before `deadline` (a `time.monotonic()` value); TimeoutError, quoting nothing, when none are."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError(errno.ETIMEDOUT, "the request took longer than its timeout")
+    return left
+
+
+class _TimedReader(io.RawIOBase):
+    """The answer to one request as it arrives, every read of the socket waiting only for what is left of the request's
+    time: a status line, headers or a body dripped a few bytes at a time end at the deadline, however short each wait."""
+
+    def __init__(self, raw, sock, deadline: float):
+        super().__init__()
+        self._raw, self._sock, self._deadline = raw, sock, deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int | None:
+        self._sock.settimeout(_time_left(self._deadline))
+        return self._raw.readinto(buffer)
+
+    def fileno(self) -> int:
+        return self._raw.fileno()
+
+    def close(self) -> None:
+        if not self.closed:
+            try:
+                self._raw.close()
+            finally:
+                super().close()
+
+
+class _TimedResponse(http.client.HTTPResponse):
+    """An HTTPResponse read through a `_TimedReader`: from its status line to the last byte of its body."""
+
+    def __init__(self, sock, *args, deadline: float, **kwargs):
+        super().__init__(sock, *args, **kwargs)
+        self.fp = io.BufferedReader(_TimedReader(self.fp.detach(), sock, deadline))
+
+
+class _TimedConnection:
+    """An HTTP(S) connection made for one request with one deadline: connecting and every send wait only for what is
+    left of the request's time, and the answer is read through a `_TimedResponse` (mixed into the library's classes)."""
+
+    def __init__(self, *args, deadline: float, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._deadline = deadline
+        self.response_class = functools.partial(_TimedResponse, deadline=deadline)
+
+    def connect(self) -> None:
+        self.timeout = _time_left(self._deadline)
+        super().connect()
+
+    def send(self, data) -> None:
+        if self.sock is None and self.auto_open:
+            self.connect()
+        if self.sock is not None:
+            self.sock.settimeout(_time_left(self._deadline))
+        super().send(data)
+
+
+@functools.lru_cache(maxsize=None)
+def _timed_class(connection_class: type) -> type:
+    return type(f"Timed{connection_class.__name__}", (_TimedConnection, connection_class), {})
+
+
+class _OneDeadline:
+    """What the HTTP and HTTPS handlers of an `Endpoint`'s opener add: the connection of a request is made with one
+    deadline, the request's timeout from the moment it is opened (a request without a number for its timeout waits as
+    the library does)."""
+
+    def do_open(self, http_class, req, **kwargs):
+        timeout = req.timeout
+        if isinstance(timeout, (int, float)) and not isinstance(timeout, bool):
+            deadline, timed = time.monotonic() + timeout, _timed_class(http_class)
+            http_class = functools.partial(timed, deadline=deadline)
+        return super().do_open(http_class, req, **kwargs)
+
+
+class _TimedHTTP(_OneDeadline, urllib.request.HTTPHandler):
+    pass
+
+
+_HANDLERS = [_TimedHTTP]
+if hasattr(urllib.request, "HTTPSHandler"):        # absent where Python was built without ssl
+    class _TimedHTTPS(_OneDeadline, urllib.request.HTTPSHandler):
+        pass
+    _HANDLERS.append(_TimedHTTPS)
+
+
 #: The variable the key is read from unless another is named; a named one must be SEED_<NAME> too.
 KEY_VARIABLE = "SEED_LLM_API_KEY"
 KEY_VARIABLE_RE = re.compile(r"\ASEED_[A-Z0-9_]{1,64}\Z")
@@ -415,14 +513,15 @@ class Endpoint:
     `url(route)` is the URL of one route below it, built from those parts (`/v1?api-version=1` and `chat/completions` give
     `/v1/chat/completions?api-version=1`), and `url(None)` the configured URL itself, its path exactly as given (for a
     service configured by its whole URL). `post` sends one request there and reads at most `limit` bytes of the answer
-    (UnusableResponse when there are more); `post_json`, `post_multipart` and `post_for_bytes` build on it. Every request
-    says `User-Agent: <user_agent>` (`USER_AGENT` when None; `check_user_agent` decides what may be sent) and carries the
-    extra `headers` (`check_headers`), each `{session}` in a value replaced by `session_id` (a new random one when None;
-    `for_session` makes a copy that says another). Redirects are refused, environment proxies ignored, an error status
-    is an HTTPError holding the status alone, and every other failure of the request or of reading its answer is a
-    TransportFailure holding its category alone (`error_category` is what a report may say about any failure); a key or
-    a URL that a request could not carry is refused here, when the endpoint is made, without being quoted. `repr()`
-    shows the sanitised endpoint, never the key, never a header."""
+    (UnusableResponse when there are more), all of it within `timeout` seconds: one deadline for the whole request, a
+    TransportFailure saying TimeoutError when it passes; `post_json`, `post_multipart` and `post_for_bytes` build on it.
+    Every request says `User-Agent: <user_agent>` (`USER_AGENT` when None; `check_user_agent` decides what may be sent)
+    and carries the extra `headers` (`check_headers`), each `{session}` in a value replaced by `session_id` (a new random
+    one when None; `for_session` makes a copy that says another). Redirects are refused, environment proxies ignored, an
+    error status is an HTTPError holding the status alone, and every other failure of the request or of reading its
+    answer is a TransportFailure holding its category alone (`error_category` is what a report may say about any
+    failure); a key or a URL that a request could not carry is refused here, when the endpoint is made, without being
+    quoted. `repr()` shows the sanitised endpoint, never the key, never a header."""
 
     def __init__(self, base_url: str, *, api_key: str | None = None, timeout: float = 600, user_agent: str | None = None,
                  headers=None, session_id: str | None = None):
@@ -436,8 +535,9 @@ class Endpoint:
         self.user_agent = USER_AGENT if user_agent is None else check_user_agent(user_agent)
         self._headers = check_headers(headers)
         self._session_id = new_session_id() if session_id is None else _check_session_id(session_id)
-        # credentials never follow a redirect, ambient proxy variables are ignored, and an error keeps its status only
-        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, _QuietErrors)
+        # credentials never follow a redirect, ambient proxy variables are ignored, an error keeps its status only, and
+        # the timeout is one deadline for the whole request
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect, _QuietErrors, *_HANDLERS)
         self.opener.addheaders = []         # the library's own User-Agent is never added; every request sets ours
 
     def url(self, route: str | None) -> str:

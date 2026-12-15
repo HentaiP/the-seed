@@ -48,6 +48,17 @@ could break one must go through its choke point.
   each is made: `theseed.llm.replies._pairs_hook` and `_not_json`, `theseed.llm.client.decode_json_response` and
   `_settled_error`. Held by: `ResponseTests.test_a_public_exception_carries_nothing_of_the_response_or_the_endpoint`
   (8 cases) and `ResponseTests.test_an_error_status_holds_its_status_alone` (2 cases).
+- **A model request takes at most its timeout, however slowly the answer comes.** The timeout of an `Endpoint` (the
+  client of every adapter) is one deadline for the whole request, set when its connection is opened: connecting, every
+  send and every read of the status line, the headers and the body wait only for what is left of it, so an endpoint
+  that answers a few bytes at a time, each well inside the timeout, is cut off at the deadline (a TransportFailure
+  saying TimeoutError and nothing else) instead of holding the turn for as many timeouts as it sends pieces. Enforced
+  at: `theseed.llm.client._OneDeadline.do_open` (the HTTP and HTTPS handlers of every `Endpoint`'s opener), through
+  `_TimedConnection` and `_TimedReader.readinto`. Held by: `sdk/python/tests/test_llm_http.py`
+  `NetworkRuleTests.test_a_request_ends_at_its_timeout_however_slowly_the_answer_comes` (7 slow answers: the status
+  line, the headers, a body with a length, a chunked body, a body ended by the connection, through the client and two
+  adapters; a slow connection followed by a request the endpoint never reads; and 2 answers within the timeout that
+  still come whole).
 
 ## Engine turns (`theseed.session`)
 
