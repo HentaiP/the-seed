@@ -9,6 +9,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import selectors
 import signal
 import subprocess
 import sys
@@ -248,32 +249,93 @@ class OutputEncodingTests(unittest.TestCase):
             self.run_with("cp1252", {"PYTHONIOENCODING": "cp1252"})
 
 
+#: `seed play` with a scripted model in place of the HTTP client (every call answered as a refused connection, so the
+#: opening turn is discarded at once) and no socket able to connect (an attempt is written to stderr), which prints a
+#: line and flushes it each time its loop starts waiting for the player's line: nothing here depends on a port, and
+#: readiness is a line that arrives.
+SEED_PLAY_OFFLINE = """
+import builtins, socket, sys
+from theseed.cli import main, runtime
+from theseed.llm.fakes import FakeText
+
+def no_connection(*args, **kwargs):
+    sys.stderr.write("<seed play: a connection was attempted>\\n")
+    raise OSError("this test connects to nothing")
+
+socket.socket.connect = no_connection
+socket.create_connection = no_connection
+runtime.OpenAICompatible = lambda *args, **kwargs: FakeText([{"error": "refused"}] * 16)
+ask = builtins.input
+
+def ready_then_ask(prompt=""):
+    sys.stdout.write("\\n<seed play: waiting for the player>\\n")
+    sys.stdout.flush()
+    return ask(prompt)
+
+builtins.input = ready_then_ask
+sys.exit(main(sys.argv[1:]))
+"""
+READY = b"<seed play: waiting for the player>"
+CONNECTED = b"<seed play: a connection was attempted>"
+
+
+def read_until(stream, marker: bytes, seconds: float) -> bytes:
+    """What the pipe `stream` gives until `marker` has come, waiting `seconds` in all at most: a read is made only once a
+    selector says there is something to read, so a child that prints nothing cannot hold the test past the deadline."""
+    deadline = time.monotonic() + seconds
+    seen = b""
+    with selectors.DefaultSelector() as selector:
+        selector.register(stream, selectors.EVENT_READ)
+        while marker not in seen:
+            left = deadline - time.monotonic()
+            if left <= 0 or not selector.select(left):
+                raise AssertionError(f"no {marker!r} within {seconds} seconds; got {seen[-300:]!r}")
+            chunk = os.read(stream.fileno(), 4096)
+            if not chunk:
+                raise AssertionError(f"the command ended before {marker!r}; got {seen[-300:]!r}")
+            seen += chunk
+    return seen
+
+
 @unittest.skipUnless(hasattr(signal, "SIGTERM") and os.name == "posix", "POSIX termination signals")
 class SignalTests(unittest.TestCase):
     def test_sigterm_and_sighup_end_seed_with_128_plus_the_signal(self):
+        """`seed play` waiting for the player's line ends on SIGTERM or SIGHUP with 128 + the signal. Its model is a
+        scripted one (SEED_PLAY_OFFLINE: no port is used), and its readiness line is waited for with a deadline that
+        holds (`read_until`)."""
         for signum in (signal.SIGTERM, signal.SIGHUP):
-            with self.subTest(signal.Signals(signum).name):
-                proc = subprocess.Popen([sys.executable, "-B", "-c", SEED, "play", str(ZONE), "--pack-root", str(EXAMPLE),
-                                         "--base-url", "http://127.0.0.1:9/v1", "--model", "m"],
-                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            with self.subTest(signal.Signals(signum).name), tempfile.TemporaryFile() as errors:
+                proc = subprocess.Popen([sys.executable, "-B", "-c", SEED_PLAY_OFFLINE, "play", str(ZONE), "--pack-root",
+                                         str(EXAMPLE), "--base-url", "http://model.invalid/v1", "--model", "m"],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, bufsize=0,
                                         cwd=str(REPO), env=environment())
                 try:
-                    deadline = time.monotonic() + 60
-                    seen = b""
-                    while b"\xe2\x9a\xa1" not in seen and time.monotonic() < deadline:     # the banner: the loop is running
-                        chunk = proc.stdout.read1(4096) if hasattr(proc.stdout, "read1") else proc.stdout.read(1)
-                        if not chunk:
-                            break
-                        seen += chunk
+                    read_until(proc.stdout, READY, 60)
                     proc.send_signal(signum)
                     code = proc.wait(timeout=60)
                 finally:
                     if proc.poll() is None:
                         proc.kill()
                         proc.wait()
-                    for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    for stream in (proc.stdin, proc.stdout):
                         stream.close()
-                self.assertEqual(code, 128 + signum)
+                errors.seek(0)
+                said = errors.read()
+                self.assertEqual(code, 128 + signum, said.decode("utf-8", "replace")[-2000:])
+                self.assertNotIn(CONNECTED, said)
+
+    def test_a_child_that_prints_nothing_cannot_hold_the_wait_past_its_deadline(self):
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, bufsize=0)
+        try:
+            started = time.monotonic()
+            with self.assertRaises(AssertionError):
+                read_until(proc.stdout, READY, 0.5)
+            self.assertLess(time.monotonic() - started, 10)
+        finally:
+            proc.kill()
+            proc.wait()
+            proc.stdout.close()
 
 
 class PlayWithoutAModelTests(unittest.TestCase):
