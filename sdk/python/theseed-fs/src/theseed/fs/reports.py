@@ -2,13 +2,16 @@
 
 Whether a directory on the way is inside the pack is decided by what it is (its device and inode), never by how it is
 spelled: another spelling of the pack root (other capitals on a case-insensitive file system, a bind mount, a mapped
-drive) is still the pack root, and a link below it is refused. What is made is private: the report 0600, a directory made
-for it 0700, or on Windows the owner-only DACL a save uses."""
+drive) is still the pack root, and a link below it is refused. A link of the user's own, outside the pack, is followed
+one hop at a time, every directory it leads through judged as it is reached, so a link the pack planted behind it is
+refused too. What is made is private: the report 0600, a directory made for it 0700, or on Windows the owner-only DACL a
+save uses."""
 
 from __future__ import annotations
 
 import os
 import stat
+import unicodedata
 from pathlib import Path
 
 from theseed.core.text import safe_line
@@ -36,6 +39,7 @@ class UnsafeReportPath(ValueError):
 
 REPORT_MODE = 0o600              # the report: its owner alone reads it, as everything else the SDK makes
 REPORT_DIR_MODE = 0o700          # a directory made for it
+MAX_LINKS = 40                   # links one report path may lead through (a loop ends here, as in the kernel)
 
 
 def _identity(path) -> tuple[int, int] | None:
@@ -50,6 +54,31 @@ def _identity(path) -> tuple[int, int] | None:
 def _chain(path: Path) -> list:
     """The identities of `path` and of every directory above it, from the root down (`path` holds no link)."""
     return [_identity(p) for p in reversed((path, *path.parents))]
+
+
+def _link_target(link: Path, here: Path) -> Path:
+    """Where the link `link` (in the directory `here`) points, one hop: its target as written, a relative one taken from
+    `here`. On Windows the target a symlink or junction stores (a drive path or a UNC path behind the long-path prefix)
+    is spelled as a path again and a rooted one takes `here`'s drive; a reparse point that is no link, or a target of
+    another form (a volume by its GUID), is refused."""
+    try:
+        target = os.readlink(link)
+    except (OSError, ValueError):
+        target = None
+    if target is None:
+        raise UnsafeReportPath(f"{safe_line(link.name)!r} is a reparse point that is no link; a report is not written "
+                               "through it")
+    if os.name == "nt":
+        if target.startswith("\\\\?\\UNC\\"):
+            target = "\\\\" + target[8:]
+        elif target.startswith("\\\\?\\") and target[5:6] == ":":
+            target = target[4:]
+        elif target.startswith(("\\\\?\\", "\\??\\")):
+            raise UnsafeReportPath(f"{safe_line(link.name)!r} points where a report path cannot follow it")
+    found = Path(target)
+    if found.anchor and not found.drive and here.drive:          # rooted without a drive (Windows): the link's own
+        found = Path(here.drive) / found
+    return found
 
 
 def report_target(path, boundary: Path | None = None) -> tuple[str, str]:
@@ -71,7 +100,11 @@ def report_target(path, boundary: Path | None = None) -> tuple[str, str]:
         raise UnsafeReportPath("the path must end in a file name")
     current = Path(absolute.anchor)
     chain = _chain(current)                          # `current` and every directory above it, by identity
-    for part in parts[1:-1]:
+    pending, hops = list(parts[1:-1]), 0             # the components still to walk (a link's target goes first)
+    while pending:
+        part = pending.pop(0)
+        if part in ("", "."):
+            continue
         if part == "..":
             current = current.parent               # `current` is never a link, so this is the physical parent
             chain = chain[:-1] or chain
@@ -81,8 +114,16 @@ def report_target(path, boundary: Path | None = None) -> tuple[str, str]:
             if fence is not None and fence in chain:
                 raise UnsafeReportPath(f"{safe_line(part)!r} is a symlink inside the pack root; "
                                        "a report is never written through a link in the pack")
-            current = Path(os.path.realpath(step))       # the user's own link, outside the pack
-            chain = _chain(current)
+            hops += 1                              # the user's own link, outside the pack: one hop, judged on the way
+            if hops > MAX_LINKS:
+                raise UnsafeReportPath(f"the path leads through more than {MAX_LINKS} links (a loop?)")
+            target = _link_target(step, current)
+            if target.anchor:                      # absolute: the walk starts again at its root
+                current = Path(target.anchor)
+                chain = _chain(current)
+                pending = list(target.parts[1:]) + pending
+            else:                                  # relative: from the directory that holds the link
+                pending = list(target.parts) + pending
             continue
         if os.path.lexists(step) and not os.path.isdir(step):
             raise UnsafeReportPath(f"{safe_line(part)!r} is not a directory")
@@ -96,16 +137,29 @@ def report_target(path, boundary: Path | None = None) -> tuple[str, str]:
     return str(current), name
 
 
+def _folded(name: str) -> str:
+    """A name as a file system that ignores case and normalisation compares it."""
+    return unicodedata.normalize("NFC", name).casefold()
+
+
 def report_identity(directory: str, name: str) -> tuple:
-    """What two report destinations are compared by: the directory's identity (device and inode, so two spellings of one
-    directory are one) and the file name. A directory that does not exist yet is named by its nearest existing parent's
-    identity plus the names still to be made."""
+    """What two report destinations are compared by. A report that exists is its file's identity (device and inode), so
+    every name of one file is one destination: other capitals where the file system does not tell them apart, a hard
+    link. One that does not exist yet is its directory's identity and its name, folded (case and Unicode normalisation),
+    so two names a file system might take for one are one, wherever it would tell them apart; a directory that does not
+    exist yet either is named by its nearest existing parent's identity plus the names still to be made, folded too."""
+    try:
+        info = os.lstat(os.path.join(directory, name))
+    except OSError:
+        info = None
+    if info is not None and stat.S_ISREG(info.st_mode):
+        return "file", info.st_dev, info.st_ino
     missing: list[str] = []
     while not os.path.isdir(directory):
         directory, tail = os.path.split(directory)
         missing.insert(0, tail)
     found = os.stat(directory)
-    return found.st_dev, found.st_ino, tuple(missing), name
+    return "new", found.st_dev, found.st_ino, tuple(_folded(part) for part in missing), _folded(name)
 
 
 def write_report(path, text: str, boundary: Path | None = None, *, temp_prefix: str = ".seed-report-") -> None:

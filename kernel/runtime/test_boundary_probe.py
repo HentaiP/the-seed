@@ -2591,6 +2591,59 @@ class ReportWriteTests(unittest.TestCase):
             B.write_report(self.base / "entry" / "inner" / "r.md", "OVERWRITTEN", self.pack)
         self.assertUntouched()
 
+    def test_the_users_link_is_followed_one_hop_at_a_time_and_a_pack_link_behind_it_is_refused(self):
+        """The user's own link (outside the pack) is followed one hop at a time, every directory it leads through judged
+        as it is reached: when it leads straight onto a link the pack planted, that link is refused like any link in the
+        pack (resolving the two at once would pin wherever the pack's link points). So is a relative alias, and a chain
+        of the user's links; a chain that stays outside the pack is followed, and a loop ends in a refusal."""
+        os.symlink(self.outside, self.pack / "output", target_is_directory=True)              # planted by the pack
+        os.symlink(self.pack / "output", self.base / "reports", target_is_directory=True)      # the user's alias
+        os.symlink(os.path.join("pack", "output"), self.base / "relative", target_is_directory=True)
+        os.symlink(self.base / "reports", self.base / "chain", target_is_directory=True)
+        for alias in ("reports", "relative", "chain"):
+            for spelling in (self.base / alias / "r.md", self.base / alias / "x" / "r.md"):
+                with self.subTest(str(spelling)):
+                    with self.assertRaises(B.UnsafeReportPath) as caught:
+                        B.write_report(spelling, "OVERWRITTEN", self.pack)
+                    self.assertIn("symlink inside the pack root", str(caught.exception))
+                    with self.assertRaises(B.UnsafeReportPath):
+                        B.report_target(spelling, self.pack)
+        self.assertUntouched()
+        real = self.base / "real"
+        real.mkdir()
+        os.symlink(real, self.base / "hop1", target_is_directory=True)
+        os.symlink(self.base / "hop1", self.base / "hop2", target_is_directory=True)
+        (real / "inner").mkdir()
+        os.symlink("..", real / "inner" / "back", target_is_directory=True)            # relative, and through `..`
+        B.write_report(self.base / "hop2" / "r.md", "via two links", self.pack)
+        B.write_report(real / "inner" / "back" / "u.md", "via a relative link", self.pack)
+        self.assertEqual([(real / n).read_text(encoding="utf-8") for n in ("r.md", "u.md")],
+                         ["via two links", "via a relative link"])
+        os.symlink(self.base / "loop-b", self.base / "loop-a", target_is_directory=True)
+        os.symlink(self.base / "loop-a", self.base / "loop-b", target_is_directory=True)
+        with self.assertRaises(B.UnsafeReportPath):
+            B.report_target(self.base / "loop-a" / "r.md", self.pack)
+
+    def test_destinations_that_differ_only_in_case_or_one_file_by_two_names_are_one(self):
+        """--out and --json are compared as a file system may compare names: an existing report and another name of the
+        same file (other capitals where they are one, a hard link) are one destination; two new names that differ only
+        in case or in Unicode normalisation are taken for one too, wherever the file system would tell them apart."""
+        def identity(path):
+            return B.report_identity(*B.report_target(path, self.pack))
+        self.assertEqual(identity(self.pack / "report.md"), identity(self.pack / "REPORT.md"))
+        self.assertEqual(identity(self.pack / "résumé.md"), identity(self.pack / "résumé.md"))
+        self.assertEqual(identity(self.pack / "New" / "r.md"), identity(self.pack / "new" / "R.md"))
+        self.assertNotEqual(identity(self.pack / "report.md"), identity(self.pack / "report2.md"))
+        (self.pack / "report.md").write_text("old", encoding="utf-8")
+        variant = self.pack / "REPORT.md"
+        if os.path.exists(variant):                                        # a file system that does not tell capitals apart
+            self.assertEqual(identity(self.pack / "report.md"), identity(variant))
+        try:
+            os.link(self.pack / "report.md", self.pack / "second-name.md")
+        except OSError:
+            return
+        self.assertEqual(identity(self.pack / "report.md"), identity(self.pack / "second-name.md"))
+
     def case_alias(self) -> Path | None:
         """The pack root spelled in capitals, when that names the same directory (a case-insensitive file system)."""
         variant = self.pack.with_name(self.pack.name.upper())
@@ -2842,7 +2895,7 @@ class ReportWriteTests(unittest.TestCase):
         one = self.base / "out" / "real" / "one.md"
         double_slash = [] if WINDOWS else ["/" + str(one)]                     # a POSIX spelling: on Windows, another path
         for other in [*double_slash, str(self.base / "out" / "link" / "one.md"),
-                      str(self.base / "out" / "x" / ".." / "real" / "one.md")]:
+                      str(self.base / "out" / "x" / ".." / "real" / "one.md"), str(self.base / "out" / "real" / "ONE.md")]:
             with self.subTest(other=other):
                 code, _, err, writer, _ = self._run(["--zone", str(zone), "--pack-root", str(pack)] + self.ARGV
                                                     + ["--out", str(one), "--json", other])
