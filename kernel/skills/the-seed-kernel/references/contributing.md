@@ -18,6 +18,7 @@ scripts/seed_mcp.py, scripts/test_seed_mcp.py      the MCP entry point and its s
 scripts/validate_world.py, nexus_convert.py, generate_nexus_card.py   repository checks and tools
 server/                                            seed-server, its image, compose file, run scripts and tests
 tests/golden/                                      golden turns: run_golden.py, scenarios.py, adapter.py, mistweir/*.json
+tests/compat/                                      the legacy command line against main: run_compat.py, cases.py, capture_main.py, EXCEPTIONS.md, main/
 templates/                                         the templates packs are written from
 kernel/skills/the-seed-kernel/                     this skill (tested by sdk/python/tests/test_skill_docs.py)
 .github/workflows/validate.yml                     CI
@@ -69,6 +70,7 @@ for test in sdk/python/tests/test_*.py; do python "$test"; done
 python server/seed-server/tests/test_server.py
 python server/tests/test_run_scripts.py
 python tests/golden/run_golden.py
+python tests/compat/run_compat.py
 ```
 
 The CI `specs` job runs `python scripts/generate_nexus_card.py`, `python scripts/validate_world.py`,
@@ -81,6 +83,17 @@ described in [server-and-docker.md](server-and-docker.md). Run a single test wit
 - **Platform cases skip, they do not fail:** the Windows backend's tests skip on POSIX and the shell scripts' on
   Windows; run both kinds where they apply.
 - `PYTHONDONTWRITEBYTECODE=1` (as CI sets it) keeps `__pycache__` out of the tree; never commit one.
+
+## Compatibility with main
+
+`python tests/compat/run_compat.py` runs the entry points main has (`kernel/runtime/seed_runtime.py`,
+`scripts/nexus_convert.py`) with main's arguments against main's example pack and compares what they print with what
+main printed (`tests/compat/main/`, captured from the commit in `main/SOURCE` by `capture_main.py`), byte for byte:
+`compat: 18 of 18 cases as main printed them`. The only differences allowed are the deliberate ones of
+`tests/compat/EXCEPTIONS.md`, each with its reason; the runner fails when one of them no longer changes anything. A
+change of what a legacy command prints is either undone or added there with its reason, in the same commit; the
+fixtures are captured again only from a new main (`git worktree add --detach DIR origin/main`, then
+`python tests/compat/capture_main.py DIR`), never to make this tree pass.
 
 ## Golden turns
 

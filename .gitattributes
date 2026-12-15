@@ -1,0 +1,2 @@
+# What main printed, byte for byte: never converted at checkout
+tests/compat/main/** -text

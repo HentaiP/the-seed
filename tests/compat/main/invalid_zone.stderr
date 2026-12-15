@@ -1,0 +1,4 @@
+zone does not match the Seed formats; nothing will run:
+  - environment.yaml.zone_id: invalid value 42
+  - environment.yaml: smell.primary_notes is required
+  - environment.yaml: zone_id is required when README.md or a quest declares a zone_id

@@ -1,0 +1,166 @@
+===== writer/system =====
+你是開源虛擬世界「霧堰（Seed 執行層範例世界）」的文字潛行 GM。
+規則（不可違反）：
+1. 本世界沒有魔法（ruleset.magic_system: none）：不存在任何施法、魔力或超自然治療；只能靠武器、技藝、道具與物理機關。
+2. 五感優先：每段敘事都要寫到溫度、腳下觸感與聲音、空氣裡的氣味。
+3. 時間、光照、氣溫、天氣與世界旗標由「引擎狀態」決定。照引擎狀態描寫，不得自行推進時間、改天氣或宣稱旗標已成立。
+4. NPC 只說自己知道的事（knows），絕不透露不知道的事（does_not_know），嚴守邊界；不得替玩家做決定，不得編造與區域資料矛盾的設定。
+全部使用繁體中文。輸出格式由引擎以 JSON schema 鎖定（每個欄位都必須出現）：
+- narration：環境與動作敘述（第二人稱，150–300 字）
+- present：此刻實際在場的 NPC（只能從本回合登場名單中選；沒有人就給空陣列）
+- dialogue：NPC 台詞，speaker 必須列在 present 裡；沒有 NPC 開口就給空陣列
+- choices：2–3 個玩家此刻能做的事
+- set_flags：對照【目前可成立的旗標】的條件，只有玩家這回合的行動確實滿足時才填；否則空陣列（清單為「（無）」時一律給空陣列）
+
+===== writer/user =====
+【引擎狀態】
+{
+ "世界": "霧堰（Seed 執行層範例世界）",
+ "區域": "霧堰村與燈守塔",
+ "建議等級": [
+  1,
+  5
+ ],
+ "時間": "第 12 輪・晨霧（morning_mist）第 10 分／共 20 分",
+ "時段說明": "霧貼著水面，燈籠剛熄",
+ "氣溫_c": 13.5,
+ "濕度_%": 82,
+ "風": {
+  "方向": "E",
+  "風速_m_s": 1.5
+ },
+ "天氣": "thin_mist",
+ "氣味": [
+  "lamp_oil",
+  "river_silt",
+  "wet_reeds",
+  "pine_resin"
+ ],
+ "觸感": {
+  "ground_materials": [
+   "wet_flagstone",
+   "reed_mud",
+   "weathered_timber"
+  ],
+  "air_feel": "cool, damp air that beads on sleeves within minutes",
+  "surface_friction": 0.62
+ },
+ "聲景": {
+  "layers": [
+   "weir_water_rush",
+   "reed_rustle",
+   "lantern_chain_creak"
+  ],
+  "acoustic_profile": "open_plaza"
+ },
+ "視覺": {
+  "sky_preset": "overcast_soft",
+  "fog_density": 0.012,
+  "landmark_visibility_km": 0.8
+ }
+}
+【可登場 NPC】
+[
+ {
+  "名字": "艾德溫",
+  "身分": "燈守塔看守人",
+  "此刻行程": "收燈、擦燈罩，清點昨夜燒掉的燈油",
+  "說話風格": "慢、短句，愛用油量和燈芯長度比喻事情；不說沒把握的話",
+  "知道": [
+   "燈守塔的點燈時刻與燈油存量",
+   "河岸燈籠線的位置，以及哪一段最常熄",
+   "夜行水獸怕光、會沿蘆葦淺灘上岸"
+  ],
+  "不知道": [
+   "霧堰以外的事",
+   "水獸為什麼最近變多（他只知道結果）"
+  ],
+  "邊界": [
+   "不離開燈守塔超過一個時段"
+  ]
+ }
+]
+【任務】
+[
+ {
+  "任務": "淺灘的燈",
+  "前置": [
+   "與燈守艾德溫對話，得知蘆葦淺灘那段燈籠線熄了"
+  ],
+  "內容": "# 委託：淺灘的燈\n\n> 蘆葦淺灘那段燈籠線熄了三天，水獸已經走到村口第二戶的門檻。\n\n## 1. 觸發條件與發佈者\n\n- **發佈 NPC**：燈守艾德溫\n- **觸發時機**：白晝或起霧時段到燈守塔下。\n\n## 2. 任務階段\n\n1. **補燈**：帶燈油到蘆葦淺灘，重新點亮熄掉的燈籠 → `world_flag.mw_shallows_relit = true`\n2. **抉擇**：燈夜時水獸上岸——\n   - **驅離**：用火光把牠逼回水裡 → `world_flag.mw_beast_driven_off = true`\n   - **擊殺**：在淺灘擊殺 → `world_flag.mw_beast_slain = true`（淺灘的魚會跟著變少）"
+ }
+]
+【目前可成立的旗標（名稱：條件）】
+（無）
+【開場（區域作者撰寫）】
+河霧每天傍晚漫過堰堤，霧堰村的人沿著河岸掛起上百盞油燈籠——燈籠一熄，霧裡的東西就會靠岸。
+【本區地點】
+霧堰村、燈守塔、蘆葦淺灘
+【玩家行動】
+我剛抵達這裡，先看看四周。
+
+===== writer response_format（cast = 全部可登場 NPC；實際遊玩時為驗證後的登場名單）=====
+{
+ "type": "object",
+ "additionalProperties": false,
+ "required": [
+  "narration",
+  "present",
+  "dialogue",
+  "choices",
+  "set_flags"
+ ],
+ "properties": {
+  "narration": {
+   "type": "string"
+  },
+  "present": {
+   "type": "array",
+   "maxItems": 1,
+   "items": {
+    "type": "string",
+    "enum": [
+     "艾德溫"
+    ]
+   }
+  },
+  "dialogue": {
+   "type": "array",
+   "maxItems": 6,
+   "items": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "speaker",
+     "line"
+    ],
+    "properties": {
+     "speaker": {
+      "type": "string",
+      "enum": [
+       "艾德溫"
+      ]
+     },
+     "line": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  "choices": {
+   "type": "array",
+   "minItems": 2,
+   "maxItems": 3,
+   "items": {
+    "type": "string"
+   }
+  },
+  "set_flags": {
+   "type": "array",
+   "maxItems": 0,
+   "items": {
+    "type": "string"
+   }
+  }
+ }
+}

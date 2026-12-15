@@ -1,0 +1,40 @@
+schema: "the-seed/sensory-bus/v1"
+zone_id: "zone-001"
+zone_name: "Mistweir"
+diameter_km: 3.0
+gravity_g: 1.0
+
+atmosphere:
+  temperature_c: 16.0
+  humidity_pct: 82
+  wind_speed_ms: 1.5
+  wind_direction: "E"
+  weather_cycle: ["thin_mist", "river_fog", "clear_dusk", "drizzle"]
+
+# Optional cycle index read by kernel/runtime (one 90-minute lantern day).
+cycles:
+  - id: "lantern_day"
+    phases:
+      - {id: "morning_mist", name: "晨霧", duration_min: 20, temp_c_range: [12, 15], note: "霧貼著水面，燈籠剛熄"}
+      - {id: "clear_day", name: "白晝", duration_min: 35, temp_c_range: [15, 19], note: "霧退到下游，可以走淺灘"}
+      - {id: "dusk_fog", name: "起霧", duration_min: 15, temp_c_range: [19, 15], note: "河霧漫過堰堤，燈守塔點燈"}
+      - {id: "lantern_night", name: "燈夜", duration_min: 20, temp_c_range: [13, 11], note: "只有燈籠線內是安全的"}
+
+sight:
+  sky_preset: "overcast_soft"
+  fog_density: 0.012
+  landmark_visibility_km: 0.8
+
+hearing:
+  acoustic_profile: "open_plaza"
+  ambient_db: 38
+  layers: ["weir_water_rush", "reed_rustle", "lantern_chain_creak"]
+
+touch:
+  ground_materials: ["wet_flagstone", "reed_mud", "weathered_timber"]
+  surface_friction: 0.62
+  air_feel: "cool, damp air that beads on sleeves within minutes"
+
+smell:
+  primary_notes: ["lamp_oil", "river_silt", "wet_reeds"]
+  secondary_notes: ["smoked_fish", "pine_resin"]

@@ -1,0 +1,8 @@
+# World-pack validation
+
+Every zone must match the Seed formats exactly (kernel/runtime/README.md). Zones with errors refuse to run.
+
+## ✗ zones/zone-001（3 errors）
+- environment.yaml.zone_id: invalid value 42
+- environment.yaml: smell.primary_notes is required
+- environment.yaml: zone_id is required when README.md or a quest declares a zone_id

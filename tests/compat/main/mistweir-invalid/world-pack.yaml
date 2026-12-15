@@ -1,0 +1,26 @@
+schema: "the-seed/world-pack/v1"
+world_id: "mistweir-example"
+display_name: "霧堰（Seed 執行層範例世界）"
+version: "0.1.0"
+license_content: "CC-BY-SA-4.0"
+license_code: "MIT"
+non_commercial: false
+
+topology:
+  type: "open_continent"
+  total_zones: 1
+  scale_unit: "meters"
+
+ruleset:
+  combat_model: "melee_skill_frames"
+  magic_system: "none"
+  permadeath_mode: "optional_ironman"
+  currency_name: "Copper"
+  skill_proficiency_cap: 1000
+
+nexus_compatibility:
+  accepts_inbound_avatars: true
+  exports_outbound_avatars: true
+  conversion_profile: "standard_melee_v1"
+  strip_world_exclusive_items: true
+  preserve_skill_proficiency_ratio: 0.85

@@ -1,0 +1,30 @@
+usage: seed_runtime.py [-h] [--zone ZONE] [--pack-root PACK_ROOT]
+                       [--audit ROOT] [--strict] [--dry-run] [--script SCRIPT]
+                       [--base-url BASE_URL] [--model MODEL]
+                       [--extra-body EXTRA_BODY] [--temperature TEMPERATURE]
+                       [--seed SEED] [--start-minute START_MINUTE]
+                       [--minutes-per-turn MINUTES_PER_TURN] [--no-plan]
+
+The Seed kernel runtime (narrative layer reference implementation)
+
+options:
+  -h, --help            show this help message and exit
+  --zone ZONE           zone directory (README.md / environment.yaml / npcs/ /
+                        quests/)
+  --pack-root PACK_ROOT
+                        trusted directory that contains the world pack
+                        (default: current directory)
+  --audit ROOT          validate every zone under ROOT (no LLM)
+  --strict              with --audit: exit 1 if any zone fails or none is
+                        found
+  --dry-run             print the planner and writer requests, no LLM
+  --script SCRIPT       read actions line by line (non-interactive)
+  --base-url BASE_URL
+  --model MODEL
+  --extra-body EXTRA_BODY
+                        extra request JSON, e.g. '{"top_p":0.9}'
+  --temperature TEMPERATURE
+  --seed SEED
+  --start-minute START_MINUTE
+  --minutes-per-turn MINUTES_PER_TURN
+  --no-plan             skip the planning call (the writer proposes flags)

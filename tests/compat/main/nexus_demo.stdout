@@ -1,0 +1,54 @@
+
+=== Seed Nexus Conversion -> winged_fantasy_realm ===
+{
+  "schema": "the-seed/nexus-avatar/v1",
+  "avatar_id": "pioneer_001",
+  "display_name": "Vanguard",
+  "origin_world": "floating_tower_melee",
+  "target_world": "winged_fantasy_realm",
+  "height_m": 1.74,
+  "combat_level_normalized": 50,
+  "skills": {
+    "melee_blade": 893,
+    "aerial_parry": 801,
+    "rune_forging": 468,
+    "wind_navigation": 810
+  },
+  "suspended_skills": {},
+  "titles": [
+    "Tower Architect",
+    "Last-Attack Striker"
+  ],
+  "vaulted_origin_assets": {
+    "currency_vaulted": true,
+    "exclusive_items_count": 5
+  },
+  "integrity_hash": "sha256:335af506614185e107ad1c9b6259eaf5850ca551d1ca7b96093ab2b96822d6c9"
+}
+
+=== Seed Nexus Conversion -> ballistic_frontier ===
+{
+  "schema": "the-seed/nexus-avatar/v1",
+  "avatar_id": "pioneer_001",
+  "display_name": "Vanguard",
+  "origin_world": "floating_tower_melee",
+  "target_world": "ballistic_frontier",
+  "height_m": 1.74,
+  "combat_level_normalized": 50,
+  "skills": {
+    "photon_melee_blade": 799,
+    "bullet_line_evasion": 801,
+    "weapon_engineering": 442,
+    "tactical_recon": 810
+  },
+  "suspended_skills": {},
+  "titles": [
+    "Tower Architect",
+    "Last-Attack Striker"
+  ],
+  "vaulted_origin_assets": {
+    "currency_vaulted": true,
+    "exclusive_items_count": 5
+  },
+  "integrity_hash": "sha256:6b7e7c5a405b8ee6e57410c7878c83972e23f25e6c07e59c3c24993360289b4f"
+}

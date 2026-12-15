@@ -1,0 +1,10 @@
+Traceback (most recent call last):
+  File "{checkout}/kernel/runtime/seed_runtime.py", line 1632, in <module>
+    sys.exit(main())
+             ~~~~^^
+  File "{checkout}/kernel/runtime/seed_runtime.py", line 1627, in main
+    print(out if out is not None else "\n" + session.act(line))
+                                             ~~~~~~~~~~~^^^^^^
+  File "{checkout}/kernel/runtime/seed_runtime.py", line 1405, in act
+    raise RuntimeError("--base-url and --model are required to play; use --dry-run to inspect prompts")
+RuntimeError: --base-url and --model are required to play; use --dry-run to inspect prompts

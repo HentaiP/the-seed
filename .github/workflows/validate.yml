@@ -72,6 +72,8 @@ jobs:
           python server/tests/test_run_scripts.py
       - name: Golden turns
         run: python tests/golden/run_golden.py
+      - name: The legacy command line against main
+        run: python tests/compat/run_compat.py
 
   docker:
     name: Server image (build, health, MCP over HTTP)

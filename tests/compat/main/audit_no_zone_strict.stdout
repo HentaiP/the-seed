@@ -1,0 +1,5 @@
+# World-pack validation
+
+Every zone must match the Seed formats exactly (kernel/runtime/README.md). Zones with errors refuse to run.
+
+no zones found (a zone is a directory with environment.yaml)

@@ -1,0 +1,7 @@
+usage: seed_runtime.py [-h] [--zone ZONE] [--pack-root PACK_ROOT]
+                       [--audit ROOT] [--strict] [--dry-run] [--script SCRIPT]
+                       [--base-url BASE_URL] [--model MODEL]
+                       [--extra-body EXTRA_BODY] [--temperature TEMPERATURE]
+                       [--seed SEED] [--start-minute START_MINUTE]
+                       [--minutes-per-turn MINUTES_PER_TURN] [--no-plan]
+seed_runtime.py: error: --zone or --audit is required

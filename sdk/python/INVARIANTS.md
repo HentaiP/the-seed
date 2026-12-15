@@ -73,6 +73,18 @@ could break one must go through its choke point.
   `FakeTests.test_an_object_after_text_is_found_from_the_first_brace_and_judged` (7 forms, 4 replies with no object,
   one too deep).
 
+## The legacy command line (`seed_runtime.py`, `nexus_convert.py`)
+
+- **The legacy command line prints what main printed.** Run with main's arguments against main's example pack, every
+  entry point main has (`kernel/runtime/seed_runtime.py`: the dry run with and without a plan and with other options,
+  the audit, a zone with errors, a missing zone, the usage; `scripts/nexus_convert.py --test` and `--demo`) prints byte
+  for byte what main printed, standard output and error and the exit status, except the deliberate differences of
+  `tests/compat/EXCEPTIONS.md`, each applied as a rule with its reason (author text in a request as JSON values, a
+  negative start minute refused, playing without a text model said in one line, the usage listing the options added
+  since); an exception that no longer changes anything fails too. Enforced at: the entry points themselves
+  (`theseed.cli.runtime`, `theseed.session.prompts`, `theseed.pack.auditing`), held to fixtures captured from main.
+  Held by: `tests/compat/run_compat.py` (18 cases, fixtures `tests/compat/main/` from the commit in `main/SOURCE`).
+
 ## Filesystem and reports (`theseed.fs`, `theseed.probe`, `theseed.mcp`)
 
 - **A directory scan lists only the directory whose identity it verified.** Every `scan_beneath` lists exactly the
