@@ -8,14 +8,15 @@ could break one must go through its choke point.
 
 - **A key or a header goes only to the host it was bound to.** With a models file, the key variable and the headers
   the file gives a capability go only to the host (scheme, host, port) the file itself gives that capability (its own
-  endpoint or base_url, else the top-level base_url), and only when its requests end up there. Any other host (from
-  an option, from SEED_LLM_BASE_URL, or of a capability the file gives none) takes no header of the file and only the
-  key `--api-key-env` names, which binds only such hosts, or the one key the file gives that very host; otherwise
-  `seed play` stops. Without a models file there is nothing of a file to bind. Enforced at:
+  endpoint or base_url, else the top-level base_url), and only when its requests end up there (an option naming
+  another path on that host keeps them, unless `--api-key-env` names another key for it). Any other host (from an
+  option, from SEED_LLM_BASE_URL, or of a capability the file gives none) takes no header of the file and only the key
+  `--api-key-env` names, which binds only hosts an option or the environment gives, or the one key the file gives that
+  very host; otherwise `seed play` stops. Without a models file there is nothing of a file to bind. Enforced at:
   `theseed.cli.runtime._bind_keys`. Held by: `sdk/python/tests/test_cli_models.py`
   `KeyRuleTests.test_the_rule_for_every_capability_host_and_key` (160 cases: five capabilities, four ways the file
   gives a host, four places the final host comes from, with and without `--api-key-env`) and
-  `KeyRuleCaseTests.test_the_cases` (12 cases).
+  `KeyRuleCaseTests.test_the_cases` (13 cases).
 - **Where the models file sends requests is exactly what it says.** Every base_url and endpoint the file gives is an
   http(s) URL with a host (null is not one), every api_key_env a SEED_<NAME> variable, before any option or the
   environment is put together with it, whatever the options say. Enforced at:
