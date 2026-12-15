@@ -62,11 +62,12 @@ could break one must go through its choke point.
   `NetworkRuleTests.test_a_request_ends_at_its_timeout_however_slowly_the_answer_comes` (7 slow answers: the status
   line, the headers, a body with a length, a chunked body, a body ended by the connection, through the client and two
   adapters; a slow connection followed by a request the endpoint never reads; and 2 answers within the timeout that
-  still come whole), `NetworkRuleTests.test_a_request_ends_at_its_timeout_whatever_its_host_resolves_to` (3 hosts: three
-  addresses that never answer, two and then one that does, one refused late and then one that never answers; and one
-  whose first address answers) and `NetworkRuleTests.test_the_deadline_holds_over_tls_from_the_connection_to_the_last_byte`
-  (an HTTPS endpoint with a self-signed certificate the openssl command makes for the test, skipped saying so without
-  one: an answer at once, a slow connection and a handshake that never comes, an answer a byte at a time).
+  still come whole), `NetworkRuleTests.test_a_request_ends_at_its_timeout_whatever_its_host_resolves_to` (3 hosts:
+  three addresses that never answer, two and then one that does, one refused late and then one that never answers; and
+  one whose first address answers) and
+  `NetworkRuleTests.test_the_deadline_holds_over_tls_from_the_connection_to_the_last_byte` (an HTTPS endpoint with a
+  self-signed certificate the openssl command makes for the test, skipped saying so without one: an answer at once, a
+  slow connection and a handshake that never comes, an answer a byte at a time).
 
 ## Engine turns (`theseed.session`)
 
@@ -82,11 +83,11 @@ could break one must go through its choke point.
   `SessionTests.test_a_planner_that_puts_someone_on_stage_who_may_not_appear_voids_the_turn_whatever_the_container`
   (5 cases and a retried control).
 - **A proposal after text is judged too.** A reply whose start decodes to no object (text before it: prose, a code
-  fence, a list number, a placeholder in braces), or to an empty object followed by other text, is read again from each
-  brace in turn after its start, up to MAX_BRACES_TRIED (16) of them, for the gatekeeper only: the first object that
-  holds something is the candidate (an empty object, a brace no object decodes from and a structure too deep to decode
-  are passed over), judged before the reply's shape, so an illegal flag or a name the cast does not allow in it voids
-  the turn without a retry (the planner, the writer with and without a plan), and the reply is still malformed,
+  fence, a list number, a placeholder in braces), or to an empty object followed by other text, is read again from
+  each brace in turn after its start, up to MAX_BRACES_TRIED (16) of them, for the gatekeeper only: the first object
+  that holds something is the candidate (an empty object, a brace no object decodes from and a structure too deep to
+  decode are passed over), judged before the reply's shape, so an illegal flag or a name the cast does not allow in it
+  voids the turn without a retry (the planner, the writer with and without a plan), and the reply is still malformed,
   retried when the candidate is legal. Past the bound the reply is the plain decoding failure, retried like any other
   (each retry gatekept); each brace tried reads at most the rest of the reply. Enforced at:
   `theseed.llm.replies.parse_model_json` (through `_after_text`). Held by: `sdk/python/tests/test_session.py`
