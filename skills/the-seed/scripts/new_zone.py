@@ -5,21 +5,26 @@
 
 The files come from `theseed.mcp.tools.SeedTools` (the code `seed-mcp` serves), so the zone, NPC, quest and flag ids and
 every edit of the templates follow that tool's rules, not rules of this script: its refusals are printed as they are.
-The four zone files are written below PACK/zones/ZONE_ID/, and the scaffolded world-pack.yaml to PACK/ only when PACK
-has none yet (an existing one is kept). Nothing is ever overwritten: each file is created exclusively, an existing zone
-directory stops the script before anything is written, and so does a `zones` entry that is a symbolic link. The new zone
-is then validated by the strict loader (`theseed.pack.validate_zone`, the defaults the command line uses) and the result
-printed the way `seed validate` prints it.
+Everything is written through `theseed.fs.SaveRoot` opened on PACK (made when it is not there): the pack directory is
+opened once and every directory and file below it is made relative to the one before it, never through a link (on
+Windows, never through any reparse point: a junction is refused as a symbolic link is), so a `zones` that leads
+elsewhere, or a directory replaced while the script runs, cannot send a file out of PACK. What it makes is yours alone,
+as everything the SDK writes (directories 0700, files 0600; on Windows an owner-only access list). The zone directory
+PACK/zones/ZONE_ID/ is made exclusively: when anything has that name already the script stops before a file is written.
+The four zone files are then created in it exclusively, and the scaffolded world-pack.yaml in PACK only when PACK has
+none yet (an existing one is kept). Nothing is ever overwritten. The new zone is validated by the strict loader
+(`theseed.pack.validate_zone`, the defaults the command line uses, through the same opened root) and the result printed
+the way `seed validate` prints it.
 
 Exit status: 0 written and valid; 1 written but the zone does not validate (an existing world-pack.yaml of PACK can
-cause that); 2 nothing written (the tool refused the input, or the zone directory exists). Run it from a checkout: the
+cause that); 2 nothing written (the tool refused the input, the zone directory exists, or a link or a file is in the
+way), or the writing stopped on an error, printed with what had been written by then. Run it from a checkout: the
 templates are that checkout's (the SDK packages are taken from it as well when they are not installed).
 """
 
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 from pathlib import Path
 
@@ -35,7 +40,7 @@ except ImportError:             # not installed: the packages of this checkout, 
 
 from theseed.core.limits import ValidationLimits  # noqa: E402
 from theseed.core.text import safe_line  # noqa: E402
-from theseed.fs import PackRoot  # noqa: E402
+from theseed.fs import SaveRoot  # noqa: E402
 from theseed.mcp.tools import SeedTools, StartupError  # noqa: E402
 from theseed.pack import validate_zone  # noqa: E402
 
@@ -53,15 +58,8 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def write_new(path: Path, text: str) -> None:
-    """Create `path` exclusively (an existing file or link there is an error) and write `text` as UTF-8 with LF."""
-    with open(path, "x", encoding="utf-8", newline="\n") as f:
-        f.write(text)
-
-
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    pack = args.pack
     try:        # scaffold_zone reads the templates only, never the pack root: the checkout stands in for it
         tools = SeedTools(args.checkout, args.checkout)
     except StartupError as exc:
@@ -78,29 +76,42 @@ def main(argv: list[str] | None = None) -> int:
         print(f"new_zone: {safe_line(result['content'][0]['text'])}", file=sys.stderr)
         return 2
     scaffold = result["structuredContent"]
-    zones = pack / "zones"
-    zone = zones / args.zone_id
-    if os.path.islink(zones) or os.path.lexists(zone):
-        what = zones if os.path.islink(zones) else zone
-        print(f"new_zone: {safe_line(what)} already exists{' as a link' if what == zones else ''}; nothing was written",
-              file=sys.stderr)
+    zone = f"zones/{args.zone_id}"
+    try:
+        pack = SaveRoot.open(args.pack, create=True)
+    except OSError as exc:
+        print(f"new_zone: {safe_line(args.pack)} cannot be opened ({safe_line(exc.strerror or exc)}); nothing was "
+              "written", file=sys.stderr)
         return 2
-    pack.mkdir(parents=True, exist_ok=True)
-    written = []
-    for rel, text in scaffold["files"].items():
-        target = zone.joinpath(*rel.split("/"))
-        target.parent.mkdir(parents=True, exist_ok=True)
-        write_new(target, text)
-        written.append(rel)
-    manifest = pack / "world-pack.yaml"
-    if os.path.lexists(manifest):
-        print("kept the pack's own world-pack.yaml")
-    else:
-        write_new(manifest, scaffold["world_pack"])
-        print("wrote world-pack.yaml")
-    print(f"wrote zones/{args.zone_id}/: " + ", ".join(written))
-    with PackRoot.open(pack) as root:
-        checked = validate_zone(root, f"zones/{args.zone_id}", limits=ValidationLimits())
+    with pack:
+        try:
+            pack.mkdir(zone)
+        except FileExistsError:
+            print(f"new_zone: {safe_line(args.pack / 'zones' / args.zone_id)} already exists; nothing was written",
+                  file=sys.stderr)
+            return 2
+        except OSError as exc:
+            print(f"new_zone: {zone} cannot be made below {safe_line(args.pack)} ({safe_line(exc.strerror or exc)}: a "
+                  "link, a junction or a file is in the way, and none is followed); nothing was written",
+                  file=sys.stderr)
+            return 2
+        written = []
+        try:
+            for rel, text in scaffold["files"].items():
+                pack.publish(f"{zone}/{rel}", text.encode("utf-8"))
+                written.append(rel)
+            try:
+                pack.publish("world-pack.yaml", scaffold["world_pack"].encode("utf-8"))
+                manifest = "wrote world-pack.yaml"
+            except FileExistsError:
+                manifest = "kept the pack's own world-pack.yaml"
+        except OSError as exc:
+            print(f"new_zone: writing {zone}/ stopped ({safe_line(exc.strerror or exc)}); written by then: "
+                  f"{zone}/ " + (", ".join(written) or "(empty)"), file=sys.stderr)
+            return 2
+        print(manifest)
+        print(f"wrote {zone}/: " + ", ".join(written))
+        checked = validate_zone(pack, zone, limits=ValidationLimits())
     if not checked.ok:
         print("zone does not match the Seed formats:", file=sys.stderr)
         for error in checked.errors:

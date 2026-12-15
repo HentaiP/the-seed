@@ -108,7 +108,7 @@ JSON object, so a client that reads only text can use them; `structuredContent` 
 The ids come from `zone_id` alone: NPC `npc-<zone_id>-keeper`, quest `q-<zone_id>-intro`, flag `<zone_id>` with `-`
 replaced by `_` plus `_intro_done` (`z_` in front when it starts with a digit). `name` and `en_name` may not contain
 `=`. The files are template text: replace it with your own. `skills/the-seed/scripts/new_zone.py` writes them to disk
-(see [SKILL.md](../SKILL.md)).
+through `theseed.fs.SaveRoot` (exclusively, never through a link or a junction; see [SKILL.md](../SKILL.md)).
 
 `validate_zone_files` with the scaffold's `files` and `world_pack` answered `ok: true`. With `smell:` renamed to
 `aroma:` in `environment.yaml` (two files and the manifest sent):

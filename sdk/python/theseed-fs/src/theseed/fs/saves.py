@@ -14,7 +14,9 @@ before a byte is written. A replace never changes the file it replaces, so it ne
 exclusive lock on a lock file while a block runs, across processes (flock on POSIX, a locked byte on Windows): what
 `theseed.memory` takes around every change of one NPC's files.
 
-`publish(rel, data)` makes a file that must not be replaced once it is there (the server's token): `data` is written
+`mkdir(rel)` makes a directory that must be new (a scaffolded zone): an existing entry of that name, a link included,
+is FileExistsError. `publish(rel, data)` makes a file that must not be replaced once it is there (the server's token,
+the files of a scaffolded zone): `data` is written
 whole to a new temporary file, which then gets the name only if nothing has it yet (a hard link on POSIX, a rename that
 replaces nothing on Windows), so a reader sees no file or all of it and of two writers at once exactly one succeeds.
 `read_private(rel)` reads a file only while it and the directories down to it are this user's alone (POSIX: owned by
@@ -30,8 +32,9 @@ gets a protected DACL that grants the current user alone full access (the form 0
 replaced by a temporary one renamed over it through its own handle.
 
 Where the platform has neither (the `fallback` backend) the same operations are made by path after an lstat of every
-component, with the race between the look and the act that no path-based writer can close. A closed SaveRoot refuses
-every operation (ValueError), as a closed PackRoot does.
+component (on Windows any reparse point, a junction included, is a link to that look), with the race between the look
+and the act that no path-based writer can close. A closed SaveRoot refuses every operation (ValueError), as a closed
+PackRoot does.
 """
 
 from __future__ import annotations
@@ -44,7 +47,7 @@ import time
 from pathlib import Path
 
 from . import _posix, _windows
-from ._posix import open_beneath
+from ._posix import open_beneath, stat_kind
 from .access import Entry, PackRoot, _plain_parts, backend_name, single_root
 
 DIR_MODE = 0o700
@@ -70,15 +73,7 @@ def _refused(kind: str | None, name: str) -> OSError:
     return OSError(errno.EINVAL, "not a regular file", name)
 
 
-def _kind_of(info: os.stat_result) -> str:
-    mode = info.st_mode
-    if stat.S_ISLNK(mode):
-        return "link"
-    if stat.S_ISDIR(mode):
-        return "dir"
-    if stat.S_ISREG(mode):
-        return "file"
-    return "other"
+_kind_of = stat_kind          # what lstat says of an entry; on Windows any reparse point is a link
 
 
 def _single(fd: int, name: str) -> None:
@@ -150,7 +145,8 @@ class SaveRoot(PackRoot):
     """A writable directory, opened once; everything below it is reached from it (see the module docstring).
 
     It reads like a PackRoot (`read_bytes`, `listdir`, `exists`, `kind`, `is_dir`) and adds the writes: `makedirs`,
-    `write_atomic`, `append`, `remove`, `lock` and `publish`, and the guarded read `read_private`. Paths are `/`-separated
+    `mkdir` (exclusive), `write_atomic`, `append`, `remove`, `lock` and `publish`, and the guarded read
+    `read_private`. Paths are `/`-separated
     and relative to the root; `..`, `.`, empty components and separators are refused (OSError EINVAL). Close it when done
     (it is a context manager)."""
 
@@ -243,6 +239,27 @@ class SaveRoot(PackRoot):
             self._fallback_dirs(parts, True)
             return
         os.close(self._dir(parts, True))
+
+    def mkdir(self, rel) -> None:
+        """Make the directory `rel` exclusively (0700): FileExistsError when anything has that name already, a link
+        included (it is never followed). The directories on the way are made as `makedirs` makes them; a link or a file
+        on the way is refused."""
+        self._live()
+        parts = _plain_parts(rel)
+        if not parts:
+            raise OSError(errno.EINVAL, "a directory name is needed")
+        if self.handle is not None:
+            with self._handle(parts[:-1], True) as parent:
+                _windows.make_directory(parent, parts[-1], private=True).close()
+            return
+        if self.fd is None:
+            os.mkdir(self._fallback_dirs(parts[:-1], True) / parts[-1], DIR_MODE)     # mkdir never follows a link
+            return
+        dfd = self._dir(parts[:-1], True)
+        try:
+            os.mkdir(parts[-1], DIR_MODE, dir_fd=dfd)
+        finally:
+            os.close(dfd)
 
     def write_atomic(self, rel, data: bytes) -> None:
         """Replace the file `rel` (its directories made as needed) with `data`, atomically: a new file is created

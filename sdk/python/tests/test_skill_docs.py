@@ -379,6 +379,52 @@ class SkillDocs(unittest.TestCase):
             self.assertIn("zone_id must match", err)
             self.assertFalse(fresh.exists())
 
+    @staticmethod
+    def link_directory(target: Path, link: Path) -> None:
+        """A symbolic link, or on Windows a junction: one no is_link() check of the old kind ever saw."""
+        if os.name == "nt":
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, check=True)
+        else:
+            os.symlink(target, link, target_is_directory=True)
+
+    def test_new_zone_never_writes_through_a_link_or_junction(self):
+        script = SKILL / "scripts" / "new_zone.py"
+        with tempfile.TemporaryDirectory(prefix="seed-skill-") as tmp:
+            pack, outside = Path(tmp) / "pack", Path(tmp) / "outside"
+            pack.mkdir()
+            outside.mkdir()
+            self.link_directory(outside, pack / "zones")
+            done = subprocess.run([sys.executable, str(script), "--pack", str(pack), "--zone-id", "zone-002", "--name",
+                                   "霧港"], capture_output=True, text=True, encoding="utf-8", timeout=300,
+                                  env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+            self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+            self.assertIn("nothing was written", done.stderr)
+            self.assertEqual(list(outside.iterdir()), [])
+            self.assertEqual(sorted(p.name for p in pack.iterdir()), ["zones"])
+
+    def test_new_zone_writes_nothing_elsewhere_when_zones_is_replaced_while_it_runs(self):
+        """`zones` is swapped for a link to a directory outside the pack right after the zone directory was made: every
+        file after that is refused, none lands outside."""
+        import importlib.util
+        from theseed.fs import SaveRoot
+        spec = importlib.util.spec_from_file_location("new_zone_under_test", SKILL / "scripts" / "new_zone.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        real = SaveRoot.mkdir
+        with tempfile.TemporaryDirectory(prefix="seed-skill-") as tmp:
+            pack, outside = Path(tmp) / "pack", Path(tmp) / "outside"
+            outside.mkdir()
+
+            def then_swapped(save, rel):
+                real(save, rel)
+                (pack / "zones").rename(pack / "zones-made")
+                self.link_directory(outside, pack / "zones")
+            with mock.patch.object(SaveRoot, "mkdir", then_swapped):
+                code = module.main(["--pack", str(pack), "--zone-id", "zone-002", "--name", "霧港"])
+            self.assertEqual(code, 2)
+            self.assertEqual(list(outside.iterdir()), [])
+            self.assertEqual(list((pack / "zones-made" / "zone-002").iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()

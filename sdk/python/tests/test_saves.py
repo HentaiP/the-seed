@@ -424,6 +424,65 @@ class PublishTests(TempSave):
                     self.assertEqual((where / "d" / "e").read_bytes(), b"data")
 
 
+def link_directory(target: Path, link: Path) -> None:
+    """`link` made a link to the directory `target`: a symbolic link, or on Windows a junction (no privilege needed)."""
+    if WINDOWS:
+        import subprocess
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, check=True)
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+class MkdirTests(TempSave):
+    """`mkdir` makes a directory that must be new, never through a link (on Windows, never through a junction)."""
+
+    def check(self, save: SaveRoot, where: Path) -> None:
+        outside = self.base / f"outside-{where.name}"
+        outside.mkdir()
+        save.mkdir("zones/zone-001")                    # its parent made on the way
+        self.assertTrue((where / "zones" / "zone-001").is_dir())
+        for taken in ("zones/zone-001", "zones"):
+            with self.assertRaises(FileExistsError):
+                save.mkdir(taken)
+        (where / "zones" / "file").write_bytes(b"x")
+        with self.assertRaises(FileExistsError):
+            save.mkdir("zones/file")
+        with self.assertRaises(OSError):
+            save.mkdir("zones/file/below")              # a file on the way
+        link_directory(outside, where / "linked")
+        with self.assertRaises(FileExistsError):
+            save.mkdir("linked")                        # the link is an entry of that name; nothing made where it leads
+        with self.assertRaises(OSError):
+            save.mkdir("linked/zone-002")               # a link on the way
+        with self.assertRaises(OSError):
+            save.publish("linked/zone-002/README.md", b"x")
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_a_directory_is_made_once_and_never_through_a_link(self):
+        self.check(self.opened(self.base / "save", create=True), self.base / "save")
+
+    def test_the_fallback_backend_makes_it_once_too(self):
+        patches = fallback()
+        with patches[0], patches[1]:
+            save = self.opened(self.base / "fallback", create=True)
+            self.assertEqual(save.backend, "fallback")
+            self.check(save, self.base / "fallback")
+
+    @unittest.skipUnless(PINNED, "needs a backend that pins the root")
+    def test_a_directory_replaced_by_a_link_after_the_root_was_opened_sends_nothing_elsewhere(self):
+        save = self.opened(self.base / "save", create=True)
+        save.mkdir("zones")
+        outside = self.base / "outside"
+        outside.mkdir()
+        (self.base / "save" / "zones").rename(self.base / "save" / "zones-before")
+        link_directory(outside, self.base / "save" / "zones")
+        with self.assertRaises(OSError):
+            save.mkdir("zones/zone-001")
+        with self.assertRaises(OSError):
+            save.publish("zones/zone-001/README.md", b"x")
+        self.assertEqual(list(outside.iterdir()), [])
+
+
 class PrivateReadTests(TempSave):
     """`read_private` reads a file only while it and its directories are this user's alone."""
 

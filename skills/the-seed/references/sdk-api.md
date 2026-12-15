@@ -101,7 +101,8 @@ PackError 10 | world-pack.yaml: unknown key 'theme' (and 9 more errors)
   `ValueError`. Also: `read_bytes(rel, *, limit)`, `listdir(rel=".")`, `exists(rel)`, `kind(rel)`, `is_dir(rel)`,
   `sub(rel)`, `record_reads()` (keeps the SHA-256 of every file read: a save's pack lock).
 - `backend_name()` is `posix`, `windows` or `fallback` (a platform with neither: every component is looked at with
-  lstat, a link on the way refused, then the entry is opened by name, with the race that implies).
+  lstat, a link on the way refused (on Windows any reparse point, a junction included), then the entry is opened by
+  name, with the race that implies).
 - `load_zone(root, zone_rel, *, limits=ValidationLimits(), session=None)` returns a `Zone` or raises `PackError`
   (`errors`: the kept messages, `total`: all that were found). `validate_zone` is the same without raising
   (`ValidationResult`: `ok`, `errors`, `error_total`, `stopped`, `zone`). `root` may be a `PackRoot` or a path.
@@ -254,7 +255,8 @@ The lamp warden has no persona: AMBIENT, so `record` returned `None` and kept no
   (returns the warnings; raises `PackChanged`, whose `changes` lists the files, or `SaveError`).
   `pack_lock(reads)` turns `PackRoot.record_reads()` into the lock.
 - `SaveRoot.open(path, *, create=False)` is the one writable root: directories 0700, files 0600, atomic replace
-  (`write_atomic`), append (a file with more than one hard link is refused before it is changed), `lock(rel, *,
+  (`write_atomic`), `mkdir(rel)` (a new directory: `FileExistsError` when anything has that name, a link included),
+  append (a file with more than one hard link is refused before it is changed), `lock(rel, *,
   timeout)` (a cross-process lock file), `publish(rel, data)` (a new file, whole and exclusive: `FileExistsError` when
   the name is taken), `read_private(rel, *, limit)` (`PermissionError` unless the file and its directories are this
   user's alone), no links followed.

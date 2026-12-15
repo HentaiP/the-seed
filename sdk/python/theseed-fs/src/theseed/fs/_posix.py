@@ -71,10 +71,29 @@ def open_beneath(root, parts, directory: bool = False, create: bool = False, dir
         raise
 
 
+#: FILE_ATTRIBUTE_REPARSE_POINT. On Windows a junction (and any other reparse point) is no symbolic link to S_ISLNK or
+#: is_symlink(), but a link to this package: what is behind it is never followed.
+REPARSE_POINT = 0x400
+
+
+def stat_kind(info: os.stat_result) -> str:
+    """"link", "dir", "file" or "other" for what lstat says of an entry; on Windows any reparse point is a link."""
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & REPARSE_POINT:
+        return "link"
+    if stat.S_ISDIR(info.st_mode):
+        return "dir"
+    if stat.S_ISREG(info.st_mode):
+        return "file"
+    return "other"
+
+
 def _kind(entry: os.DirEntry) -> str:
-    """"link", "dir", "file" or "other" for one directory entry, as lstat sees it: a link is a link, whatever it points to."""
+    """"link", "dir", "file" or "other" for one directory entry, as lstat sees it: a link is a link, whatever it
+    points to (on Windows any reparse point, a junction included)."""
     try:
         if entry.is_symlink():
+            return "link"
+        if os.name == "nt" and getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0) & REPARSE_POINT:
             return "link"
         if entry.is_dir(follow_symlinks=False):
             return "dir"

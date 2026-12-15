@@ -20,14 +20,13 @@ from __future__ import annotations
 import errno
 import hashlib
 import os
-import stat
 from pathlib import Path
 from typing import NamedTuple
 
 from theseed.core.limits import Meter, ValidationLimits
 
 from . import _posix, _windows
-from ._posix import _kind, open_beneath
+from ._posix import _kind, open_beneath, stat_kind
 
 
 class Entry(NamedTuple):
@@ -237,16 +236,6 @@ def _base(root) -> Path:
     return root.path if isinstance(root, PackRoot) else Path(root)
 
 
-def _mode_kind(mode: int) -> str:
-    if stat.S_ISLNK(mode):
-        return "link"
-    if stat.S_ISDIR(mode):
-        return "dir"
-    if stat.S_ISREG(mode):
-        return "file"
-    return "other"
-
-
 def kind_beneath(root, parts) -> str | None:
     """"dir", "file", "link" or "other" for the entry `root/parts...` as lstat sees it, None when there is none. Below a
     pinned root (or a root given as a path, opened for the call, where the platform has descriptor-relative calls) the
@@ -271,7 +260,7 @@ def kind_beneath(root, parts) -> str | None:
             return None
         finally:
             os.close(parent)
-        return _mode_kind(info.st_mode)
+        return stat_kind(info)
     return _fallback_kind(_base(root), parts)
 
 
@@ -282,13 +271,13 @@ def _fallback_kind(base: Path, parts: tuple[str, ...]) -> str | None:
     here = base
     for part in parts[:-1]:
         here = here / part
-        kind = _mode_kind(os.lstat(here).st_mode)
+        kind = stat_kind(os.lstat(here))
         if kind == "link":
             raise OSError(errno.ELOOP, "a link on the way is not followed", str(here))
         if kind != "dir":
             raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(here))
     try:
-        return _mode_kind(os.lstat(here.joinpath(*parts[-1:])).st_mode)
+        return stat_kind(os.lstat(here.joinpath(*parts[-1:])))
     except FileNotFoundError:
         return None
 

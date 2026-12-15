@@ -79,7 +79,10 @@ sdk/python/check_install.sh python3            # the install check, in fresh env
 ## 4. The ten-minute path
 
 **1. Scaffold a zone.** The helper asks the MCP tool `scaffold_zone` for the files (its rules, not new ones), writes
-them, and validates the result. It never overwrites; an existing pack keeps its `world-pack.yaml`.
+them, and validates the result. It never overwrites; an existing pack keeps its `world-pack.yaml`. It writes through
+`theseed.fs.SaveRoot` opened on the pack: the zone directory is made exclusively, each file is created exclusively,
+and nothing goes through a link (on Windows through any junction or other reparse point), so it never writes outside
+the pack. What it makes is yours alone (0700 and 0600; on Windows an owner-only access list).
 
 ```bash
 python skills/the-seed/scripts/new_zone.py --pack mypack --zone-id zone-001 --name 霧港
@@ -93,7 +96,8 @@ NPC npc-zone-001-keeper; quest q-zone-001-intro; flag zone_001_intro_done
 next: replace the template text with your own, then run seed validate and seed audit --strict
 ```
 
-On a refused input it writes nothing and exits 2 (`new_zone: zone_id must match [a-z0-9][a-z0-9-]{0,31}`).
+On a refused input it writes nothing and exits 2 (`new_zone: zone_id must match [a-z0-9][a-z0-9-]{0,31}`), and so
+it does when the zone directory exists already or a link, a junction or a file is in the way.
 
 **2. Write the content.** Replace the template text: the NPC card's `knows`, `does_not_know`, `daily_routine` (keys
 are the zone's phase ids: `morning`, `afternoon`, `evening`, `night` unless you define `cycles`), the quest's flags

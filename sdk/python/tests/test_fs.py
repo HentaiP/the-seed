@@ -283,6 +283,29 @@ class FallbackTests(TempTree):
                 self.assertEqual(pack.kind(link), "link")
 
 
+@unittest.skipUnless(os.name == "nt", "a junction is a Windows reparse point")
+class FallbackJunctionTests(TempTree):
+    """The fallback looks at every component with lstat, to which a Windows junction is a directory, not a link: it is
+    told by its reparse-point attribute and refused as a link is (made without any privilege, so this always runs)."""
+
+    def test_a_junction_on_the_way_is_refused_by_every_operation(self):
+        import subprocess
+        root = self.tree(self.base / "pack", {"d/b.txt": "B"})
+        outside = self.tree(self.base / "outside", {"b.txt": "OUTSIDE", "e/c.txt": "OUTSIDE"})
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(root / "out"), str(outside)], capture_output=True, check=True)
+        with mock.patch.object(_posix, "HAVE_DIR_FD", False), mock.patch.object(_windows, "available", lambda: False):
+            pack = self.opened(root)
+            self.assertEqual(pack.backend, "fallback")
+            self.assertEqual(pack.kind("out"), "link")
+            self.assertIn(("out", "link"), [tuple(entry) for entry in pack.listdir(".")])
+            self.assertFalse(pack.is_dir("out"))
+            for act in (lambda: pack.read_bytes("out/b.txt", limit=100), lambda: pack.listdir("out"),
+                        lambda: pack.read_bytes("out/e/c.txt", limit=100), lambda: pack.sub("out"),
+                        lambda: fs.scan_beneath(pack, ("out", "e"))):
+                with self.assertRaises(OSError):
+                    act()
+
+
 @unittest.skipUnless(PINNED and SYMLINKS, "needs a backend that pins the root (posix or windows), and symbolic links")
 class PinnedRootTests(TempTree):
     """The root is opened once: swapping it, or an ancestor of it, afterwards does not redirect a single read."""
