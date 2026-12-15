@@ -56,6 +56,65 @@ def seed_module(*args: str, stdin: str | None = None):
     return run([sys.executable, "-B", "-m", "theseed.cli", *args], stdin)
 
 
+class NamedFileTests(unittest.TestCase):
+    """A file named on the command line (`--script`, `--models`, `seed nexus --convert`) is read whole and bounded before
+    anything starts, only when it is a regular file, and never by waiting on a FIFO."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="seed-named-")
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+
+    def unusable(self) -> list[Path]:
+        """A directory, and on POSIX a FIFO nobody writes to."""
+        found = [self.base]
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(self.base / "fifo")
+            found.append(self.base / "fifo")
+        return found
+
+    def play(self, script: Path):
+        return seed("play", str(ZONE), "--pack-root", str(EXAMPLE), "--script", str(script), "--base-url",
+                    "http://127.0.0.1:9/v1", "--model", "m")
+
+    def test_a_script_too_large_not_utf8_or_not_a_file_stops_play_before_it_starts(self):
+        big = self.base / "actions.txt"
+        big.write_bytes(b"/look\n" * ((1 << 20) // 6 + 1))
+        bad = self.base / "latin1.txt"
+        bad.write_bytes(b"\xff/look\n")
+        cases = [(big, "seed play: --script cannot be read (it is larger than 1024 KiB)"),
+                 (bad, "seed play: --script cannot be read (it is not UTF-8 text)")]
+        cases += [(path, "seed play: --script cannot be read (") for path in self.unusable()]
+        for script, said in cases:
+            with self.subTest(script=script.name):
+                code, out, err = self.play(script)
+                self.assertEqual(code, 2, out + err)
+                self.assertIn(said, err)
+                self.assertNotIn("⚡", out)                     # nothing was played: the banner never came
+
+    def test_a_models_file_too_large_or_not_a_file_is_a_usage_error(self):
+        big = self.base / "models.json"
+        big.write_bytes(b" " * 65_537)
+        cases = [(big, "--models: the models file is larger than 64 KiB")]
+        cases += [(path, "--models: cannot be read (") for path in self.unusable()]
+        for models, said in cases:
+            with self.subTest(models=models.name):
+                code, _, err = seed("play", str(ZONE), "--pack-root", str(EXAMPLE), "--models", str(models))
+                self.assertEqual(code, 2)
+                self.assertIn(said, err)
+
+    def test_an_avatar_too_large_or_not_a_file_is_refused(self):
+        big = self.base / "avatar.json"
+        big.write_bytes(b" " * (1_048_576 + 1))
+        cases = [(big, "seed nexus: the avatar file is larger than 1024 KiB")]
+        cases += [(path, "cannot be read (") for path in self.unusable()]
+        for avatar, said in cases:
+            with self.subTest(avatar=avatar.name):
+                code, _, err = seed("nexus", "--convert", str(avatar), "--target", "fantasy")
+                self.assertEqual(code, 2)
+                self.assertIn(said, err)
+
+
 class SameOutputTests(unittest.TestCase):
     def assert_same(self, new, legacy):
         self.assertEqual(new, legacy)

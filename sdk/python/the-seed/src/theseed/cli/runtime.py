@@ -13,6 +13,7 @@ writes, records and consolidates nothing.
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import math
 import os
@@ -21,7 +22,7 @@ from pathlib import Path
 
 from theseed.core.limits import ValidationLimits
 from theseed.core.text import display_text, safe_line
-from theseed.fs.access import PackRoot
+from theseed.fs.access import PackRoot, read_named
 from theseed.fs.saves import SaveRoot
 from theseed.llm.client import (BAD_KEY_VARIABLE, KEY_VARIABLE, KEY_VARIABLE_RE, MAX_HEADERS, RESERVED_BODY_KEYS,
                                 USER_AGENT, OpenAICompatible, check_user_agent, endpoint_origin, error_category,
@@ -40,6 +41,7 @@ from . import streams
 
 HELP = "指令：/look（不耗時） /wait 分鐘 /time /flags /npcs /quests /quit；其他輸入都是行動，每回合推進 {m} 分鐘。"
 FIRST_ACTION = "我剛抵達這裡，先看看四周。"
+MAX_SCRIPT_BYTES = 1 << 20      # a --script file: one action a line, read whole before play starts
 
 
 def finite_number(text: str) -> float:
@@ -256,11 +258,13 @@ def capability_config(args: argparse.Namespace, ap: argparse.ArgumentParser, ext
     config: dict = {}
     if args.models is not None:
         try:
-            with open(args.models, "rb") as f:
-                raw = f.read(MAX_CONFIG_BYTES + 1)
-            config = parse_config(raw.decode("utf-8"))
-        except (OSError, UnicodeDecodeError) as e:
-            ap.error(f"--models: cannot be read ({getattr(e, 'strerror', None) or type(e).__name__})")
+            config = parse_config(read_named(args.models, limit=MAX_CONFIG_BYTES).decode("utf-8"))
+        except OSError as e:
+            if e.errno == errno.EFBIG:
+                ap.error(f"--models: the models file is larger than {MAX_CONFIG_BYTES // 1024} KiB")
+            ap.error(f"--models: cannot be read ({e.strerror or type(e).__name__})")
+        except UnicodeDecodeError as e:
+            ap.error(f"--models: cannot be read ({type(e).__name__})")
         except ValueError as e:
             ap.error(f"--models: {e}")
     top = {k: config[k] for k in ("base_url", "api_key_env", "timeout", "user_agent") if k in config}
@@ -525,10 +529,24 @@ def play(args: argparse.Namespace, session: Session, zone, *, game: SaveGame | N
         print(f"{command}: --base-url and --model are required to play; {hint}", file=sys.stderr)
         return 2
 
+    lines = None
+    if args.script:
+        try:
+            lines = read_named(args.script, limit=MAX_SCRIPT_BYTES).decode("utf-8").splitlines()
+        except (OSError, UnicodeDecodeError) as e:
+            command = "seed play" if getattr(args, "parser", None) is not None else "seed_runtime.py"
+            if isinstance(e, UnicodeDecodeError):
+                what = "it is not UTF-8 text"
+            elif e.errno == errno.EFBIG:
+                what = f"it is larger than {MAX_SCRIPT_BYTES // 1024} KiB"
+            else:
+                what = e.strerror or type(e).__name__
+            print(f"{command}: --script cannot be read ({what})", file=sys.stderr)
+            return 2
+
     print(f"⚡ {safe_line(zone.world_name)} — {safe_line(zone.name)}\n{HELP.format(m=args.minutes_per_turn)}\n")
     if resumed:
         print(f"（讀取存檔：已進行 {session.turn} 回合｜{session.world.clock_text()}）\n")
-    lines = args.script.read_text(encoding="utf-8").splitlines() if args.script else None
     pending = [] if resumed else [first]
     while True:
         if pending:

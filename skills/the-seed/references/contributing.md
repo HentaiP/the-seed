@@ -33,7 +33,9 @@ same bytes.
    the only package that opens files and the only one that uses descriptor-relative calls or `ctypes`, `msvcrt`,
    `_winapi`, `winreg`, `fcntl`. Signals are named only in `theseed.cli.signals` and `theseed.mcp.stdio`. Each
    `pyproject.toml` declares the siblings its package imports, at `==0.1.0`. No SDK module imports the server.
-   `sdk/python/tests/test_import_direction.py` checks all of it from the source.
+   `sdk/python/tests/test_import_direction.py` checks all of it from the source (a relative import resolved as Python
+   resolves it; a builtin `open()` or a path's `read_text()` outside `theseed.fs` is caught: read a file the user
+   names with `theseed.fs.read_named`).
 2. **Dependencies.** The SDK uses the standard library and PyYAML; nothing else. The server has no third-party
    dependency either. All packages carry one version, and `the-seed` pins each with `==` (tested).
 3. **One HTTP client.** Every request to a model service goes through `theseed.llm.client.Endpoint`: the configured

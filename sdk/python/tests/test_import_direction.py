@@ -12,8 +12,11 @@ graph:
       └── mcp ──────────┴── (pack, nexus)
     cli (the-seed) → every package
 
-A package may import what it depends on, directly or through the packages it depends on, and nothing else. `core` does
-no IO at all. Descriptor-relative file access (`dir_fd`, `O_NOFOLLOW`, `O_DIRECTORY`, `os.open`, `fstat`) and the
+A package may import what it depends on, directly or through the packages it depends on, and nothing else; a relative
+import is resolved against the module it is in, as Python resolves it, so `from ..session import x` in `core` is a
+reverse import like any other. `core` does no IO at all, and only `theseed.fs` opens, reads or writes a file: nowhere
+else is the builtin `open()` called, nor a path's `open(mode)`, `read_text()`, `read_bytes()`, `write_text()` or
+`write_bytes()` (a root's bounded `read_bytes(rel, limit=...)` is `theseed.fs` at work). Descriptor-relative file access (`dir_fd`, `O_NOFOLLOW`, `O_DIRECTORY`, `os.open`, `fstat`) and the
 operating system's own interfaces (`ctypes`, `msvcrt`, `_winapi`, `winreg`, `fcntl`: the windows backend's handles) are
 `theseed.fs`'s alone, and process signals are named only by the command line's helper and the MCP stdio transport.
 Each distribution's pyproject.toml declares the siblings it imports, and none outside the graph. The server
@@ -84,18 +87,29 @@ def modules() -> list[tuple[str, str, Path]]:
     return sorted(set(found))
 
 
-def theseed_imports(tree: ast.AST, module: str) -> set[str]:
-    """The theseed packages a module imports (relative imports resolve to its own package)."""
-    package = module.split(".")[1]
+#: What `theseed_imports` gives for a relative import that climbs above the top-level package: no package may import it.
+BEYOND = "(beyond the top-level package)"
+
+
+def theseed_imports(tree: ast.AST, module: str, *, package: bool = False) -> set[str]:
+    """The theseed packages a module imports. A relative import is resolved against `module` as Python resolves it:
+    from the package the module is in, or from the module itself when it is a package (`package`, an __init__.py);
+    one that climbs above the top-level package is BEYOND."""
+    here = module.split(".") if package else module.split(".")[:-1]
     out = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             names = [a.name for a in node.names]
         elif isinstance(node, ast.ImportFrom):
             if node.level:
-                out.add(package)
-                continue
-            names = [node.module or ""] + ([f"{node.module}.{a.name}" for a in node.names] if node.module == "theseed" else [])
+                if node.level - 1 >= len(here):
+                    out.add(BEYOND)
+                    continue
+                base = here[:len(here) - (node.level - 1)] + (node.module.split(".") if node.module else [])
+            else:
+                base = (node.module or "").split(".")
+            target = ".".join(base)
+            names = [target] + ([f"{target}.{a.name}" for a in node.names] if base == ["theseed"] else [])
         else:
             continue
         for name in names:
@@ -103,6 +117,44 @@ def theseed_imports(tree: ast.AST, module: str) -> set[str]:
             if parts[0] == "theseed" and len(parts) > 1:
                 out.add(parts[1])
     return out
+
+
+def is_package(path: Path) -> bool:
+    return path.name == "__init__.py"
+
+
+#: Path methods that open a file whole; a root's `read_bytes(rel, limit=...)` and `read_text(rel, limit=...)` are
+#: `theseed.fs` reading below a root it holds open, told apart by their `limit`.
+PATH_READS = {"read_text", "read_bytes"}
+PATH_WRITES = {"write_text", "write_bytes"}
+FILE_MODE_RE = re.compile(r"\A[rwxabt+U]+\Z")
+
+
+def file_access_uses(tree: ast.AST) -> list[str]:
+    """What only theseed.fs may do: call the builtin `open` (or `io.open`), a path's `read_text()` or `read_bytes()`
+    without a `limit`, its `write_text()` or `write_bytes()`, or its `open()` with a file mode (`os.open` is the
+    descriptor rule's)."""
+    found = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        keywords = {k.arg for k in node.keywords}
+        if isinstance(func, ast.Name) and func.id == "open":
+            found.append(f"open() (line {node.lineno})")
+        elif isinstance(func, ast.Attribute):
+            if func.attr == "open" and isinstance(func.value, ast.Name) and func.value.id == "io":
+                found.append(f"io.open() (line {node.lineno})")
+            elif func.attr in PATH_READS and "limit" not in keywords:
+                found.append(f".{func.attr}() without a limit (line {node.lineno})")
+            elif func.attr in PATH_WRITES:
+                found.append(f".{func.attr}() (line {node.lineno})")
+            elif func.attr == "open" and not (isinstance(func.value, ast.Name) and func.value.id == "os") and (
+                    "mode" in keywords or (node.args and isinstance(node.args[0], ast.Constant)
+                                           and isinstance(node.args[0].value, str)
+                                           and FILE_MODE_RE.match(node.args[0].value))):
+                found.append(f".open(mode) (line {node.lineno})")
+    return found
 
 
 def top_level_imports(tree: ast.AST) -> set[str]:
@@ -175,7 +227,8 @@ class ImportDirectionTests(unittest.TestCase):
         problems = []
         for package, module, path in self.modules:
             allowed = closure(package) | {package}
-            for imported in sorted(theseed_imports(ast.parse(path.read_text(encoding="utf-8")), module) - allowed):
+            imports = theseed_imports(ast.parse(path.read_text(encoding="utf-8")), module, package=is_package(path))
+            for imported in sorted(imports - allowed):
                 problems.append(f"{module} imports theseed.{imported}: {package} does not depend on it")
         self.assertEqual(problems, [])
 
@@ -185,7 +238,8 @@ class ImportDirectionTests(unittest.TestCase):
         self.assertEqual((GRAPH["llm"], GRAPH["memory"]), ({"core"}, {"core", "fs"}))
         used: dict[str, set[str]] = {p: set() for p in GRAPH}
         for package, module, path in self.modules:
-            used[package] |= theseed_imports(ast.parse(path.read_text(encoding="utf-8")), module) - {package}
+            used[package] |= theseed_imports(ast.parse(path.read_text(encoding="utf-8")), module,
+                                             package=is_package(path)) - {package}
         self.assertEqual((used["llm"], used["memory"]), ({"core"}, {"core", "fs"}))
 
     def test_core_does_no_io(self):
@@ -206,6 +260,17 @@ class ImportDirectionTests(unittest.TestCase):
         self.assertEqual(problems, [])
         self.assertGreater(inside, 20)                     # the check really sees them where they are
 
+    def test_files_are_opened_read_and_written_by_theseed_fs_alone(self):
+        problems, inside = [], 0
+        for package, module, path in self.modules:
+            uses = file_access_uses(ast.parse(path.read_text(encoding="utf-8")))
+            if package == "fs":
+                inside += len(uses)
+            else:
+                problems += [f"{module}: {use}" for use in uses]
+        self.assertEqual(problems, [])
+        self.assertGreater(inside, 0)                      # the check really sees them where they are
+
     def test_the_operating_systems_own_interfaces_are_theseed_fs_alone(self):
         users = {package for package, _, path in self.modules
                  if top_level_imports(ast.parse(path.read_text(encoding="utf-8"))) & SYSTEM_MODULES}
@@ -219,7 +284,8 @@ class ImportDirectionTests(unittest.TestCase):
     def test_each_pyproject_declares_what_it_imports_and_nothing_outside_the_graph(self):
         imported: dict[str, set[str]] = {p: set() for p in GRAPH}
         for package, module, path in self.modules:
-            imported[package] |= theseed_imports(ast.parse(path.read_text(encoding="utf-8")), module) - {package}
+            imported[package] |= theseed_imports(ast.parse(path.read_text(encoding="utf-8")), module,
+                                                 package=is_package(path)) - {package}
         for package, distribution in DISTRIBUTIONS.items():
             with self.subTest(distribution):
                 siblings, others = declared(distribution)
@@ -261,8 +327,9 @@ class ServerOutsideTheSdkTests(unittest.TestCase):
         declared = {name for name in self.server_requirements() if name in DISTRIBUTIONS.values()}
         used = set()
         for path in sorted((SERVER / "src" / "theseed_server").glob("*.py")):
-            imported = theseed_imports(ast.parse(path.read_text(encoding="utf-8")), "theseed.server") - {"server"}
-            used |= {DISTRIBUTIONS[p] for p in imported}             # ("server": its own relative imports)
+            module = "theseed_server" if is_package(path) else f"theseed_server.{path.stem}"
+            imported = theseed_imports(ast.parse(path.read_text(encoding="utf-8")), module, package=is_package(path))
+            used |= {DISTRIBUTIONS[p] for p in imported}             # its own relative imports are not theseed's
         self.assertTrue(used)
         self.assertLessEqual(used, declared)
         self.assertNotIn("the-seed", declared)                  # not the command line: the packages it serves
@@ -278,6 +345,36 @@ class TheChecksCatchWhatTheyAreForTests(unittest.TestCase):
                 imported = theseed_imports(ast.parse(source), f"theseed.{package}.x")
                 self.assertTrue(imported - closure(package) - {package}, source)
         self.assertEqual(theseed_imports(ast.parse("from .loader import x\n"), "theseed.pack.y"), {"pack"})
+
+    def test_a_relative_import_is_resolved_against_its_module(self):
+        """A relative import names a package by where it is written: from `core`, `..session` is the session package,
+        a reverse import the graph refuses; one that climbs above `theseed` is refused everywhere."""
+        for source, module, package, expected in (
+                ("from ..session import Session\n", "theseed.core.text", False, {"session"}),
+                ("from .. import session\n", "theseed.core.text", False, {"session"}),
+                ("from ..session.engine import Session\n", "theseed.core.text", False, {"session"}),
+                ("from ..fs import PackRoot\n", "theseed.core", True, {"fs"}),        # in core/__init__.py
+                ("from . import limits\n", "theseed.core", True, {"core"}),
+                ("from ... import x\n", "theseed.core.text", False, {BEYOND}),
+                ("from .... import x\n", "theseed.core", True, {BEYOND})):
+            with self.subTest(source=source, module=module):
+                imported = theseed_imports(ast.parse(source), module, package=package)
+                self.assertEqual(imported, expected)
+                if expected != {"core"}:
+                    self.assertTrue(imported - closure("core") - {"core"}, "core may not import it")
+
+    def test_file_access_outside_theseed_fs_is_seen(self):
+        for source in ("x = open('f')\n", "with open(p, 'rb') as f: pass\n", "x = io.open('f')\n",
+                       "x = Path('f').read_text()\n", "x = p.read_text(encoding='utf-8')\n", "x = p.read_bytes()\n",
+                       "p.write_text('x')\n", "p.write_bytes(b'x')\n", "f = p.open('rb')\n",
+                       "f = Path(x).open(mode='w')\n"):
+            with self.subTest(source):
+                self.assertTrue(file_access_uses(ast.parse(source)), source)
+        for source in ("x = root.read_bytes('a/b', limit=10)\n", "x = save.read_text('a', limit=10)\n",
+                       "w = wave.open(buffer, 'wb')\n", "r = opener.open(request, timeout=3)\n",
+                       "root = PackRoot.open(path)\n", "x = 'open'\n", "fd = os.open('x', 0)\n"):
+            with self.subTest(source):
+                self.assertEqual(file_access_uses(ast.parse(source)), [], source)
 
     def test_io_in_core_is_seen(self):
         for source in ("import os\n", "from pathlib import Path\n", "import yaml\n", "import urllib.request\n",

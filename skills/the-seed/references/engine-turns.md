@@ -255,7 +255,9 @@ automatically on a new game; a resumed save starts where it stopped. Commands, w
 | `/quit`, `/exit` | stop |
 
 Any other line, including an unknown `/word`, is played as an action. `--script FILE` reads actions line by line
-(blank lines skipped) and stops at its end. `--no-plan` skips the planner; `--minutes-per-turn`, `--start-minute` and
+(blank lines skipped) and stops at its end; the file is read whole before play starts, and one that is larger than
+1 MiB, not UTF-8 or not a regular file stops it at once (`seed play: --script cannot be read (it is larger than 1024
+KiB)`, exit 2). `--no-plan` skips the planner; `--minutes-per-turn`, `--start-minute` and
 `--seed` set the clock and weather (the two minute options are whole numbers of at least 0: `must be a whole number that
 is not negative`). `seed play` without a model cannot play: see the troubleshooting table in
 [SKILL.md](../SKILL.md).

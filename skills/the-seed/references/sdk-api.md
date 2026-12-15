@@ -12,7 +12,7 @@ Eleven distributions share the `theseed` namespace (PEP 420: there is no `src/th
 | Distribution | Module | Holds |
 | :--- | :--- | :--- |
 | `theseed-core` | `theseed.core` | the data types of a validated zone (`Phase`, `Npc`, `Quest`, `Persona`, `Zone`, `ValidationResult`), errors (`PackError`, `BudgetSpent`, ...), `ValidationLimits`, text safety (`visible_form`, `display_text`, `report_text`, `safe_line`, `dump_json`), `NAME_RE`, the engine's section markers; no IO at all |
-| `theseed-fs` | `theseed.fs` | the only code that opens files: `PackRoot`, `SaveRoot`, `Scratch`, `write_report`, `backend_name()` |
+| `theseed-fs` | `theseed.fs` | the only code that opens files: `PackRoot`, `SaveRoot`, `Scratch`, `write_report`, `read_named`, `backend_name()` |
 | `theseed-pack` | `theseed.pack` | world packs: the restricted YAML loader, every format, cross-file analysis, `load_zone`, `validate_zone`, `audit` |
 | `theseed-world` | `theseed.world` | world state: clock and cycles, temperature, seeded weather, flag rules, who may appear, routines, places, `snapshot()` / `restore()` |
 | `theseed-llm` | `theseed.llm` | the five model capabilities, their stand-ins and fakes, the one HTTP client, `ModelSet` |
@@ -40,8 +40,12 @@ cli (the-seed) → every package
 
 A package may import what it depends on, directly or through its dependencies, and nothing else; `llm` uses `core`
 alone, `memory` uses `core` and `fs`. `sdk/python/tests/test_import_direction.py` reads every module's imports (without
-importing them) and also checks: `core` does no IO; descriptor-relative file access and the operating system's own
-interfaces (`ctypes`, `msvcrt`, `_winapi`, `winreg`, `fcntl`) appear in `theseed.fs` only; signals are named only by
+importing them; a relative import is resolved against its module as Python resolves it, so `from ..session import x`
+in `core` is caught) and also checks: `core` does no IO; only `theseed.fs` opens, reads or writes a file (nowhere else
+the builtin `open()`, a path's `open(mode)`, `read_text()`, `read_bytes()`, `write_text()` or `write_bytes()`; a
+file named on the command line is read with `theseed.fs.read_named(path, *, limit)`: bounded, a regular file only,
+never waiting on a FIFO); descriptor-relative file access and the operating system's own interfaces (`ctypes`,
+`msvcrt`, `_winapi`, `winreg`, `fcntl`) appear in `theseed.fs` only; signals are named only by
 `theseed.cli.signals` and `theseed.mcp.stdio`; each `pyproject.toml` declares the siblings it imports; no SDK module
 imports the server.
 

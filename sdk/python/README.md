@@ -7,7 +7,7 @@
 | 套件 | 模組 | 負責 |
 | :--- | :--- | :--- |
 | `theseed-core` | `theseed.core` | 共用型別（`Phase`、`Npc`、`Quest`、`Persona`、`Zone`）、錯誤型別、驗證預算（`ValidationLimits`）、文字安全（`visible_form`、`display_text`、`report_text`、`safe_line`、`dump_json`）、ID 規則、引擎請求的段落標記。不做任何 IO |
-| `theseed-fs` | `theseed.fs` | 唯一會開檔的地方：`PackRoot`（根目錄只開一次，之後的讀檔、列目錄與檢查都從那個描述符逐層以 `O_NOFOLLOW` 往下走；`record_reads()` 記下讀過的每個檔案的 SHA-256）、`SaveRoot`（唯一可寫的根目錄：存檔，同樣釘住描述符，目錄 0700、檔案 0600，原子替換與附加寫入，拒符號連結與特殊檔；`mkdir` 獨佔建立新目錄、`publish` 獨佔建立新檔（名稱已被占用就失敗，連結也算占用），`read_private` 只在檔案與其目錄都只屬於目前使用者時才讀）、`Scratch`（私有暫存目錄）、報告的原子替換寫入、`backend_name()`（`posix`；`windows`：根目錄以 handle 開啟一次，其下每一層都相對於上一層的 handle 開啟，任何 reparse point 一律拒收，名稱照 Windows 的規則檢查，建立的目錄與檔案只給目前使用者權限，`theseed/fs/_windows.py` 開頭寫明它留下的缺口；兩者都沒有的平台是 `fallback`） |
+| `theseed-fs` | `theseed.fs` | 唯一會開檔的地方：`PackRoot`（根目錄只開一次，之後的讀檔、列目錄與檢查都從那個描述符逐層以 `O_NOFOLLOW` 往下走；`record_reads()` 記下讀過的每個檔案的 SHA-256）、`SaveRoot`（唯一可寫的根目錄：存檔，同樣釘住描述符，目錄 0700、檔案 0600，原子替換與附加寫入，拒符號連結與特殊檔；`mkdir` 獨佔建立新目錄、`publish` 獨佔建立新檔（名稱已被占用就失敗，連結也算占用），`read_private` 只在檔案與其目錄都只屬於目前使用者時才讀）、`Scratch`（私有暫存目錄）、報告的原子替換寫入、`read_named`（命令列上指名的檔案：有上限、只收一般檔案、不會卡在 FIFO）、`backend_name()`（`posix`；`windows`：根目錄以 handle 開啟一次，其下每一層都相對於上一層的 handle 開啟，任何 reparse point 一律拒收，名稱照 Windows 的規則檢查，建立的目錄與檔案只給目前使用者權限，`theseed/fs/_windows.py` 開頭寫明它留下的缺口；兩者都沒有的平台是 `fallback`） |
 | `theseed-pack` | `theseed.pack` | 世界包：受限的 YAML 載入器、各格式的解析、跨檔案分析、`load_zone`／`validate_zone`／`audit` |
 | `theseed-world` | `theseed.world` | 世界狀態：時鐘與週期、氣溫、天氣（同一個 seed 得到同樣的天氣）、旗標規則、登場、作息、地點；`snapshot()`／`restore()`（存檔與黃金測試用，只存引擎決定的東西，其餘都由它推得） |
 | `theseed-llm` | `theseed.llm` | 模型能力契約，五種：`TextGeneration`、`Decision`（引擎列出候選的題目，答案不在候選內就是 error，狀態與題目合計 24 KB 上限；`score` 的候選是依序由低到高的等級，寫成 `[鍵, 說明]` 的有序清單，或依插入順序的物件）、`Embedding`、`Speech`／`CloneSpeech`、`Transcription`；每種都有 `Unconfigured*`（沒接就關掉該功能）與 `Fake*`（腳本化、可重現）；OpenAI 相容的 adapter（`OpenAICompatible`、`OpenAIEmbedding`、`OpenAISpeech`、`OpenAITranscription`）、`TextBackedDecision`、`DecisionHTTP`（`POST <base>/decide` 的介面）、`TypedQuestionsHTTP`（型別化問題的決策服務，送到設定的完整 URL）全部走同一個 HTTP client（`Endpoint`）；`ModelSet` 一次帶齊五種，可由設定檔建立 |
@@ -20,7 +20,7 @@
 
 **Windows 與 OneDrive：** `windows` 後端拒收一切 reparse point，沒有例外：符號連結、目錄連接點、OneDrive「隨選檔案」的佔位檔，以及重複資料刪除（Data Deduplication）留下的檔案都算在內。讀檔時無法確認這種項目的內容就在本機、而且就是看到的那一個，所以寧可拒收；錯誤會指出是哪個檔案（訊息寫的是 `symlinks are refused`，OneDrive 的佔位檔也是這一句）。因此世界包（以及 `--save`／`--memory` 的存檔目錄）請放在 OneDrive 管不到的地方，例如 `C:\seed\packs`，不要放在被 OneDrive 重新導向的「文件」「桌面」「圖片」底下。SDK 自己建立的目錄與檔案只給目前使用者權限（DACL），這一點維持不變。
 
-依賴只能單向，`tests/test_import_direction.py` 逐一檢查每個模組的 import、`core` 不做 IO、描述符相關呼叫只在 `theseed.fs`、各 `pyproject.toml` 宣告的依賴：
+依賴只能單向，`tests/test_import_direction.py` 逐一檢查每個模組的 import（相對 import 照 Python 的規則換算成它實際指到的套件，所以 `core` 裡的 `from ..session import x` 一樣會被抓到）、`core` 不做 IO、開檔讀寫只在 `theseed.fs`（其他地方不呼叫內建的 `open()`，也不用路徑的 `open(模式)`、`read_text()`、`read_bytes()`、`write_text()`、`write_bytes()`；命令列上指名的檔案經 `theseed.fs.read_named` 讀，有上限、只收一般檔案、不會卡在 FIFO）、描述符相關呼叫只在 `theseed.fs`、各 `pyproject.toml` 宣告的依賴：
 
 ```
 core ◄── fs ◄── pack ◄── world ◄── session ◄── probe

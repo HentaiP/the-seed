@@ -20,6 +20,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import os
+import stat
 from pathlib import Path
 from typing import NamedTuple
 
@@ -424,6 +425,30 @@ def read_limited(path: Path, limit: int, root=None) -> bytes:
     if isinstance(root, PackRoot) and root.reads is not None and len(data) <= limit:
         root.reads["/".join(root.parts(path))] = "sha256:" + hashlib.sha256(data).hexdigest()
     return data
+
+
+def read_named(path, *, limit: int) -> bytes:
+    """The bytes of the regular file at `path`, a file the user named (on the command line, like a pack root: its
+    owner's word, so a link in the path is followed), at most `limit` of them: OSError EFBIG when it is larger, of which
+    no more than `limit + 1` bytes are read. A directory, a FIFO, a device or a socket is refused (OSError EINVAL)
+    without waiting on it: the open does not block, and the file is checked with fstat before a byte is read."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(os.fspath(path), flags)
+    chunks, size = [], 0
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", os.fspath(path))
+        while size <= limit:
+            chunk = os.read(fd, min(1 << 20, limit + 1 - size))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+    finally:
+        os.close(fd)
+    if size > limit:
+        raise OSError(errno.EFBIG, f"larger than {limit} bytes", os.fspath(path))
+    return b"".join(chunks)
 
 
 def single_root(path: Path) -> Path:

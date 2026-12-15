@@ -11,6 +11,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -281,6 +282,46 @@ class FallbackTests(TempTree):
                 self.assertFalse(pack.is_dir(f"{link}/e"))
                 self.assertFalse(fs.safe_file(pack.path / link / "b.txt", pack))
                 self.assertEqual(pack.kind(link), "link")
+
+
+class ReadNamedTests(TempTree):
+    """`read_named` reads a file the user named (a models file, an avatar, a script): bounded, a regular file only,
+    never waiting on a FIFO."""
+
+    def test_a_named_file_is_read_up_to_its_limit(self):
+        path = self.base / "models.json"
+        path.write_bytes(b"x" * 10)
+        self.assertEqual(fs.read_named(path, limit=10), b"x" * 10)
+        with self.assertRaises(OSError) as caught:
+            fs.read_named(path, limit=9)
+        self.assertEqual(caught.exception.errno, errno.EFBIG)
+        with self.assertRaises(OSError):
+            fs.read_named(self.base, limit=10)                                  # a directory
+        with self.assertRaises(FileNotFoundError):
+            fs.read_named(self.base / "missing", limit=10)
+        if SYMLINKS:
+            os.symlink(path, self.base / "link")
+            self.assertEqual(fs.read_named(self.base / "link", limit=10), b"x" * 10)   # the user's own word
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "FIFOs are POSIX")
+    def test_a_fifo_is_refused_without_waiting_for_a_writer(self):
+        fifo = self.base / "fifo"
+        os.mkfifo(fifo)
+        found = {}
+
+        def attempt():
+            try:
+                found["data"] = fs.read_named(fifo, limit=10)
+            except OSError as exc:
+                found["errno"] = exc.errno
+        thread = threading.Thread(target=attempt, daemon=True)
+        thread.start()
+        thread.join(5)
+        if thread.is_alive():                                   # it waits: give it a writer, then fail
+            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            thread.join(5)
+            self.fail("read_named waited for a writer of a FIFO")
+        self.assertEqual(found, {"errno": errno.EINVAL})
 
 
 @unittest.skipUnless(os.name == "nt", "a junction is a Windows reparse point")

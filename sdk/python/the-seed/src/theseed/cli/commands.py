@@ -66,18 +66,20 @@ def _not_json(name: str):
 def _convert_avatar(path: Path, target: str) -> int:
     """`seed nexus --convert`: the avatar in `path` (a JSON object), checked by the rules the MCP `nexus_convert` tool
     applies (`theseed.nexus.rules`), converted to `target`; the packet is printed as that tool returns its text."""
+    import errno
     import json
 
     from theseed.core.text import safe_line
+    from theseed.fs import read_named
     from theseed.nexus import AvatarError, convert_checked
     try:
-        with open(path, "rb") as f:
-            data = f.read(MAX_AVATAR_BYTES + 1)
+        data = read_named(path, limit=MAX_AVATAR_BYTES)
     except OSError as exc:
-        print(f"seed nexus: {safe_line(path)}: cannot be read ({exc.strerror or type(exc).__name__})", file=sys.stderr)
-        return 2
-    if len(data) > MAX_AVATAR_BYTES:
-        print(f"seed nexus: the avatar file is larger than {MAX_AVATAR_BYTES // 1024} KiB", file=sys.stderr)
+        if exc.errno == errno.EFBIG:
+            print(f"seed nexus: the avatar file is larger than {MAX_AVATAR_BYTES // 1024} KiB", file=sys.stderr)
+        else:
+            print(f"seed nexus: {safe_line(path)}: cannot be read ({exc.strerror or type(exc).__name__})",
+                  file=sys.stderr)
         return 2
     try:
         avatar = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_keys, parse_constant=_not_json)
