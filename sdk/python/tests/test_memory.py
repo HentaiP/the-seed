@@ -950,21 +950,29 @@ class ConcurrentStoresTests(Stores):
         thread.join(wait)
         return thread
 
-    def test_an_event_recorded_during_a_consolidation_is_kept(self):
+    def test_a_writer_between_the_last_check_and_the_replacement_waits_and_its_event_is_kept(self):
+        """The interleaving the lock is for: the consolidation has compared the files again, inside the NPC's lock, and
+        is about to replace them (`_replace`), when another store records. That writer waits for the lock (it is still
+        waiting when the replacement starts), appends after it, and its event is in the ledger with an id of its own."""
         first, second = self.two()
         for text in ("燈籠線熄了。", "燈籠線熄了！", "渡船在岸邊。"):              # a duplicate: the ledger will change
             first.record(ev(text))
-        threads, real = [], STORES.log_entry
+        threads, waiting, real = [], [], first._replace
 
-        def after_the_check(*args, **kwargs):          # the files were compared; the ledger is about to be replaced
-            threads.append(self.meanwhile(lambda: second.record(ev("霧起了，船靠岸。", minute=60))))
+        def replacing(*args, **kwargs):                # the last comparison passed; nothing is replaced yet
+            thread = self.meanwhile(lambda: second.record(ev("霧起了，船靠岸。", minute=60)))
+            threads.append(thread)
+            waiting.append(thread.is_alive())          # held off by the lock, not let in between
             return real(*args, **kwargs)
-        with mock.patch.object(STORES, "log_entry", side_effect=after_the_check):
+        with mock.patch.object(first, "_replace", side_effect=replacing):
             report = first.consolidate(FERRY, now_minute=90)
         for thread in threads:
             thread.join(30)
-        self.assertEqual(report.status, "consolidated")
-        self.assertIn("霧起了，船靠岸。", [e.text for e in first.events(FERRY)])
+        self.assertEqual((report.status, waiting), ("consolidated", [True]))
+        events = first.events(FERRY)
+        self.assertEqual([e.text for e in events], ["燈籠線熄了！", "渡船在岸邊。", "霧起了，船靠岸。"])
+        self.assertEqual(len({e.id for e in events}), 3)
+        self.assertEqual(events[-1].id, "e-000004")                     # after every id given before it
 
     def test_two_stores_never_give_the_same_id(self):
         first, second = self.two()
