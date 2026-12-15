@@ -712,14 +712,25 @@ could break one must go through its choke point.
   `WhatTheModelsSeeTests.test_a_core_forged_in_a_save_never_brings_an_unconfirmed_fact_into_a_request`.
 - **A day is consolidated only after the world save of what ended it.** When the world's main cycle completes a loop
   in a turn or a wait, every NPC that keeps memory is consolidated at the start of the next `act()` or `advance()`,
-  never in the turn or wait that ended the day: the world save after a line (`seed play`) comes first, so a
-  consolidation never folds a committed event into one of a turn whose world save may still fail, and a failed world
-  save of that turn leaves every event the earlier saves committed as they were. Enforced at:
-  `theseed.session.engine.Session._end_of_day`, called only at the start of `Session.act` and `Session.advance`. Held
-  by: `sdk/python/tests/test_session_memory.py`
+  never in the turn or wait that ended the day. A session with a save (`SaveGame`) does this only at the first
+  `act()` or `advance()` after a world save that succeeded covers the day's end (the last saved world minute falls
+  in that day or a later one): the world save after a line (`seed play`) comes first, so a consolidation never folds a
+  committed event into one of a turn whose world save may still fail, a failed world save leaves every event the
+  earlier saves committed as they were, and the day stays owed until a save covers it. A session without a save (a
+  standalone `Session`, including one resumed directly from an in-memory snapshot) consolidates at the first `act()`
+  or `advance()` after the day's end, as it always did. Enforced at:
+  `theseed.session.engine.Session._end_of_day`, called only at the start of `Session.act` and `Session.advance`;
+  `Session._covers` (a session without a save covers every day, a session with one only a day its last successful
+  save's minute covers); `Session.save_opened` and `Session.saved`, called by
+  `theseed.session.save.SaveGame.start`, `SaveGame.write` and `SaveGame.resume`. Held by:
+  `sdk/python/tests/test_session_memory.py`
   `CommitPointTests.test_a_day_that_ends_in_a_turn_is_consolidated_only_after_the_world_save_of_that_turn` (2 stores:
-  a turn and a wait), `EndOfDayTests`; the golden scenarios `memory_vendor` and `memory_companion` (the consolidation
-  in the step after the wait that ended the day, every request the same).
+  a turn and a wait), `CommitPointTests.test_a_session_resumed_without_a_save_consolidates_a_day_when_it_ends`,
+  `EndOfDayTests`; `sdk/python/tests/test_save.py`
+  `FailedDayEndSaveCommandTests.test_a_failed_day_ending_save_leaves_the_memory_as_the_save_left_it` and
+  `FailedDayEndSaveCommandTests.test_with_successful_saves_the_day_is_still_consolidated_as_one_play`; the golden
+  scenarios `memory_vendor` and `memory_companion` (the consolidation in the step after the wait that ended the day,
+  every request the same).
 - **A day a save owes is consolidated when the save is resumed.** A save keeps the last day whose end its session had
   handled (`consolidated_day` in `world.json`), and a session resumed from it starts from that day: a day the last
   turn or wait before the save ended is consolidated at the start of the next `act()` or `advance()` of the resumed

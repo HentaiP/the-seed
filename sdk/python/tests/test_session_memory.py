@@ -921,5 +921,26 @@ class FailureTests(unittest.TestCase):
             other.resume(saved, -1)
 
 
+class InvariantDocsTests(unittest.TestCase):
+    def test_the_day_consolidation_invariant_matches_the_code(self):
+        """INVARIANTS.md: the day-consolidation rule says what the code does for a session with a save and for a
+        standalone session, names what enforces it, and cites the tests that hold it."""
+        text = (REPO / "sdk" / "python" / "INVARIANTS.md").read_text(encoding="utf-8")
+        start = text.index("- **A day is consolidated only after the world save of what ended it.**")
+        end = text.index("\n- **", start + 1)
+        rule = " ".join(text[start:end].split())
+        self.assertIn("A session with a save (`SaveGame`) does this only at the first `act()` or `advance()` after a "
+                      "world save that succeeded covers the day's end", rule)
+        self.assertIn("A session without a save", rule)
+        self.assertIn("consolidates at the first `act()` or `advance()` after the day's end, as it always did", rule)
+        for symbol in ("`theseed.session.engine.Session._end_of_day`", "`Session._covers`", "`Session.save_opened`",
+                       "`Session.saved`", "SaveGame.start", "SaveGame.write", "SaveGame.resume"):
+            self.assertIn(symbol, rule)
+        for test in ("CommitPointTests.test_a_day_that_ends_in_a_turn_is_consolidated_only_after_the_world_save_of_that_turn",
+                     "CommitPointTests.test_a_session_resumed_without_a_save_consolidates_a_day_when_it_ends",
+                     "FailedDayEndSaveCommandTests.test_a_failed_day_ending_save_leaves_the_memory_as_the_save_left_it"):
+            self.assertIn(test, rule)
+
+
 if __name__ == "__main__":
     unittest.main()
