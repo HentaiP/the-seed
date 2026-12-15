@@ -7,7 +7,10 @@ the other reads that one back. On every later start it is read back only while i
 alone (POSIX: owned by the server's user, no permission for group or others; Windows: owned by this user, no access
 entry for anyone but the user, SYSTEM and Administrators): a token that others could read, change or replace is not a
 secret any more and must never be used again, so the start stops with a TokenError saying so and how to have a new one
-made (remove the secrets directory, which holds the token alone), never how to make that one private again. The file
+made (remove the secrets directory, which holds the token alone), never how to make that one private again. A data
+directory that is not the server's alone stops the start too, a token made yet or not, and the advice is to make that
+directory the server's alone: removing the secrets directory would not help it (`theseed.fs.NotPrivate.where` says which
+was refused). The file
 holds the token and nothing else (no line end), and it is read back byte for byte, never trimmed: a file with anything
 around the token (a line end, a space) or anything that is no token stops the start. So `sha256(<the file>)` is always
 the token's fingerprint: what the log and the run scripts print is its first 8 hexadecimal digits, never the token
@@ -21,7 +24,7 @@ import hmac
 import re
 import secrets
 
-from theseed.fs import SaveRoot
+from theseed.fs import NotPrivate, SaveRoot
 
 TOKEN_FILE = "secrets/token"
 TOKEN_BYTES = 32                                      # secrets.token_urlsafe(32): 43 characters
@@ -51,6 +54,13 @@ def load_or_create(data: SaveRoot) -> tuple[str, bool]:
                 continue
             return token, True
         except PermissionError as failure:
+            if isinstance(failure, NotPrivate) and failure.where == "":    # the data directory itself: making it
+                # private is what helps (a path below it, or one this process cannot even open, is not trusted again)
+                raise TokenError("the data directory itself is not private to the server's user "
+                                 f"({failure.strerror}): make it the server's alone (owned by the server's user, with "
+                                 "no access for its group or others: mode 0700 on Linux and macOS, an access list for "
+                                 "that user, SYSTEM and Administrators alone on Windows; the run scripts' --protect-data "
+                                 "and -ProtectData do it) and start again") from None
             raise TokenError(f"{TOKEN_FILE} below the data directory is not private to the server's user "
                              f"({failure.strerror}), so others may have read or replaced the token and it must never "
                              "be used again: remove the secrets directory below the data directory (it holds the token "

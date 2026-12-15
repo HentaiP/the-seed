@@ -388,6 +388,15 @@ could break one must go through its choke point.
   entries started as it is; an allow entry refused, then removed by `--protect-data`),
   `.test_a_secrets_directory_or_token_with_an_access_control_list_is_never_repaired` (4 cases); real lists on macOS,
   stand-ins for `ls -e` and `chmod -N` elsewhere.
+- **A start refused for privacy says what to make private.** The server reads its token only while the data directory
+  itself, `secrets` and the token are the server's alone, and a refusal says which: a data directory that is not
+  private (a token made yet or not) is to be made the server's alone, and the token below it is used again once it is;
+  a `secrets` directory or token that is not private, or one the server cannot open, is never trusted again: remove
+  `secrets`. Enforced at: `theseed.fs.saves.SaveRoot.read_private` (`NotPrivate.where`, "" for the save directory
+  itself) and `theseed_server.token.load_or_create`. Held by: `server/seed-server/tests/test_server.py`
+  `TokenTests.test_a_start_refused_for_privacy_says_what_to_make_private` (3 refusals, on every platform) and
+  `TokenTests.test_a_data_directory_others_may_change_stops_the_start_until_it_is_private` (4 modes, with and without a
+  token, POSIX).
 
 ## NPC memory and saves (`theseed.memory`, `theseed.session`, `seed play`)
 

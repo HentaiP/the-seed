@@ -138,6 +138,21 @@ def _posix_privacy(info: os.stat_result) -> str | None:
     return None
 
 
+class NotPrivate(PermissionError):
+    """What `SaveRoot.read_private` raises when a path is not this user's alone: `where` is that path below the save
+    directory, "" for the save directory itself (what fixes it differs: the save directory is made private, a file or a
+    directory below it, which others may have read or replaced, is not trusted again); its strerror says which and
+    why."""
+
+    where: str | None = None
+
+
+def _not_private(where: str, problem: str) -> NotPrivate:
+    failure = NotPrivate(errno.EACCES, f"{where or 'the save directory itself'}: {problem}")
+    failure.where = where
+    return failure
+
+
 def _write_all(fd: int, data: bytes) -> None:
     view = memoryview(data)
     while view:
@@ -549,8 +564,9 @@ class SaveRoot(PackRoot):
         directory between it and the file, and the file are this user's alone: on POSIX owned by this user with no
         permission for group or others, on Windows owned by this user (or the owner this process gives what it makes)
         with no allow entry for anyone but the user, SYSTEM and Administrators. The save directory is looked at first,
-        as the root holds it: one others may change could have had anything below it replaced. PermissionError (its
-        strerror says what is not private: a path below the root, or "the save directory itself") otherwise."""
+        as the root holds it: one others may change could have had anything below it replaced. NotPrivate, a
+        PermissionError, otherwise: its `where` is the path below the root that is not private ("" for the save
+        directory itself), its strerror says which and why."""
         self._live()
         parts = _plain_parts(rel)
         if not parts:
@@ -558,8 +574,7 @@ class SaveRoot(PackRoot):
 
         def refuse(depth: int, problem: str | None) -> None:
             if problem:
-                where = "/".join(parts[:depth]) or "the save directory itself"
-                raise PermissionError(errno.EACCES, f"{where}: {problem}")
+                raise _not_private("/".join(parts[:depth]), problem)
         if self.handle is not None:                 # one walk: each directory looked at is the one the next is in
             directory = _windows.reopen(self.handle)
             try:

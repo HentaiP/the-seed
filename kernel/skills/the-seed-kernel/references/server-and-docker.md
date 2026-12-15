@@ -97,7 +97,10 @@ a request refused before then gets its final answer and no `100`.
   replaced the token and it must never be used again: remove the secrets directory below the data directory (it holds
   the token alone) and a new token, private, is made on the next start`. It never offers to make that token private
   and keep it, and removing the directory, not the token alone, is also the way out when it is `secrets/` that others
-  could get into.
+  could get into. When it is the data directory itself that is not the server's alone, a token made yet or not, the
+  start stops with `the data directory itself is not private to the server's user (the save directory itself: ...):
+  make it the server's alone (...; the run scripts' --protect-data and -ProtectData do it) and start again`: removing
+  `secrets/` would not help, and a private token below it is used again once the directory is private.
 - The file holds the token alone, without a line end, and is read back byte for byte, never trimmed, so its SHA-256
   is always the fingerprint; the log and the run scripts show its first 8 hex digits and never the token. A file with
   anything around the token (a line end, a space) is refused like one that holds no token (below), and the run scripts

@@ -159,6 +159,61 @@ class TokenTests(Running):
         app.close()
         self.assertEqual((made, app.token), (False, token))         # the next start uses the same token
 
+    class Refusing:
+        """A data directory whose `read_private` refuses as theseed.fs does: `where` is the path below it that is not
+        private ("" for the data directory itself)."""
+
+        def __init__(self, where: str):
+            self.where = where
+
+        def read_private(self, rel, *, limit):
+            from theseed.fs.saves import NotPrivate
+            failure = NotPrivate(13, f"{self.where or 'the save directory itself'}: its group or others may change it")
+            failure.where = self.where
+            raise failure
+
+    def test_a_start_refused_for_privacy_says_what_to_make_private(self):
+        """A data directory that is not the server's alone stops the start, whether a token is there yet or not, and
+        the advice is to make that directory the server's alone (removing the secrets directory, the advice for a token
+        or a secrets directory that is not private, would not help it); a token or secrets directory that is not
+        private keeps the advice to remove the secrets directory. Whatever the platform: the choice is made on what
+        theseed.fs says it refused."""
+        for where, says, never in (("", "the data directory itself is not private", "remove the secrets directory"),
+                                   ("secrets", "remove the secrets directory", "the data directory itself"),
+                                   ("secrets/token", "remove the secrets directory", "the data directory itself")):
+            with self.subTest(where=where or "the data directory"):
+                with self.assertRaises(tokens.TokenError) as caught:
+                    tokens.load_or_create(self.Refusing(where))
+                self.assertIn(says, str(caught.exception))
+                self.assertNotIn(never, str(caught.exception))
+
+    @unittest.skipIf(WINDOWS, "a data directory's mode bits (the same rule is held on Windows by test_fs_windows)")
+    def test_a_data_directory_others_may_change_stops_the_start_until_it_is_private(self):
+        """On a real data directory: with group or others let in, the start stops with the advice to make it private,
+        a token made yet or not; made private again, the start goes on with the token it kept."""
+        from theseed.fs import SaveRoot
+        data = self.base / "data"
+        for mode, made_before in ((0o750, False), (0o705, False), (0o770, True), (0o755, True)):
+            with self.subTest(mode=oct(mode), token_made_before=made_before):
+                shutil.rmtree(data, ignore_errors=True)
+                with SaveRoot.open(data, create=True) as root:
+                    if made_before:
+                        root.publish(tokens.TOKEN_FILE, self.GOOD.encode("ascii"))
+                os.chmod(data, mode)
+                settings = Settings(root=EXAMPLE, data=data, checkout=REPO, port=0).check()
+                with self.assertRaises(tokens.TokenError) as caught:
+                    start(settings, log=io.StringIO())
+                self.assertIn("the data directory itself is not private", str(caught.exception))
+                self.assertNotIn("remove the secrets directory", str(caught.exception))
+                self.assertEqual((data / "secrets" / "token").exists(), made_before)     # nothing made or removed
+                os.chmod(data, 0o700)
+                server, app, made = start(settings, log=io.StringIO())
+                server.server_close()
+                app.close()
+                self.assertEqual(made, not made_before)
+                if made_before:
+                    self.assertEqual(app.token, self.GOOD)
+
     def test_a_token_file_that_holds_no_token_stops_the_start(self):
         (self.base / "data" / "secrets").mkdir(parents=True)
         (self.base / "data" / "secrets" / "token").write_bytes(b"short")
