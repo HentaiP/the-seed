@@ -9,6 +9,7 @@ from __future__ import annotations
 import random
 import re
 
+from theseed.core.text import has_unpaired_surrogate
 from theseed.core.types import Npc, Persona, Phase, Zone
 
 PLACE_RE = re.compile(r"^(\s*)[-*]\s+\*\*([^*]+)\*\*")
@@ -105,7 +106,8 @@ class World:
         """Set the world back to what `snapshot()` returned. The snapshot is checked whole before anything changes
         (ValueError naming the rule, and the world untouched): exactly the snapshot's keys, this version, this world and
         zone, integers for the seed and a minute that is not negative, flags this zone declares, each once and no two that
-        exclude each other, and a last reply of at most LAST_REPLY_CHARS characters."""
+        exclude each other, and a last reply of at most LAST_REPLY_CHARS characters of valid Unicode (an escaped lone
+        surrogate decodes from JSON without complaint, and would fail only when the world is saved again)."""
         if not isinstance(snapshot, dict) or set(snapshot) != set(SNAPSHOT_KEYS):
             raise ValueError(f"a world snapshot has exactly the keys {list(SNAPSHOT_KEYS)}")
         if snapshot["version"] != SNAPSHOT_VERSION:
@@ -126,6 +128,8 @@ class World:
             raise ValueError("the snapshot holds two flags that exclude each other")
         if not isinstance(last, str) or len(last) > LAST_REPLY_CHARS:
             raise ValueError(f"the last reply must be text of at most {LAST_REPLY_CHARS} characters")
+        if has_unpaired_surrogate(last):
+            raise ValueError("the last reply is not valid Unicode text")
         self.seed, self.minute, self.flags, self.last_reply = seed, minute, set(flags), last
 
     def clock_text(self) -> str:

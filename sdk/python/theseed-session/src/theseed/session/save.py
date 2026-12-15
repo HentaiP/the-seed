@@ -108,9 +108,15 @@ class SaveGame:
 
     def write(self, session, lock: dict) -> None:
         """Write the session's state (its world's snapshot and its turn count) with `lock`, atomically. A save that would
-        be larger than `read` reads back (MAX_SAVE_BYTES) raises SaveError, and the last save stays as it was."""
+        be larger than `read` reads back (MAX_SAVE_BYTES), or that cannot be written as UTF-8 JSON (text that is not
+        valid Unicode), raises SaveError, and the last save stays as it was."""
         save = {"schema": SAVE_SCHEMA, "pack": lock, "world": session.world.snapshot(), "turn": session.turn}
-        data = (json.dumps(save, ensure_ascii=False, indent=1, allow_nan=False) + "\n").encode("utf-8")
+        try:
+            data = (json.dumps(save, ensure_ascii=False, indent=1, allow_nan=False) + "\n").encode("utf-8")
+        except (UnicodeEncodeError, ValueError, TypeError, RecursionError) as failure:
+            data, why = None, type(failure).__name__
+        if data is None:                  # raised here, outside the handler: what failed to encode is not carried along
+            raise SaveError(f"the save cannot be written as UTF-8 JSON ({why}): it was not written (the last one stays)")
         if len(data) > MAX_SAVE_BYTES:
             raise SaveError(f"the save would be {len(data)} bytes, and one is read back up to {MAX_SAVE_BYTES}: it was "
                             "not written (the last one stays)")

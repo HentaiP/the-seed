@@ -150,6 +150,38 @@ class SaveGameTests(TempPack):
         self.assertEqual((self.base / "save" / "world.json").read_bytes(), before)   # the last save stays whole
         self.assertEqual([p.name for p in (self.base / "save").iterdir()], ["world.json"])   # no temporary left
 
+    def test_text_that_is_not_valid_unicode_is_refused_when_restored_and_never_ends_a_save(self):
+        """An escaped lone surrogate decodes from JSON without complaint: a save whose last reply holds one is refused
+        when it is resumed (it would fail later, when written), and a world that holds one anyway is a SaveError when
+        it is saved (the last save stays), which play reports and goes on from."""
+        import contextlib
+        import io
+        from theseed.cli import runtime
+        session, lock = self.played()
+        game = SaveGame(self.open_save())
+        game.write(session, lock)
+        path = self.base / "save" / "world.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["world"]["last_reply"] = "燈亮了" + chr(0xD800)
+        path.write_text(json.dumps(data), encoding="utf-8")             # written as the escape \ud800
+        zone, now = self.load()
+        fresh = Session(World(zone), None)
+        with self.assertRaises(SaveError) as caught:
+            game.resume(fresh, now)
+        self.assertIn("not valid Unicode", str(caught.exception))
+        self.assertEqual(fresh.turn, 0)                                    # nothing was restored
+        with self.assertRaises(ValueError):
+            World(zone).restore(data["world"])
+        before = path.read_bytes()
+        session.world.last_reply = "燈亮了" + chr(0xDC00)                      # past every check: set by hand
+        with self.assertRaises(SaveError):
+            game.write(session, lock)
+        self.assertEqual(path.read_bytes(), before)                       # the last save stays whole
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            runtime.save_now(game, session, lock)                          # play says so and goes on
+        self.assertIn("（存檔失敗：", err.getvalue())
+
     def test_play_says_a_save_that_cannot_be_written_and_goes_on(self):
         import contextlib
         import io
