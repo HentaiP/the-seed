@@ -2275,7 +2275,7 @@ class ErrorPathTests(unittest.TestCase):
         class Odd(OSError):
             pass
         for e, want in ((Odd(), "Odd"), (PermissionError(13, "Permission denied", "/secret/path"), "Permission denied")):
-            with mock.patch.object(FS_ACCESS, "open", side_effect=e, create=True):
+            with mock.patch.object(FS_ACCESS.os, "open", side_effect=e):          # the open of the bounded read
                 errs = []
                 self.assertIsNone(S.read_text(Path("/nonexistent/x.md"), "x.md", errs))
             self.assertEqual(errs, [f"x.md: cannot be read ({want})"])
@@ -4172,9 +4172,9 @@ class EntryBudgetTests(unittest.TestCase):
     def test_a_huge_directory_stops_at_the_budget_without_being_materialised(self):
         fake = FakeScandir(10_000_000)
         meter = S.Meter(S.ValidationLimits(max_entries=50))
-        with mock.patch.object(os, "scandir", fake):
-            with self.assertRaises(S.BudgetSpent) as caught:
-                S.scan_beneath(Path("/nonexistent"), ["huge"], meter)
+        with TempPack({"huge/.keep": ""}, base=False) as root, mock.patch.object(os, "scandir", fake):
+            with self.assertRaises(S.BudgetSpent) as caught:     # a real directory, listed as if it held ten million
+                S.scan_beneath(root, ["huge"], meter)
         self.assertIn("more than 50 entries", str(caught.exception))
         self.assertEqual(fake.pulled, 51)                    # never the other 9,999,949
         self.assertTrue(fake.closed)
@@ -4182,8 +4182,8 @@ class EntryBudgetTests(unittest.TestCase):
     @unittest.skipIf(WINDOWS, POSIX_LISTING)
     def test_only_the_bounded_collection_is_sorted(self):
         fake = FakeScandir(200, reverse=True)
-        with mock.patch.object(os, "scandir", fake):
-            found = S.scan_beneath(Path("/nonexistent"), [], S.Meter(S.ValidationLimits(max_entries=200)))
+        with TempPack({".keep": ""}, base=False) as root, mock.patch.object(os, "scandir", fake):
+            found = S.scan_beneath(root, [], S.Meter(S.ValidationLimits(max_entries=200)))
         names = [name for name, _ in found]
         self.assertEqual((names, len(names)), (sorted(names), 200))
 

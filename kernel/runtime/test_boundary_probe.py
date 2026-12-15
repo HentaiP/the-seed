@@ -3792,9 +3792,11 @@ class ContainedReadTests(unittest.TestCase):
         self.addCleanup(out.cleanup)
         self.outside = Path(os.path.realpath(out.name))
 
-    def _load(self, swap, dir_fd=True):
+    def _load(self, swap, dir_fd=True, plain_read=False):
         """Load the zone; `swap(relative path, path)` runs right after the loader has checked a file and before it reads it,
-        and says whether it swapped something. Returns (zone, relative paths swapped)."""
+        and says whether it swapped something. Returns (zone, relative paths swapped). With `plain_read` the read only
+        opens its path, without any check of its own (the control: what the swap would do to a reader that trusts the
+        look before it)."""
         real = S.safe_file
         done = []
 
@@ -3808,6 +3810,11 @@ class ContainedReadTests(unittest.TestCase):
         if not dir_fd:
             fallback.enter_context(mock.patch.object(FS_POSIX, "HAVE_DIR_FD", False))
             fallback.enter_context(mock.patch.object(FS_WINDOWS, "available", lambda: False))
+        if plain_read:
+            def opened(path, limit, root=None):
+                with open(path, "rb") as f:
+                    return f.read(limit + 1)
+            fallback.enter_context(mock.patch.object(PACK_LOADER, "read_limited", opened))
         with TempPack(self.FILES) as pack:
             with mock.patch.object(PACK_LOADER, "safe_file", checked_then_swapped), fallback:
                 return S.load_zone(pack / "z", pack), done
@@ -3830,12 +3837,16 @@ class ContainedReadTests(unittest.TestCase):
                 self.assertEqual(done, [target])                                  # the swap really happened
                 label = target.split("/", 1)[-1] if target.startswith("z/") and target.count("/") == 2 else Path(target).name
                 self.assertTrue(any(e.startswith(label + ": cannot be read") for e in zone.errors), (label, zone.errors))
-        # the control: without the descriptor walk the same swap goes unnoticed, so it is the walk that catches it
+        # the control: a read that only opens its path takes the swapped-in link, so it is the read's own check that
+        # catches it (the descriptor walk; in the path-based fallback, its look at every component before the open)
         for target in ("z/npcs/a.md", "z/personas/a.md"):
-            zone, done = self._load(self._link_the_file(target), dir_fd=False)
+            zone, done = self._load(self._link_the_file(target), plain_read=True)
             self.assertEqual(done, [target])
             self.assertFalse(any("cannot be read" in e for e in zone.errors), zone.errors)
             self.assertEqual((len(zone.npcs), len(zone.personas)), (1, 1))             # the outside copy was read and accepted
+            zone, done = self._load(self._link_the_file(target), dir_fd=False)
+            self.assertEqual(done, [target])
+            self.assertTrue(any("cannot be read (symlinks are refused)" in e for e in zone.errors), zone.errors)
 
     def test_a_directory_replaced_by_a_link_after_it_was_checked_is_not_read_through(self):
         def swap_dir(wanted):
@@ -3853,9 +3864,12 @@ class ContainedReadTests(unittest.TestCase):
                 zone, done = self._load(swap_dir(folder))
                 self.assertEqual(done, [f"z/{folder}/{name}"])
                 self.assertTrue(any(f"{folder}/{name}" in e and "cannot be read" in e for e in zone.errors), zone.errors)
-        zone, done = self._load(swap_dir("npcs"), dir_fd=False)                    # the control, as above
+        zone, done = self._load(swap_dir("npcs"), plain_read=True)                 # the control, as above
         self.assertEqual(len(done), 1)
         self.assertFalse(any("cannot be read" in e for e in zone.errors), zone.errors)
+        zone, done = self._load(swap_dir("npcs"), dir_fd=False)                    # and the fallback looks first too
+        self.assertEqual(len(done), 1)
+        self.assertTrue(any("npcs/a.md" in e and "cannot be read" in e for e in zone.errors), zone.errors)
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "Windows has no FIFOs (os.mkfifo)")
     def test_a_fifo_swapped_in_cannot_block_the_read(self):

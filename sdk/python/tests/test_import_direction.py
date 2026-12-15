@@ -131,9 +131,9 @@ FILE_MODE_RE = re.compile(r"\A[rwxabt+U]+\Z")
 
 
 def file_access_uses(tree: ast.AST) -> list[str]:
-    """What only theseed.fs may do: call the builtin `open` (or `io.open`), a path's `read_text()` or `read_bytes()`
-    without a `limit`, its `write_text()` or `write_bytes()`, or its `open()` with a file mode (`os.open` is the
-    descriptor rule's)."""
+    """What only theseed.fs may do: call the builtin `open` (or `io.open`), make a file object of a descriptor
+    (`os.fdopen`), call a path's `read_text()` or `read_bytes()` without a `limit`, its `write_text()` or `write_bytes()`,
+    or its `open()` with a file mode (`os.open` is the descriptor rule's)."""
     found = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -145,6 +145,8 @@ def file_access_uses(tree: ast.AST) -> list[str]:
         elif isinstance(func, ast.Attribute):
             if func.attr == "open" and isinstance(func.value, ast.Name) and func.value.id == "io":
                 found.append(f"io.open() (line {node.lineno})")
+            elif func.attr == "fdopen" and isinstance(func.value, ast.Name) and func.value.id == "os":
+                found.append(f"os.fdopen() (line {node.lineno})")
             elif func.attr in PATH_READS and "limit" not in keywords:
                 found.append(f".{func.attr}() without a limit (line {node.lineno})")
             elif func.attr in PATH_WRITES:
@@ -367,7 +369,7 @@ class TheChecksCatchWhatTheyAreForTests(unittest.TestCase):
         for source in ("x = open('f')\n", "with open(p, 'rb') as f: pass\n", "x = io.open('f')\n",
                        "x = Path('f').read_text()\n", "x = p.read_text(encoding='utf-8')\n", "x = p.read_bytes()\n",
                        "p.write_text('x')\n", "p.write_bytes(b'x')\n", "f = p.open('rb')\n",
-                       "f = Path(x).open(mode='w')\n"):
+                       "f = Path(x).open(mode='w')\n", "f = os.fdopen(fd, 'rb')\n"):
             with self.subTest(source):
                 self.assertTrue(file_access_uses(ast.parse(source)), source)
         for source in ("x = root.read_bytes('a/b', limit=10)\n", "x = save.read_text('a', limit=10)\n",

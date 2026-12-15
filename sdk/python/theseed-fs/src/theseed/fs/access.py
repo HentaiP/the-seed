@@ -53,11 +53,12 @@ def _windows_path(root) -> bool:
 
 
 def _below(path: Path, root) -> tuple[str, ...]:
-    """The components of `path` below the path `root` (OSError EXDEV when it is not below it)."""
+    """The components of `path` below the path `root`: OSError EXDEV when it is not below it, EINVAL when one of them is
+    not a plain name (`..` included: `root/x/../..` is not below `root`, however it is spelled)."""
     base = Path(root)
     if path != base and base not in path.parents:
         raise OSError(errno.EXDEV, "outside the pack root")
-    return path.relative_to(base).parts
+    return _plain_parts(path.relative_to(base).parts)
 
 
 def _plain_parts(rel) -> tuple[str, ...]:
@@ -136,12 +137,12 @@ class PackRoot:
 
     def parts(self, path: Path) -> tuple[str, ...]:
         """The components of `path` below this root (none for the root itself). A path that is not below it is refused
-        (OSError EXDEV)."""
+        (OSError EXDEV), and so is one whose components are not all plain names (EINVAL: `..` would climb out)."""
         if path == self.path:
             return ()
         if self.path not in path.parents:
             raise OSError(errno.EXDEV, "outside the pack root")
-        return path.relative_to(self.path).parts
+        return _plain_parts(path.relative_to(self.path).parts)
 
     def read_bytes(self, rel, *, limit: int) -> bytes:
         """The bytes of the regular file `rel`, at most `limit` of them. A link, a directory or a special file is refused,
@@ -337,36 +338,58 @@ def safe_file(path: Path, root) -> bool:
 
 def scan_beneath(root, parts, meter: "Meter | None" = None) -> list[tuple[str, str]]:
     """(name, kind) of every entry of the directory `root/parts[0]/...`, sorted by name; kind is "dir", "file", "link"
-    or "other" (see `_kind`). Where the platform has descriptor-relative calls the directory is opened by
-    `open_beneath` and listed through that descriptor, so no link on the way is followed; elsewhere it is listed by path.
-    Every entry is charged to `meter` before it is looked at, and the listing is lazy: a directory of millions of
-    entries stops at the budget (BudgetSpent) without ever being read into memory. On the windows backend the directory
-    is listed through a handle of its own, reached the same way. The fallback looks at every component first
-    (`_fallback_kind`: a link on the way is refused), then lists by path. Raises OSError (ValueError for a closed root)."""
+    or "other" (see `_kind`). Every component is a plain name (`_plain_parts`: OSError EINVAL otherwise). Where the
+    platform has descriptor-relative calls the directory is opened by `open_beneath` and listed through that descriptor,
+    so no link on the way is followed; where it can open below a descriptor but not list one, the directory the walk
+    opened is listed by its path and must be that very directory before and after (OSError otherwise). Every entry is
+    charged to `meter` before it is looked at, and the listing is lazy: a directory of millions of entries stops at the
+    budget (BudgetSpent) without ever being read into memory. On the windows backend the directory is listed through a
+    handle of its own, reached the same way. The fallback looks at every component first (`_fallback_kind`: a link on
+    the way is refused), then lists by path, held to the directory it looked at in the same way. Raises OSError
+    (ValueError for a closed root)."""
     _live(root)
+    parts = _plain_parts(parts)
     if _pinned(root) and root.handle is not None:
         return _windows.scan(root.handle, parts, meter)
     if _windows_path(root):
         with _windows.open_root(_base(root)) as handle:
             return _windows.scan(handle, parts, meter)
-    fd = None
-    descriptors = _descriptors(root)
-    if descriptors and os.scandir in os.supports_fd:
-        fd = open_beneath(root, parts, directory=True)
-    elif not descriptors and parts and _fallback_kind(_base(root), tuple(parts)) != "dir":
-        raise NotADirectoryError(errno.ENOTDIR, "not a directory", str(_base(root).joinpath(*parts)))
-    found = []
+    path = _base(root).joinpath(*parts)
+    fd = held = None
     try:
-        with os.scandir(fd if fd is not None else _base(root).joinpath(*parts)) as entries:
+        if _descriptors(root):
+            fd = open_beneath(root, parts, directory=True)       # the walk itself is the containment
+            if os.scandir not in os.supports_fd:                 # listed by path, held to what the walk opened
+                info = os.fstat(fd)
+                held = (info.st_dev, info.st_ino)
+        else:
+            if parts and _fallback_kind(_base(root), parts) != "dir":
+                raise NotADirectoryError(errno.ENOTDIR, "not a directory", str(path))
+            held = _directory_identity(path)
+        found = []
+        if held is not None and _directory_identity(path) != held:
+            raise OSError(errno.EXDEV, "the directory changed before it was listed", str(path))
+        with os.scandir(fd if held is None else path) as entries:
             for entry in entries:
                 if meter is not None:
                     meter.entry()
                 found.append((entry.name, _kind(entry)))
+        if held is not None and _directory_identity(path) != held:
+            raise OSError(errno.EXDEV, "the directory changed while it was listed", str(path))
     finally:
         if fd is not None:
             os.close(fd)
     found.sort()
     return found
+
+
+def _directory_identity(path: Path) -> tuple | None:
+    """(device, inode) of the directory `path` names as itself (lstat: a link there is no directory), or None."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    return (info.st_dev, info.st_ino) if stat_kind(info) == "dir" else None
 
 
 def _link_below(path: Path, root) -> bool:
@@ -396,35 +419,51 @@ def _link_below(path: Path, root) -> bool:
 
 def read_limited(path: Path, limit: int, root=None) -> bytes:
     """At most `limit + 1` bytes of the file at `path`: one more than the caller accepts, so a file that is too large is
-    recognised without reading the rest of it. With `root` (the trusted pack root, which `path` must lie below) the file
-    is opened by `open_beneath`: containment is enforced by the open itself, not by an earlier look at the path, so a
-    file or directory replaced after that look cannot redirect the read outside the pack; a PackRoot's walk starts from
-    its pinned descriptor. Where the platform has no such calls (not HAVE_DIR_FD, the fallback backend) the read is a
-    plain open and the caller's checks are all there is. On the windows backend the file is opened relative to the handle
-    of its directory, reached from the root's handle (see `theseed.fs._windows`). Raises OSError (ValueError for a
-    closed root)."""
+    recognised without reading the rest of it. With `root` (the trusted pack root, a PackRoot or a path) `path` must lie
+    plainly below it, every component a plain name (OSError EXDEV or EINVAL before anything is opened, whatever the
+    backend), and the file is opened by `open_beneath`: containment is enforced by the open itself, not by an earlier look
+    at the path, so a file or directory replaced after that look cannot redirect the read outside the pack; a PackRoot's
+    walk starts from its pinned descriptor. On the windows backend the file is opened relative to the handle of its
+    directory, reached from the root's handle (see `theseed.fs._windows`). Where the platform has neither (the fallback)
+    every component is looked at with lstat first (`_fallback_kind`: a link on the way or at the end, or anything but a
+    regular file at the end, is refused) and the file is then opened by path, without following a link where the
+    platform can say so, and checked with fstat: the race between the look and the open remains. Without `root` it is
+    the caller's own file, read the same bounded way (a regular file only, never waiting on a FIFO). Raises OSError
+    (ValueError for a closed root)."""
     _live(root)
+    if root is None:
+        return _read_regular(path, limit)
+    parts = root.parts(path) if isinstance(root, PackRoot) else _below(path, root)
     if _pinned(root) and root.handle is not None:
-        data = _windows.read(root.handle, root.parts(path), limit)
+        data = _windows.read(root.handle, parts, limit)
     elif _windows_path(root):
-        if Path(root) not in path.parents:
-            raise OSError(errno.EXDEV, "outside the pack root")
         with _windows.open_root(root) as handle:
-            data = _windows.read(handle, _below(path, root), limit)
-    else:
-        if _pinned(root):
-            f = os.fdopen(open_beneath(root, root.parts(path)), "rb")
-        elif root is not None and not isinstance(root, PackRoot) and _posix.HAVE_DIR_FD:
-            if root not in path.parents:
-                raise OSError(errno.EXDEV, "outside the pack root")
-            f = os.fdopen(open_beneath(root, path.relative_to(root).parts), "rb")
-        else:
-            f = open(path, "rb")
-        with f:
+            data = _windows.read(handle, parts, limit)
+    elif _descriptors(root):
+        with os.fdopen(open_beneath(root, parts), "rb") as f:
             data = f.read(limit + 1)
+    else:
+        kind = _fallback_kind(_base(root), parts)
+        if kind != "file":
+            raise OSError(errno.ELOOP if kind == "link" else errno.ENOENT if kind is None else errno.EINVAL,
+                          "not a regular file below the root", str(path))
+        data = _read_regular(_base(root).joinpath(*parts), limit)
     if isinstance(root, PackRoot) and root.reads is not None and len(data) <= limit:
-        root.reads["/".join(root.parts(path))] = "sha256:" + hashlib.sha256(data).hexdigest()
+        root.reads["/".join(parts)] = "sha256:" + hashlib.sha256(data).hexdigest()
     return data
+
+
+def _read_regular(path, limit: int) -> bytes:
+    """At most `limit + 1` bytes of the regular file at `path`, opened without blocking (a FIFO swapped in does not hold
+    the read), without following a link at the end where the platform can say so, and checked with fstat before a byte
+    is read (OSError EINVAL for anything but a regular file)."""
+    flags = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+             | getattr(os, "O_BINARY", 0))
+    fd = os.open(os.fspath(path), flags)
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", os.fspath(path))
+        return f.read(limit + 1)
 
 
 def read_named(path, *, limit: int) -> bytes:

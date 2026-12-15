@@ -284,6 +284,51 @@ class FallbackTests(TempTree):
                 self.assertEqual(pack.kind(link), "link")
 
 
+    def test_the_exported_helpers_stay_below_their_root_too(self):
+        """read_limited and scan_beneath called directly, with a fallback root (a PackRoot or a path), refuse what is
+        not plainly below it before anything is opened: `..`, a path outside, a link on the way."""
+        (self.base / "secret.txt").write_text("SECRET", encoding="utf-8")
+        pack = self.opened(self.root)
+        for root in (pack, self.root):
+            with self.subTest(root=type(root).__name__):
+                for path in (self.root / ".." / "secret.txt", self.base / "secret.txt", self.root / "out" / "b.txt",
+                             self.root / "d" / ".." / ".." / "secret.txt", self.root / "in" / "b.txt"):
+                    with self.subTest(path=str(path)), self.assertRaises(OSError):
+                        fs.read_limited(path, 100, root)
+                for parts in (("..",), ("d", "..", ".."), ("out",), ("in",), (str(self.base),), ("d/../..",)):
+                    with self.subTest(parts=parts), self.assertRaises(OSError):
+                        fs.scan_beneath(root, parts)
+                self.assertEqual(fs.read_limited(self.root / "d" / "b.txt", 100, root), b"B")
+                self.assertEqual([name for name, _ in fs.scan_beneath(root, ("d",))], ["b.txt", "e"])
+        self.assertEqual(pack.read_bytes("d/b.txt", limit=10), b"B")
+
+
+@unittest.skipUnless(POSIX and SYMLINKS, "descriptor-relative calls (and links)")
+class ListingWithoutDescriptorListingTests(TempTree):
+    """Where a directory can be opened below a descriptor but not listed through one, scan_beneath still lists only a
+    directory plainly below its root, reached without a link, and the very one it opened."""
+
+    def test_a_listing_by_path_is_held_to_what_the_walk_opened(self):
+        root = self.tree(self.base / "pack", {"d/b.txt": "B"})
+        self.tree(self.base / "outside", {"secret.txt": "SECRET"})
+        os.symlink(self.base / "outside", root / "out", target_is_directory=True)
+        pack = self.opened(root)
+        with mock.patch.object(os, "supports_fd", set(os.supports_fd) - {os.scandir}):
+            for base in (pack, root):
+                for parts in (("..",), ("out",), ("d", "..", ".."), (str(self.base),)):
+                    with self.subTest(root=type(base).__name__, parts=parts), self.assertRaises(OSError):
+                        fs.scan_beneath(base, parts)
+                self.assertEqual([name for name, _ in fs.scan_beneath(base, ("d",))], ["b.txt"])
+            real_scandir = os.scandir
+
+            def swapped(path):                       # the directory replaced between the walk and the listing
+                os.rename(root / "d", self.base / "d-moved")
+                os.symlink(self.base / "outside", root / "d", target_is_directory=True)
+                return real_scandir(path)
+            with mock.patch.object(os, "scandir", swapped), self.assertRaises(OSError):
+                fs.scan_beneath(pack, ("d",))
+
+
 class ReadNamedTests(TempTree):
     """`read_named` reads a file the user named (a models file, an avatar, a script): bounded, a regular file only,
     never waiting on a FIFO."""
