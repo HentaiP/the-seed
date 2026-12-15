@@ -1,7 +1,8 @@
 # The turn engine: planner, gatekeeper, writer, commit
 
 Source: `theseed.session` (`engine.py`, `gate.py`, `prompts.py`, `memory.py`) on top of `theseed.world` (`state.py`).
-The engine owns the state; the models only propose. Run `seed preview` to see every request a turn would send.
+The engine owns the state; the models only propose. Run `seed preview` to see a turn's requests (a preview: it calls
+no model, so the writer's request differs from play's in the ways the `seed preview` section below lists).
 
 ## One turn
 
@@ -171,8 +172,11 @@ A persona block is delimited by its NPC's validated id and opens with a JSON lin
 
 ## `seed preview`
 
-`seed preview` prints exactly what a first turn would send, and calls no model. The writer's request ends with a
-placeholder plan, and in a zone with personas every persona is shown (in play only the cast's):
+`seed preview` calls no model, so what it prints is a preview of a first turn's requests, not exactly what play sends.
+The planner's request is the one play sends. The writer's request ends with a placeholder plan (the planner's answer is
+not known), its schema lists every NPC who may appear now (in play, the cast the plan validated), and in a zone with
+personas every persona is shown (in play only the cast's). With `--memory` the memory blocks are those of every NPC who
+may appear, recalled by keyword alone: the first lane, with no decision or embedding model called.
 
 ```text
 ===== planner/system =====

@@ -44,7 +44,7 @@ in **saves**, and samples whether NPCs keep their knowledge limits with a **know
 | check one zone | `seed validate mypack/zones/zone-001 --pack-root mypack` | [validation-errors.md](references/validation-errors.md) |
 | check a whole pack (CI) | `seed audit mypack --strict` | [validation-errors.md](references/validation-errors.md) |
 | understand an error message | find it | [validation-errors.md](references/validation-errors.md) |
-| see exactly what the models will receive | `seed preview mypack/zones/zone-001 --pack-root mypack` | [engine-turns.md](references/engine-turns.md) |
+| see the requests a turn sends (a preview: no model is called) | `seed preview mypack/zones/zone-001 --pack-root mypack` | [engine-turns.md](references/engine-turns.md) |
 | play | `seed play ... --base-url URL --model NAME` | [engine-turns.md](references/engine-turns.md), [models.md](references/models.md) |
 | know why a turn was discarded | read its notes | [engine-turns.md](references/engine-turns.md) |
 | write a persona, or test NPC knowledge limits | `seed probe ... --dry-run`, then a real run | [personas-and-probe.md](references/personas-and-probe.md) |

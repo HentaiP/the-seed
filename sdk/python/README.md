@@ -12,7 +12,7 @@
 | `theseed-world` | `theseed.world` | 世界狀態：時鐘與週期、氣溫、天氣（同一個 seed 得到同樣的天氣）、旗標規則、登場、作息、地點；`snapshot()`／`restore()`（存檔與黃金測試用，只存引擎決定的東西，其餘都由它推得） |
 | `theseed-llm` | `theseed.llm` | 模型能力契約，五種：`TextGeneration`、`Decision`（引擎列出候選的題目，答案不在候選內就是 error，狀態與題目合計 24 KB 上限；`score` 的候選是依序由低到高的等級，寫成 `[鍵, 說明]` 的有序清單，或依插入順序的物件）、`Embedding`、`Speech`／`CloneSpeech`、`Transcription`；每種都有 `Unconfigured*`（沒接就關掉該功能）與 `Fake*`（腳本化、可重現）；OpenAI 相容的 adapter（`OpenAICompatible`、`OpenAIEmbedding`、`OpenAISpeech`、`OpenAITranscription`）、`TextBackedDecision`、`DecisionHTTP`（`POST <base>/decide` 的介面）、`TypedQuestionsHTTP`（型別化問題的決策服務，送到設定的完整 URL）全部走同一個 HTTP client（`Endpoint`）；`ModelSet` 一次帶齊五種，可由設定檔建立 |
 | `theseed-memory` | `theseed.memory` | NPC 記憶：事件（來源封閉集合：親眼所見〔只有引擎確認的事〕、敘事〔模型寫的場面，重要度最多 4，永不成為核心事實〕、有人說過、推論、作者設定）、召回（關鍵字 BM25 × 世界時間衰減 × 重要度；選填的向量與決策篩選）、日終整理（規則版；模型版只有介面）、Tier 政策；`InMemoryStore` 與 `SqliteStore`（存檔裡每位 NPC 一個目錄，VENDOR 的放在它的區域底下 `memory/zones/<zone_id>/<npc_id>/`，換個區域重開存檔也不會讀到別區的同名 NPC；每位 NPC 的事件編號來自它自己的計數檔 `next_id`，絕不從文字推算；`events.jsonl` 是唯一的依據；搜尋索引不在存檔裡，由帳本在記憶體中建出；每位 NPC 的變更都在它的鎖底下進行） |
-| `theseed-session` | `theseed.session` | 回合引擎：規劃者 → 守門 → 敘事者 → 守門 → 提交；`Session.act()` 回傳 `TurnResult`（含 `world_snapshot`），`Session.preview()` 回傳一回合會送出的請求；給了記憶庫就記錄、召回、日終整理（規劃者從不看記憶，記憶出錯不擋回合）；`theseed.session.save` 是存檔格式 v1（`world.json`） |
+| `theseed-session` | `theseed.session` | 回合引擎：規劃者 → 守門 → 敘事者 → 守門 → 提交；`Session.act()` 回傳 `TurnResult`（含 `world_snapshot`），`Session.preview()` 回傳一回合請求的預覽（不呼叫模型，與實際送出的差在哪裡見下）；給了記憶庫就記錄、召回、日終整理（規劃者從不看記憶，記憶出錯不擋回合）；`theseed.session.save` 是存檔格式 v1（`world.json`） |
 | `theseed-probe` | `theseed.probe` | 知識邊界抽樣檢查 |
 | `theseed-nexus` | `theseed.nexus` | Seed Nexus 跨世界化身轉換；輸入規則（`check_avatar`、`check_packet`、`convert_checked`）MCP 工具與命令列共用 |
 | `theseed-mcp` | `theseed.mcp` | MCP：`theseed.mcp.tools`（工具本身，不含傳輸層）與 `theseed.mcp.stdio`（JSON-RPC 與行程訊號） |
@@ -88,13 +88,15 @@ seed play <zone> ... --memory saves/one                # 同上，另外記 NPC 
 seed play <zone> ... --memory saves/one --decision-via-text   # 記憶召回用文字模型代答篩選；--models FILE 一次設定全部能力
 seed play <zone> ... --memory saves/one --decision-endpoint <完整 URL> --decision-model <name>   # 篩選交給型別化問題的決策服務
 seed play <zone> ... --save saves/one --accept-pack-change    # 世界包在存檔後改過：列出改了哪些檔，確認後才接著玩
-seed preview <zone> ... --memory saves/one             # 這個存檔下一回合實際會送出的請求，含 NPC 召回的記憶區塊；只讀：不建目錄、不寫檔、不記錄、不整理
+seed preview <zone> ... --memory saves/one             # 這個存檔下一回合請求的預覽，含 NPC 的記憶區塊；只讀：不建目錄、不寫檔、不記錄、不整理
 seed probe <zone> --pack-root <pack> --dry-run
 seed nexus --test
 seed nexus --convert avatar.json --target ballistic_frontier  # 與 MCP 的 nexus_convert 同一套輸入規則
 seed-mcp --root kernel/runtime/examples/mistweir
 seed-mcp --root <pack> --checkout <the-seed 的 clone>          # 不是從 checkout 安裝時，指定範本與規格的來源
 ```
+
+`seed preview` 不呼叫任何模型，所以它印的是下一回合請求的預覽，與遊玩時實際送出的有三處不同：規劃者的請求照實印出，但敘事者的請求最後是一份標明為佔位的規劃（規劃者的回答還不知道）；敘事者的 schema 與人格檔案區塊涵蓋所有此刻可登場的 NPC（遊玩時只有規劃驗證後的登場名單）；有 `--memory` 時，記憶區塊只用第一條路線（關鍵字）召回，不呼叫決策與向量模型，召回的對象也是所有可登場的 NPC。
 
 模型請求一律帶 `User-Agent: the-seed/<版號>`（現在是 `the-seed/0.1.0`），不用 HTTP 函式庫的預設值：有些服務會直接拒絕函式庫的預設值。`seed play`／`seed preview`／`seed probe` 的 `--user-agent`，或 models 設定檔的 `user_agent`（最上層是全部能力的預設，各能力區段可以各自設定），可以換掉它：只能是可印的 ASCII（不含控制字元，頭尾不能是空白），最多 256 個字元；`--user-agent` 會蓋過設定檔裡的每一個。
 
