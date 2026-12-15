@@ -316,3 +316,13 @@ could break one must go through its choke point.
   `sdk/python/tests/test_memory.py` `SupersedesTests.test_only_a_later_event_of_equal_or_higher_trust_supersedes` (5 x
   5 origins x later, earlier and itself: 75 cases) and
   `SupersedesTests.test_a_store_keeps_what_words_tried_to_supersede` (2 stores).
+- **A core the rules make always fits what it is read back with.** A rebuilt core keeps the first hand-written lines
+  that fit MAX_HAND_BYTES (64 KiB, each with its line feed; the old core is backed up in consolidation.md first), and
+  a core that only loses lines (a tier that does not rebuild it) comes back as it was when none of its lines rests on
+  what went, never a byte larger: no return to a save, consolidation or forget is refused for the size of the core it
+  would write, and no NPC is refused for good because a person wrote much into its core. Enforced at:
+  `theseed.memory.consolidation.build_core` (`_first_that_fit`) and `theseed.memory.consolidation.without_events`.
+  Held by: `sdk/python/tests/test_memory.py`
+  `HandLinesRoomTests.test_a_core_of_hand_lines_near_its_size_is_rebuilt_and_keeps_the_first_that_fit` (4 sizes up to
+  the one a core is read with x a return and a consolidation, and 20,000 hand lines) and
+  `HandLinesRoomTests.test_a_core_only_cleared_of_lines_never_grows`.

@@ -18,8 +18,9 @@ The rules version (`plan_consolidation`), in order:
    `authored` and `inferred` ones lines of their own sections. A `narrated` event (prose a model wrote) never enters
    the core: it stays recallable as what was narrated. Every such line ends with the ids of the events it rests on (an
    inference's line names the inference first, then its evidence: forgetting either takes the line out); a line
-   without them was written by hand and is kept as it is, first. The rebuilt core, headings and all, stays
-   within the tier's character cap (hand-written lines are kept even past it). An event's text is one line (the event
+   without them was written by hand and is kept as it is, first: the first such lines that fit MAX_HAND_BYTES, so a
+   rebuilt core always fits the size a store reads it back with. The rebuilt core, headings and all, stays
+   within the tier's character cap (the hand-written lines it keeps are kept even past it). An event's text is one line (the event
    refuses a line break of any kind), and is written on one line whatever it holds; every line under the
    engine-confirmed heading rests on witnessed events alone (`confirmed_problem`), or the core is not written.
 
@@ -59,6 +60,9 @@ MAX_DELETED_RATIO = 0.5
 #: How far an origin is trusted when one event supersedes another: only a later event of equal or higher trust removes
 #: the one it names.
 TRUST = {"witnessed": 2, "authored": 2, "inferred": 1, "told": 0, "narrated": 0}
+#: The hand-written lines a rebuilt core keeps, in bytes of UTF-8 (each with its line feed): the first ones that fit. A
+#: rebuilt core is then always far within what a store reads back (256 KiB), whatever a person wrote into it.
+MAX_HAND_BYTES = 64 * 1024
 
 
 @dataclass
@@ -156,7 +160,10 @@ def _qualifies(event: MemoryEvent) -> bool:
 
 def without_events(core: str, gone: set[str]) -> str:
     """`core` without the lines that rest on an event of `gone` (their ids end the line), and without a section of this
-    module that is left empty; "" when nothing but the title is left. Hand-written lines stay."""
+    module that is left empty; "" when nothing but the title is left. Hand-written lines stay. A core none of whose
+    lines rests on `gone` comes back as it is: what only clears lines never grows."""
+    if not cited(core) & gone:
+        return core
     out: list[str] = []
     for line in _lines(core):
         if set(_sources(line.strip()) or ()) & gone:
@@ -224,10 +231,23 @@ def settle(events: list[MemoryEvent], merged: dict[str, str] | None = None) -> t
     return [e for e in remapped if e.id not in gone], gone
 
 
+def _first_that_fit(lines: list[str], limit: int) -> list[str]:
+    """The first of `lines` that fit in `limit` bytes of UTF-8 together, each counted with its line feed."""
+    out, used = [], 0
+    for line in lines:
+        size = len(line.encode("utf-8")) + 1
+        if used + size > limit:
+            break
+        out.append(line)
+        used += size
+    return out
+
+
 def build_core(events: list[MemoryEvent], old_core: str, cap: int) -> str:
     """The rules' core impressions (see the module docstring); "" when there is nothing to keep. What is counted against
-    `cap` is the text as written: the title, the headings and the blank lines between sections included."""
-    kept_hand = hand_lines(old_core)
+    `cap` is the text as written: the title, the headings and the blank lines between sections included. The
+    hand-written lines kept are the first that fit MAX_HAND_BYTES."""
+    kept_hand = _first_that_fit(hand_lines(old_core), MAX_HAND_BYTES)
     size = len(CORE_TITLE) + 1                                        # every line counts with its line feed
     if kept_hand:
         size += 1 + len(SECTION_HAND) + 1 + sum(len(line) + 1 for line in kept_hand)

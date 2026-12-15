@@ -1978,6 +1978,71 @@ class SupersedesTests(Stores):
                 self.assertIn(f"（{fact.id}）", store.core(FERRY))
 
 
+class HandLinesRoomTests(Stores):
+    """A core the rules make always fits what it is read back with: the hand-written lines it keeps are the first that
+    fit MAX_HAND_BYTES (the rest are backed up in consolidation.md with the old core), and a core only cleared of lines
+    never grows, so no rebuild, return to a save or forget is refused for the size of what it would write, and no NPC
+    is refused for good because a person wrote much into its core."""
+
+    def hand_core(self, size: int, newline: bool = True) -> str:
+        """A core of hand-written lines only, without a heading (a rebuild adds the title and the hand heading), exactly
+        `size` bytes of UTF-8."""
+        head = ""
+        lines, n = [], 0
+        while len((head + "".join(lines)).encode("utf-8")) < size - 64:
+            lines.append(f"- 她記得第 {n} 件事。\n")
+            n += 1
+        text = head + "".join(lines)
+        text += "x" * (size - len(text.encode("utf-8")) - 1) + "\n"
+        if not newline:
+            text = text[:-1] + "x"
+        self.assertEqual(len(text.encode("utf-8")), size)
+        return text
+
+    def test_a_core_of_hand_lines_near_its_size_is_rebuilt_and_keeps_the_first_that_fit(self):
+        from theseed.memory.consolidation import MAX_HAND_BYTES, build_core
+        self.assertLessEqual(MAX_HAND_BYTES + 32 * 1024, STORES.MAX_CORE_BYTES)
+        for margin in (0, 10, 25, 2000):
+            for change in ("a return to a save", "a consolidation"):
+                with self.subTest(margin=margin, change=change):
+                    _, store = self.stores(TierPolicy({FERRY: "COMPANION"}))[1]
+                    store.record(at(1, "霜落在渡口。", importance=8))
+                    store.record(at(2, "霧起了。", importance=8))
+                    hand = self.hand_core(STORES.MAX_CORE_BYTES - margin)
+                    core_file = self.save / "memory" / FERRY / "core.md"
+                    core_file.write_bytes(hand.encode("utf-8"))
+                    if change == "a return to a save":
+                        self.assertEqual(store.discard_after(1), 1)
+                    else:
+                        self.assertEqual(store.consolidate(FERRY, now_minute=100).status, "consolidated")
+                    core = core_file.read_text(encoding="utf-8")
+                    self.assertLessEqual(len(core.encode("utf-8")), STORES.MAX_CORE_BYTES)
+                    kept = hand_lines(core)
+                    self.assertLessEqual(sum(len(line.encode("utf-8")) + 1 for line in kept), MAX_HAND_BYTES)
+                    self.assertTrue(kept and kept == hand_lines(hand)[:len(kept)])  # the first ones, in order
+                    self.assertTrue("她記得第 0 件事" in store.log(FERRY))            # the old core is backed up
+        many = [f"- 第 {n} 行。" for n in range(20000)]
+        rules = POLICY.TIER_RULES["WORLD_UNIQUE"]
+        core = build_core([], "# 核心印象\n\n## 手寫\n" + "\n".join(many) + "\n", rules.max_core_chars)
+        self.assertLessEqual(len(core.encode("utf-8")), MAX_HAND_BYTES + 64)
+
+    def test_a_core_only_cleared_of_lines_never_grows(self):
+        """A tier that does not rebuild its core (an NPC the policy does not know) only loses the lines resting on what
+        went: a core of exactly the size it is read with, without a last line feed, is left as it is when no line of it
+        rests on what went, and the return goes on."""
+        policy = TierPolicy({WARDEN: "COMPANION"})
+        _, store = self.stores(policy)[1]
+        store.policy = TierPolicy({FERRY: "COMPANION"})
+        store.record(at(1, "霜落在渡口。", importance=8))
+        store.record(at(2, "霧起了。", importance=8))
+        store.policy = policy
+        core_file = self.save / "memory" / FERRY / "core.md"
+        hand = self.hand_core(STORES.MAX_CORE_BYTES, newline=False)
+        core_file.write_bytes(hand.encode("utf-8"))
+        self.assertEqual(store.discard_after(1), 1)
+        self.assertEqual(core_file.read_bytes(), hand.encode("utf-8"))
+
+
 class LogTrimTests(Stores):
     """consolidation.md is kept within MAX_LOG_BYTES by keeping the newest whole entries that fit (always the newest one)
     after a line that says older ones were cut; each entry is measured once and the log put together once, so the cost

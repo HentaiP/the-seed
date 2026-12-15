@@ -196,7 +196,9 @@ writing: if one changed meanwhile, nothing is written and the note reads `（記
 `consolidation.md` stays within 1 MiB (it is read back up to 2 MiB): its oldest entries go first, whole, and a backup
 larger than that keeps the lines that fit and says how many it left out (`（另有 1203 筆沒有備份：整理紀錄有大小上限）`).
 Every file a consolidation, a forget or a reset writes is measured first: one larger than it is read back with (the
-ledger past 16 MiB, `core.md` past 256 KiB) writes nothing at all, and the last readable state stays. A model version of consolidation
+ledger past 16 MiB, `core.md` past 256 KiB) writes nothing at all, and the last readable state stays. A rebuilt
+`core.md` keeps the first hand-written lines that fit 64 KiB (the old core is backed up first), and a core that only
+loses lines never grows, so no NPC is stuck because a person wrote much into its core. A model version of consolidation
 exists as an interface only: it answers `not used`, and a model's core would have to pass the same structure, cap and
 evidence checks.
 
