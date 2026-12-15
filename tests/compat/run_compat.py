@@ -26,6 +26,7 @@ if str(HERE) not in sys.path:
 
 import cases  # noqa: E402
 from theseed.core.text import dump_json  # noqa: E402
+from theseed.cli.streams import utf8_output  # noqa: E402
 
 TITLE_RE = re.compile(r"你是開源虛擬世界「(.+)」的文字潛行 GM。")
 RULES_NOTICE = "（引擎：本回合不符合世界規則，已作廢，世界狀態沒有改變。請換一個行動。）"
@@ -191,6 +192,7 @@ def compare(case: cases.Case, places: dict) -> None:
 
 
 def main() -> int:
+    utf8_output()                       # a Windows pipe would take cp1252, which has no check mark
     used = {e for case in cases.CASES for e in case.exceptions}
     listed, known = listed_exceptions(), set(TRANSFORMS) | set(CHECKS)
     if not (used == listed == known):
