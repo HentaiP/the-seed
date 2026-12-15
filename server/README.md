@@ -58,6 +58,7 @@ seed-server --root kernel/runtime/examples/mistweir --data ./seed-data
 - **大小**：先看 `Content-Length`：沒有就 `411`，超過 `max_body_bytes`（預設 1 MiB，與 stdio 一行的上限相同）就 `413`，本文一個位元組都不讀。`Content-Type` 必須是 `application/json`（否則 `415`），`Accept` 必須允許 `application/json`（否則 `406`）。
 - **並行**：同時處理的請求最多 `max_concurrency`（預設 4），再多就 `503` 加 `Retry-After`。一個請求的 JSON 只解碼一次，而且是在拿到名額的工作執行緒裡解碼、處理、再編碼成回答；沒有名額就直接回 `503`，什麼都不解。同一個 session 的請求一次只處理一個。
 - **逾時**：處理超過 `request_timeout_seconds`（預設 30 秒）的請求回 `504` 加一則帶原 `id` 的 JSON-RPC 錯誤；那份工作會跑到結束（Python 的執行緒停不下來，工具本身各有預算），在那之前一直佔著它的並行名額。用戶端送完整個請求（請求行、標頭與本文）的時間上限是 `read_timeout_seconds`（預設 15 秒）：這是期限，不是兩個位元組之間的間隔，所以每隔一陣子送一個位元組的連線一樣會被切斷。
+- **日誌**：每個請求只記用戶端位址、方法、路由（`/mcp`、`/health`、`/play`、`/assets` 或 `(other)`）與狀態碼，從不記原本送來的請求目標——查詢字串或路徑裡可能有誤放的 token。
 - **連線與 session**：同時最多 `max_connections` 條連線（多的直接關閉）與 `max_sessions` 個 session（閒置超過 `session_idle_seconds` 的會被結束）。
 
 ## 已知限制
@@ -108,7 +109,7 @@ server/run_linux.sh down          # 停止並移除容器（run_mac.sh down；Wi
 
 `server/tests/test_run_scripts.py` 用一個假的 `docker`（照真的 docker 的方式寫 stderr、照測試指定的結束碼結束）跑三支腳本：缺掛載、data 權限（Linux／macOS 的 mode，Windows 的 ACL，含 `-ProtectData` 之後資料夾裡原有的檔案）、建置與啟動的順序和參數、建置或啟動失敗、不健康、停止模式（三個目錄都刪掉了也一樣）。Windows 上用 `powershell.exe`（5.1）跑，有安裝 `pwsh` 也跑一次；CI 的三個平台都會跑它。
 
-起來之後可以從主機檢查一遍（只用標準庫）：`python server/check_server.py --token-file <data>/secrets/token`（`--port` 預設 8765）會問 `/health`、確認沒帶 token 的請求被拒、開一個 session、列出工具、驗證 `zones/zone-001`，全部照預期才是結束碼 0。CI 的 docker 工作就是這樣檢查映像的，另外也確認缺掛載來源與 data 開放給別人時都不會啟動，最後刪掉三個目錄再用 `run_linux.sh down` 停止。
+起來之後可以從主機檢查一遍（只用標準庫）：`python server/check_server.py --token-file <data>/secrets/token`（`--port` 預設 8765）會問 `/health`、確認沒帶 token 的請求被拒（這兩步沒照預期就停下，不會把 token 送給埠上的其他東西）、開一個 session、列出工具、驗證 `zones/zone-001`，全部照預期才是結束碼 0。CI 的 docker 工作就是這樣檢查映像的，另外也確認缺掛載來源與 data 開放給別人時都不會啟動，最後刪掉三個目錄再用 `run_linux.sh down` 停止。
 
 ## 測試
 

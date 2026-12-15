@@ -7,6 +7,7 @@ that are byte for byte the stdio transport's for the same requests.
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import io
 import json
@@ -604,6 +605,71 @@ class HealthTests(Running):
         (self.base / "empty").mkdir()
         self.start(root=self.base / "empty")
         self.assertEqual(self.request("GET", "/health", auth=None)[:3:2], (503, b"fail\n"))
+
+
+class LogTests(Running):
+    def test_the_log_names_the_route_and_the_status_and_never_the_request_target(self):
+        self.start()
+        self.request("GET", "/health?token=s3cret-in-a-query", auth=None)
+        self.request("POST", "/mcp?key=s3cret-in-a-query", initialize(), auth=None)          # refused: 401
+        self.request("GET", "/play/s3cret-in-a-path")
+        with socket.create_connection(("127.0.0.1", self.port), timeout=30) as s:       # a request line that is wrong
+            s.sendall(b"GET /health?token=s3cret-in-a-bad-line HTTP/9.9\r\n\r\n")
+            s.recv(65536)
+        log = self.log.getvalue()
+        self.assertNotIn("s3cret", log)
+        self.assertIn("GET /health 200", log)
+        self.assertIn("POST /mcp 401", log)
+        self.assertIn("GET /play 501", log)
+
+
+class CheckServerTests(unittest.TestCase):
+    """server/check_server.py sends the token only to a server that answered the first two checks as one should."""
+
+    def fake(self, health: tuple, unauthenticated: int) -> tuple:
+        import http.server
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def answer(self, status, body=b""):
+                seen.append((self.command, self.path, self.headers.get("Authorization")))
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                self.answer(*health)
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                self.answer(unauthenticated, b"{}")
+
+            do_DELETE = do_POST
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server.server_address[1], seen
+
+    def test_the_token_never_goes_to_a_server_that_failed_the_first_checks(self):
+        sys.path.insert(0, str(HERE.parents[1]))
+        import check_server
+        base = Path(tempfile.mkdtemp(prefix="seed-check-"))
+        self.addCleanup(shutil.rmtree, base, True)
+        token = base / "token"
+        token.write_text("t" * 43, encoding="ascii")
+        for label, health, unauthenticated in (("no 401", (200, b"ok\n"), 200), ("health not ok", (503, b"fail\n"), 401),
+                                               ("something else on the port", (200, b"<html>"), 401)):
+            with self.subTest(label):
+                port, seen = self.fake(health, unauthenticated)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    code = check_server.main(["--port", str(port), "--token-file", str(token)])
+                self.assertEqual(code, 1)
+                self.assertEqual([auth for _, _, auth in seen if auth], [])              # never sent
 
 
 class SettingsTests(unittest.TestCase):

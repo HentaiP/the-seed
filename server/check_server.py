@@ -3,9 +3,10 @@
 
     python server/check_server.py --token-file DATA/secrets/token [--port 8765]
 
-It asks /health (no token), refuses to go on unless a request without the token is refused (401), then opens a session
-(initialize, notifications/initialized), lists the tools and validates the first zone it is told about (--zone, default
-zones/zone-001). Every step is printed; the exit status is 0 only when all of them answered as they should. Standard
+It asks /health (no token) and sends one request without the token; unless /health answered `200 ok` and that request
+was refused (401), it stops there, so the token is never sent to something that is not the server (another service on
+the port). Then it opens a session (initialize, notifications/initialized), lists the tools and validates the first zone
+it is told about (--zone, default zones/zone-001). Every step is printed; the exit status is 0 only when all of them answered as they should. Standard
 library only, so it runs wherever Python 3.11+ does.
 """
 
@@ -56,9 +57,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{'ok  ' if ok else 'FAIL'} {label}{(': ' + detail) if detail else ''}")
 
     status, _, body = send("GET", "/health", auth=False)
-    step("/health", status == 200 and body == b"ok\n", f"{status} {body.decode('utf-8', 'replace').strip()}")
+    healthy = status == 200 and body == b"ok\n"
+    step("/health", healthy, f"{status} {body.decode('utf-8', 'replace').strip()[:40]}")
     status, _, _ = send("POST", "/mcp", {"jsonrpc": "2.0", "id": 0, "method": "ping"}, auth=False)
     step("a request without the token is refused", status == 401, str(status))
+    if not healthy or status != 401:            # not (yet) the server we mean: the token is not sent to it
+        print("FAIL stopped before the token was sent: this is not a healthy seed-server")
+        return 1
     status, sid, body = send("POST", "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
         "protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "check_server", "version": "1"}}})
     step("initialize", status == 200 and bool(sid), f"{status}, session {'issued' if sid else 'missing'}")

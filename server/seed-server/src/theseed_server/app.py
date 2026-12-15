@@ -23,6 +23,10 @@ Content-Length or one that is not ASCII digits (400); a body is refused where a 
 (GET or HEAD /health, DELETE /mcp: 400); and every answer that may leave bytes of the request unread (any error)
 closes the connection, so they are never read as another request.
 
+The access log says the client's address, the method, the route (/mcp, /health, /play, /assets, or "(other)") and the
+status of each request: never the request target as it was sent, whose query or path may carry a token, nor a request
+line the server could not parse.
+
 Limits: the body is read only when its Content-Length is within `max_body_bytes` (411 without one, 413 above it); a
 client gets `read_timeout_seconds` to send its whole request, line, headers and body (a deadline, not a time between two
 bytes: one that keeps sending a byte now and then is cut off all the same); at most `max_concurrency` requests are worked
@@ -309,6 +313,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def handle_one_request(self) -> None:
         self.rfile.begin()                      # the whole next request, line to body, within read_timeout_seconds
         super().handle_one_request()
+
+    # ------------------------------------------------------------------ the access log
+
+    METHODS = ("GET", "HEAD", "POST", "DELETE", "PUT", "PATCH", "OPTIONS")
+
+    def route_name(self) -> str:
+        """The route a request was for, as the log names it: one of the server's own, never the request target as sent
+        (a query string or a path can carry a token someone put there by mistake)."""
+        path = (getattr(self, "path", "") or "").split("?", 1)[0]
+        if path in (MCP_PATH, HEALTH_PATH):
+            return path
+        for prefix in RESERVED:
+            if path == prefix or path.startswith(prefix + "/"):
+                return prefix
+        return "(other)"
+
+    def log_request(self, code="-", size="-") -> None:
+        method = getattr(self, "command", None)
+        method = method if method in self.METHODS else "-"
+        self.app.log(f"{self.client_address[0]} {method} {self.route_name()} {int(code)}")
+
+    def log_error(self, format: str, *args) -> None:        # noqa: A002 - the base class quotes the request line in them
+        if format.startswith("Request timed out"):
+            self.app.log(f"{self.client_address[0]} the request did not arrive in time")
 
     def log_message(self, format: str, *args) -> None:       # noqa: A002 - the name the base class calls
         self.app.log(f"{self.client_address[0]} {format % args}")

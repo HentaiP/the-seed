@@ -22,8 +22,8 @@ A real start (stderr), then the requests it logged and a SIGTERM:
 ```text
 seed-server: made a new token in <data>/secrets/token (fingerprint e847ce03)
 seed-server: serving MCP at http://127.0.0.1:8765/mcp for the pack root kernel/runtime/examples/mistweir
-seed-server: 127.0.0.1 "GET /health HTTP/1.1" 200 -
-seed-server: 127.0.0.1 "POST /mcp HTTP/1.1" 401 -
+seed-server: 127.0.0.1 GET /health 200
+seed-server: 127.0.0.1 POST /mcp 401
 seed-server: stopped by signal 15
 ```
 
@@ -96,8 +96,13 @@ ok   validate_zone zones/zone-001: ok=True zone=zone-001
 ok   the session ends: 200
 ```
 
-Exit 0 only when every step answered as it should. `--port` (default 8765), `--host` and `--zone` (default
-`zones/zone-001`) adjust it. It uses the standard library only.
+Exit 0 only when every step answered as it should. Unless `/health` answered `200 ok` and the request without the token
+was refused with `401`, it stops there (`FAIL stopped before the token was sent: this is not a healthy seed-server`),
+so the token never goes to something else listening on the port. `--port` (default 8765), `--host` and `--zone`
+(default `zones/zone-001`) adjust it. It uses the standard library only.
+
+The log names each request by the client's address, the method, the route (`/mcp`, `/health`, `/play`, `/assets`, or
+`(other)`) and the status: never the request target as sent, whose query or path could carry a token.
 
 ## Limits and known limits
 
