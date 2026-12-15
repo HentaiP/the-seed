@@ -326,3 +326,17 @@ could break one must go through its choke point.
   `HandLinesRoomTests.test_a_core_of_hand_lines_near_its_size_is_rebuilt_and_keeps_the_first_that_fit` (4 sizes up to
   the one a core is read with x a return and a consolidation, and 20,000 hand lines) and
   `HandLinesRoomTests.test_a_core_only_cleared_of_lines_never_grows`.
+- **A core is never believed as read.** What a store hands out as an NPC's core impressions shows, under the
+  engine-confirmed heading, only the line the rules write for a witnessed event of the NPC's ledger (one id, the
+  event's own text); elsewhere only lines whose cited ids the ledger holds; and every hand-written line as one line
+  (every line break in it a space) that no reader takes for a heading (the # marks it starts with go, a line of only =
+  and - goes); a heading behind a format character (a zero-width space, a word joiner) is read as the heading it looks
+  like, so what a forged one holds is checked as such; a section left empty goes; a core the rules wrote comes back as
+  it is. A rebuilt core keeps hand-written lines the same way, so a forged heading never survives a consolidation
+  either. Enforced at: `theseed.memory.consolidation.shown_core` (called by `InMemoryStore.core` and
+  `SqliteStore.core`), `theseed.memory.consolidation._hand` and `_heading` (used by `hand_lines`, `shown_core` and
+  `confirmed_problem`). Held by: `sdk/python/tests/test_memory.py`
+  `CoreAsReadTests.test_a_core_is_shown_only_as_far_as_its_ledger_holds_it` (13 forged cores x 2 stores, and a core
+  the rules wrote) and `CoreAsReadTests.test_a_hand_line_that_reads_as_a_heading_never_survives_a_rebuild_as_one` (13
+  x 2 stores), each read the way any reader may split it; `sdk/python/tests/test_session_memory.py`
+  `WhatTheModelsSeeTests.test_a_core_forged_in_a_save_never_brings_an_unconfirmed_fact_into_a_request`.

@@ -86,7 +86,7 @@ from theseed.core.ids import NAME_RE
 from theseed.fs.saves import SaveRoot
 
 from .consolidation import (NOT_USED, cited, dependents, log_entry, model_core, plan_consolidation, plan_rewind,
-                            reset_entry, without_events)
+                            reset_entry, shown_core, without_events)
 from .events import (ConsolidationReport, MemoryConflict, MemoryEvent, MemoryRuleError, RecallBudgetSpent, RecallQuery,
                      Recalled, Recollection, check_minute, event_id, event_number)
 from .policy import TierPolicy, rule_for
@@ -661,7 +661,11 @@ class InMemoryStore(_StoreLogic):
         return self._ledger(self._place(npc_id))
 
     def core(self, npc_id: str) -> str:
-        return self._cores.get(self._place(npc_id), "")
+        """The NPC's core impressions as a store hands them out (`consolidation.shown_core`: never believed as kept)."""
+        place = self._place(npc_id)
+        events = [e for e in self._events.get(place, []) if e.recallable]
+        return shown_core(self._cores.get(place, ""), {e.id: e for e in events},
+                          {e.id for e in self._events.get(place, [])})
 
     def log(self, npc_id: str) -> str:
         return self._logs.get(self._place(npc_id), "")
@@ -1117,11 +1121,18 @@ class SqliteStore(_StoreLogic):
         return self._index(place, rel).events
 
     def core(self, npc_id: str) -> str:
-        rel = self._dir(self._place(npc_id), create=False)
+        """The NPC's core impressions as a store hands them out (`consolidation.shown_core`): core.md is never
+        believed as read, only as far as the ledger holds it."""
+        place = self._place(npc_id)
+        rel = self._dir(place, create=False)
         if rel is None:
             return ""
         core = self._view(rel)[1] if self._shown is not None else self._read(rel, CORE, MAX_CORE_BYTES)
-        return core.decode("utf-8", "replace")
+        if not core:
+            return ""
+        with self._mutex:
+            index = self._index(place, rel)
+            return shown_core(core.decode("utf-8", "replace"), index.events, set(index.ids))
 
     def log(self, npc_id: str) -> str:
         rel = self._dir(self._place(npc_id), create=False)

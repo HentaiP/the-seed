@@ -35,6 +35,7 @@ every line citing events of the ledger, no told event under the facts) or the ru
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, replace
 
 from .events import EVENT_ID, LINE_BREAKS, MAX_FLAGS, ConsolidationReport, MemoryEvent, MemoryRuleError, event_number
@@ -94,14 +95,94 @@ def cited(core: str) -> set[str]:
     return {source for line in _lines(core) for source in (_sources(line.strip()) or [])}
 
 
+def _plain(line: str) -> str:
+    """A line as a reader sees it: its format characters (zero-width spaces and joiners, direction marks) left out,
+    every line break in it a space, stripped."""
+    return "".join(" " if ch in LINE_BREAKS else ch for ch in line if unicodedata.category(ch) != "Cf").strip()
+
+
+def _heading(line: str) -> str | None:
+    """The heading of this module `line` is as a reader sees it (`_plain`: a heading behind a zero-width space is still
+    the heading), else None."""
+    plain = _plain(line)
+    return plain if plain in CORE_HEADINGS else None
+
+
+def _hand(line: str) -> str | None:
+    """A hand-written line as a core keeps and shows it: one line (every line break in it a space), never one a reader
+    takes for a heading (the # marks it starts with go; a line of only = and -, which would make the line above it a
+    heading, goes whole); None when nothing visible is left."""
+    text = _one_line(line).rstrip()
+    plain = _plain(text)
+    if not plain or set(plain) <= set("=- \t"):
+        return None
+    if plain.startswith("#"):
+        text = plain.lstrip("#").strip()
+    return text or None
+
+
 def hand_lines(core: str) -> list[str]:
-    """The lines of `core` written by hand: not a heading this module writes and not ending in event ids."""
+    """The lines of `core` written by hand, as a core keeps them (`_hand`): not a heading of this module (as a reader
+    sees it) and not ending in event ids."""
     out = []
     for line in _lines(core):
-        stripped = line.strip()
-        if stripped and stripped not in CORE_HEADINGS and _sources(stripped) is None:
-            out.append(line.rstrip())
+        if _heading(line) is not None or _sources(line.strip()) is not None:
+            continue
+        kept = _hand(line)
+        if kept is not None:
+            out.append(kept)
     return out
+
+
+def shown_core(core: str, events: dict, ids: set) -> str:
+    """`core` as a store hands it out: never believed as read (a save is often downloaded). Under the engine-confirmed
+    heading only the line the rules write for a witnessed event of the ledger (`events`, the recallable events by id:
+    one id, the event's own text, nothing else); elsewhere a line ending in event ids only when every id is one of the
+    ledger's (`ids`); a hand-written line as `_hand` makes it (one line, never a heading); the headings of this module
+    as they are written; a section of this module left empty goes. A core the rules wrote comes back as it is."""
+    out: list[str] = []
+    section = None
+    for line in _lines(core):
+        heading = _heading(line)
+        if heading is not None:
+            section = heading
+            out.append(heading)
+            continue
+        if not _plain(line):
+            out.append("")
+            continue
+        sources = _sources(line.strip())
+        if sources is not None:
+            if not set(sources) <= ids:
+                continue                              # it rests on what the ledger does not hold
+            if section == SECTION_FACTS:
+                event = events.get(sources[0])
+                if (len(sources) != 1 or event is None or event.origin != "witnessed"
+                        or line.strip() != _item(event)[1]):
+                    continue                          # not what the engine wrote for an event it witnessed
+            out.append(_one_line(line).rstrip())
+            continue
+        if section == SECTION_FACTS:
+            continue                                  # a line the engine did not write, under what it confirmed
+        kept = _hand(line)
+        if kept is not None:
+            out.append(kept)
+    return _assembled(out)
+
+
+def _assembled(lines: list[str]) -> str:
+    """The core made of `lines`: without a section of this module that is left empty (the title stays), without blank
+    lines at either end; "" when nothing but the title is left."""
+    kept: list[str] = []
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped in CORE_HEADINGS and stripped != CORE_TITLE:
+            following = next((later.strip() for later in lines[index + 1:] if later.strip()), None)
+            if following is None or following in CORE_HEADINGS:
+                continue                                     # a section of this module, left empty
+        kept.append(line)
+    text = "\n".join(kept).strip("\n")
+    return "" if not text or text.strip() == CORE_TITLE else text + "\n"
 
 
 def _one_line(text: str) -> str:
@@ -130,11 +211,12 @@ def confirmed_problem(core: str, events: list[MemoryEvent]) -> str | None:
     section, seen = None, 0
     for line in _lines(core):
         stripped = line.strip()
-        if not stripped:
+        if not _plain(line):
             continue
-        if stripped in CORE_HEADINGS:
-            section = stripped
-            seen += stripped == SECTION_FACTS
+        heading = _heading(line)                     # a heading behind a zero-width space is the heading too
+        if heading is not None:
+            section = heading
+            seen += heading == SECTION_FACTS
             if seen > 1:
                 return "the engine-confirmed heading appears twice"
             continue
@@ -164,21 +246,7 @@ def without_events(core: str, gone: set[str]) -> str:
     lines rests on `gone` comes back as it is: what only clears lines never grows."""
     if not cited(core) & gone:
         return core
-    out: list[str] = []
-    for line in _lines(core):
-        if set(_sources(line.strip()) or ()) & gone:
-            continue
-        out.append(line)
-    kept: list[str] = []
-    for index, line in enumerate(out):
-        stripped = line.strip()
-        if stripped in CORE_HEADINGS and stripped != CORE_TITLE:
-            following = next((later.strip() for later in out[index + 1:] if later.strip()), None)
-            if following is None or following in CORE_HEADINGS:
-                continue                                     # a section of this module, left empty
-        kept.append(line)
-    text = "\n".join(kept).strip("\n")
-    return "" if not text or text.strip() == CORE_TITLE else text + "\n"
+    return _assembled([line for line in _lines(core) if not set(_sources(line.strip()) or ()) & gone])
 
 
 def dependents(events: list[MemoryEvent], gone: set[str]) -> set[str]:
