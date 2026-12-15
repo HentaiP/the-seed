@@ -41,7 +41,7 @@ from typing import Any, Callable
 from theseed.core.errors import BudgetSpent
 from theseed.core.ids import FLAG_SET_RE
 from theseed.core.limits import Meter, ValidationLimits
-from theseed.core.text import LISTED_NAMES, NAME_ECHO_CHARS, bounded_repr, describe_names
+from theseed.core.text import LISTED_NAMES, NAME_ECHO_CHARS, bounded_repr, describe_names, safe_line
 from theseed.fs.access import PackRoot, is_dir_beneath, scan_beneath
 from theseed.fs.scratch import ScratchError, create_scratch, fs_support_problem
 from theseed.nexus import convert as nexus_convert
@@ -882,10 +882,17 @@ class SeedTools:
         return rel, ([] if rel == "." else rel.split("/"))
 
     def scrub(self, message: str, *places: Path) -> str:
-        """`message` without the absolute path of the pack root (or of any of `places`): an agent is told where
-        in the pack a problem is, not where the pack is on this machine."""
-        for place in (self.root, *places):
-            message = message.replace(str(place), "<root>" if place == self.root else "<scratch>")
+        """`message` without the absolute path of the pack root (`<root>`) or of any of `places` (`<scratch>`), however
+        the message spells it: as it is, or as `safe_line` shows it (every path in a runtime message goes through it, so
+        a name holding an ideographic space, a no-break space or a zero-width character is there in visible escapes).
+        The longer spelling goes first, so a place inside another is replaced as itself. An agent is told where in the
+        pack a problem is, not where the pack is on this machine."""
+        spellings = {}
+        for place, label in ((self.root, "<root>"), *((place, "<scratch>") for place in places)):
+            for spelling in (str(place), safe_line(str(place))):
+                spellings.setdefault(spelling, label)
+        for spelling in sorted(spellings, key=len, reverse=True):
+            message = message.replace(spelling, spellings[spelling])
         return message
 
     def load_zone(self, target: Path, boundary: PackRoot | Path):

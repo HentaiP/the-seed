@@ -217,6 +217,15 @@ could break one must go through its choke point.
   `DescriptorTests.test_a_refused_read_gives_its_descriptor_back` (6 cases: a directory, by `read_limited` and by
   `read_named`, a device, a FIFO, a file, and the fallback's directory swapped in after its look) and
   `DescriptorTests.test_a_file_object_that_fails_half_way_never_closes_its_descriptor_twice` (3 cases).
+- **A tool result never shows where the pack is on this machine.** Every runtime message a tool passes on (a zone that
+  is not found, a link on the way, the audit report) has the absolute path of the pack root replaced by `<root>` and
+  that of the scratch directory by `<scratch>`, however the message spells it: as it is, or in the visible escapes
+  `safe_line` gives a name holding an ideographic space, a no-break space or a zero-width character (every path in a
+  runtime message goes through it); the longer spelling goes first, so a place inside the other is named as itself.
+  Enforced at: `theseed.mcp.tools.SeedTools.scrub` (used by `load_zone` and `tool_audit_pack`). Held by:
+  `scripts/test_seed_mcp.py` `TestHostPathNeverShown.test_in_process` and `test_over_the_transport` (3 calls each on a
+  real `--root` whose name holds U+3000, U+00A0 and U+200B: a zone that is not there, a zone and an audit through a
+  link) and `test_every_spelling_of_every_place_is_replaced` (4 cases).
 
 ## Zone validity (`theseed.core`, `theseed.world`, `theseed.cli`, `theseed.probe`, `theseed.mcp`, the server)
 

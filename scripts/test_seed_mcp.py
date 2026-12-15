@@ -52,6 +52,7 @@ from theseed.fs import _posix as FS_POSIX, scratch as SCRATCH  # noqa: E402  (pa
 from theseed.mcp import stdio as STDIO, termination as TERM, tools as TOOLS  # noqa: E402,F401
 from theseed.core.ids import FLAG_SET_RE  # noqa: E402
 from theseed.core.limits import ValidationLimits  # noqa: E402
+from theseed.core.text import safe_line  # noqa: E402
 from theseed.core.types import Quest, Zone  # noqa: E402
 from theseed.pack import AuditReport, load_yaml, run_audit  # noqa: E402
 from theseed.pack.loader import MAX_FILE_BYTES as PACK_MAX_FILE_BYTES, load_zone_at  # noqa: E402
@@ -4215,6 +4216,76 @@ class TestTempDirSelection(unittest.TestCase):
 
     def test_the_documented_candidates_are_the_ones_in_the_code(self):
         self.assertEqual(M.TEMP_PARENT_DEFAULTS, ("/tmp", "/var/tmp", "/usr/tmp"))
+
+
+def link_to_directory(target: Path, at: Path) -> None:
+    """A link at `at` to the directory `target`: a symbolic link, or on Windows a junction when no symbolic link may be
+    made (a junction needs no privilege)."""
+    try:
+        os.symlink(target, at, target_is_directory=True)
+    except OSError:
+        if not WINDOWS:
+            raise
+        import _winapi
+        _winapi.CreateJunction(str(target), str(at))
+
+
+class TestHostPathNeverShown(unittest.TestCase):
+    """The absolute path of the pack root never reaches a result, however a message spells it: as it is, or with the
+    visible escapes `safe_line` gives a name that holds an ideographic space, a no-break space or a zero-width
+    character (every path in a runtime message goes through it). In process and over the transport."""
+
+    NAME = "pack\u3000root\u00a0with\u200bspaces"
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="seed-mcp-host-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.root = Path(self.tmp) / self.NAME
+        self.root.mkdir()
+        zone_on_disk(self.root)
+        link_to_directory(self.root / "zones", self.root / "linked")       # a link below the root: refused, named
+
+    CALLS = (("validate_zone of a zone that is not there", "validate_zone", {"path": "nope"}),
+             ("validate_zone through a link", "validate_zone", {"path": "linked/zone-a"}),
+             ("audit_pack through a link", "audit_pack", {"path": "linked"}))
+
+    def assert_no_host_path(self, result: dict) -> None:
+        shown = [result["content"][0]["text"]] + [value for value in result["structuredContent"].values()
+                                                  if isinstance(value, str)]
+        for text in shown:
+            for spelling in (self.tmp, safe_line(self.tmp), self.NAME, safe_line(self.NAME)):
+                self.assertNotIn(spelling, text)
+        self.assertIn("<root>", shown[0])                                 # where in the pack, not where the pack is
+
+    def test_in_process(self):
+        server = local_server(self, self.root)
+        for label, tool, arguments in self.CALLS:
+            with self.subTest(label):
+                result = call(server, tool, **arguments)
+                self.assertTrue(result["isError"], result)
+                self.assert_no_host_path(result)
+
+    def test_over_the_transport(self):
+        server = Server(self.root)
+        self.addCleanup(server.close)
+        for label, tool, arguments in self.CALLS:
+            with self.subTest(label):
+                result = server.call_tool(tool, arguments)
+                self.assertTrue(result["isError"], result)
+                self.assert_no_host_path(result)
+
+    def test_every_spelling_of_every_place_is_replaced(self):
+        """`scrub` itself: the root and a scratch directory, each as it is and as `safe_line` escapes it, the longer
+        one first where one lies inside the other."""
+        server = local_server(self, self.root)
+        scratch = self.root / "tmp\u3000dir" / "seed-mcp-0123456789abcdef"
+        for label, message, expected in (
+                ("the root", f"x {self.root}/a y", "x <root>/a y"),
+                ("the root, escaped", f"x {safe_line(self.root)}/a y", "x <root>/a y"),
+                ("a scratch directory", f"x {scratch}/zones y", "x <scratch>/zones y"),
+                ("a scratch directory, escaped", f"x {safe_line(scratch)}/zones y", "x <scratch>/zones y")):
+            with self.subTest(label):
+                self.assertEqual(server.scrub(message, scratch), expected)
 
 
 class TestScratchFailureAfterCreation(unittest.TestCase):
