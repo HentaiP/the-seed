@@ -137,7 +137,8 @@ The image (`server/Dockerfile`, built from the repository root) holds the server
 
 - base `python:3.11-slim`, pinned by the digest of its multi-platform index; a multi-stage build that installs wheels
   only;
-- runs as `10001:10001` (the Linux and macOS scripts run it as your own uid and gid, so the token is yours);
+- runs as `10001:10001` (the Linux and macOS scripts run it as your own uid and gid, so the token is yours, or as
+  `SEED_UID:SEED_GID`; the scripts never run it as root);
 - read-only root file system, `/tmp` a tmpfs, every capability dropped, `no-new-privileges`, the port published on the
   host's `127.0.0.1` only;
 - `HEALTHCHECK` asks `/health` every 30 seconds: healthy means the mounted pack root audits cleanly.
@@ -168,13 +169,30 @@ powershell -ExecutionPolicy Bypass -File server\run_windows.ps1 -Down
 
 The directories can also come from `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` (arguments win). Each script, in order:
 
-1. **Checks the three mount sources** and lists every missing one before stopping (exit 2, nothing started):
+1. **Checks the three mount sources**: each must be an absolute path (on Windows one on a drive, `C:\...`) without a
+   `..` component, and an existing directory. Every refused or missing one is listed before it stops (exit 2, nothing
+   started):
 
    ```text
+   run_linux.sh: these mount sources are refused (each must be an absolute path without ..); nothing was started:
+     packs: packs is not an absolute path
    run_linux.sh: these mount sources are missing; nothing was started:
-     packs: /path/to/no-packs is not an existing directory
      data: /path/to/no-data is not an existing directory
    ```
+
+   The data directory may neither lie inside the pack root or the config directory nor hold one of them (compared by
+   their resolved paths, links followed; on Windows by their final paths, junctions and 8.3 names included): through
+   the writable `/data` the container could change what it may only read.
+
+   ```text
+   run_linux.sh: the data directory /srv/seed and the packs directory /srv/seed/packs overlap: the writable mount may neither lie inside a read-only one nor hold one; nothing was started.
+   ```
+
+   The container never runs as root. Linux and macOS run it as your uid and gid, or as `SEED_UID` and `SEED_GID` when
+   they are set; neither may be 0, and run as root the script stops unless both are set (`you are root, and the
+   container never runs as root: set SEED_UID and SEED_GID ...`). Windows drops `SEED_UID` and `SEED_GID` inherited
+   from the environment and uses `-Uid` and `-Gid` when they are given (not 0), the image's `10001:10001` otherwise.
+   All of these come before anything is changed.
 
 2. **Checks that the data directory is yours alone**, because the token lives there. Linux and macOS refuse a
    directory its group or others may enter or read (`mode & 077`) and print the one command that fixes it:

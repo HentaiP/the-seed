@@ -5,12 +5,16 @@
 #   server/run_linux.sh down                                 (stop and remove the container)
 #
 # PACKS is the world-pack root (read only at /packs), CONFIG a directory that may hold server.json (read only at /config),
-# DATA the one writable directory (/data: the token, later the saves). All three must already exist: every missing one is
-# listed and nothing is started. DATA keeps the token, so it must be yours alone: a DATA that its group or others may
-# enter or read (mode & 077) is refused with the one chmod that fixes it, and --protect-data runs that chmod first. The
-# image is built from this checkout when it is not there yet (SEED_IMAGE names it), the container runs as you (so the
-# token is yours to read), it is published on 127.0.0.1:SEED_PORT (default 8765), and the token's fingerprint is printed
-# with where to read the token itself. `down` runs docker compose down --remove-orphans: it needs none of the three
+# DATA the one writable directory (/data: the token, later the saves). Each is given as an absolute path without a ..
+# component, and all three must already exist: every missing or refused one is listed and nothing is started. DATA may
+# neither lie inside PACKS or CONFIG nor hold one of them (compared by their resolved paths, links followed): through
+# the writable /data the container could change what it may only read. DATA keeps the token, so it must be yours alone:
+# a DATA that its group or others may enter or read (mode & 077) is refused with the one chmod that fixes it, and
+# --protect-data runs that chmod first (after every check above). The image is built from this checkout when it is not
+# there yet (SEED_IMAGE names it), the container runs as you (so the token is yours to read), or as SEED_UID:SEED_GID
+# when they are given, and never as root: run as root, the script needs SEED_UID and SEED_GID, neither 0. It is
+# published on 127.0.0.1:SEED_PORT (default 8765), and the token's fingerprint is printed with where to read the token
+# itself. `down` runs docker compose down --remove-orphans: it needs none of the three
 # directories, which may be gone by then.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd -P)
@@ -71,11 +75,27 @@ CONFIG=${second:-${SEED_CONFIG:-}}
 DATA=${third:-${SEED_DATA:-}}
 
 missing=""
+refused=""
 check() {     # check LABEL VALUE VARIABLE
     if [ -z "$2" ]; then
         missing="${missing}  $1: not given (argument or $3)
 "
-    elif [ ! -d "$2" ]; then
+        return 0
+    fi
+    case $2 in
+        /*) ;;
+        *)
+            refused="${refused}  $1: $2 is not an absolute path
+"
+            return 0 ;;
+    esac
+    case "$2/" in
+        */../*)
+            refused="${refused}  $1: $2 has a .. component
+"
+            return 0 ;;
+    esac
+    if [ ! -d "$2" ]; then
         missing="${missing}  $1: $2 is not an existing directory
 "
     fi
@@ -83,14 +103,63 @@ check() {     # check LABEL VALUE VARIABLE
 check packs "$PACKS" SEED_PACKS
 check config "$CONFIG" SEED_CONFIG
 check data "$DATA" SEED_DATA
+if [ -n "$refused" ]; then
+    printf '%s: these mount sources are refused (each must be an absolute path without ..); nothing was started:\n%s' \
+        "$NAME" "$refused" >&2
+fi
 if [ -n "$missing" ]; then
     printf '%s: these mount sources are missing; nothing was started:\n%s' "$NAME" "$missing" >&2
+fi
+if [ -n "$refused$missing" ]; then
     exit 2
 fi
 
 SEED_PACKS=$(cd "$PACKS" && pwd -P)
 SEED_CONFIG=$(cd "$CONFIG" && pwd -P)
 SEED_DATA=$(cd "$DATA" && pwd -P)
+
+# DATA is the one writable mount: it may neither lie inside a read-only one nor hold one, or the container could change
+# the packs or the configuration through /data. The paths are the resolved ones (links followed).
+within() {    # within A B: A is B or lies below it
+    [ "$2" = / ] && return 0
+    case "$1/" in
+        "$2"/*) return 0 ;;
+    esac
+    return 1
+}
+overlap=0
+for label in packs config; do
+    if [ "$label" = packs ]; then other=$SEED_PACKS; else other=$SEED_CONFIG; fi
+    if within "$SEED_DATA" "$other" || within "$other" "$SEED_DATA"; then
+        printf '%s: the data directory %s and the %s directory %s overlap: the writable mount may neither lie inside a read-only one nor hold one; nothing was started.\n' \
+            "$NAME" "$SEED_DATA" "$label" "$other" >&2
+        overlap=1
+    fi
+done
+if [ "$overlap" = 1 ]; then
+    exit 2
+fi
+
+# The container never runs as root: as SEED_UID:SEED_GID when they are given, otherwise as you, and then you may not be
+# root.
+uid=${SEED_UID:-}
+gid=${SEED_GID:-}
+if [ -z "$uid" ] && [ -z "$gid" ] && [ "$(id -u)" = 0 ]; then
+    printf '%s: you are root, and the container never runs as root: set SEED_UID and SEED_GID to the user and group it runs as (not 0; the owner of %s, who can write there); nothing was started.\n' \
+        "$NAME" "$SEED_DATA" >&2
+    exit 2
+fi
+uid=${uid:-$(id -u)}
+gid=${gid:-$(id -g)}
+for pair in "SEED_UID=$uid" "SEED_GID=$gid"; do
+    value=${pair#*=}
+    case $value in
+        ''|*[!0-9]*|0|0*)
+            printf '%s: %s must be a number other than 0 (root), not '"'"'%s'"'"'; nothing was started.\n' \
+                "$NAME" "${pair%%=*}" "$value" >&2
+            exit 2 ;;
+    esac
+done
 
 # DATA keeps the token: neither its group nor others may enter or read it. The group and other letters of `ls -ld`
 # (r, w, x, or s and t, which include x) say whether they can; S and T alone do not let anyone in.
@@ -120,8 +189,8 @@ if open_to_others "$(mode "$SEED_DATA")"; then
 fi
 need_docker
 
-SEED_UID=$(id -u)
-SEED_GID=$(id -g)
+SEED_UID=$uid
+SEED_GID=$gid
 SEED_PORT=${SEED_PORT:-8765}
 SEED_IMAGE=$IMAGE
 export SEED_PACKS SEED_CONFIG SEED_DATA SEED_UID SEED_GID SEED_PORT SEED_IMAGE

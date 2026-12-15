@@ -2,19 +2,24 @@
 #
 #   powershell -ExecutionPolicy Bypass -File server\run_windows.ps1 -Packs C:\packs -Config C:\seed\config -Data C:\seed\data
 #   powershell -ExecutionPolicy Bypass -File server\run_windows.ps1 ... -ProtectData   (first make Data yours alone)
+#   powershell -ExecutionPolicy Bypass -File server\run_windows.ps1 ... -Uid 1000 -Gid 1000   (the container's user)
 #   powershell -ExecutionPolicy Bypass -File server\run_windows.ps1 -Down              (stop and remove the container)
 #   (or SEED_PACKS, SEED_CONFIG, SEED_DATA; the parameters win)
 #
 # Packs is the world-pack root (read only at /packs), Config a directory that may hold server.json (read only at /config),
-# Data the one writable directory (/data: the token, later the saves). All three must already exist: every missing one is
-# listed and nothing is started. Data keeps the token, and on Docker Desktop a file the container writes there takes the
+# Data the one writable directory (/data: the token, later the saves). Each is given as an absolute path on a drive
+# (C:\...) without a .. component, and all three must already exist: every missing or refused one is listed and nothing
+# is started. Data may neither lie inside Packs or Config nor hold one of them (compared by their final paths, links and
+# junctions followed): through the writable /data the container could change what it may only read. Data keeps the token, and on Docker Desktop a file the container writes there takes the
 # directory's own access list, so Data must be yours alone, and so must Data\secrets and Data\secrets\token when they
 # are there already: an allow entry that lets anyone but you, SYSTEM and Administrators read or change one of them
 # (Everyone, Users, Authenticated Users, ...; a write-only one counts) is refused with the icacls commands that fix it (by
 # SID, so they work in any language: for Data inherited entries off, explicit ones of those accounts removed, full
 # control for you, SYSTEM and Administrators; for the secrets directory or the token with entries of its own, /reset
-# back to what it inherits from Data), and -ProtectData runs them first. The paths are handed to Docker Desktop as /c/...
-# (C:\... converted). The image is built from this checkout when it is not there yet (SEED_IMAGE names it), the container
+# back to what it inherits from Data), and -ProtectData runs them first (after every check above). The container runs
+# as the image's own user (10001:10001), or as -Uid/-Gid when they are given (neither may be 0, root): SEED_UID and
+# SEED_GID inherited from the environment are not used. The paths are handed to Docker Desktop as /c/... (C:\...
+# converted). The image is built from this checkout when it is not there yet (SEED_IMAGE names it), the container
 # is published on 127.0.0.1:SEED_PORT (default 8765), and the token's fingerprint is printed with where to read the token
 # itself. -Down runs docker compose down --remove-orphans: it needs none of the three directories, which may be gone.
 #
@@ -28,6 +33,8 @@ param(
     [string]$Packs = $env:SEED_PACKS,
     [string]$Config = $env:SEED_CONFIG,
     [string]$Data = $env:SEED_DATA,
+    [string]$Uid,
+    [string]$Gid,
     [switch]$ProtectData,
     [switch]$Down
 )
@@ -104,18 +111,85 @@ if ($Down) {
 }
 
 $missing = @()
+$refused = @()
 foreach ($mount in @(@("packs", $Packs, "SEED_PACKS"), @("config", $Config, "SEED_CONFIG"), @("data", $Data, "SEED_DATA"))) {
     $label, $value, $variable = $mount
     if (-not $value) {
         $missing += "  ${label}: not given (-$label or $variable)"
+    } elseif ($value -notmatch '^[A-Za-z]:[\\/]') {
+        $refused += "  ${label}: $value is not an absolute path on a drive (C:\...)"
+    } elseif (@($value -split '[\\/]' | Where-Object { $_ -match '^[. ]*\.[. ]*\.[. ]*$' }).Count -gt 0) {
+        # .. itself, and what Windows reads as .. once it drops a name's trailing dots and spaces
+        $refused += "  ${label}: $value has a .. component"
     } elseif (-not (Test-Path -LiteralPath $value -PathType Container)) {
         $missing += "  ${label}: $value is not an existing directory"
     }
 }
+if ($refused.Count -gt 0) {
+    [Console]::Error.WriteLine("${Name}: these mount sources are refused (each must be an absolute path without ..); nothing was started:")
+    foreach ($line in $refused) { [Console]::Error.WriteLine($line) }
+}
 if ($missing.Count -gt 0) {
     [Console]::Error.WriteLine("${Name}: these mount sources are missing; nothing was started:")
     foreach ($line in $missing) { [Console]::Error.WriteLine($line) }
-    exit 2
+}
+if ($refused.Count -gt 0 -or $missing.Count -gt 0) { exit 2 }
+
+# Data is the one writable mount: it may neither lie inside a read-only one nor hold one, or the container could change
+# the packs or the configuration through /data. Each directory is compared by its final path (what an open handle of it
+# is: links, junctions and 8.3 names resolved), without regard to case.
+Add-Type -Namespace SeedRun -Name FinalPath -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+public static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name, uint access, uint share,
+    System.IntPtr security, uint disposition, uint flags, System.IntPtr template);
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+public static extern uint GetFinalPathNameByHandleW(Microsoft.Win32.SafeHandles.SafeFileHandle handle,
+    System.Text.StringBuilder path, uint size, uint flags);
+'@
+
+function Get-FinalPath([string]$Path) {
+    # FILE_READ_ATTRIBUTES, every sharing mode, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS (what opens a directory)
+    $handle = [SeedRun.FinalPath]::CreateFileW($Path, 0x80, 7, [IntPtr]::Zero, 3, 0x02000000, [IntPtr]::Zero)
+    if ($handle.IsInvalid) { Stop-Script "$Path cannot be opened to compare it with the other mounts; nothing was started" }
+    try {
+        $buffer = New-Object System.Text.StringBuilder 32768
+        $length = [SeedRun.FinalPath]::GetFinalPathNameByHandleW($handle, $buffer, 32768, 0)
+        if ($length -eq 0 -or $length -ge 32768) { Stop-Script "the final path of $Path cannot be read; nothing was started" }
+        return $buffer.ToString()
+    } finally {
+        $handle.Dispose()
+    }
+}
+
+function Test-Within([string]$Inner, [string]$Outer) {
+    # $Inner is $Outer or lies below it
+    return ($Inner.TrimEnd('\') + '\').StartsWith($Outer.TrimEnd('\') + '\', [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+$final = @{}
+foreach ($mount in @(@("packs", $Packs), @("config", $Config), @("data", $Data))) {
+    $final[$mount[0]] = Get-FinalPath (Resolve-Path -LiteralPath $mount[1]).ProviderPath
+}
+$overlap = $false
+foreach ($mount in @(@("packs", $Packs), @("config", $Config))) {
+    $label, $value = $mount
+    if ((Test-Within $final["data"] $final[$label]) -or (Test-Within $final[$label] $final["data"])) {
+        [Console]::Error.WriteLine("${Name}: the data directory $Data and the $label directory $value overlap: the writable mount may neither lie inside a read-only one nor hold one; nothing was started.")
+        $overlap = $true
+    }
+}
+if ($overlap) { exit 2 }
+
+# The container runs as the image's own user unless -Uid/-Gid name another, and never as root: SEED_UID and SEED_GID
+# inherited from the environment are dropped.
+Remove-Item Env:SEED_UID, Env:SEED_GID -ErrorAction SilentlyContinue
+foreach ($pair in @(@("Uid", $Uid, "SEED_UID"), @("Gid", $Gid, "SEED_GID"))) {
+    $label, $value, $variable = $pair
+    if (-not $PSBoundParameters.ContainsKey($label)) { continue }
+    if ($value -notmatch '^[1-9][0-9]{0,9}$') {
+        Stop-Script "-$label must be a number other than 0 (root), not '$value'; nothing was started"
+    }
+    Set-Item -LiteralPath "Env:$variable" -Value $value
 }
 
 # Data keeps the token: nobody but you, SYSTEM and Administrators may read or change it, what it holds, or the token.

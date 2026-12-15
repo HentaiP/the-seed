@@ -141,10 +141,30 @@ class ScriptCase(unittest.TestCase):
         self.assertNotIn("RemoteException", out + err)              # never an error record shown by its type name
         return done.returncode, out, err, calls_of(self.state)
 
-    def start_args(self) -> list[str]:
+    def mount_args(self, packs: str, config: str, data: str) -> list[str]:
         raise NotImplementedError
 
+    def start_args(self) -> list[str]:
+        return self.mount_args(*(str(self.dirs[k]) for k in ("packs", "config", "data")))
+
     def down_args(self) -> list[str]:
+        raise NotImplementedError
+
+    def protect_args(self, args: list[str]) -> list[str]:
+        """`args` with the option that makes Data yours alone before the start."""
+        raise NotImplementedError
+
+    def open_up(self, path: Path) -> None:
+        """Let others in to the directory `path` (what the protect option would undo)."""
+        raise NotImplementedError
+
+    def exposure(self, path: Path):
+        """What says who may use `path` (compared before and after a run that must change nothing)."""
+        raise NotImplementedError
+
+    def alias(self, target: Path) -> Path | None:
+        """A new name for the directory `target` that the file system resolves (a link), or None when none can be
+        made here."""
         raise NotImplementedError
 
     # ------------------------------------------------------------------ what every script does
@@ -171,6 +191,44 @@ class ScriptCase(unittest.TestCase):
         self.assertIn("data:", err)
         self.assertNotIn("packs:", err)
         self.assertEqual(calls, [])
+
+    def test_a_relative_path_or_one_with_dotdot_starts_nothing(self):
+        packs, config, data = (str(self.dirs[k]) for k in ("packs", "config", "data"))
+        dotdot = os.path.join(packs, "..", "data")              # the data directory itself, the long way round
+        cases = [(self.mount_args("packs", config, data), "packs: packs is not an absolute path"),
+                 (self.mount_args(packs, config, dotdot), f"data: {dotdot} has a .. component")]
+        if WINDOWS:                                                 # what Windows reads as .. once it trims the name
+            trimmed = packs + "\\.. \\data"
+            cases.append((self.mount_args(packs, config, trimmed), f"data: {trimmed} has a .. component"))
+        for args, shown in cases:
+            with self.subTest(args=args):
+                code, out, err, calls = self.run_script(args)       # the working directory holds packs/: it exists
+                self.assertEqual(code, 2, out + err)
+                self.assertIn("these mount sources are refused", err)
+                self.assertIn(shown, err)
+                self.assertEqual(calls, [])
+
+    def test_a_data_directory_that_overlaps_packs_or_config_starts_nothing(self):
+        packs, config, data = self.dirs["packs"], self.dirs["config"], self.dirs["data"]
+        (packs / "data").mkdir()
+        (data / "config").mkdir()
+        cases = [((packs, config, packs / "data"), "packs"),          # data inside packs
+                 ((packs, data / "config", data), "config"),          # config inside data
+                 ((packs, config, packs), "packs")]                   # one directory for both
+        alias = self.alias(packs)
+        if alias is not None:
+            cases.append(((packs, config, alias / "data"), "packs"))  # inside packs, by a link to it
+        for (p, c, d), other in cases:
+            with self.subTest(data=str(d), other=other):
+                self.open_up(d)
+                before = self.exposure(d)
+                code, out, err, calls = self.run_script(self.protect_args(self.mount_args(str(p), str(c), str(d))))
+                self.assertEqual(code, 2, out + err)
+                self.assertIn("the data directory", err)
+                self.assertIn(f"the {other} directory", err)
+                self.assertIn("overlap: the writable mount may neither lie inside a read-only one nor hold one", err)
+                self.assertEqual(calls, [])
+                self.assertEqual(self.exposure(d), before)              # refused before anything was changed
 
     def test_it_starts_with_progress_on_stderr_and_builds_a_missing_image(self):
         code, out, err, calls = self.run_script(self.start_args())
@@ -220,11 +278,25 @@ class ShellScript(ScriptCase):
     def command(self, args):
         return ["sh", str(SERVER / self.script), *args]
 
-    def start_args(self):
-        return [str(self.dirs[k]) for k in ("packs", "config", "data")]
+    def mount_args(self, packs, config, data):
+        return [packs, config, data]
 
     def down_args(self):
         return ["down"]
+
+    def protect_args(self, args):
+        return ["--protect-data", *args]
+
+    def open_up(self, path):
+        path.chmod(0o755)
+
+    def exposure(self, path):
+        return stat.S_IMODE(path.stat().st_mode)
+
+    def alias(self, target):
+        link = self.root / "alias"
+        link.symlink_to(target, target_is_directory=True)
+        return link
 
     def protect_baseline(self):
         self.dirs["data"].chmod(0o700)
@@ -268,6 +340,31 @@ class ShellScript(ScriptCase):
         self.assertEqual(code, 2)
         self.assertIn("chmod 700 '" + os.path.realpath(odd).replace("'", "'\\''") + "'", err)
         self.assertEqual(calls, [])
+
+    def test_the_container_never_runs_as_root(self):
+        fake_id = self.state / "id"                     # first on PATH: you are root
+        fake_id.write_text("#!/bin/sh\necho 0\n", encoding="utf-8")
+        fake_id.chmod(0o755)
+        code, _, err, calls = self.run_script(self.start_args())
+        self.assertEqual(code, 2)
+        self.assertIn("you are root, and the container never runs as root: set SEED_UID and SEED_GID", err)
+        self.assertEqual(calls, [])
+        code, out, err, calls = self.run_script(self.start_args(), extra={"SEED_UID": "1234", "SEED_GID": "2345"})
+        up = self.check_started(code, out, err, calls)
+        self.assertEqual((up["env"]["SEED_UID"], up["env"]["SEED_GID"]), ("1234", "2345"))
+        for extra in ({"SEED_UID": "1234"}, {"SEED_UID": "0", "SEED_GID": "2345"}):     # root's group, or root itself
+            with self.subTest(extra=extra):
+                code, _, err, calls = self.run_script(self.start_args(), extra=extra)
+                self.assertEqual(code, 2)
+                self.assertIn("must be a number other than 0 (root)", err)
+                self.assertEqual(calls, [])
+        fake_id.unlink()
+        for extra in ({"SEED_UID": "0"}, {"SEED_GID": "0"}, {"SEED_UID": "x1"}, {"SEED_UID": "00"}):
+            with self.subTest(extra=extra):
+                code, _, err, calls = self.run_script(self.start_args(), extra=extra)
+                self.assertEqual(code, 2)
+                self.assertIn("must be a number other than 0 (root)", err)
+                self.assertEqual(calls, [])
 
     def test_usage_errors(self):
         for args in (["--protect-data", "down"], ["--bogus", "a", "b", "c"], ["a", "b", "c", "d"]):
@@ -322,11 +419,25 @@ class PowerShellScript(ScriptCase):
         return [self.shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
                 str(SERVER / "run_windows.ps1"), *args]
 
-    def start_args(self):
-        return ["-Packs", str(self.dirs["packs"]), "-Config", str(self.dirs["config"]), "-Data", str(self.dirs["data"])]
+    def mount_args(self, packs, config, data):
+        return ["-Packs", packs, "-Config", config, "-Data", data]
 
     def down_args(self):
         return ["-Down"]
+
+    def protect_args(self, args):
+        return [*args, "-ProtectData"]
+
+    def open_up(self, path):
+        icacls(str(path), "/grant", f"*{EVERYONE}:(OI)(CI)R")
+
+    def exposure(self, path):
+        return readers(path)
+
+    def alias(self, target):
+        link = self.root / "alias"                      # a junction: made without any privilege
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, check=True)
+        return link
 
     def protect_baseline(self):
         """data/ yours alone, whatever it inherited or was given before (explicit entries of the test's readers too)."""
@@ -441,6 +552,21 @@ class PowerShellScript(ScriptCase):
         self.assertIn(f'made {token} yours alone: icacls "{token}" /reset', out)
         for path in (data, secrets, token):
             self.assertFalse(readers(path) & {EVERYONE, USERS, AUTHENTICATED}, path)
+
+    def test_inherited_uid_and_gid_are_dropped_and_root_is_refused(self):
+        code, out, err, calls = self.run_script(self.start_args(), extra={"SEED_UID": "0", "SEED_GID": "0"})
+        up = self.check_started(code, out, err, calls)
+        self.assertEqual((up["env"]["SEED_UID"], up["env"]["SEED_GID"]), (None, None))   # compose's 10001:10001
+        code, out, err, calls = self.run_script([*self.start_args(), "-Uid", "1000", "-Gid", "1001"],
+                                                extra={"SEED_UID": "0"}, image="present")
+        up = self.check_started(code, out, err, calls, built=False)
+        self.assertEqual((up["env"]["SEED_UID"], up["env"]["SEED_GID"]), ("1000", "1001"))
+        for args in (["-Uid", "0"], ["-Gid", "0"], ["-Uid", "x1"], ["-Uid", "007"]):
+            with self.subTest(args=args):
+                code, _, err, calls = self.run_script([*self.start_args(), *args])
+                self.assertEqual(code, 2)
+                self.assertIn("must be a number other than 0 (root)", err)
+                self.assertEqual(calls, [])
 
     def test_protect_data_does_not_go_with_down(self):
         code, _, err, calls = self.run_script(["-Down", "-ProtectData"])
