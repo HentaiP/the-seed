@@ -111,7 +111,7 @@ seed-mcp --root <pack> --checkout <the-seed 的 clone>          # 不是從 chec
 ```bash
 python3 -m venv .venv && . .venv/bin/activate
 sdk/python/dev-install.sh                    # 依相依順序以 editable 模式裝全部（Windows：sdk\python\dev-install.ps1）
-sdk/python/check_install.sh python3          # 兩個全新的 venv：editable 逐一安裝，以及從本機 wheel 一般安裝總包
+sdk/python/check_install.sh python3          # 兩個全新的 venv：editable 逐一安裝，以及從本機 wheel 一般安裝總包（都從它自己複製的一份原始碼建置；只寫、也只刪它自己建的目錄）
 
 python sdk/python/tests/test_import_direction.py
 python sdk/python/tests/test_fs.py           # 以及 sdk/python/tests/ 的其他 test_*.py，每個檔案各自執行

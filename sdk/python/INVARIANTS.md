@@ -487,3 +487,18 @@ could break one must go through its choke point.
   `theseed.cli.runtime.ready_to_play`, called by `theseed.cli.runtime.run` before `SaveRoot.open`. Held by:
   `sdk/python/tests/test_save.py` `RefusedPlayTests.test_a_refused_play_makes_writes_and_rewinds_nothing` (4 refusals
   x --memory and --save x an existing save whose memory runs ahead of it and a new directory).
+
+## Installation and CI (`sdk/python/check_install.sh`, the installers, `.github/workflows/validate.yml`)
+
+- **The install check writes and removes only a directory of its own.** `check_install.sh` makes one new directory
+  (`mktemp -d`) inside the work directory it is given (which must exist; by default the temporary directory), copies
+  the sources into it (the packages without the build/, dist/ and *.egg-info a build may have left next to them, with
+  templates/ and the kernel spec) and makes every install and build from that copy; every path it keeps is absolute,
+  so changing to the checkout to run the commands never makes one of them name another place; on every exit (a pass, a
+  failure at any step, SIGHUP, SIGINT, SIGTERM) it removes that directory and nothing else, so the checkout's build/
+  and *.egg-info and whatever the work directory held survive. Enforced at: `sdk/python/check_install.sh`
+  (`WORK=$(mktemp -d …)`, the copy, `cleanup` and its traps). Held by: `sdk/python/tests/test_install.py`
+  `InstallCheckTests.test_files_that_were_there_survive_and_nothing_the_check_made_is_left` (11 cases: a stand-in
+  interpreter failing at each step or passing, with a given, default, missing or relative work directory) and
+  `InstallCheckTests.test_an_interrupted_check_removes_its_own_directory_and_nothing_else` (3 signals x 2 work
+  directories).

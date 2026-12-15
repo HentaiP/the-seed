@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""Installing the SDK: the install check writes and removes nothing but a directory of its own.
+
+    python sdk/python/tests/test_install.py
+
+The install check (`sdk/python/check_install.sh`) runs as a copy of itself in a stand-in checkout whose packages already
+hold the build/ and *.egg-info directories an earlier build leaves, given a work directory that already holds the names
+the check uses inside its own (editable, regular, wheels, audit.out, mcp.err) and one more. The interpreter it is given
+is a stand-in too: a shell script that is just enough of python, its venv module and pip for the check to run from end
+to end, offline and in a moment, and that fails at the step a case names. Whatever happens (an interpreter that fails, a
+virtual environment that cannot be made, a pip that cannot install or build, a check that passes, a check interrupted by
+a signal), every file that was there before is there after, as it was, and nothing the check made is left behind: not in
+the sources, not in the work directory, not in the temporary directory. Every install and build is made from the check's
+own copy of the sources, never from the checkout.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import signal
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SDK = HERE.parent
+SCRIPT = SDK / "check_install.sh"
+PACKAGES = sorted(p.name for p in SDK.iterdir() if (p / "pyproject.toml").is_file())
+
+#: A stand-in for python, its venv module and pip. STUB_FAIL names the step that fails ("interpreter": every call,
+#: "venv", "install", "wheel"; "hang": pip install waits, after leaving a mark, until it is stopped); every pip call is
+#: written to STUB_LOG; a virtual environment gets the stand-ins of STUB_DIR as its bin/.
+STUB_PYTHON = """#!/bin/sh
+fail() { echo "stand-in python: $1 failed" >&2; exit 1; }
+if [ "$STUB_FAIL" = interpreter ]; then fail "the interpreter"; fi
+case "$1" in
+    -c)
+        case "$2" in
+            *REPO_DIR*) echo /stand-in/checkout ;;
+            *version*) echo 3.99.0 ;;
+            *) echo /stand-in/theseed/core/__init__.py ;;
+        esac ;;
+    -m)
+        case "$2" in
+            venv)
+                if [ "$STUB_FAIL" = venv ]; then fail venv; fi
+                mkdir -p "$3/bin" && cp "$STUB_DIR"/python "$STUB_DIR"/seed "$STUB_DIR"/seed-mcp "$3/bin/" ;;
+            pip)
+                printf 'pip' >> "$STUB_LOG"
+                for argument in "$@"; do printf ' %s' "$argument" >> "$STUB_LOG"; done
+                echo >> "$STUB_LOG"
+                case "$3" in
+                    install)
+                        if [ "$STUB_FAIL" = install ]; then fail "pip install"; fi
+                        if [ "$STUB_FAIL" = hang ]; then : > "$STUB_LOG.hang"; sleep 60; fi ;;
+                    wheel)
+                        if [ "$STUB_FAIL" = wheel ]; then fail "pip wheel"; fi ;;
+                esac ;;
+        esac ;;
+    -) cat > /dev/null ;;
+esac
+exit 0
+"""
+STUB_SEED = "#!/bin/sh\nif [ \"$1\" = audit ]; then echo '## ✓ zones/zone-001'; fi\nexit 0\n"
+STUB_SEED_MCP = "#!/bin/sh\nexit 0\n"
+
+#: What the caller's work directory holds before the check runs: the names the check uses inside its own directory, and
+#: one it has nothing to do with.
+WORK_FILES = {"editable/bin/keep": b"editable", "regular/keep": b"regular", "wheels/keep-0.1.0-py3-none-any.whl": b"wheel",
+              "audit.out": b"audit", "mcp.err": b"mcp", "mine/notes.txt": b"mine"}
+
+
+def signals_as_from_a_terminal() -> None:
+    """In the child, before the check starts: SIGHUP, SIGINT and SIGTERM at their defaults, as a command started from a
+    terminal has them. A command started in the background of a script starts with SIGINT ignored, and a shell cannot
+    trap a signal ignored when it started, so the check would not see the interruption it is tested on."""
+    for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(signum, signal.SIG_DFL)
+
+
+def snapshot(top: Path) -> dict[str, bytes | None]:
+    """Every path below `top` (relative, with `/`) and the bytes of each file (None for a directory)."""
+    return {path.relative_to(top).as_posix(): None if path.is_dir() else path.read_bytes()
+            for path in sorted(top.rglob("*"))}
+
+
+@unittest.skipIf(os.name == "nt" or shutil.which("sh") is None, "the install check is a POSIX shell script")
+class InstallCheckTests(unittest.TestCase):
+    def fresh(self):
+        """A new stand-in checkout, work directory, temporary directory and stand-in interpreter for one case."""
+        self.root = Path(tempfile.mkdtemp(prefix="seed-check-install-test-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.tree, self.work, self.tmp = self.root / "tree", self.root / "work", self.root / "tmp"
+        self.stubs, self.log = self.root / "stubs", self.root / "pip.log"
+        sdk = self.tree / "sdk" / "python"
+        sdk.mkdir(parents=True)
+        shutil.copy2(SCRIPT, sdk / "check_install.sh")
+        for package in PACKAGES:                # what an earlier build or editable install leaves next to the sources
+            for relative, content in (("pyproject.toml", f"[project]\nname = \"{package}\"\n"),
+                                      ("src/theseed/stand_in.py", "VALUE = 1\n"),
+                                      ("build/lib/theseed/stand_in.py", "VALUE = 0\n"),
+                                      (f"src/{package.replace('-', '_')}.egg-info/PKG-INFO", "Name: stand-in\n")):
+                path = sdk / package / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+        for relative in ("templates/persona.md", "kernel/KERNEL_SPEC.md", "kernel/runtime/examples/mistweir/world-pack.yaml"):
+            path = self.tree / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("stand-in\n", encoding="utf-8")
+        for relative, content in WORK_FILES.items():
+            path = self.work / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
+        self.tmp.mkdir()
+        self.stubs.mkdir()
+        for name, text in (("python", STUB_PYTHON), ("seed", STUB_SEED), ("seed-mcp", STUB_SEED_MCP)):
+            (self.stubs / name).write_text(text, encoding="utf-8")
+            (self.stubs / name).chmod(0o755)
+        self.before = snapshot(self.tree), snapshot(self.work)
+
+    def command(self, work: Path | None, relative: bool = False) -> list[str]:
+        """The check, given the stand-in interpreter and `work`; with `relative`, both as paths relative to the root (the
+        directory the check is started from), which the check must not take for paths below the checkout it changes to."""
+        python = self.stubs / "python"
+        named = [python] + ([] if work is None else [work])
+        if relative:
+            named = [p.relative_to(self.root) for p in named]
+        return ["sh", str(self.tree / "sdk" / "python" / "check_install.sh"), *(str(p) for p in named)]
+
+    def environment(self, fail: str) -> dict:
+        env = {k: v for k, v in os.environ.items() if k not in ("SEED_WHEELHOUSE", "PIP_FIND_LINKS", "PIP_NO_INDEX")}
+        env.update(TMPDIR=str(self.tmp), STUB_FAIL=fail, STUB_LOG=str(self.log), STUB_DIR=str(self.stubs))
+        return env
+
+    def assert_nothing_changed_and_nothing_left(self, label: str):
+        self.assertEqual(snapshot(self.tree), self.before[0], f"{label}: the checkout changed")
+        self.assertEqual(snapshot(self.work), self.before[1], f"{label}: the work directory changed")
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), [], f"{label}: left in the temporary directory")
+        sources = str(self.tree / "sdk" / "python")
+        calls = self.log.read_text(encoding="utf-8").splitlines() if self.log.exists() else []
+        from_sources = [call for call in calls if sources + os.sep in call + os.sep]
+        self.assertEqual(from_sources, [], f"{label}: pip was given the checkout's sources")
+        return calls
+
+    def test_files_that_were_there_survive_and_nothing_the_check_made_is_left(self):
+        cases = (
+            # (what happens, the stand-in fails at, the work directory, exit status)
+            ("an interpreter that fails", "interpreter", "given", 1),
+            ("a virtual environment that cannot be made", "venv", "given", 1),
+            ("pip that cannot install", "install", "given", 1),
+            ("pip that cannot build a wheel", "wheel", "given", 1),
+            ("a check that passes", "", "given", 0),
+            ("a check that passes in the temporary directory", "", "default", 0),
+            ("pip that cannot install, in the temporary directory", "install", "default", 1),
+            ("an interpreter that fails, in the temporary directory", "interpreter", "default", 1),
+            ("a work directory that does not exist", "", "missing", 2),
+            ("a check that passes, given relative paths", "", "relative", 0),
+            ("pip that cannot build a wheel, given relative paths", "wheel", "relative", 1),
+        )
+        for label, fail, where, status in cases:
+            with self.subTest(label):
+                self.fresh()
+                work = {"given": self.work, "relative": self.work, "default": None,
+                        "missing": self.root / "no-such-directory"}[where]
+                done = subprocess.run(self.command(work, where == "relative"), cwd=self.root, env=self.environment(fail),
+                                      capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+                self.assertEqual(done.returncode, status, f"{label}:\n{done.stdout}\n{done.stderr}")
+                calls = self.assert_nothing_changed_and_nothing_left(label)
+                if where == "missing":
+                    self.assertFalse((self.root / "no-such-directory").exists())
+                    self.assertIn("is not a directory", done.stderr)
+                if status == 0:
+                    self.assertIn("install check passed", done.stdout)
+                    self.assertTrue(any(" install " in c for c in calls) and any(" wheel " in c for c in calls), calls)
+                    own = str(self.work if work is not None else self.tmp) + os.sep
+                    editable = [c for c in calls if " -e " in c]
+                    self.assertEqual(len(editable), len(PACKAGES), editable)    # every package, from the check's copy
+                    self.assertTrue(all(own in c for c in editable), editable)
+
+    @unittest.skipUnless(hasattr(os, "killpg"), "process groups")
+    def test_an_interrupted_check_removes_its_own_directory_and_nothing_else(self):
+        for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            for where in ("given", "default"):
+                with self.subTest(signal=signal.Signals(signum).name, work=where):
+                    self.fresh()
+                    proc = subprocess.Popen(self.command(self.work if where == "given" else None), cwd=self.root,
+                                            env=self.environment("hang"), stdout=subprocess.DEVNULL,
+                                            stderr=subprocess.DEVNULL, start_new_session=True,
+                                            preexec_fn=signals_as_from_a_terminal)
+                    try:
+                        deadline = time.monotonic() + 60
+                        mark = Path(str(self.log) + ".hang")
+                        while not mark.exists() and proc.poll() is None and time.monotonic() < deadline:
+                            time.sleep(0.02)
+                        self.assertTrue(mark.exists(), "the check never reached its first install")
+                        os.killpg(proc.pid, signum)
+                        code = proc.wait(timeout=60)
+                    finally:
+                        if proc.poll() is None:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                            proc.wait()
+                    self.assertEqual(code, 128 + signum)
+                    mark.unlink()
+                    self.assert_nothing_changed_and_nothing_left(f"{signal.Signals(signum).name}, {where}")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -124,6 +124,13 @@ meta package installed normally from wheels built from the local paths. In each 
 `seed nexus --test`, checks where the packages were imported from, and that `seed-mcp` outside a checkout refuses to
 start without `--checkout`. It ends with `install check passed`. `SEED_WHEELHOUSE=/path/to/wheels` makes it offline.
 
+It writes and removes nothing but a directory of its own: a new one (`mktemp -d`) inside the work directory given as
+its second argument (it must exist; by default the temporary directory). It copies the sources there first (the
+packages without any `build/`, `dist/` or `*.egg-info` left next to them, and `templates/` with the kernel spec, so an
+editable install of the copy serves the copy as its checkout) and installs and builds only from that copy. On every exit,
+a failure or Ctrl+C included, it removes that directory and nothing else: the checkout's own `build/` and `*.egg-info`
+and whatever the work directory held stay as they were.
+
 ## Hygiene
 
 - **No raw invisible characters** in any source, doc or commit message: zero-width characters, bidi controls,

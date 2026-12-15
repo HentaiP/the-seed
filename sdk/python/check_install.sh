@@ -10,34 +10,60 @@
 #   sdk/python/check_install.sh [python] [work directory]
 #   SEED_WHEELHOUSE=/path/to/wheels sdk/python/check_install.sh python3.11    # offline: setuptools and PyYAML from there
 #
-# The work directory (default: a new temporary one) holds the two environments and the wheels and is removed at the end,
-# and so are the build/ and *.egg-info directories the builds leave next to the sources.
+# The check writes and removes nothing but a directory of its own: a new one (mktemp -d) inside the work directory, which
+# must exist (default: the temporary directory). The sources are copied there first (the packages without the build/,
+# dist/ and *.egg-info directories a build may have left next to them, and templates/ with the kernel spec, which is
+# what makes the copy a checkout to seed-mcp), and every install and build is made from that copy, so whatever they
+# leave is the copy's. On every exit (success, failure, or SIGHUP, SIGINT, SIGTERM) that one directory is removed, and
+# nothing else is: not the checkout's files, not what the work directory held already.
 set -eu
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
 PYTHON=${1:-python3}
-WORK=${2:-}
-OWN_WORK=0
-if [ -z "$WORK" ]; then
-    WORK=$(mktemp -d "${TMPDIR:-/tmp}/seed-install-check.XXXXXX")
-    OWN_WORK=1
-fi
-mkdir -p "$WORK"
+PARENT=${2:-${TMPDIR:-/tmp}}
 PACKAGES="theseed-core theseed-fs theseed-pack theseed-world theseed-llm theseed-memory theseed-session theseed-probe
 theseed-nexus theseed-mcp"
 
+WORK=""
 cleanup() {
-    for package in $PACKAGES the-seed; do
-        rm -rf "$HERE/$package/build" "$HERE/$package/src/"*.egg-info
-    done
-    if [ "$OWN_WORK" = 1 ]; then
+    if [ -n "$WORK" ]; then
         rm -rf "$WORK"
-    else
-        rm -rf "$WORK/editable" "$WORK/regular" "$WORK/wheels" "$WORK/audit.out" "$WORK/mcp.err"
     fi
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+if [ ! -d "$PARENT" ]; then
+    echo "check_install.sh: the work directory $PARENT is not a directory" >&2
+    exit 2
+fi
+# Every path the check keeps is absolute: it changes to the checkout to run the commands, and a relative one would then
+# name another place (for the cleanup too).
+PARENT=$(cd "$PARENT" && pwd)
+case $PYTHON in
+    */*) PYTHON=$(cd "$(dirname "$PYTHON")" && pwd)/$(basename "$PYTHON") ;;
+esac
+if [ -n "${SEED_WHEELHOUSE:-}" ]; then
+    SEED_WHEELHOUSE=$(cd "$SEED_WHEELHOUSE" && pwd)
+fi
+VERSION=$("$PYTHON" -c 'import sys; print(sys.version.split()[0])')
+WORK=$(mktemp -d "$PARENT/seed-install-check.XXXXXX")
+
+# The copy: sdk/python's packages, templates/ and kernel/KERNEL_SPEC.md, laid out as in the checkout.
+COPY="$WORK/checkout"
+mkdir -p "$COPY/sdk/python" "$COPY/kernel"
+cp -R "$REPO/templates" "$COPY/templates"
+cp "$REPO/kernel/KERNEL_SPEC.md" "$COPY/kernel/KERNEL_SPEC.md"
+for package in $PACKAGES the-seed; do
+    cp -R "$HERE/$package" "$COPY/sdk/python/$package"
+    rm -rf "$COPY/sdk/python/$package/build" "$COPY/sdk/python/$package/dist" \
+        "$COPY/sdk/python/$package/"*.egg-info "$COPY/sdk/python/$package/src/"*.egg-info
+done
+find "$COPY" -name __pycache__ -type d -prune -exec rm -rf {} +
+SOURCES="$COPY/sdk/python"
 
 INDEX=""
 if [ -n "${SEED_WHEELHOUSE:-}" ]; then
@@ -78,41 +104,43 @@ commands_in() {   # commands_in <venv> <label>
     fi
 }
 
-echo "python: $("$PYTHON" -c 'import sys; print(sys.version.split()[0])') ($PYTHON)"
+echo "python: $VERSION ($PYTHON)"
 
-# 1. editable, one package at a time in dependency order, then the meta package
+# 1. editable, one package at a time in dependency order, then the meta package (all of them the copy's)
 "$PYTHON" -m venv "$WORK/editable"
 for package in $PACKAGES the-seed; do
-    pip_in "$WORK/editable" -e "$HERE/$package"
+    pip_in "$WORK/editable" -e "$SOURCES/$package"
 done
 commands_in "$WORK/editable" "editable"
-"$WORK/editable/bin/python" - "$HERE" <<'EOF'
+"$WORK/editable/bin/python" - "$COPY" <<'EOF'
 import sys
 from pathlib import Path
 import theseed.core, theseed.mcp
-sdk = Path(sys.argv[1]).resolve()
+from theseed.mcp import tools
+copy = Path(sys.argv[1]).resolve()
 for module in (theseed.core, theseed.mcp):
-    assert sdk in Path(module.__file__).resolve().parents, (module.__name__, module.__file__)
+    assert copy / "sdk" / "python" in Path(module.__file__).resolve().parents, (module.__name__, module.__file__)
+assert tools.REPO_DIR == copy, ("the checkout an editable install serves", tools.REPO_DIR, copy)
 EOF
 
-# 2. not editable: wheels built from the local paths, then the meta package installed from them
+# 2. not editable: wheels built from the copy, then the meta package installed from them
 "$PYTHON" -m venv "$WORK/regular"
-mkdir -p "$WORK/wheels"
+mkdir "$WORK/wheels"
 for package in $PACKAGES the-seed; do
     # shellcheck disable=SC2086
     "$WORK/regular/bin/python" -m pip wheel --quiet --disable-pip-version-check --no-deps $INDEX -w "$WORK/wheels" \
-        "$HERE/$package"
+        "$SOURCES/$package"
 done
 pip_in "$WORK/regular" --find-links "$WORK/wheels" the-seed
 commands_in "$WORK/regular" "regular"
-"$WORK/regular/bin/python" - "$HERE" <<'EOF'
+"$WORK/regular/bin/python" - "$COPY" "$HERE" <<'EOF'
 import sys
 from pathlib import Path
 import theseed.core, theseed.mcp
-sdk = Path(sys.argv[1]).resolve()
+copy, sources = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
 for module in (theseed.core, theseed.mcp):
     where = Path(module.__file__).resolve()
-    assert sdk not in where.parents and "site-packages" in where.parts, (module.__name__, where)
+    assert copy not in where.parents and sources not in where.parents and "site-packages" in where.parts, (module.__name__, where)
 EOF
 "$WORK/regular/bin/python" -m pip list --disable-pip-version-check 2>/dev/null | grep -i -E "^(the-seed|theseed-|pyyaml)" | tr -s ' ' | sort
 echo "install check passed"
