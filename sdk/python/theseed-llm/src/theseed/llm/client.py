@@ -235,6 +235,24 @@ def _split_endpoint(url) -> tuple[urllib.parse.SplitResult, str | None, int | No
     return found
 
 
+def check_endpoint_url(url) -> tuple[urllib.parse.SplitResult, str]:
+    """The parsed parts and the host of an endpoint URL a request can be sent to: http or https, a host, no userinfo, no
+    fragment, and nothing a request line or a Host header cannot carry; ValueError otherwise, whose message never quotes
+    the value. What `Endpoint` and a models file's destinations are checked with."""
+    if not isinstance(url, str):
+        raise ValueError(BAD_BASE_URL)
+    parsed, host, _ = _split_endpoint(url)     # the port is checked here too, not at the first request
+    if parsed.scheme not in ("http", "https") or not host:
+        raise ValueError(BAD_BASE_URL) from None
+    if "@" in parsed.netloc or "#" in url:      # userinfo never reaches a request, and a fragment would swallow the path
+        raise ValueError(BAD_BASE_PARTS) from None
+    # what the request line and the Host header cannot carry is refused here: the library would refuse it at the first
+    # request with an error that quotes the URL (urlsplit even drops a tab or a line break without a word)
+    if _UNSENDABLE_RE.search(url) or not (parsed.path + parsed.query).isascii():
+        raise ValueError(BAD_TARGET) from None
+    return parsed, host
+
+
 def endpoint_origin(url) -> tuple | None:
     """(scheme, host, port) of an endpoint URL, in lower case with the port spelled out: what decides whether two URLs
     send requests (and a key) to the same place. None when the URL cannot be parsed (a configuration refuses such a URL
@@ -400,15 +418,7 @@ class Endpoint:
 
     def __init__(self, base_url: str, *, api_key: str | None = None, timeout: float = 600, user_agent: str | None = None,
                  headers=None, session_id: str | None = None):
-        parsed, host, _ = _split_endpoint(base_url)     # the port is checked here too, not at the first request
-        if parsed.scheme not in ("http", "https") or not host:
-            raise ValueError(BAD_BASE_URL) from None
-        if "@" in parsed.netloc or "#" in base_url:      # userinfo never reaches a request, and a fragment would swallow the path
-            raise ValueError(BAD_BASE_PARTS) from None
-        # what the request line and the Host header cannot carry is refused here: the library would refuse it at the
-        # first request with an error that quotes the URL (urlsplit even drops a tab or a line break without a word)
-        if _UNSENDABLE_RE.search(base_url) or not (parsed.path + parsed.query).isascii():
-            raise ValueError(BAD_TARGET) from None
+        parsed, _ = check_endpoint_url(base_url)
         if api_key is not None and api_key != "" and (not isinstance(api_key, str) or not _KEY_RE.match(api_key)):
             raise ValueError(BAD_KEY) from None
         self._base = f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}"

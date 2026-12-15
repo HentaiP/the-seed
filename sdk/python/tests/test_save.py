@@ -356,8 +356,9 @@ class PlayCommandTests(CommandHarness):
         models = self.base / "models.json"
         models.write_text(json.dumps({"decision": {"via": "text"}}), encoding="utf-8")
         stub = StubChat(self, SCRIPT)
+        named = ("--api-key-env", "SEED_LLM_API_KEY")     # the file gives no host: the one --base-url gives needs it
         code, out, err = self.play(stub, ["小芮你好。", "燈桿在哪？小芮。"], "--memory", str(self.base / "save"),
-                                   "--models", str(models))
+                                   "--models", str(models), *named)
         self.assertEqual((code, err), (0, ""))
         names = [r["response_format"]["json_schema"]["name"] for r in stub.requests]
         self.assertEqual(names, ["turn_plan", "turn", "turn_plan", "turn", "turn_plan", "decision", "turn"])
@@ -368,7 +369,7 @@ class PlayCommandTests(CommandHarness):
         for bad, why in (('{"decision": {"via": "telepathy"}}', "via is text or http"), ("[1]", "one JSON object"),
                          ('{"text": {"model": "m", "api_key": "x"}}', "never written")):
             models.write_text(bad, encoding="utf-8")
-            code, out, err = self.play(StubChat(self, []), [], "--models", str(models))
+            code, out, err = self.play(StubChat(self, []), [], "--models", str(models), *named)
             self.assertEqual(code, 2)
             self.assertIn(why, err)
 

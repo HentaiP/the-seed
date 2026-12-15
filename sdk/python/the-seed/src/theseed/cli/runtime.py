@@ -25,8 +25,8 @@ from theseed.core.text import display_text, safe_line
 from theseed.fs.access import PackRoot, read_named
 from theseed.fs.saves import SaveRoot
 from theseed.llm.client import (BAD_KEY_VARIABLE, KEY_VARIABLE, KEY_VARIABLE_RE, MAX_HEADERS, RESERVED_BODY_KEYS,
-                                USER_AGENT, OpenAICompatible, check_user_agent, endpoint_origin, error_category,
-                                parse_extra_body, parse_header_options, resolve_api_key)
+                                USER_AGENT, OpenAICompatible, check_endpoint_url, check_user_agent, endpoint_origin,
+                                error_category, parse_extra_body, parse_header_options, resolve_api_key)
 from theseed.llm.contracts import is_configured
 from theseed.llm.models import CAPABILITIES, MAX_CONFIG_BYTES, ModelSet, parse_config
 from theseed.memory import InMemoryStore, SqliteStore
@@ -118,9 +118,9 @@ def add_model_options(ap: argparse.ArgumentParser) -> None:
                                                      "file's)")
     ap.add_argument("--model", default=None, help=f"the text model (default: {ENV_MODEL}, after a models file's)")
     ap.add_argument("--api-key-env", metavar="SEED_NAME", default=None,
-                    help=f"the variable that holds the key of every capability whose endpoint an option gives (of the "
-                         f"text model when no option gives one; default: {KEY_VARIABLE}, or what a models file names); "
-                         "needed when such an option sends a capability to another host than the models file gives it")
+                    help=f"the variable that holds the key of every capability whose host an option or {ENV_BASE_URL} "
+                         f"gives (default: {KEY_VARIABLE}); with a models file, needed for every such host it does not "
+                         "give: a host the file gives takes the key the file names for it")
     ap.add_argument("--extra-body", default=None, help="extra request JSON object, e.g. '{\"top_p\":0.9}' (may not set "
                          + ", ".join(RESERVED_BODY_KEYS) + ")")
     ap.add_argument("--temperature", type=finite_number, default=None,
@@ -231,9 +231,8 @@ def text_model_options(args: argparse.Namespace) -> tuple[str | None, str | None
     return (args.base_url or os.environ.get(ENV_BASE_URL) or None, args.model or os.environ.get(ENV_MODEL) or None)
 
 
-def _named_key(view: dict) -> bool:
-    """Whether a section, seen with the file's top-level defaults, names a key variable of its own choosing."""
-    return view.get("api_key_env", KEY_VARIABLE) != KEY_VARIABLE
+def _origin(url) -> tuple | None:
+    return endpoint_origin(url) if isinstance(url, str) else None
 
 
 def _destination(section: dict, default) -> str | None:
@@ -244,28 +243,183 @@ def _destination(section: dict, default) -> str | None:
     return section.get("base_url", default)
 
 
-def _origin(url) -> tuple | None:
-    return endpoint_origin(url) if isinstance(url, str) else None
+def check_models_file(config: dict) -> None:
+    """What a models file says about where requests go, checked before an option or the environment is put together
+    with it (ValueError, whose message quotes no value): every base_url and endpoint it gives is an http(s) URL with a
+    host (`check_endpoint_url`; null is not one: leave the key out to take the default), every api_key_env names a
+    SEED_<NAME> variable, and a decision answered by the text model gives neither headers nor an endpoint of its own. So
+    the host the file gives a capability is exactly the one it wrote, never one put in its place afterwards."""
+    places = [("", config, ("base_url",))]
+    places += [(f"{name}: ", config[name], ("base_url", "endpoint") if name in ENDPOINT_CAPABILITIES else ("base_url",))
+               for name in CAPABILITIES if isinstance(config.get(name), dict)]
+    for label, place, keys in places:
+        for key in keys:
+            if key not in place:
+                continue
+            if not isinstance(place[key], str):
+                raise ValueError(f"{label}{key} must be text (leave it out to take the default)")
+            problem = None
+            try:
+                check_endpoint_url(place[key])
+            except ValueError as e:
+                problem = str(e)
+            if problem is not None:     # raised here, outside the handler: nothing of the parser's is kept
+                raise ValueError(f"{label}{problem}")
+        variable = place.get("api_key_env", KEY_VARIABLE)
+        if not isinstance(variable, str) or not KEY_VARIABLE_RE.match(variable):
+            raise ValueError(f"{label}{BAD_KEY_VARIABLE}")
+    decision = config.get("decision")
+    if isinstance(decision, dict) and decision.get("via") == "text":
+        for key in ("headers", "endpoint"):
+            if key in decision:
+                raise ValueError(f"decision: via text and {key} do not go together (it sends what the text model sends)")
+
+
+def _file_keys(top: dict, filed: dict) -> list[tuple]:
+    """(origin, key variable) for every host a models file gives: the top-level base_url with the top-level api_key_env,
+    and each section's own host (its endpoint or base_url, else the top-level base_url it inherits) with its own
+    api_key_env, else the top level's (SEED_LLM_API_KEY when neither names one). A decision answered by the text model
+    sends nothing of its own."""
+    default = top.get("api_key_env", KEY_VARIABLE)
+    found = [(_origin(top["base_url"]), default)] if "base_url" in top else []
+    for section in filed.values():
+        where = _destination(section, top.get("base_url"))
+        if where is not None and section.get("via") != "text":
+            found.append((_origin(where), section.get("api_key_env", default)))
+    return found
+
+
+def _put_together(args: argparse.Namespace, ap: argparse.ArgumentParser, top: dict, sections: dict, extra: dict | None,
+                  env_url: str | None, env_model: str | None) -> dict:
+    """Where every capability's requests go, put together from the options, the models file and the environment's
+    defaults as one operation: `sections` (the file's, copied) are changed in place, and the result says who gave each
+    capability its host: {name: (source, option)}, source "option", "file" or "environment", or None when nothing gives
+    one (or a decision is answered by the text model); option the one that gave it, for messages.
+
+    An option for a capability's destination replaces everything the file says about it: --<capability>-base-url a
+    whole endpoint and `via: text` too, --<capability>-endpoint a base_url and `via: text`, --decision-model `via: text`
+    (a model of its own is a decision service), --decision-via-text the whole decision section; options that contradict
+    each other stop here (ap.error). Without an option, a capability takes the file's own host, else the file's
+    top-level base_url, else --base-url (the default host of the others), else SEED_LLM_BASE_URL."""
+    decision = (("--decision-model", getattr(args, "decision_model", None)),
+                ("--decision-base-url", getattr(args, "decision_base_url", None)),
+                ("--decision-endpoint", getattr(args, "decision_endpoint", None)))
+    clash = [option for option, value in decision if value]
+    if getattr(args, "decision_via_text", False) and clash:
+        ap.error(f"--decision-via-text and {clash[0]} do not go together")
+    for capability in ENDPOINT_CAPABILITIES:
+        if getattr(args, f"{capability}_endpoint", None) and getattr(args, f"{capability}_base_url", None):
+            ap.error(f"--{capability}-endpoint and --{capability}-base-url do not go together")
+    if getattr(args, "decision_via_text", False):
+        sections["decision"] = {"via": "text"}
+    routes: dict = {}
+    for capability in SIDE_CAPABILITIES:
+        url, endpoint = getattr(args, f"{capability}_base_url", None), getattr(args, f"{capability}_endpoint", None)
+        model = getattr(args, f"{capability}_model", None)
+        if url or endpoint:
+            section = sections.setdefault(capability, {})
+            for key in ("base_url", "endpoint", "via"):
+                section.pop(key, None)
+            section["endpoint" if endpoint else "base_url"] = endpoint or url
+            routes[capability] = ("option", f"--{capability}-endpoint" if endpoint else f"--{capability}-base-url")
+        if model:
+            section = sections.setdefault(capability, {})
+            section.pop("via", None)
+            section["model"] = model
+    if getattr(args, "embedding_dimensions", None) is not None:
+        sections.setdefault("embedding", {})["dimensions"] = args.embedding_dimensions
+
+    text_view = {**top, **sections.get("text", {})}
+    model = args.model or text_view.get("model") or env_model
+    if args.base_url:
+        url, routes["text"] = args.base_url, ("option", "--base-url")
+    elif "base_url" in text_view:
+        url, routes["text"] = text_view["base_url"], ("file", None)
+    else:
+        url, routes["text"] = env_url, ("environment" if env_url else None, None)
+    if model and url:
+        text = sections.setdefault("text", {})
+        if routes["text"][0] != "file":
+            text["base_url"] = url
+        text["model"] = model
+        if args.temperature is not None:
+            text["temperature"] = args.temperature
+        if extra is not None:
+            text["extra_body"] = extra
+    for capability in SIDE_CAPABILITIES:
+        section = sections.get(capability)
+        if capability in routes or section is None:
+            continue
+        if section.get("via") == "text":
+            routes[capability] = (None, None)                  # answered by the text model: its host, its key
+        elif "endpoint" in section or "base_url" in section or "base_url" in top:
+            routes[capability] = ("file", None)                # its own host, else the top-level one it inherits
+        elif args.base_url:
+            section["base_url"], routes[capability] = args.base_url, ("option", "--base-url")
+        elif env_url:
+            section["base_url"], routes[capability] = env_url, ("environment", None)
+        else:
+            routes[capability] = (None, None)
+    return routes
+
+
+def _bind_keys(args: argparse.Namespace, ap: argparse.ArgumentParser, top: dict, filed: dict | None, sections: dict,
+               routes: dict) -> None:
+    """The key variable and the headers of every capability that sends requests of its own, once `_put_together` has
+    decided where they go: the one place that decides where a key and a header may go. `filed` is the models file's
+    sections as written (None without a file).
+
+    With a models file, the key variable it gives a capability (its own api_key_env, else the top level's, else
+    SEED_LLM_API_KEY) and the headers it gives it are bound to the host the file gives that capability (its own
+    endpoint or base_url, else the top-level base_url): they stay only when the capability's requests end up at that
+    host (scheme, host and port). Every other capability - its host from an option or SEED_LLM_BASE_URL, or one the
+    file gives no host - loses the file's headers and takes the key variable --api-key-env names, else the one the file
+    itself gives that very host (when it gives exactly one), else seed play stops (ap.error). --api-key-env names the key
+    of those capabilities, and of one an option sends to the file's own host; never of one whose URL the file gives, and
+    naming it where it binds nothing is an error. Without a models file there is no key or header of a file to keep:
+    --api-key-env, else SEED_LLM_API_KEY."""
+    key_option = getattr(args, "api_key_env", None)
+    bindings = _file_keys(top, filed) if filed is not None else []
+    taken = False
+    for name, section in sections.items():
+        source, option = routes.get(name, (None, None))
+        if "model" not in section or section.get("via") == "text" or source is None:
+            continue        # not built; answered by the text model (its key, its headers); or no host (ModelSet says so)
+        final = _origin(_destination(section, top.get("base_url")))
+        bound = _origin(_destination(filed.get(name, {}), top.get("base_url"))) if filed is not None else None
+        if bound is not None and final == bound:           # the host the file gives it: the file's key and headers
+            if source == "option" and key_option:
+                section["api_key_env"], taken = key_option, True
+            continue
+        section.pop("headers", None)                       # the file's headers were for the file's host only
+        if key_option:
+            section["api_key_env"], taken = key_option, True
+            continue
+        if filed is None:
+            continue                                       # no file: SEED_LLM_API_KEY
+        keys = {key for origin, key in bindings if origin == final}
+        if len(keys) != 1:
+            ap.error(f"{option or ENV_BASE_URL} sends the {name} requests to a host the models file does not give them; "
+                     "name the variable that holds the key for that host with --api-key-env SEED_<NAME>, or give that "
+                     "host in the models file")
+        section["api_key_env"] = keys.pop()
+    if key_option and not taken:
+        ap.error(f"--api-key-env names the key for a host an option or {ENV_BASE_URL} gives, and no capability is sent to "
+                 "one: a host the models file gives takes the key the file names for it (api_key_env)")
 
 
 def capability_config(args: argparse.Namespace, ap: argparse.ArgumentParser, extra: dict | None,
                       headers: tuple = ()) -> dict | None:
     """The configuration object `--models` and the options describe (None when neither a file nor a capability option
     is given). For every value: an option given on the command line, else the file's, else the environment's default
-    (SEED_LLM_BASE_URL and SEED_LLM_MODEL, for the text model and as the default endpoint). `extra` is the parsed
+    (SEED_LLM_BASE_URL and SEED_LLM_MODEL, for the text model and as the default host). `extra` is the parsed
     --extra-body, None when it was not given; `headers` (from --header) go to the text model, replacing the file's
     headers of the same names.
 
-    A key variable and the file's headers go only where they were meant to. For each of the five capabilities, present
-    in the file or not, the file alone gives it a host (scheme, host, port): its own endpoint or base_url, else the
-    top-level base_url it would inherit. Its key variable (the one the file names, or the default SEED_LLM_API_KEY) and
-    the file's headers of that capability go to that host only. When an option sends it to another host, the variable
-    that holds the key for that host must be named, by --api-key-env or by the file's own entry for that host, and the
-    file's headers of that capability stay behind (ap.error otherwise). When the file gives it no host at all, an option
-    may give one (the user's choice: the file's key variable and headers go there), but the environment's default may
-    not take a key variable the file names (only the default one) nor headers the file gives. --api-key-env names the
-    key variable of every capability whose endpoint an option gives, and of the text model alone when no option gives
-    an endpoint: never of a capability it was not given for."""
+    The file is checked first (`check_models_file`); then where each capability's requests go is put together as one
+    operation (`_put_together`), and only then is it decided which key and which headers go with them (`_bind_keys`): a
+    key variable and a header of the file go only to the host the file gives that capability, and any other host needs
+    its key named by --api-key-env. Usage errors go through ap.error."""
     given = [c for c in SIDE_CAPABILITIES if getattr(args, f"{c}_model", None) or getattr(args, f"{c}_base_url", None)
              or getattr(args, f"{c}_endpoint", None)]
     if not (getattr(args, "models", None) or given or getattr(args, "decision_via_text", False)
@@ -275,6 +429,7 @@ def capability_config(args: argparse.Namespace, ap: argparse.ArgumentParser, ext
     if args.models is not None:
         try:
             config = parse_config(read_named(args.models, limit=MAX_CONFIG_BYTES).decode("utf-8"))
+            check_models_file(config)
         except OSError as e:
             if e.errno == errno.EFBIG:
                 ap.error(f"--models: the models file is larger than {MAX_CONFIG_BYTES // 1024} KiB")
@@ -287,99 +442,12 @@ def capability_config(args: argparse.Namespace, ap: argparse.ArgumentParser, ext
     filed = {name: dict(config[name]) for name in CAPABILITIES if isinstance(config.get(name), dict)}
     sections = {name: dict(section) for name, section in filed.items()}      # what the options make of them
     env_url, env_model = os.environ.get(ENV_BASE_URL) or None, os.environ.get(ENV_MODEL) or None
-    key_option = getattr(args, "api_key_env", None)
-    moved = {c for c in SIDE_CAPABILITIES if getattr(args, f"{c}_base_url", None) or getattr(args, f"{c}_endpoint", None)}
-    moved |= {"text"} if args.base_url else set()
-    keyed = moved or {"text"}                              # what --api-key-env names the key variable of
-
-    # ---- the options, over the file, over the environment's defaults
-    text_view = {**top, **sections.get("text", {})}
-    model, url = args.model or text_view.get("model") or env_model, args.base_url or text_view.get("base_url") or env_url
-    if model and url:
-        text = sections.setdefault("text", {})
-        if args.base_url:
-            text["base_url"] = args.base_url
-        elif not text_view.get("base_url"):              # the environment's default gives the host
-            text["base_url"] = env_url
-        text["model"] = model
-        if args.temperature is not None:
-            text["temperature"] = args.temperature
-        if extra is not None:
-            text["extra_body"] = extra
-    if "base_url" not in top and (args.base_url or env_url):     # the default endpoint of a capability that gives none
-        config["base_url"] = args.base_url or env_url
-    for capability in SIDE_CAPABILITIES:
-        model, url = getattr(args, f"{capability}_model", None), getattr(args, f"{capability}_base_url", None)
-        if url:
-            sections.setdefault(capability, {})["base_url"] = url
-        if model:
-            sections.setdefault(capability, {})["model"] = model
-    for capability in ENDPOINT_CAPABILITIES:     # a service configured by its whole URL, instead of a base URL
-        endpoint = getattr(args, f"{capability}_endpoint", None)
-        if endpoint:
-            if getattr(args, f"{capability}_base_url", None):
-                ap.error(f"--{capability}-endpoint and --{capability}-base-url do not go together")
-            section = sections.setdefault(capability, {})
-            for key in ("base_url", "via"):
-                section.pop(key, None)
-            section["endpoint"] = endpoint
-    if args.decision_via_text:
-        if args.decision_endpoint:
-            ap.error("--decision-via-text and --decision-endpoint do not go together")
-        sections["decision"] = {"via": "text"}
-    if args.embedding_dimensions is not None:
-        sections.setdefault("embedding", {})["dimensions"] = args.embedding_dimensions
+    routes = _put_together(args, ap, top, sections, extra, env_url, env_model)
+    _bind_keys(args, ap, top, filed if args.models is not None else None, sections, routes)
     if args.user_agent is not None:         # the option replaces every User-Agent the file sets
         config["user_agent"] = args.user_agent
         for section in sections.values():
             section.pop("user_agent", None)
-
-    # ---- where each capability's key and the file's headers may go
-    def key_for(origin) -> str | None:                     # the key variable the file names for a host it gives
-        for view in (top, *({**top, **s} for s in filed.values())):
-            where = _destination(view, None)
-            if origin is not None and _origin(where) == origin:
-                return view.get("api_key_env", KEY_VARIABLE)
-        return None
-
-    def chosen_by(name: str) -> str | None:                # who gave the capability the host it ends up with
-        own = filed.get(name, {})
-        if name in moved:
-            return "option"
-        if "endpoint" in own or "base_url" in own or "base_url" in top:
-            return "file"
-        if name != "text" and args.base_url:
-            return "option"                                # --base-url, the default endpoint of the others
-        return "environment" if env_url else None
-
-    for name, section in sections.items():
-        if "model" not in section or section.get("via") == "text":
-            continue                                       # not built, or answered by the text model and its key
-        before = _origin(_destination(filed.get(name, {}), top.get("base_url")))
-        after = _origin(_destination(section, config.get("base_url")))
-        named = key_option if name in keyed else None
-        option = {"text": "--base-url"}.get(name) or (f"--{name}-endpoint" if "endpoint" in section and name in moved
-                                                      else f"--{name}-base-url")
-        if before is not None and after != before:         # an option sends it to another host than the file gives it
-            key = named or key_for(after)
-            if key is None:
-                ap.error(f"{option} sends the {name} requests to another host than the models file gives them; name the "
-                         "variable that holds the key for that host with --api-key-env SEED_<NAME>, or give that host in "
-                         "the models file")
-            section["api_key_env"] = key
-            section.pop("headers", None)                   # the file's headers were for its host
-            continue
-        if before is None and chosen_by(name) == "environment":
-            if _named_key({**top, **filed.get(name, {})}) and not named:
-                ap.error(f"the models file names api_key_env for the {name} model but no base_url (or endpoint) for it: "
-                         f"give one in the file or as an option ({ENV_BASE_URL} never decides where a key the file names "
-                         "is sent)")
-            if "headers" in filed.get(name, {}):
-                ap.error(f"the models file gives headers for the {name} model but no base_url (or endpoint) for it: give "
-                         f"one in the file or as an option ({ENV_BASE_URL} never decides where headers the file gives "
-                         "are sent)")
-        if named:
-            section["api_key_env"] = named
     filed_headers = sections["text"].get("headers", {}) if "text" in sections else None
     if headers and isinstance(filed_headers, dict):     # --header: the text model's, over the file's of the same name
         names = {name.lower() for name, _ in headers}
