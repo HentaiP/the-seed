@@ -852,7 +852,7 @@ class BoundedFilesTests(Stores):
         store.record(ev("引擎確認成立：mw_shallows_relit。", importance=8))
         folder = self.save / "memory" / FERRY
         hand = "# 核心印象\n\n## 手寫\n" + "".join(f"- 她記得第 {i} 件事。\n" for i in range(60))
-        (folder / "core.md").write_text(hand, encoding="utf-8")
+        (folder / "core.md").write_bytes(hand.encode("utf-8"))     # bytes: Windows text mode adds a CR a line
         names = ("core.md", "events.jsonl", "consolidation.md", "intents.jsonl")
         before = {name: (folder / name).read_bytes() for name in names}
         with mock.patch.object(STORES, "MAX_CORE_BYTES", len(hand.encode("utf-8")) + 20):
