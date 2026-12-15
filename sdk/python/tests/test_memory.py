@@ -591,6 +591,31 @@ class ConsolidationTests(Stores):
                 self.assertEqual([e.id for e in store.events(FERRY)], [said.id])
                 self.assertIn("mw_shallows_relit", store.log(FERRY))                    # backed up first
 
+    def test_forgetting_an_inference_takes_its_own_line_out_of_the_core(self):
+        """An inference's line in the core names the inference itself as well as what it rests on: forgetting the
+        inference alone takes its line out (the facts it rested on stay), and forgetting what it rests on takes both."""
+        for label, store in self.stores(TierPolicy({FERRY: "COMPANION"})):
+            with self.subTest(label):
+                seen = store.record(ev("第 1 輪・白晝，淺灘：在場的有玩家、小芮。引擎確認成立：mw_shallows_relit。", importance=8))
+                inferred = store.record(ev("她覺得玩家點燈很可靠。", origin="inferred", kind="impression",
+                                           evidence=(seen.id,)))
+                store.consolidate(FERRY, now_minute=10)
+                core = store.core(FERRY)
+                self.assertIn(f"她覺得玩家點燈很可靠。（{inferred.id}；依據 {seen.id}）", core)
+                self.assertEqual(cited(core), {seen.id, inferred.id})                    # the core says both
+                self.assertEqual(store.forget(FERRY, event_ids=[inferred.id]), 1)
+                core = store.core(FERRY)
+                self.assertNotIn("可靠", core)                                          # the inference's line is gone
+                self.assertIn(f"mw_shallows_relit。（{seen.id}）", core)                 # what it rested on stays
+                again = store.record(ev("她覺得玩家很勤快。", origin="inferred", kind="impression",
+                                        evidence=(seen.id,)))
+                store.consolidate(FERRY, now_minute=20)
+                self.assertIn("勤快", store.core(FERRY))
+                self.assertEqual(store.forget(FERRY, event_ids=[seen.id]), 2)              # the evidence, and the inference
+                self.assertNotIn("勤快", store.core(FERRY))
+                self.assertEqual([e.id for e in store.events(FERRY)], [])
+                self.assertIn(again.id, store.log(FERRY))                                 # backed up first
+
     def test_forget(self):
         for label, store in self.stores(TierPolicy({FERRY: "COMPANION"})):
             with self.subTest(label):

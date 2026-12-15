@@ -11,8 +11,9 @@ The rules version (`plan_consolidation`), in order:
    importance FACT_IMPORTANCE or more (what the engine itself confirmed) becomes a line under 親眼所見（引擎確認）, a
    `told` one of IMPRESSION_IMPORTANCE or more a line under the impressions of people (what they said, never a fact),
    `authored` and `inferred` ones lines of their own sections. A `narrated` event (prose a model wrote) never enters
-   the core: it stays recallable as what was narrated. Every such line ends with the ids of the events it rests on; a
-   line without them was written by hand and is kept as it is, first. The rebuilt core, headings and all, stays
+   the core: it stays recallable as what was narrated. Every such line ends with the ids of the events it rests on (an
+   inference's line names the inference first, then its evidence: forgetting either takes the line out); a line
+   without them was written by hand and is kept as it is, first. The rebuilt core, headings and all, stays
    within the tier's character cap (hand-written lines are kept even past it). An event's text is one line (the event
    refuses a line break of any kind), and is written on one line whatever it holds; every line under the
    engine-confirmed heading rests on witnessed events alone (`confirmed_problem`), or the core is not written.
@@ -41,7 +42,10 @@ SECTION_SAID = "## 對人物的印象（他們說過的話，不是事實）"
 SECTION_AUTHORED = "## 作者設定"
 SECTION_INFERRED = "## 推論（附證據）"
 CORE_HEADINGS = (CORE_TITLE, SECTION_HAND, SECTION_FACTS, SECTION_SAID, SECTION_AUTHORED, SECTION_INFERRED)
-SOURCE_RE = re.compile(r"（(e-\d{6,9}(?:、e-\d{6,9})*)）\s*$")
+#: The ids a generated line ends with: the events it rests on, in full-width parentheses, joined by 、; an inference's
+#: line names itself first, then what it rests on after ；依據 (`- 她信任玩家。（e-000010；依據 e-000003、e-000004）`).
+SOURCE_RE = re.compile(r"（(e-\d{6,9}(?:、e-\d{6,9})*)(?:；依據 (e-\d{6,9}(?:、e-\d{6,9})*))?）\s*$")
+EVIDENCE_MARK = "；依據 "
 MAX_DELETED_RATIO = 0.5
 
 
@@ -57,8 +61,11 @@ class Plan:
 
 
 def _sources(line: str) -> list[str] | None:
+    """The ids a generated line rests on (an inference's own id and its evidence alike), None for a line without them."""
     match = SOURCE_RE.search(line)
-    return match.group(1).split("、") if match else None
+    if not match:
+        return None
+    return match.group(1).split("、") + (match.group(2).split("、") if match.group(2) else [])
 
 
 def _lines(core: str) -> list[str]:
@@ -96,7 +103,7 @@ def _item(event: MemoryEvent) -> tuple[str, str]:
         return SECTION_SAID, f"- {text}（{event.id}）"
     if event.origin == "authored":
         return SECTION_AUTHORED, f"- {text}（{event.id}）"
-    return SECTION_INFERRED, f"- {text}（{'、'.join(event.evidence)}）"
+    return SECTION_INFERRED, f"- {text}（{event.id}{EVIDENCE_MARK}{'、'.join(event.evidence)}）"
 
 
 def confirmed_problem(core: str, events: list[MemoryEvent]) -> str | None:

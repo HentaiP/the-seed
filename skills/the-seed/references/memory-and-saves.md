@@ -166,7 +166,9 @@ evidence checks.
 ## Forgetting and zone resets (library only)
 
 `store.forget(npc_id, event_ids=[...])` removes events, and what rests on them: an `inferred` event citing one, and
-every line of `core.md` that cites one (a section left empty goes too; hand-written lines stay).
+every line of `core.md` that cites one (a section left empty goes too; hand-written lines stay). An inference's line
+names the inference itself before what it rests on (`- 她覺得玩家點燈很可靠。（e-000002；依據 e-000001）`), so forgetting
+the inference alone takes its line out too.
 `store.forget(npc_id, all=True)` removes everything including the core; `store.reset_zone(zone_id)` clears the `VENDOR`
 NPCs of that zone. What is removed is backed up in `consolidation.md` first. `seed play` never calls them: moving
 between zones is still open work.
