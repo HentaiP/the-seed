@@ -282,14 +282,21 @@ could break one must go through its choke point.
   cases), `PowerShellScript.test_a_line_break_in_a_mount_path_starts_nothing` and
   `PowerShellScript.test_each_mount_is_the_final_path_of_the_directory_that_was_checked` (8 cases, an 8.3 name where
   the volume makes them; powershell.exe 5.1).
-- **Access lists are changed only on the data directory that was inspected.** The data directory itself, `secrets` and
-  the token are refused when any of them is a reparse point before any access list is read; a foreign-owned or exposed
-  `secrets` directory or token is never repaired, only refused with the command that deletes `secrets`; `-ProtectData`
-  repairs the data directory alone, after its volume serial number and file id are read before and after the `icacls`
-  call and the repair is refused and reported when they differ. Enforced at: `server/run_windows.ps1`
-  `Assert-NoReparsePoint`, the exposure refusal, and the `-ProtectData` repair block. Held by:
-  `server/tests/test_run_scripts.py`
-  `PowerShellScript.test_a_junction_as_the_data_directory_is_refused_before_anything_is_looked_at`,
+- **Access lists are changed only on the data directory that was inspected.** The data directory's identity (volume
+  serial number and file id, of the directory itself: a junction is never followed) is read before anything about it
+  is looked at, and must be the one compared with the other mounts. The data directory itself (as given too),
+  `secrets` and the token are refused when any of them is a reparse point before any access list is read; a
+  foreign-owned or exposed `secrets` directory or token is never repaired, only refused with the command that deletes
+  `secrets`; `-ProtectData` repairs the data directory alone, only while that identity is read again right before and
+  right after the `icacls` call and its owner is looked at once more right before it: another directory or a junction
+  put in its place, or an owner given away, is refused and reported. Enforced at: `server/run_windows.ps1`
+  `Get-Identity` (opened with `FILE_FLAG_OPEN_REPARSE_POINT` unless `-Follow`, which only the overlap chains use),
+  `$Inspected`, `Assert-NoReparsePoint`, `Assert-Owners`, the exposure refusal, and the `-ProtectData` repair block.
+  Held by: `server/tests/test_run_scripts.py`
+  `PowerShellScript.test_protect_data_repairs_only_the_directory_that_was_looked_at` (4 cases: a directory put in
+  place once compared and once its access list was read, an owner given away, a junction put in place during the
+  repair; the first three through a stand-in for the Get-Acl or Resolve-Path cmdlet),
+  `.test_a_junction_as_the_data_directory_is_refused_before_anything_is_looked_at`,
   `.test_a_data_directory_replaced_while_it_is_repaired_is_refused_and_reported`,
   `.test_a_secrets_directory_or_token_others_can_use_is_never_repaired`,
   `.test_protect_data_does_not_repair_an_exposed_secrets_directory`,

@@ -177,13 +177,14 @@ class ScriptCase(unittest.TestCase):
     def command(self, args: list[str]) -> list[str]:
         raise NotImplementedError
 
-    def run_script(self, args: list[str], extra: dict | None = None, **plan) -> tuple[int, str, str, list[dict]]:
+    def run_script(self, args: list[str], extra: dict | None = None, command: list[str] | None = None,
+                   **plan) -> tuple[int, str, str, list[dict]]:
         self.plan(**plan)
         log = self.state / "calls.jsonl"
         if log.exists():
             log.unlink()
-        done = subprocess.run(self.command(args), capture_output=True, timeout=300, env=self.environment(extra),
-                              cwd=str(self.root))
+        done = subprocess.run(command or self.command(args), capture_output=True, timeout=300,
+                              env=self.environment(extra), cwd=str(self.root))
         decode = (lambda b: b.decode("utf-8", "replace")) if not WINDOWS else (lambda b: b.decode("mbcs", "replace"))
         out, err = decode(done.stdout), decode(done.stderr)
         self.assertNotIn("RemoteException", out + err)              # never an error record shown by its type name
@@ -1072,6 +1073,79 @@ class PowerShellScript(ScriptCase):
         self.assertIn("changed while its access list was being repaired", err)
         self.assertIn("nothing was started", err)
         self.assertEqual(calls, [])
+
+    #: the cmdlets a test stands in for, and the module of each
+    CMDLETS = {"Get-Acl": "Microsoft.PowerShell.Security", "Resolve-Path": "Microsoft.PowerShell.Management"}
+
+    def with_stand_in(self, args: list[str], cmdlet: str, path: Path, after: int, action: str) -> list[str]:
+        """The command that runs the script with a stand-in for `cmdlet` (a global function, which comes before a
+        cmdlet of that name): it answers as the cmdlet does, and once it has answered for `path` for the `after`-th
+        time it runs `action`, PowerShell that changes `path` between two steps of the script."""
+        quote = lambda text: "'" + str(text).replace("'", "''") + "'"
+        prelude = ("$global:SeedReads = 0\n"
+                   f"function global:{cmdlet} {{ param([string]$LiteralPath)\n"
+                   f"  $answer = {self.CMDLETS[cmdlet]}\\{cmdlet} -LiteralPath $LiteralPath\n"
+                   f"  if ($LiteralPath -eq {quote(path)}) {{ $global:SeedReads++;"
+                   f" if ($global:SeedReads -eq {after}) {{ {action} }} }}\n"
+                   "  return $answer }\n")
+        words = " ".join(a if re.fullmatch(r"-[A-Za-z]+", a) else quote(a) for a in args)
+        return [self.shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
+                f"{prelude}& {quote(self.server / 'run_windows.ps1')} {words}\nexit $LASTEXITCODE"]
+
+    def test_protect_data_repairs_only_the_directory_that_was_looked_at(self):
+        """The data directory's identity (volume serial number and file id, of the directory itself: a junction is not
+        followed) is read before anything about it is looked at and must be the one compared with the other mounts;
+        -ProtectData requires it again right before and after the icacls call, and looks at the owner once more right
+        before it. Another directory put in its place once it was compared or once its access list was read, an owner
+        given to someone else meanwhile, and a junction put in its place while it is repaired are each refused and
+        reported, and nothing is started."""
+        data = self.dirs["data"]
+        saved = self.root / "data-saved"
+        quote = lambda text: "'" + str(text).replace("'", "''") + "'"
+        icacls_exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "icacls.exe")
+        swap = (f"[System.IO.Directory]::Move({quote(data)}, {quote(saved)});"
+                f" [void][System.IO.Directory]::CreateDirectory({quote(data)})")
+        owner = f"& {quote(icacls_exe)} {quote(data)} /setowner '*{USERS}' | Out-Null"
+        repair = (f'"{icacls_exe}" "{saved}" /inheritance:r /grant:r "*{self.me}:(OI)(CI)F" "*{SYSTEM}:(OI)(CI)F" '
+                  f'"*{ADMINISTRATORS}:(OI)(CI)F" >nul')
+        junction = (f'@echo off\r\nmove /Y "{data}" "{saved}" >nul\r\nmklink /J "{data}" "{saved}" >nul\r\n'
+                    f'{repair}\r\nexit /b 0\r\n')
+        cases = {        # label -> (a cmdlet's stand-in and what it does, or None; the stand-in icacls, or None; the report)
+            "another directory, once it was compared with the other mounts":
+                (("Resolve-Path", swap), None, "changed after it was compared with the other mounts"),
+            "another directory, once its access list was read": (("Get-Acl", swap), None, "changed after it was looked at"),
+            "another owner, once its access list was read": (("Get-Acl", owner), None, "is owned by"),
+            "a junction to it, while it is repaired": (None, junction, "changed while its access list was being repaired"),
+        }
+        probe = self.root / "probe"
+        probe.mkdir()
+        can_give = not subprocess.run(["icacls", str(probe), "/setowner", f"*{USERS}"], capture_output=True).returncode
+        for label, (stand_in, fake, reported) in cases.items():
+            with self.subTest(label):
+                if stand_in and stand_in[1] == owner and not can_give:
+                    self.skipTest("this account may not give a directory to another owner")
+                icacls(str(data), "/grant", f"*{EVERYONE}:(OI)(CI)R")
+                args = [*self.start_args(), "-ProtectData"]
+                if fake:
+                    (self.state / "icacls.cmd").write_text(fake, encoding="ascii")
+                try:
+                    command = self.with_stand_in(args, stand_in[0], data, 2, stand_in[1]) if stand_in else None
+                    code, out, err, calls = self.run_script(args, command=command)
+                    self.assertEqual(code, 2, out + err)
+                    self.assertIn(reported, err)
+                    self.assertIn("nothing was started", err)
+                    self.assertEqual(calls, [])
+                finally:
+                    (self.state / "icacls.cmd").unlink(missing_ok=True)
+                    subprocess.run(["icacls", str(data), "/setowner", f"*{self.me}"], capture_output=True)
+                    if saved.exists():
+                        try:
+                            os.rmdir(data)          # what was put in its place: empty, or a junction (not followed)
+                        except OSError:
+                            shutil.rmtree(data)
+                        saved.rename(data)
+                    shutil.rmtree(data / "secrets", ignore_errors=True)       # a token a start that went on left
+                    self.protect_baseline()
 
     def test_an_owner_other_than_you_system_or_administrators_is_refused(self):
         secrets = self.dirs["data"] / "secrets"

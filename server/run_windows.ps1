@@ -6,39 +6,41 @@
 #   powershell -ExecutionPolicy Bypass -File server\run_windows.ps1 -Down              (stop and remove the container)
 #   (or SEED_PACKS, SEED_CONFIG, SEED_DATA; the parameters win)
 #
-# Packs is the world-pack root (read only at /packs), Config a directory that may hold server.json (read only at /config),
-# Data the one writable directory (/data: the token, later the saves). Each is given as an absolute path on a drive
-# (C:\...) without a .. component and without a line feed or carriage return, and all three must already exist: every
-# missing or refused one is listed and nothing is started. Data may neither lie inside Packs or Config nor hold one of
-# them (compared by what each directory and every directory above it is, its volume and file id, never by how it is
-# spelled: links, junctions, 8.3 names and other mounts of one volume are that directory still): through the writable
-# /data the container could change what it may only read. Data keeps the token, and on Docker Desktop a file the container
-# writes there takes the directory's own
-# access list, so Data must be yours alone, and so must Data\secrets and Data\secrets\token when they are there already.
-# Before any access list is read or changed, Data itself, Data\secrets and its token must be what they say (a junction
-# or another reparse point at any of them is refused: it could send the look, or the repair, anywhere), and Data, the
-# secrets directory and the token must be owned by you, SYSTEM or Administrators (an owner can let anyone in, whatever
-# the list says). An allow entry that lets anyone but you, SYSTEM and Administrators read or change Data (Everyone,
-# Users, Authenticated Users, ...; a write-only one counts) is refused with the icacls command that fixes it (by SID,
-# so it works in any language: inherited entries off, explicit ones of those accounts removed, full control for you,
-# SYSTEM and Administrators), and -ProtectData runs that command first (after every check above), for the data
-# directory only and only while its volume serial number and file id are the same before and after. A secrets directory
-# or token that is exposed or owned by anyone else is never repaired: it is refused with the command that deletes
-# Data\secrets (a new token, yours alone, is made on the next start), -ProtectData included. The container runs as the
-# image's own user (10001:10001, set explicitly), or as -Uid/-Gid when they are given (neither may be 0, root):
-# SEED_UID and SEED_GID
-# inherited from the environment are not used, and every docker compose call names the bundle's compose.env as its env
-# file, so a .env beside compose.yaml is never read. Each mount is handed to Docker Desktop as the final path of the
-# directory that was checked, read from an open handle of it (links, junctions, 8.3 names and the trailing dots and
-# spaces Windows drops all resolved), never as given, in its /c/... form; a final path that is not on a drive, or that
-# holds a name ending with a dot or a space (Windows and Docker Desktop read such a name differently), is refused.
-# The image is built from this checkout when it is not there yet (SEED_IMAGE names it), the container is published on
-# 127.0.0.1:SEED_PORT (default 8765; 1 to 65535 in ASCII digits without a leading zero, anything else is refused before
-# anything is looked at); once it is healthy the token's fingerprint is printed with where to read the token
-# itself, and otherwise where its log is, nothing of the token (it may have refused one others could read, which must
-# never be used again). The fingerprint is printed only for a token file that holds the token alone, as the server
-# takes it (32 to 256 of A-Z, a-z, 0-9, _ and -, nothing around it, not even a line end), so it is always the one the
-# server's log shows; any other file is the script's failure, with nothing of it shown. -Down runs docker compose down --remove-orphans: it needs none of the three directories, which
+# Packs is the world-pack root (read only at /packs), Config a directory that may hold server.json (read only at
+# /config), Data the one writable directory (/data: the token, later the saves). Each is given as an absolute path on
+# a drive (C:\...) without a .. component and without a line feed or carriage return, and all three must already
+# exist: every missing or refused one is listed and nothing is started. Data may neither lie inside Packs or Config
+# nor hold one of them (compared by what each directory and every directory above it is, its volume and file id, never
+# by how it is spelled: links, junctions, 8.3 names and other mounts of one volume are that directory still): through
+# the writable /data the container could change what it may only read. Data keeps the token, and on Docker Desktop a
+# file the container writes there takes the directory's own access list, so Data must be yours alone, and so must
+# Data\secrets and Data\secrets\token when they are there already. Before any access list is read or changed, Data
+# itself, Data\secrets and its token must be what they say (a junction or another reparse point at any of them is
+# refused: it could send the look, or the repair, anywhere), and Data, the secrets directory and the token must be
+# owned by you, SYSTEM or Administrators (an owner can let anyone in, whatever the list says). An allow entry that
+# lets anyone but you, SYSTEM and Administrators read or change Data (Everyone, Users, Authenticated Users, ...; a
+# write-only one counts) is refused with the icacls command that fixes it (by SID, so it works in any language:
+# inherited entries off, explicit ones of those accounts removed, full control for you, SYSTEM and Administrators),
+# and -ProtectData runs that command first (after every check above), for the data directory only and only while it is
+# the directory that was looked at: its volume serial number and file id, read of the directory itself (a junction is
+# never followed) before anything about it is looked at and found to be those compared with the other mounts, are
+# required again right before and right after the icacls call, and its owner is looked at once more right before it. A
+# secrets directory or token that is exposed or owned by anyone else is never repaired: it is refused with the command
+# that deletes Data\secrets (a new token, yours alone, is made on the next start), -ProtectData included. The
+# container runs as the image's own user (10001:10001, set explicitly), or as -Uid/-Gid when they are given (neither
+# may be 0, root): SEED_UID and SEED_GID inherited from the environment are not used, and every docker compose call
+# names the bundle's compose.env as its env file, so a .env beside compose.yaml is never read. Each mount is handed to
+# Docker Desktop as the final path of the directory that was checked, read from an open handle of it (links,
+# junctions, 8.3 names and the trailing dots and spaces Windows drops all resolved), never as given, in its /c/...
+# form; a final path that is not on a drive, or that holds a name ending with a dot or a space (Windows and Docker
+# Desktop read such a name differently), is refused. The image is built from this checkout when it is not there yet
+# (SEED_IMAGE names it), the container is published on 127.0.0.1:SEED_PORT (default 8765; 1 to 65535 in ASCII digits
+# without a leading zero, anything else is refused before anything is looked at); once it is healthy the token's
+# fingerprint is printed with where to read the token itself, and otherwise where its log is, nothing of the token (it
+# may have refused one others could read, which must never be used again). The fingerprint is printed only for a token
+# file that holds the token alone, as the server takes it (32 to 256 of A-Z, a-z, 0-9, _ and -, nothing around it, not
+# even a line end), so it is always the one the server's log shows; any other file is the script's failure, with
+# nothing of it shown. -Down runs docker compose down --remove-orphans: it needs none of the three directories, which
 # may be gone.
 #
 # Windows PowerShell 5.1 turns what a native command writes to stderr into error records once its output is redirected,
@@ -186,9 +188,12 @@ public static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles
     out FileInformation information);
 '@
 
-function Open-Directory([string]$Path) {
-    # FILE_READ_ATTRIBUTES, every sharing mode, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS (what opens a directory)
-    return [SeedRun.FinalPath]::CreateFileW($Path, 0x80, 7, [IntPtr]::Zero, 3, 0x02000000, [IntPtr]::Zero)
+function Open-Directory([string]$Path, [switch]$Itself) {
+    # FILE_READ_ATTRIBUTES, every sharing mode, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS (what opens a directory); with
+    # -Itself also FILE_FLAG_OPEN_REPARSE_POINT: what $Path names itself, never what a junction or a link there leads to
+    $flags = 0x02000000
+    if ($Itself) { $flags = $flags -bor 0x00200000 }
+    return [SeedRun.FinalPath]::CreateFileW($Path, 0x80, 7, [IntPtr]::Zero, 3, $flags, [IntPtr]::Zero)
 }
 
 function Get-FinalPath([string]$Path) {
@@ -204,9 +209,10 @@ function Get-FinalPath([string]$Path) {
     }
 }
 
-function Get-Identity([string]$Path) {
-    # The volume serial number and file id of the directory $Path names, or $null when it cannot be read.
-    $handle = Open-Directory $Path
+function Get-Identity([string]$Path, [switch]$Follow) {
+    # The volume serial number and file id of what $Path names itself (a junction or a link there is not followed: its
+    # own identity is not the directory's), or with -Follow of the directory it leads to; $null when it cannot be read.
+    $handle = Open-Directory $Path -Itself:(-not $Follow)
     if ($handle.IsInvalid) { return $null }
     try {
         $information = New-Object SeedRun.FinalPath+FileInformation
@@ -223,7 +229,7 @@ function Get-Chain([string]$Path) {
     $chain = @()
     while ($true) {
         $root = $current -match '^\\\\\?\\[A-Za-z]:$' -or $current -match '^\\\\\?\\UNC\\[^\\]+\\[^\\]+$'
-        $id = Get-Identity $(if ($root) { $current + '\' } else { $current })
+        $id = Get-Identity $(if ($root) { $current + '\' } else { $current }) -Follow      # a mounted volume: its root
         if (-not $id) { Stop-Script "what $Path is (its file id, or that of a directory above it) cannot be read, so it cannot be compared with the other mounts; nothing was started" }
         $chain += $id
         $cut = $current.LastIndexOf('\')
@@ -377,25 +383,35 @@ function Get-Exposure {
     return ,$exposed
 }
 
-Assert-NoReparsePoint
-
-# Data, the secrets directory and the token are owned by you, SYSTEM or Administrators: an owner can let anyone in,
-# whatever the access list says.
-foreach ($path in @($DataPath, $SecretsPath, $TokenPath)) {
-    if ($path -ne $DataPath -and $null -eq (Get-Attributes $path)) { continue }
-    try {
-        $owner = (Get-Acl -LiteralPath $path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
-    } catch {
-        Stop-Script "the owner of $path cannot be read ($($_.Exception.GetType().Name)); nothing was started"
-    }
-    if ($Trusted -notcontains $owner) {
-        $account = Get-AccountName $owner
-        if ($path -eq $DataPath) {
-            Stop-Script "$path is owned by $account ($owner), who can let anyone in whatever its access list says: make it yours (takeown /F `"$path`") and run again; nothing was started"
+function Assert-Owners {
+    # Data, the secrets directory and the token are owned by you, SYSTEM or Administrators: an owner can let anyone in,
+    # whatever the access list says.
+    foreach ($path in @($DataPath, $SecretsPath, $TokenPath)) {
+        if ($path -ne $DataPath -and $null -eq (Get-Attributes $path)) { continue }
+        try {
+            $owner = (Get-Acl -LiteralPath $path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+        } catch {
+            Stop-Script "the owner of $path cannot be read ($($_.Exception.GetType().Name)); nothing was started"
         }
-        Stop-Script "$path is owned by $account ($owner), who may have read or replaced the token: delete the secrets directory (Remove-Item -LiteralPath `"$SecretsPath`" -Recurse -Force); a new token, yours alone, is made on the next start; nothing was started"
+        if ($Trusted -notcontains $owner) {
+            $account = Get-AccountName $owner
+            if ($path -eq $DataPath) {
+                Stop-Script "$path is owned by $account ($owner), who can let anyone in whatever its access list says: make it yours (takeown /F `"$path`") and run again; nothing was started"
+            }
+            Stop-Script "$path is owned by $account ($owner), who may have read or replaced the token: delete the secrets directory (Remove-Item -LiteralPath `"$SecretsPath`" -Recurse -Force); a new token, yours alone, is made on the next start; nothing was started"
+        }
     }
 }
+
+# What Data is, read before anything about it is looked at (its volume serial number and file id, of the directory
+# itself): everything below is about this directory, the one compared with the other mounts, and -ProtectData repairs
+# it only while its name still leads to it.
+$Inspected = Get-Identity $DataPath
+Assert-NoReparsePoint
+if (-not $Inspected -or $Inspected -ne $chains["data"][0]) {
+    Stop-Script "$DataPath changed after it was compared with the other mounts (it was $($chains["data"][0]), it is now $Inspected); nothing was started"
+}
+Assert-Owners
 $exposed = Get-Exposure
 # A secrets directory or token that lets others in is never repaired: fixing its list now would not make the token
 # secret again, -ProtectData included. It is refused with the command that deletes the secrets directory; a new token,
@@ -424,16 +440,21 @@ if ($exposed.Count -gt 0) {               # only the data directory can be here 
         [Console]::Error.WriteLine("  $(Format-Command $exposedData.Arguments)")
         exit 2
     }
-    # -ProtectData changes the data directory only, and only while it is the same directory (volume serial number and
-    # file id) before and after the icacls call: a directory put in its place meanwhile is refused and reported.
+    # -ProtectData changes the data directory only, and only while it is the directory that was looked at (volume
+    # serial number and file id, read before anything else, a junction never followed) right before and right after the
+    # icacls call, its owner looked at once more right before it: a directory or a junction put in its place meanwhile,
+    # or an owner given away, is refused and reported.
     Assert-NoReparsePoint
     $before = Get-Identity $DataPath
-    if (-not $before) { Stop-Script "the identity of $DataPath (its volume serial number and file id) cannot be read; nothing was started" }
+    if ($before -ne $Inspected) {
+        Stop-Script "$DataPath changed after it was looked at (it was $Inspected, it is now $before): the repair would be given to another directory; nothing was started"
+    }
+    Assert-Owners
     $code = Invoke-Native icacls $exposedData.Arguments -Quiet
     if ($code -ne 0) { Stop-Script "icacls could not change the access list of $DataPath (exit code $code); nothing was started" }
     $after = Get-Identity $DataPath
-    if ($after -ne $before) {
-        Stop-Script "$DataPath changed while its access list was being repaired (it was $before, it is now $after): the repair may have been given to another directory; nothing was started"
+    if ($after -ne $Inspected) {
+        Stop-Script "$DataPath changed while its access list was being repaired (it was $Inspected, it is now $after): the repair may have been given to another directory; nothing was started"
     }
     $left = Get-Exposure
     if ($left.Count -gt 0) { Stop-Script "$($left[0].Path) still lets others read or change it after icacls; nothing was started" }

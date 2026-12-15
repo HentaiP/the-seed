@@ -271,9 +271,11 @@ The directories can also come from `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` (
    a write-only entry counts too), and names who. The data directory is refused with the `icacls` command that fixes it,
    written with SIDs so it works in any language: `icacls "<data>" /inheritance:r /grant:r "*<your SID>:(OI)(CI)F"
    "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"` (with `/remove:g` for accounts that have entries of the folder's
-   own). `-ProtectData` runs that command, for the data directory only and only after checking that it is still the
-   same directory (volume serial number and file id) before and after the `icacls` call: if it changed, the script
-   refuses and reports it. A `secrets` folder or token that is exposed, or owned by someone else, is never repaired:
+   own). `-ProtectData` runs that command, for the data directory only and only while it is the directory that was
+   looked at: its volume serial number and file id, read of the directory itself (a junction is never followed) before
+   anything about it is looked at and found to be those compared with the other mounts, are required again right
+   before and right after the `icacls` call, and its owner is looked at once more right before it; another directory
+   or a junction put in its place, or an owner given away, is refused and reported. A `secrets` folder or token that is exposed, or owned by someone else, is never repaired:
    `-ProtectData` included, it is refused with the command that deletes the secrets directory
    (`Remove-Item -LiteralPath "<data>\secrets" -Recurse -Force`); the next start makes a new token, yours alone.
 3. Builds the image from this checkout when `SEED_IMAGE` (default `the-seed/seed-server:0.1.0`) is not there yet.
