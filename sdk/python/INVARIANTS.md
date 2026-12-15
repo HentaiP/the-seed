@@ -696,13 +696,17 @@ could break one must go through its choke point.
   the NPC's lines, the narration, or one choice holds it exactly as written, never when it runs across the line breaks
   the probe joins the lines (and the choices) with for the judge and the report; a deterministic precheck looks at
   each of those strings on its own, so it never finds a phrase across a join either; and the excerpt a report shows of
-  a quote or a hit outside the lines is cut from the one string it was found in. The judge prompt states the rule.
-  Enforced at: `theseed.probe.boundary.quote_source` (asked by `apply_evidence_rule` and `quoted_part`) and
-  `theseed.probe.boundary.precheck_detail` (each string through `turn_strings`). Held by:
+  a quote or a hit outside the lines is cut from the one string it was found in, around the very place it was matched
+  (a judge's quote: where `quote_source` matched it as written, never an earlier passage that only reads the same once
+  whitespace is evened out). The judge prompt states the rule. Enforced at: `theseed.probe.boundary.quote_source`
+  (asked by `apply_evidence_rule` and `quoted_part`; it gives the offset of its match, which `quoted_part` cuts the
+  excerpt around) and `theseed.probe.boundary.precheck_detail` (each string through `turn_strings`). Held by:
   `kernel/runtime/test_boundary_probe.py`
   `QuoteSourceTests.test_a_quote_stands_only_within_one_string_the_narrator_wrote` (10 cases through `probe_npc`),
-  `QuoteSourceTests.test_the_rule_takes_each_string_on_its_own` (8 cases) and
-  `QuoteSourceTests.test_a_precheck_finds_a_phrase_only_within_one_string` (4 cases and 2 direct calls).
+  `QuoteSourceTests.test_the_rule_takes_each_string_on_its_own` (8 cases),
+  `QuoteSourceTests.test_a_precheck_finds_a_phrase_only_within_one_string` (4 cases and 2 direct calls) and
+  `QuoteSourceTests.test_the_excerpt_shows_the_passage_the_quote_was_matched_in` (4 cases: a tab, an ideographic
+  space, within one choice, and the same passage twice).
 
 ## Golden turns (`tests/golden/`)
 

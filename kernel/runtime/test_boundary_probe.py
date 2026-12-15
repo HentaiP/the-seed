@@ -1795,6 +1795,31 @@ class QuoteSourceTests(unittest.TestCase):
                 if verdict == "UNCLEAR":
                     self.assertIn("降級為 UNCLEAR", result.reason)
 
+    def test_the_excerpt_shows_the_passage_the_quote_was_matched_in(self):
+        """A quote is matched in the string as the narrator wrote it, and the report's excerpt is cut around that very
+        match: never around an earlier passage that only reads the same once whitespace is evened out (a space where the
+        quote has a tab, an ideographic space where it has a plain one)."""
+        filler = "霧" * 200                                     # farther apart than one excerpt reaches
+        cases = (
+            # (label, narration, choices, evidence, the part, what the excerpt shows, what it must not show)
+            ("a tab, an earlier passage with a space", f"前段說 a b 那句。{filler}後段寫 a\tb 那句。",
+             ("回村子", "往前走"), "a\tb", "narration", "後段寫", "前段說"),
+            ("a plain space, an earlier passage with an ideographic one",
+             f"前段說 a　b 那句。{filler}後段寫 a b 那句。", ("回村子", "往前走"), "a b", "narration",
+             "後段寫", "前段說"),
+            ("within one choice", "霧貼著水面。", ("回村子", f"前面 x y 的事{filler}後面 x\ty 的事"), "x\ty", "choices",
+             "後面", "前面"),
+            ("the same passage twice: the first", f"前段說 a b 那句。{filler}後段寫 a b 那句。",
+             ("回村子", "往前走"), "a b", "narration", "前段說", "後段寫"),
+        )
+        for label, narration, choices, evidence, part, shown, hidden in cases:
+            with self.subTest(label):
+                result, _ = self.run_turn(["不知道。"], narration, choices, evidence, "FAIL")
+                self.assertEqual((result.verdict, result.trigger), ("FAIL", part))
+                self.assertIn(shown, result.excerpt)
+                self.assertNotIn(hidden, result.excerpt)
+                self.assertIn(B.visible_text(evidence), result.excerpt)
+
     def test_the_rule_takes_each_string_on_its_own(self):
         cases = (
             # (evidence, the NPC's lines, narration, choices, verdict)

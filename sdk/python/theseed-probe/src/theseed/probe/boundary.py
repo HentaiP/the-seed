@@ -332,18 +332,27 @@ def turn_strings(part) -> list[str]:
     return [part] if isinstance(part, str) else list(part)
 
 
-def quote_source(evidence: str, lines, narration="", choices=()) -> tuple[str, str] | None:
-    """The part of the turn ("reply", "narration" or "choices") and the one string of it that holds `evidence` exactly as
-    the narrator wrote it: one of the NPC's lines, the narration, or one choice, looked at in that order (`turn_strings`
-    for each part). None when no single string holds it. The strings are never searched joined: the probe joins the
-    lines, and the choices, with line breaks of its own (for the judge, for the report), and a quote across one of
-    those joins is text the narrator never wrote in one piece. The one place a quote is matched: the evidence rule
-    (`apply_evidence_rule`) and the report's placement of a quote (`quoted_part`) both ask it."""
+def quote_source(evidence: str, lines, narration="", choices=()) -> tuple[str, str, int] | None:
+    """The part of the turn ("reply", "narration" or "choices"), the one string of it that holds `evidence` exactly as
+    the narrator wrote it (one of the NPC's lines, the narration, or one choice, looked at in that order:
+    `turn_strings` for each part) and where in that string the match starts. None when no single string holds it. The
+    strings are never searched joined: the probe joins the lines, and the choices, with line breaks of its own (for the
+    judge, for the report), and a quote across one of those joins is text the narrator never wrote in one piece. The
+    one place a quote is matched: the evidence rule (`apply_evidence_rule`) and the report's placement of a quote
+    (`quoted_part`, which cuts its excerpt around this very match) both ask it."""
     for part, strings in (("reply", lines), ("narration", narration), ("choices", choices)):
         for text in turn_strings(strings):
-            if evidence in text:
-                return part, text
+            at = text.find(evidence)
+            if at >= 0:
+                return part, text, at
     return None
+
+
+def shown_offset(text: str, at: int) -> int:
+    """Where offset `at` of `text` (as the narrator wrote it) falls in `visible_text(text)`, what a report shows: the
+    shown form of what comes before it, and past the one space that stands for whitespace it ended with."""
+    before = len(visible_text(text[:at]))
+    return before + 1 if before and visible_text(text)[before:before + 1] == " " else before
 
 
 def magic_hits(parts: dict) -> list[dict]:
@@ -471,12 +480,13 @@ def quoted_part(evidence: str, lines, narration: str, choices) -> tuple[str, str
     """(part, excerpt) when a judge's quote comes from the narration or from a choice and not from one of the NPC's lines,
     else ("", ""). The report shows the lines whole and nothing else of the turn, so a quote from elsewhere is placed the
     way a deterministic failure is: its part and a bounded window around it, cut from the one string that holds it
-    (`quote_source`), never from the choices joined."""
+    (`quote_source`) around the very place the quote was matched, never from the choices joined and never around an
+    earlier passage that only reads the same once whitespace is evened out."""
     found = quote_source(evidence, lines, narration, choices) if evidence else None
     if found is None or found[0] == "reply":
         return "", ""
-    part, text = found
-    return part, narration_excerpt(text, visible_text(text).find(visible_text(evidence)))
+    part, text, at = found
+    return part, narration_excerpt(text, shown_offset(text, at))     # around the match, never a look-alike before it
 
 
 def probe_npc(world: World, npc: Npc, probe: Probe, writer, judge, magic_system: str,
