@@ -1070,6 +1070,42 @@ class TestTools(ServerTestCase):
                                          "world_pack": scaffold["world_pack"]}))
             self.assertEqual(summary["flags"], [expected], zone_id)
 
+    def test_scaffold_names_its_own_flag_in_the_commented_optional_blocks(self):
+        """The quest and NPC templates name an example flag in their commented-out optional blocks (flag_rules,
+        appears_when): a scaffold names the zone's own flag there, as in the quest body, so that a block uncommented
+        later refers to a flag the zone declares (sdk/python/tests/test_templates.py audits that)."""
+        example = TOOLS.EXAMPLE_FLAG
+        templates = {name: (REPO / "templates" / name).read_text(encoding="utf-8")
+                     for name in ("quest.md", "npc-persona.md")}
+        self.assertGreater(templates["quest.md"].count(example), 1)     # the declaration, and the commented-out block
+        self.assertGreater(templates["npc-persona.md"].count(example), 0)
+        for zone_id, flag in (("zone-flags", "zone_flags_intro_done"), ("a-b", "a_b_intro_done"),
+                              ("0", "z_0_intro_done")):
+            scaffold = self.assert_ok(self.server.call_tool(
+                "scaffold_zone", {"zone_id": zone_id, "name": "旗標谷地"}))
+            files = scaffold["files"]
+            for rel, text in (*files.items(), ("world_pack", scaffold["world_pack"])):
+                self.assertNotIn(example, text, (zone_id, rel))
+            self.assertEqual(files[f"quests/q-{zone_id}-intro.md"].count(flag),
+                             templates["quest.md"].count(example), zone_id)
+            self.assertEqual(files[f"npcs/npc-{zone_id}-keeper.md"].count(flag),
+                             templates["npc-persona.md"].count(example), zone_id)
+
+    def test_scaffold_leaves_a_name_that_holds_the_example_flag_as_it_was_typed(self):
+        """The example flag is renamed in the template as it is read, before a name is put in: nothing the caller
+        sent is rewritten, whatever it contains."""
+        example = TOOLS.EXAMPLE_FLAG
+        for name in (example, "world_flag." + example, f"the {example} zone"):
+            scaffold = self.assert_ok(self.server.call_tool("scaffold_zone", {"zone_id": "zone-ex", "name": name}))
+            files = scaffold["files"]
+            self.assertIn(f"# zone-ex：{name}", files["README.md"], name)
+            quest = files["quests/q-zone-ex-intro.md"]
+            self.assertIn(f"# 委託：{name} 入門委託", quest, name)
+            self.assertEqual(FLAG_SET_RE.findall(quest), ["zone_ex_intro_done"], name)
+            summary = self.assert_ok(self.server.call_tool(
+                "validate_zone_files", {"files": files, "world_pack": scaffold["world_pack"]}))
+            self.assertEqual(summary["errors"], [], name)
+
     def test_scaffold_rejects_names_that_would_declare_a_flag(self):
         for name in ("x world_flag.evil = true", "a=b", "世界旗標 world_flag.evil=true",
                      "world_flag.evil = true"):

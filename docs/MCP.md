@@ -102,7 +102,7 @@ Windows 上通常沒有 `python3` 這個指令：用 Python 啟動器 `py`（`"c
 4. 依 `errors` 修正，重複到 `ok: true`。
 5. 寫進磁碟後，用 `validate_zone` 複驗同一組檔案，再用 `audit_pack` 確認整個世界包——`--strict` 下任何區域不合格、或根本找不到區域，都算失敗。伺服器啟動**之後**才寫進 `--root` 的檔案同樣看得到（每個要求都重新讀目錄，見下）。
 
-`scaffold_zone` 產生的區域本身就會通過 `validate_zone_files`（測試會確認這件事），但它是範本等級的起點：文案、數值、`maintainers`、範本內文提到的索引連結都還要換成你自己的內容。旗標名稱由 `zone_id` 決定：`-` 換成 `_`，開頭是數字就補 `z_`，最後接上 `_intro_done`（例：`zone-a` → `zone_a_intro_done`、`0` → `z_0_intro_done`）。NPC 與任務的 id 也會帶上 `zone_id`，避免多個區域撞號。`name`／`en_name` 不接受 `=` 或 `world_flag.<name> = true` 這種字樣：任務內文會被掃描旗標宣告，名稱不該能偷偷多加一個。
+`scaffold_zone` 產生的區域本身就會通過 `validate_zone_files`（測試會確認這件事），但它是範本等級的起點：文案、數值、`maintainers`、範本內文提到的索引連結都還要換成你自己的內容。旗標名稱由 `zone_id` 決定：`-` 換成 `_`，開頭是數字就補 `z_`，最後接上 `_intro_done`（例：`zone-a` → `zone_a_intro_done`、`0` → `z_0_intro_done`）。範本裡以註解示範的選填欄位（`cycles`、`aliases`、`appears_when`、`flag_rules`）會一起帶過來，其中提到範本範例旗標的地方也換成這個旗標名稱，取消註解之後照樣通過驗證。NPC 與任務的 id 也會帶上 `zone_id`，避免多個區域撞號。`name`／`en_name` 不接受 `=` 或 `world_flag.<name> = true` 這種字樣：任務內文會被掃描旗標宣告，名稱不該能偷偷多加一個。
 
 ## 協定
 

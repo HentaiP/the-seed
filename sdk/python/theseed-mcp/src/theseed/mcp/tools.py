@@ -113,6 +113,12 @@ ZONE_FILE_RE = re.compile(r"\A" + ZONE_FILE_PATTERN + r"\Z")
 ZONE_ID_RE = re.compile(r"\A" + ZONE_ID_PATTERN + r"\Z")
 NAME_PART_RE = re.compile(r"[^a-z0-9_]")
 
+#: The flag the templates use as their example: templates/quest.md declares it in its body and names it again in its
+#: commented-out flag_rules block, templates/npc-persona.md in its commented-out appears_when block. scaffold_zone puts
+#: the zone's own flag in its place everywhere, so that an optional block uncommented later names a flag the zone
+#: declares.
+EXAMPLE_FLAG = "zone001_bell_restored"
+
 #: Windows reads these stems as devices, with any extension: they must never name a written file.
 WINDOWS_DEVICE_STEMS = frozenset(
     {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)})
@@ -748,6 +754,18 @@ class SeedTools:
     def template(self, name: str) -> str:
         return read_template(name, self.checkout)
 
+    def scaffold_template(self, name: str, flag: str, *, declares: bool = False) -> str:
+        """A template's text for a scaffold, its example flag (EXAMPLE_FLAG) renamed to the zone's own `flag` wherever
+        it appears: in the quest's declaration, and in the commented-out optional blocks that name it (flag_rules,
+        appears_when), so that uncommenting a block leaves a zone that still validates. With `declares` the template
+        must declare the example flag in its body (`world_flag.<name> = true`: the line that makes the quest declare
+        the zone's flag). It is renamed here, in the text as read and before anything the caller sent is put in, so
+        that a name of theirs is never rewritten."""
+        text = self.template(name)
+        if declares:
+            text = replace_once(text, f"world_flag.{EXAMPLE_FLAG}", f"world_flag.{flag}", name)
+        return text.replace(EXAMPLE_FLAG, flag)
+
     # ---------------------------------------------------------------- tool registry
 
     def _build_tools(self) -> dict[str, Tool]:
@@ -1052,31 +1070,30 @@ class SeedTools:
         if flag[0].isdigit():
             flag = "z_" + flag
 
-        readme = self.template("zone-README.md")
+        readme = self.scaffold_template("zone-README.md", flag)
         readme = replace_line(readme, "zone_id: ", f"zone_id: {yaml_str(zone_id)}", "zone-README.md")
         readme = replace_line(readme, "name: ", f"name: {yaml_str(name)}", "zone-README.md")
         readme = replace_line(readme, "en_name: ", f"en_name: {yaml_str(en_name)}", "zone-README.md")
         readme = replace_line(readme, "# Zone 001", f"# {zone_id}：{name}", "zone-README.md")
 
-        env = self.template("environment.yaml")
+        env = self.scaffold_template("environment.yaml", flag)
         env = replace_line(env, "zone_id: ", f"zone_id: {yaml_str(zone_id)}", "environment.yaml")
         env = replace_line(env, "zone_name: ", f"zone_name: {yaml_str(name)}", "environment.yaml")
 
-        npc = self.template("npc-persona.md")
+        npc = self.scaffold_template("npc-persona.md", flag)
         npc = replace_line(npc, "npc_id: ", f"npc_id: {yaml_str(npc_id)}", "npc-persona.md")
 
-        quest = self.template("quest.md")
+        quest = self.scaffold_template("quest.md", flag, declares=True)
         quest = replace_line(quest, "quest_id: ", f"quest_id: {yaml_str(qid)}", "quest.md")
         quest = replace_line(quest, "title: ", f"title: {yaml_str(name + '：入門委託')}", "quest.md")
         quest = replace_line(quest, "zone_id: ", f"zone_id: {yaml_str(zone_id)}", "quest.md")
         quest = replace_line(quest, "# 委託：", f"# 委託：{name} 入門委託", "quest.md")
-        quest = replace_once(quest, "world_flag.zone001_bell_restored", f"world_flag.{flag}", "quest.md")
         declared = set(FLAG_SET_RE.findall(quest))
         if declared != {flag}:
             raise ToolError("the scaffolded quest would declare world flags "
                             f"{sorted(declared)} instead of [{flag}]; refusing to return it")
 
-        world_pack = self.template("world-pack.yaml")
+        world_pack = self.scaffold_template("world-pack.yaml", flag)
         world_pack = replace_line(world_pack, "world_id: ", f"world_id: {yaml_str(zone_id + '-world')}",
                                   "world-pack.yaml")
         world_pack = replace_line(world_pack, "display_name: ", f"display_name: {yaml_str(name)}",

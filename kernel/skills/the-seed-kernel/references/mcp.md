@@ -99,8 +99,8 @@ JSON object, so a client that reads only text can use them; `structuredContent` 
 已依 templates/ 產生區域 zone-002（4 個檔案；尚未寫入磁碟）
 - README.md（1606 bytes）
 - environment.yaml（1655 bytes）
-- npcs/npc-zone-002-keeper.md（1455 bytes）
-- quests/q-zone-002-intro.md（2433 bytes）
+- npcs/npc-zone-002-keeper.md（1453 bytes）
+- quests/q-zone-002-intro.md（2429 bytes）
 - world_pack：world-pack.yaml（687 bytes）
 旗標：zone_002_intro_done；NPC id：npc-zone-002-keeper；任務 id：q-zone-002-intro
 下一步：把下面 JSON 的 files 與 world_pack 交給 validate_zone_files，errors 清空後再寫入磁碟。
@@ -108,7 +108,9 @@ JSON object, so a client that reads only text can use them; `structuredContent` 
 
 The ids come from `zone_id` alone: NPC `npc-<zone_id>-keeper`, quest `q-<zone_id>-intro`, flag `<zone_id>` with `-`
 replaced by `_` plus `_intro_done` (`z_` in front when it starts with a digit). `name` and `en_name` may not contain
-`=`. The files are template text: replace it with your own. `kernel/skills/the-seed-kernel/scripts/new_zone.py` writes them to disk
+`=`. The templates' commented-out optional blocks (`cycles`, `aliases`, `appears_when`, `flag_rules`) come along, and
+where one names the templates' example flag it names this zone's flag, so uncommenting any of them leaves a zone that
+still validates. The files are template text: replace it with your own. `kernel/skills/the-seed-kernel/scripts/new_zone.py` writes them to disk
 through `theseed.fs.SaveRoot` (exclusively, never through a link or a junction; see [SKILL.md](../SKILL.md)).
 
 `validate_zone_files` with the scaffold's `files` and `world_pack` answered `ok: true`. With `smell:` renamed to

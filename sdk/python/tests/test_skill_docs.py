@@ -12,6 +12,8 @@ messages and characters are held to the repository, and its helper script is run
   of that command has: the parsers are built, nothing is run;
 * every message quoted in the first column of a table of references/validation-errors.md is one the SDK writes: it
   matches a string of the SDK's source, the parts the code fills in standing for any text;
+* the opening of the `scaffold_zone` answer that references/mcp.md quotes (zone-002), the byte sizes of its files
+  included, is what the tool answers;
 * no file of the skill holds a raw invisible character (format characters, line or paragraph separators, fillers,
   variation selectors, control characters other than the line feed and the tab, unusual spaces, a carriage return that
   does not end a line);
@@ -333,6 +335,22 @@ class SkillDocs(unittest.TestCase):
         problems, checked = message_problems(table, message_templates())
         self.assertEqual(checked, 2)
         self.assertEqual(problems, ["the SDK writes no message like 'npcs/a.md: the card is too sad'"])
+
+    def test_the_scaffold_answer_quoted_in_the_mcp_reference_is_the_one_the_tool_gives(self):
+        """references/mcp.md shows how an answer of `scaffold_zone` begins (zone-002, 霧港): a change to a template or
+        to the tool that moves the sizes it quotes is caught here."""
+        from theseed.mcp.tools import SeedTools
+        text = (SKILL / "references" / "mcp.md").read_bytes().decode("utf-8").replace("\r\n", "\n")
+        quoted = [lines for info, lines in fenced_blocks(text)
+                  if info == "text" and lines and "產生區域 zone-002" in lines[0]]
+        self.assertEqual(len(quoted), 1)
+        tools = SeedTools(REPO, REPO)           # scaffold_zone reads the checkout's templates only, never the pack root
+        try:
+            result = tools.run_tool(tools.tools["scaffold_zone"], {"zone_id": "zone-002", "name": "霧港"})
+        finally:
+            tools.close()
+        self.assertFalse(result.get("isError"), result)
+        self.assertEqual(result["content"][0]["text"].split("\n\n```json", 1)[0], "\n".join(quoted[0]))
 
     def test_no_file_of_the_skill_holds_a_raw_invisible_character(self):
         problems = []
