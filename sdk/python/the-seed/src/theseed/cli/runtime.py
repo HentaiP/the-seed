@@ -527,9 +527,14 @@ def run(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
             models = ModelSet.from_config(config)
     except ValueError as e:     # the messages of these constructors never quote the value that was wrong
         ap.error(str(e))
+    lines = None
+    if not args.dry_run:        # before a save is opened, made or resumed: a refused command changes nothing
+        code, lines = ready_to_play(args, models)
+        if code is not None:
+            return code
     if save_dir is None:
         session = Session(world, models, plan=not args.no_plan, minutes_per_turn=args.minutes_per_turn)
-        return play(args, session, zone)
+        return play(args, session, zone, lines=lines)
     if args.dry_run:
         return preview_save(args, world, models, save_dir, lock, memory=memory_dir is not None)
     try:
@@ -550,7 +555,7 @@ def run(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
             else:                       # a new save: what its memory holds of a turn its world never saved goes
                 for note in game.start(session):
                     print(f"warning: {safe_line(note)}", file=sys.stderr)
-            return play(args, session, zone, game=game, lock=lock, resumed=resumed)
+            return play(args, session, zone, game=game, lock=lock, resumed=resumed, lines=lines)
         finally:
             if store is not None:
                 store.close()
@@ -626,34 +631,41 @@ def save_now(game: SaveGame | None, session: Session, lock: dict | None) -> None
             print(safe_line(note), file=sys.stderr)
 
 
+def ready_to_play(args: argparse.Namespace, models) -> tuple[int | None, list[str] | None]:
+    """What play needs, checked before anything is opened for writing: (None, the lines of --script, or None without
+    one) when it can play; (2, None), the reason printed, when it cannot: no configured text model, or a --script that
+    cannot be read (missing, not UTF-8, larger than MAX_SCRIPT_BYTES). `run` asks it before a save is opened, made or
+    resumed, so a command it refuses makes no directory, writes nothing and brings no memory back to a save."""
+    command = "seed play" if getattr(args, "parser", None) is not None else "seed_runtime.py"
+    llm = models if models is None or hasattr(models, "chat_json") else getattr(models, "text", None)
+    if not is_configured(llm):
+        # said without a traceback: `seed play` has no --dry-run, `seed preview` is its dry run
+        hint = "`seed preview` shows the prompts" if command == "seed play" else "--dry-run shows the prompts"
+        print(f"{command}: --base-url and --model are required to play; {hint}", file=sys.stderr)
+        return 2, None
+    if not args.script:
+        return None, None
+    try:
+        return None, read_named(args.script, limit=MAX_SCRIPT_BYTES).decode("utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as e:
+        if isinstance(e, UnicodeDecodeError):
+            what = "it is not UTF-8 text"
+        elif e.errno == errno.EFBIG:
+            what = f"it is larger than {MAX_SCRIPT_BYTES // 1024} KiB"
+        else:
+            what = e.strerror or type(e).__name__
+    print(f"{command}: --script cannot be read ({what})", file=sys.stderr)
+    return 2, None
+
+
 def play(args: argparse.Namespace, session: Session, zone, *, game: SaveGame | None = None, lock: dict | None = None,
-         resumed: bool = False) -> int:
-    """The dry run, or the play loop (with a save: written after every line, and a resumed one starts where it was)."""
+         resumed: bool = False, lines: list[str] | None = None) -> int:
+    """The dry run, or the play loop (with a save: written after every line, and a resumed one starts where it was) on
+    the lines of --script (`ready_to_play` read them before the save was opened), or on the terminal without them."""
     first = FIRST_ACTION
     if args.dry_run:
         print_preview(session.preview(first))
         return 0
-    if not is_configured(session.llm):
-        # say so before the banner, without a traceback: `seed play` has no --dry-run, `seed preview` is its dry run
-        command, hint = (("seed play", "`seed preview` shows the prompts") if getattr(args, "parser", None) is not None
-                         else ("seed_runtime.py", "--dry-run shows the prompts"))
-        print(f"{command}: --base-url and --model are required to play; {hint}", file=sys.stderr)
-        return 2
-
-    lines = None
-    if args.script:
-        try:
-            lines = read_named(args.script, limit=MAX_SCRIPT_BYTES).decode("utf-8").splitlines()
-        except (OSError, UnicodeDecodeError) as e:
-            command = "seed play" if getattr(args, "parser", None) is not None else "seed_runtime.py"
-            if isinstance(e, UnicodeDecodeError):
-                what = "it is not UTF-8 text"
-            elif e.errno == errno.EFBIG:
-                what = f"it is larger than {MAX_SCRIPT_BYTES // 1024} KiB"
-            else:
-                what = e.strerror or type(e).__name__
-            print(f"{command}: --script cannot be read ({what})", file=sys.stderr)
-            return 2
 
     print(f"⚡ {safe_line(zone.world_name)} — {safe_line(zone.name)}\n{HELP.format(m=args.minutes_per_turn)}\n")
     if resumed:

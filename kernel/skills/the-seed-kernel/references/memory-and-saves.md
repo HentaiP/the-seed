@@ -23,6 +23,9 @@ seed preview pack/zones/zone-001 --pack-root pack --memory saves/one
 | `seed preview --save DIR` / `--memory DIR` | show the next turn of that save, memory blocks included, the memory as the resumed play holds it (nothing of a turn later than the save); reads only (a missing DIR is a new save) |
 
 A save directory is created with mode 0700 and its files 0600 (on Windows, a DACL for the current user alone).
+`seed play` checks its text model and reads `--script` before it opens the save: a command it refuses for either (exit
+2: `--base-url and --model are required to play`, `--script cannot be read (...)`) makes no save directory, writes
+nothing into one and brings no memory back to a save.
 
 ## Who remembers: the tier
 

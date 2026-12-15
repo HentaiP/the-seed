@@ -360,3 +360,10 @@ could break one must go through its choke point.
   `CommitPointTests.test_a_day_that_ends_in_a_turn_is_consolidated_only_after_the_world_save_of_that_turn` (2 stores:
   a turn and a wait), `EndOfDayTests`; the golden scenarios `memory_vendor` and `memory_companion` (the consolidation
   in the step after the wait that ended the day, every request the same).
+- **A refused play changes no save.** `seed play` (and `seed_runtime.py`) checks its text model and reads `--script`
+  before a save is opened, made or resumed: a command refused for either (no configured text model; a script that is
+  missing, not UTF-8 or larger than MAX_SCRIPT_BYTES) exits 2 having made no save directory, written nothing into one
+  and brought no memory back to a save, with --memory or --save alike. Enforced at:
+  `theseed.cli.runtime.ready_to_play`, called by `theseed.cli.runtime.run` before `SaveRoot.open`. Held by:
+  `sdk/python/tests/test_save.py` `RefusedPlayTests.test_a_refused_play_makes_writes_and_rewinds_nothing` (4 refusals
+  x --memory and --save x an existing save whose memory runs ahead of it and a new directory).

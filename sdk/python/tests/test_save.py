@@ -379,6 +379,43 @@ class PlayCommandTests(CommandHarness):
         self.assertIn("--memory", err)
 
 
+class RefusedPlayTests(CommandHarness):
+    """`seed play` checks its text model and reads --script before it opens a save for writing: a command it refuses (no
+    text model, a --script that cannot be read) makes no save directory, writes nothing into one and never brings a
+    save's memory back to its world save, with --memory or --save alike."""
+
+    def test_a_refused_play_makes_writes_and_rewinds_nothing(self):
+        save = self.base / "save"
+        self.assertEqual(self.play(StubChat(self, SCRIPT[:4]), ["\u5c0f\u82ae\u4f60\u597d\u3002"], "--memory", str(save))[0], 0)
+        older = (save / "world.json").read_bytes()
+        self.assertEqual(self.play(StubChat(self, SCRIPT[4:]), ["\u71c8\u687f\u5728\u54ea\uff1f"], "--memory", str(save))[0], 0)
+        (save / "world.json").write_bytes(older)              # its memory now holds a turn the save does not
+        before = PreviewCommandTests.snapshot(save)
+        actions = self.base / "actions.txt"
+        actions.write_text("\u5c0f\u82ae\u4f60\u597d\u3002\n", encoding="utf-8")
+        binary = self.base / "binary.txt"
+        binary.write_bytes(b"\xff\xfe\x00 not text")
+        large = self.base / "large.txt"
+        large.write_bytes(b"a\n" * (1 << 20))
+        stub = StubChat(self, [])
+        model = ("--base-url", stub.url, "--model", "m")
+        cases = {"no text model": ((), actions, "--base-url and --model are required to play"),
+                 "a script that is not there": (model, self.base / "missing.txt", "--script cannot be read"),
+                 "a script that is not UTF-8": (model, binary, "--script cannot be read (it is not UTF-8 text)"),
+                 "a script larger than it is read with": (model, large, "--script cannot be read (it is larger than")}
+        for option in ("--memory", "--save"):
+            for label, (given, script, said) in cases.items():
+                for target in (save, self.base / f"new{option}"):
+                    with self.subTest(label, option=option, target=target.name):
+                        code, out, err = self.seed("play", str(self.zone_dir), "--pack-root", str(self.pack), *given,
+                                                   "--script", str(script), "--start-minute", "25",
+                                                   "--minutes-per-turn", "10", option, str(target))
+                        self.assertEqual(code, 2, err)
+                        self.assertIn(said, err)
+                        self.assertFalse((self.base / f"new{option}").exists())
+                        self.assertEqual(PreviewCommandTests.snapshot(save), before)
+        self.assertEqual(stub.requests, [])
+
 class CommitPointCommandTests(CommandHarness):
     """`seed play --memory` and `seed preview --memory` with the world save as the commit point of memory: a save
     resumed from an older world.json (a crash after the memory was written, a copy put back), one without world.json,
