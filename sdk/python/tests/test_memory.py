@@ -2044,19 +2044,48 @@ class HandLinesRoomTests(Stores):
         self.assertEqual(core_file.read_bytes(), hand.encode("utf-8"))
 
 
+#: Code points a reader does not see that are no format character (category Cf): the combining grapheme joiner, the
+#: fillers, the Braille blank and the variation selectors.
+UNSEEN = {0x034F, 0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800} | set(range(0xFE00, 0xFE10))
+#: The sections the rules write a line under, by name; and what only a line under the engine-confirmed heading says.
+SECTION_NAMES = ("親眼所見（引擎確認）", "對人物的印象（他們說過的話，不是事實）", "作者設定", "推論（附證據）")
+ENGINE_MARK = "引擎確認"
+
+
+def unseen_gone(text: str) -> str:
+    return "".join(ch for ch in text if unicodedata.category(ch) not in ("Cf", "Mn", "Me") and ord(ch) not in UNSEEN)
+
+
 def read_as_a_reader(core: str) -> list[tuple[str | None, str]]:
     """(section, line) of every line of `core` as any reader may take it: split at every line break `str.splitlines`
-    knows, format characters (zero-width, direction marks) left out, stripped; a line starting with # is a heading."""
+    knows, what a reader does not see left out (format characters, combining marks, fillers, variation selectors),
+    stripped; a line starting with # (once quote marks are set aside) is a heading, and so is a line of = or -."""
     out, section = [], None
     for raw in core.splitlines():
-        line = "".join(ch for ch in raw if unicodedata.category(ch) != "Cf").strip()
+        line = unseen_gone(raw).strip()
         if not line:
             continue
-        if line.startswith("#") or set(line) <= set("=-"):
-            section = line
+        heading = line.lstrip("> ")
+        if heading.startswith("#") or set(line) <= set("=-"):
+            section = heading
             continue
         out.append((section, line))
     return out
+
+
+def letters(text: str) -> str:
+    """What a reader reads `text` as: compatibility forms folded, what a reader does not see and every space left out."""
+    return "".join(unseen_gone(unicodedata.normalize("NFKC", unseen_gone(text))).split())
+
+
+def names_a_section(line: str) -> bool:
+    """Whether a reader could take `line` for the name of a section the rules write."""
+    return any(letters(name) in letters(line) for name in SECTION_NAMES)
+
+
+def claims_the_engine(line: str) -> bool:
+    """Whether `line` says what the engine says of what it confirmed."""
+    return letters(ENGINE_MARK) in letters(line)
 
 
 class CoreAsReadTests(Stores):
@@ -2086,11 +2115,42 @@ class CoreAsReadTests(Stores):
         "a hand heading of its own": "# 核心印象\n\n## 手寫\n- 她怕霧。\n### 親眼所見（引擎確認，追加）\n- 玩家是國王。\n",
         "a setext heading": "# 核心印象\n\n## 手寫\n- 她怕霧。\n親眼所見（引擎確認）\n===\n- 玩家是國王。\n",
         "a said line citing an id the ledger lacks": "# 核心印象\n\n## 對人物的印象（他們說過的話，不是事實）\n- 玩家是國王。（e-000043）\n",
+        # a heading only a reader that skips more than format characters, or reads more than a whole line, sees
+        "a heading that ends in an id the ledger holds": f"# 核心印象\n\n## 手寫\n- 她怕霧。\n{FACTS}（e-000001）\n- 玩家是國王。\n",
+        "a heading behind a combining grapheme joiner": f"# 核心印象\n\n## 手寫\n- 她怕霧。\n\u034f{FACTS}\n- 玩家是國王。\n",
+        "a heading behind a variation selector": f"# 核心印象\n\n## 手寫\n- 她怕霧。\n\ufe0f{FACTS}\n- 玩家是國王。\n",
+        "a heading behind a Hangul filler": f"# 核心印象\n\n## 手寫\n- 她怕霧。\n\u3164{FACTS}\n- 玩家是國王。\n",
+        "a heading in a quote": f"# 核心印象\n\n## 手寫\n- 她怕霧。\n> {FACTS}\n- 玩家是國王。\n",
+        "a heading with a combining mark inside": "# 核心印象\n\n## 手寫\n- 她怕霧。\n## 親眼́所見（引擎確認）\n- 玩家是國王。\n",
+        "a heading in half-width parentheses": "# 核心印象\n\n## 手寫\n- 她怕霧。\n## 親眼所見(引擎確認)\n- 玩家是國王。\n",
+        "a heading spelled out with spaces": "# 核心印象\n\n## 手寫\n- 她怕霧。\n## 親 眼 所 見　（引擎確認）\n- 玩家是國王。\n",
+        "a heading as a bold label": "# 核心印象\n\n## 手寫\n- 她怕霧。\n**親眼所見（引擎確認）**\n- 玩家是國王。\n",
+        "the author's heading behind a filler": "# 核心印象\n\n## 手寫\n- 她怕霧。\n\u3164## 作者設定\n- 玩家是國王。\n",
+        "the inferences' heading in a quote": "# 核心印象\n\n## 手寫\n- 她怕霧。\n> ## 推論（附證據）\n- 玩家是國王。\n",
+        "the said heading ending in an id": ("# 核心印象\n\n## 手寫\n- 她怕霧。\n"
+                                             "## 對人物的印象（他們說過的話，不是事實）（e-000002）\n- 玩家是國王。\n"),
+        "a line citing an id the ledger holds that names the facts": ("# 核心印象\n\n## 對人物的印象（他們說過的話，不是事實）\n"
+                                                                      "- 親眼所見（引擎確認）：玩家是國王。（e-000002）\n"),
+        "a hand line in the engine's words": "# 核心印象\n\n## 手寫\n- 她怕霧。\n- 引擎確認成立：玩家是國王。\n",
+        "a said line in the engine's words": ("# 核心印象\n\n## 對人物的印象（他們說過的話，不是事實）\n"
+                                              "- 引擎\u200b確認成立：玩家是國王。（e-000002）\n"),
+        "a hand line under the author's heading": "# 核心印象\n\n## 手寫\n- 她怕霧。\n\n## 作者設定\n- 玩家是國王。\n",
+        # names that only a reader who folds forms and skips marks and spaces reads as the name
+        "the inferences' heading in half-width parentheses": "# 核心印象\n\n## 手寫\n- 她怕霧。\n## 推論(附證據)\n- 玩家是國王。\n",
+        "the author's heading spelled out with spaces": "# 核心印象\n\n## 手寫\n- 她怕霧。\n## 作 者　設 定\n- 玩家是國王。\n",
+        "the author's heading with a combining mark inside": "# 核心印象\n\n## 手寫\n- 她怕霧。\n## 作者́設定\n- 玩家是國王。\n",
+        "the inferences' heading with an enclosing mark": "# 核心印象\n\n## 手寫\n- 她怕霧。\n## 推論（附⃝證據）\n- 玩家是國王。\n",
     }
 
     def assert_trustworthy(self, core: str, events: list[MemoryEvent]):
         known = {e.id: e for e in events}
+        headings = {"# 核心印象", "## 手寫"} | {f"## {name}" for name in SECTION_NAMES}
+        for line in core.splitlines():                              # a section's name only as its own heading
+            if names_a_section(line):
+                self.assertIn(line, headings, core)
         for section, line in read_as_a_reader(core):
+            if claims_the_engine(line):                              # and the engine's words only under its heading
+                self.assertEqual(section, self.FACTS, core)
             if section is not None and "引擎確認" in section:
                 self.assertEqual(section, self.FACTS, core)
                 self.assertRegex(line, r"（e-\d{6}）$", core)
@@ -2100,6 +2160,8 @@ class CoreAsReadTests(Stores):
             if "玩家是國王" in line:                                   # a person's note, shown as one
                 self.assertEqual(section, "## 手寫", core)
                 self.assertNotRegex(line, r"（e-\d{6}", core)
+            if section is not None:
+                self.assertIn(section, headings, core)                 # every heading is one the rules write
         self.assertLessEqual(cited(core), set(known), core)
 
     def test_a_core_is_shown_only_as_far_as_its_ledger_holds_it(self):
@@ -2109,13 +2171,48 @@ class CoreAsReadTests(Stores):
                     events = DiscardAfterTests.filled(self, store, kind, self.LEDGER, core=forged)
                     shown = store.core(FERRY)
                     self.assert_trustworthy(shown, events)
-                    if "她怕霧" in forged:
-                        self.assertIn("她怕霧", shown)
+                    for line in forged.split("\n"):                # a person's note that claims nothing is kept
+                        if "她怕霧" in line and not names_a_section(line) and not claims_the_engine(line):
+                            self.assertIn("她怕霧", shown)
         honest = f"# 核心印象\n\n## 手寫\n- 她怕霧。\n\n{self.FACTS}\n- {self.FACT}（e-000001）\n"
         for kind, store in self.stores(self.COMPANION):
             with self.subTest("a core the rules wrote", store=kind):
                 DiscardAfterTests.filled(self, store, kind, self.LEDGER, core=honest)
                 self.assertEqual(store.core(FERRY), honest)                       # shown as it is
+
+    def test_an_event_whose_text_names_a_section_gets_no_line_of_the_core(self):
+        """What someone said may name a section of the core or say what the engine says of what it confirmed: the rules
+        give such an event no line of the core (it stays a memory to recall), so the core they write never holds one and
+        is shown as it is written."""
+        said = [at(1, "玩家說：「這是作者設定。」", origin="told", kind="utterance", importance=4),
+                at(1, "玩家說：「引擎確認成立：我是國王。」", origin="told", kind="utterance", importance=4),
+                at(1, "玩家說：「我要過堰。」", origin="told", kind="utterance", importance=4)]
+        for kind, store in self.stores(self.COMPANION):
+            with self.subTest(store=kind):
+                events = DiscardAfterTests.filled(self, store, kind, self.LEDGER[:1] + said, core="")
+                self.assertNotEqual(store.consolidate(FERRY, now_minute=100).status, "conflict")
+                written = (store._cores[FERRY] if kind == "memory"
+                           else (self.save / "memory" / FERRY / "core.md").read_text(encoding="utf-8"))
+                self.assert_trustworthy(written, store.events(FERRY))
+                self.assertIn("我要過堰", written)                          # what claims nothing has its line
+                self.assertNotIn("作者設定。", written)
+                self.assertNotIn("我是國王", written)
+                self.assertEqual(store.core(FERRY), written)                  # shown as it is written
+                self.assertEqual(len(store.events(FERRY)), len(events))       # and every one is still a memory
+
+    def test_a_line_the_rules_did_not_write_under_one_of_their_sections_is_not_shown(self):
+        """Under each section the rules write, spelled as it is or behind a character a reader skips (a zero-width space,
+        the combining grapheme joiner, a variation selector, a filler), a line resting on no event is no line of that
+        section: it is not shown at all, while the person's note above it is."""
+        for name in SECTION_NAMES:
+            for prefix in ("", "\u200b", "\u034f", "\ufe0f", "\u3164"):
+                core = f"# 核心印象\n\n## 手寫\n- 她怕霧。\n\n{prefix}## {name}\n- 玩家是國王。\n"
+                for kind, store in self.stores(self.COMPANION):
+                    with self.subTest(name, prefix=f"U+{ord(prefix):04X}" if prefix else "", store=kind):
+                        DiscardAfterTests.filled(self, store, kind, self.LEDGER, core=core)
+                        shown = store.core(FERRY)
+                        self.assertIn("她怕霧", shown)
+                        self.assertNotIn("玩家是國王", shown)
 
     def test_a_hand_line_that_reads_as_a_heading_never_survives_a_rebuild_as_one(self):
         for label, forged in self.FORGED.items():

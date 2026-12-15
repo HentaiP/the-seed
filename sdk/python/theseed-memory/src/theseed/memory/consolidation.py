@@ -22,7 +22,9 @@ The rules version (`plan_consolidation`), in order:
    rebuilt core always fits the size a store reads it back with. The rebuilt core, headings and all, stays
    within the tier's character cap (the hand-written lines it keeps are kept even past it). An event's text is one line (the event
    refuses a line break of any kind), and is written on one line whatever it holds; every line under the
-   engine-confirmed heading rests on witnessed events alone (`confirmed_problem`), or the core is not written.
+   engine-confirmed heading rests on witnessed events alone (`confirmed_problem`), or the core is not written. No line
+   but a heading names a section the rules write, and none outside the engine-confirmed section says what the engine
+   says of what it confirmed (`_claims`): such a hand-written line is not kept, and such an event gets no line.
 
 Bringing an NPC back to a world save (`plan_rewind`) uses the same rules: the events of a later turn go, with what rests
 on them, and the core is rebuilt from what is left.
@@ -38,6 +40,8 @@ import re
 import unicodedata
 from dataclasses import dataclass, replace
 
+from theseed.core.text import visible_form
+
 from .events import EVENT_ID, LINE_BREAKS, MAX_FLAGS, ConsolidationReport, MemoryEvent, MemoryRuleError, event_number
 from .policy import TierRule
 from .ranking import compact, decay
@@ -52,6 +56,16 @@ SECTION_SAID = "## 對人物的印象（他們說過的話，不是事實）"
 SECTION_AUTHORED = "## 作者設定"
 SECTION_INFERRED = "## 推論（附證據）"
 CORE_HEADINGS = (CORE_TITLE, SECTION_HAND, SECTION_FACTS, SECTION_SAID, SECTION_AUTHORED, SECTION_INFERRED)
+#: What no line of a core but a heading of this module may name: the names of the sections the rules write lines under.
+#: A hand-written line or a line ending in ids that names one, however it is spelled (`_claims`), is no line of the
+#: core: it is dropped from what a store shows and from a rebuilt core, so no spelling of a heading (behind a character
+#: a reader skips, at the end of a line of ids, in a quote, as a label) stands in a core but the heading itself. The
+#: title and the hand-written section are not among them: what a forged one would head is trusted no more than any
+#: hand-written line, and 手寫 is an everyday word.
+SECTION_NAMES = (SECTION_FACTS, SECTION_SAID, SECTION_AUTHORED, SECTION_INFERRED)
+#: What the engine writes of what it confirmed (引擎確認成立：<flag>): only a line the rules write for a witnessed event,
+#: under the engine-confirmed heading, may say it.
+ENGINE_MARK = "引擎確認"
 #: The ids a generated line ends with: the events it rests on, in full-width parentheses, joined by 、; an inference's
 #: line names itself first, then what it rests on after ；依據 (`- 她信任玩家。（e-000010；依據 e-000003、e-000004）`). An id
 #: is read only as `event_id` writes it (EVENT_ID): a line that spells a number another way cites nothing.
@@ -96,9 +110,33 @@ def cited(core: str) -> set[str]:
 
 
 def _plain(line: str) -> str:
-    """A line as a reader sees it: its format characters (zero-width spaces and joiners, direction marks) left out,
-    every line break in it a space, stripped."""
-    return "".join(" " if ch in LINE_BREAKS else ch for ch in line if unicodedata.category(ch) != "Cf").strip()
+    """A line as a reader sees it: what renders as nothing left out (`visible_form`: format characters such as
+    zero-width spaces, joiners and direction marks, fillers, variation selectors, the combining grapheme joiner,
+    controls), every line break in it a space, stripped."""
+    return visible_form("".join(" " if ch in LINE_BREAKS else ch for ch in line)).strip()
+
+
+def _letters(text: str) -> str:
+    """The letters a reader takes `text` for, to tell whether it names a heading: compatibility forms folded (NFKC: a
+    half-width parenthesis is the full-width one), and whatever shows nothing of its own left out: what `visible_form`
+    removes, combining and enclosing marks, and every space."""
+    folded = unicodedata.normalize("NFKC", visible_form(text))
+    return "".join(ch for ch in visible_form(folded)
+                   if not ch.isspace() and unicodedata.category(ch) not in ("Mn", "Me"))
+
+
+_NAME_LETTERS = tuple(_letters(name.lstrip("#")) for name in SECTION_NAMES)
+_MARK_LETTERS = _letters(ENGINE_MARK)
+
+
+def _claims(line: str, section: str | None) -> bool:
+    """Whether `line`, a line of the core that is no heading and stands (or would stand) under `section`, claims what no
+    such line may: it names a section the rules write (SECTION_NAMES), or, anywhere but under the engine-confirmed
+    heading (where every line is checked against the witnessed event it cites), it says what the engine says of what it
+    confirmed (ENGINE_MARK); in any spelling a reader would read as it (`_letters`)."""
+    letters = _letters(line)
+    return (any(name in letters for name in _NAME_LETTERS)
+            or (section != SECTION_FACTS and _MARK_LETTERS in letters))
 
 
 def _heading(line: str) -> str | None:
@@ -111,10 +149,11 @@ def _heading(line: str) -> str | None:
 def _hand(line: str) -> str | None:
     """A hand-written line as a core keeps and shows it: one line (every line break in it a space), never one a reader
     takes for a heading (the # marks it starts with go; a line of only = and -, which would make the line above it a
-    heading, goes whole); None when nothing visible is left."""
+    heading, goes whole; a line that names a section the rules write, or says what the engine says of what it
+    confirmed, goes whole: `_claims`); None when nothing visible is left."""
     text = _one_line(line).rstrip()
     plain = _plain(text)
-    if not plain or set(plain) <= set("=- \t"):
+    if not plain or set(plain) <= set("=- \t") or _claims(text, SECTION_HAND):
         return None
     if plain.startswith("#"):
         text = plain.lstrip("#").strip()
@@ -134,40 +173,49 @@ def hand_lines(core: str) -> list[str]:
     return out
 
 
+#: The sections whose lines the rules write, each resting on events of the ledger, in the order a core holds them.
+RULE_SECTIONS = (SECTION_FACTS, SECTION_SAID, SECTION_AUTHORED, SECTION_INFERRED)
+
+
 def shown_core(core: str, events: dict, ids: set) -> str:
-    """`core` as a store hands it out: never believed as read (a save is often downloaded). Under the engine-confirmed
-    heading only the line the rules write for a witnessed event of the ledger (`events`, the recallable events by id:
-    one id, the event's own text, nothing else); elsewhere a line ending in event ids only when every id is one of the
-    ledger's (`ids`); a hand-written line as `_hand` makes it (one line, never a heading); the headings of this module
-    as they are written; a section of this module left empty goes. A core the rules wrote comes back as it is."""
-    out: list[str] = []
+    """`core` as a store hands it out: never believed as read (a save is often downloaded), and laid out as the rules lay
+    out a core (`build_core`): the title, the hand-written lines, then each section the rules write, a blank line before
+    each heading, a section left empty left out. Under the engine-confirmed heading only the line the rules write for
+    a witnessed event of the ledger (`events`, the recallable events by id: one id, the event's own text, nothing
+    else); under the other sections of the rules only lines ending in event ids, every id one of the ledger's (`ids`):
+    a line the rules did not write, under a section they write, goes; every hand-written line that stands outside
+    those sections under the hand-written heading, as `_hand` makes it (one line, never a heading), with any line
+    ending in ids that stood there; and no line but a heading that names a section the rules write, nor one outside the
+    engine-confirmed section that says what the engine says of what it confirmed (`_claims`). A heading written twice
+    is one section. A core the rules wrote comes back as it is."""
+    kept: dict[str, list[str]] = {heading: [] for heading in (SECTION_HAND,) + RULE_SECTIONS}
     section = None
     for line in _lines(core):
         heading = _heading(line)
         if heading is not None:
             section = heading
-            out.append(heading)
             continue
         if not _plain(line):
-            out.append("")
             continue
         sources = _sources(line.strip())
-        if sources is not None:
-            if not set(sources) <= ids:
-                continue                              # it rests on what the ledger does not hold
-            if section == SECTION_FACTS:
-                event = events.get(sources[0])
-                if (len(sources) != 1 or event is None or event.origin != "witnessed"
-                        or line.strip() != _item(event)[1]):
-                    continue                          # not what the engine wrote for an event it witnessed
-            out.append(_one_line(line).rstrip())
+        if sources is None:                           # a person's line: shown as one, under the heading that says so,
+            hand = None if section in RULE_SECTIONS else _hand(line)    # never under a section the rules write
+            if hand is not None:
+                kept[SECTION_HAND].append(hand)
             continue
-        if section == SECTION_FACTS:
-            continue                                  # a line the engine did not write, under what it confirmed
-        kept = _hand(line)
-        if kept is not None:
-            out.append(kept)
-    return _assembled(out)
+        where = section if section in RULE_SECTIONS else SECTION_HAND
+        if not set(sources) <= ids or _claims(line, where):
+            continue                                  # it rests on what the ledger does not hold, or claims a heading
+        if where == SECTION_FACTS:
+            event = events.get(sources[0])
+            if len(sources) != 1 or event is None or event.origin != "witnessed" or line.strip() != _item(event)[1]:
+                continue                              # not what the engine wrote for an event it witnessed
+        kept[where].append(_one_line(line).rstrip())
+    out = [CORE_TITLE]
+    for heading, lines in kept.items():
+        if lines:
+            out += ["", heading, *lines]
+    return "" if len(out) == 1 else "\n".join(out) + "\n"
 
 
 def _assembled(lines: list[str]) -> str:
@@ -314,7 +362,8 @@ def _first_that_fit(lines: list[str], limit: int) -> list[str]:
 def build_core(events: list[MemoryEvent], old_core: str, cap: int) -> str:
     """The rules' core impressions (see the module docstring); "" when there is nothing to keep. What is counted against
     `cap` is the text as written: the title, the headings and the blank lines between sections included. The
-    hand-written lines kept are the first that fit MAX_HAND_BYTES."""
+    hand-written lines kept are the first that fit MAX_HAND_BYTES. An event whose line would claim what no line of its
+    section may (`_claims`) gets no line: it stays a memory to recall, and the core the rules write is shown as it is."""
     kept_hand = _first_that_fit(hand_lines(old_core), MAX_HAND_BYTES)
     size = len(CORE_TITLE) + 1                                        # every line counts with its line feed
     if kept_hand:
@@ -324,6 +373,8 @@ def build_core(events: list[MemoryEvent], old_core: str, cap: int) -> str:
     for event in sorted((e for e in events if _qualifies(e)),
                         key=lambda e: (e.importance, e.world_minute, event_number(e.id)), reverse=True):
         section, line = _item(event)
+        if _claims(line, section):
+            continue
         extra = len(line) + 1 + (0 if section in opened else 1 + len(section) + 1)    # a new section: blank, heading
         if size + extra <= cap:
             chosen.append(event)
