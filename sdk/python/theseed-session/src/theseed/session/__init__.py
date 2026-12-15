@@ -10,8 +10,9 @@ A turn goes planner → gatekeeper → writer → gatekeeper → commit. The eng
 a flag or cast rejection discards the whole turn, format problems are retried, and a discarded turn changes nothing (its
 `cause` says whether the gatekeeper refused it or the model service could not be used, and so does the line it renders).
 With a memory store (default: none, and then every request is what it always was) the plan-mode writer is shown what the
-NPCs on stage recall, a committed turn records what they witnessed and were told (`theseed.session.memory`), and when the
-world's day ends their memories are consolidated; the planner never sees memory.
+NPCs on stage recall, a committed turn records what they witnessed and were told (`theseed.session.memory`), and a
+world's day that ended is consolidated at the start of the next turn or wait, after the world save of what ended it; the
+planner never sees memory.
 """
 
 from .engine import DISCARDED_TURN, SERVICE_UNAVAILABLE_TURN, Session, TurnResult
