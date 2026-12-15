@@ -4,26 +4,30 @@
 #   server/run_linux.sh [--protect-data] PACKS CONFIG DATA   (or SEED_PACKS, SEED_CONFIG, SEED_DATA; arguments win)
 #   server/run_linux.sh down                                 (stop and remove the container)
 #
-# PACKS is the world-pack root (read only at /packs), CONFIG a directory that may hold server.json (read only at /config),
-# DATA the one writable directory (/data: the token, later the saves). Each is given as an absolute path without a ..
-# component, and all three must already exist: every missing or refused one is listed and nothing is started. A path
-# holding a line feed or a carriage return, as given or in any component of what it resolves to (links followed), is
-# refused: a line break there would not survive as one path. DATA may
-# neither lie inside PACKS or CONFIG nor hold one of them (compared by what each directory and every directory above it
-# is, its device and inode, never by how it is spelled: another mount of the same directory is that directory): through
-# the writable /data the container could change what it may only read. DATA keeps the token, so it must be yours alone:
-# a DATA that its group or others may enter or read (mode & 077) is refused with the one chmod that fixes it, and
-# --protect-data runs that chmod first (after every check above). The image is built from this checkout when it is not
-# there yet (SEED_IMAGE names it), the container runs as you (so the token is yours to read), or as SEED_UID:SEED_GID
-# when they are given, and never as root: run as root, the script needs SEED_UID and SEED_GID, neither 0. It is
-# published on 127.0.0.1:SEED_PORT (default 8765; 1 to 65535 in ASCII digits without a leading zero, anything else is
-# refused before anything is looked at); once it is healthy the token's fingerprint is printed with where to
-# read the token itself, and otherwise where its log is, nothing of the token (it may have refused one others could
-# read, which must never be used again). The fingerprint is printed only for a token file that holds the token alone,
-# as the server takes it (32 to 256 of A-Z, a-z, 0-9, _ and -, nothing around it, not even a line end), so it is
-# always the one the server's log shows; any other file is the script's failure, with nothing of it shown. Every docker compose call names the bundle's compose.env as its env file, so
-# a .env beside compose.yaml is never read (it could set the user to root or rename the project). `down` runs docker
-# compose down --remove-orphans: it needs none of the three directories, which may be gone by then.
+# PACKS is the world-pack root (read only at /packs), CONFIG a directory that may hold server.json (read only at
+# /config), DATA the one writable directory (/data: the token, later the saves). Each is given as an absolute path
+# without a .. component, and all three must already exist: every missing or refused one is listed and nothing is
+# started. A path holding a line feed or a carriage return, as given or in any component of what it resolves to (links
+# followed), is refused: a line break there would not survive as one path. DATA may neither lie inside PACKS or CONFIG
+# nor hold one of them (compared by what each directory and every directory above it is, its device and inode, never
+# by how it is spelled: another mount of the same directory is that directory): through the writable /data the
+# container could change what it may only read. DATA keeps the token, so it must be yours alone: a DATA that its group
+# or others may enter or read (mode & 077) is refused with the one chmod that fixes it, and --protect-data runs that
+# chmod first (after every check above), on the directory that was looked at: in a subshell whose working directory it
+# is, its device and inode checked, and only while its name still leads to it (a link or another directory put in its
+# place meanwhile is neither changed nor started, and is reported). (On Linux an access control list gives others no
+# more than the group letters of the mode show.) The image is built from this checkout when it is not there yet
+# (SEED_IMAGE names it), the container runs as you (so the token is yours to read), or as SEED_UID:SEED_GID when they
+# are given, and never as root: run as root, the script needs SEED_UID and SEED_GID, neither 0. It is published on
+# 127.0.0.1:SEED_PORT (default 8765; 1 to 65535 in ASCII digits without a leading zero, anything else is refused
+# before anything is looked at); once it is healthy the token's fingerprint is printed with where to read the token
+# itself, and otherwise where its log is, nothing of the token (it may have refused one others could read, which must
+# never be used again). The fingerprint is printed only for a token file that holds the token alone, as the server
+# takes it (32 to 256 of A-Z, a-z, 0-9, _ and -, nothing around it, not even a line end), so it is always the one the
+# server's log shows; any other file is the script's failure, with nothing of it shown. Every docker compose call
+# names the bundle's compose.env as its env file, so a .env beside compose.yaml is never read (it could set the user
+# to root or rename the project). `down` runs docker compose down --remove-orphans: it needs none of the three
+# directories, which may be gone by then.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 REPO=$(dirname "$HERE")
@@ -248,20 +252,72 @@ open_to_others() {
         *) return 1 ;;
     esac
 }
+# On Linux an access control list can give others no more than the group letters of the mode show (its mask), so the
+# mode says it all here (run_mac.sh reads macOS's lists, which the mode does not show).
+has_acl() {     # has_acl PATH
+    return 1
+}
+# A secrets directory or token that an access control list may open to others is never repaired, --protect-data
+# included: the token there may be known to them already. It is refused with the command that deletes the secrets
+# directory; the next start makes a new token, yours alone.
+for path in "$SEED_DATA/secrets" "$SEED_DATA/secrets/token"; do
+    if [ -e "$path" ] && has_acl "$path"; then
+        printf '%s: %s has an access control list that may let others read or change it, so the token may be known to them already; nothing was started.\n' \
+            "$NAME" "$path" >&2
+        printf 'A secrets directory or token that lets others in is never repaired or used again, --protect-data included. Delete the secrets directory with this command; a new token, yours alone, is made on the next start:\n  rm -rf %s\n' \
+            "$(quote "$SEED_DATA/secrets")" >&2
+        exit 2
+    fi
+done
 fix="chmod 700 $(quote "$SEED_DATA")"
-if open_to_others "$(mode "$SEED_DATA")"; then
+acl=0
+if has_acl "$SEED_DATA"; then
+    acl=1
+    fix="chmod -N $(quote "$SEED_DATA") && $fix"
+fi
+if [ "$acl" = 1 ] || open_to_others "$(mode "$SEED_DATA")"; then
     if [ "$protect" = 0 ]; then
-        printf '%s: %s can be entered or read by its group or by others (%s), and the token is kept there; nothing was started.\n' \
-            "$NAME" "$SEED_DATA" "$(mode "$SEED_DATA")" >&2
+        if [ "$acl" = 1 ]; then
+            printf '%s: %s has an access control list that may let others in whatever its mode says, and the token is kept there; nothing was started.\n' \
+                "$NAME" "$SEED_DATA" >&2
+        else
+            printf '%s: %s can be entered or read by its group or by others (%s), and the token is kept there; nothing was started.\n' \
+                "$NAME" "$SEED_DATA" "$(mode "$SEED_DATA")" >&2
+        fi
         printf 'Make it yours alone with this one command, or run again with --protect-data:\n  %s\n' "$fix" >&2
         exit 2
     fi
-    chmod 700 "$SEED_DATA" || { echo "$NAME: $fix failed; nothing was started" >&2; exit 2; }
-    if open_to_others "$(mode "$SEED_DATA")"; then
-        echo "$NAME: $SEED_DATA is still open to others after $fix; nothing was started" >&2
-        exit 2
+    # The change is made to the directory that was looked at, by itself, never by its name again: in a subshell whose
+    # working directory it is (its device and inode those compared with the other mounts), on `.`; and its name must
+    # still lead to it afterwards, since the name is what is mounted.
+    made=$(
+        cd "$SEED_DATA" 2>/dev/null || { echo changed; exit 0; }
+        [ "$(identity . 2>/dev/null)" = "$data_id" ] || { echo changed; exit 0; }
+        if [ "$acl" = 1 ]; then
+            chmod -N . || { echo failed; exit 0; }
+        fi
+        chmod 700 . || { echo failed; exit 0; }
+        if has_acl . || open_to_others "$(mode .)"; then
+            echo open
+            exit 0
+        fi
+        echo made
+    )
+    if [ "$made" = made ] && [ "$(identity "$SEED_DATA" 2>/dev/null)" != "$data_id" ]; then
+        made=changed
     fi
-    echo "$NAME: made $SEED_DATA yours alone: $fix"
+    case $made in
+        made) echo "$NAME: made $SEED_DATA yours alone: $fix" ;;
+        changed)
+            echo "$NAME: $SEED_DATA changed while it was being made yours alone (it is not the directory that was looked at); nothing was started" >&2
+            exit 2 ;;
+        open)
+            echo "$NAME: $SEED_DATA is still open to others after $fix; nothing was started" >&2
+            exit 2 ;;
+        *)
+            echo "$NAME: $fix failed; nothing was started" >&2
+            exit 2 ;;
+    esac
 fi
 need_docker
 

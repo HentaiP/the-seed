@@ -253,7 +253,16 @@ The directories can also come from `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` (
    ```
 
    With `--protect-data` the script runs that command first: `run_linux.sh: made /path/to/data yours alone: chmod 700
-   '/path/to/data'`. On Windows (Docker Desktop, where a file the container writes takes the folder's access list),
+   '/path/to/data'`. It changes the directory that was looked at, by itself: in a subshell whose working directory it
+   is (its device and inode those compared with the other mounts), on `.`, and only while its name still leads to it
+   afterwards, since the name is what is mounted; a link or another directory put in its place is neither changed nor
+   started (`run_linux.sh: /path/to/data changed while it was being made yours alone (it is not the directory that was
+   looked at); nothing was started`). On macOS, where an access control list can let others in without the mode
+   showing it, `run_mac.sh` also refuses a data directory whose list has an allow entry (`ls -le`; deny entries alone,
+   such as the `everyone deny delete` of a home folder's own folders, let no one in), with `chmod -N '<data>' && chmod
+   700 '<data>'`, which `--protect-data` runs the same careful way; a `secrets` folder or token with such a list is
+   never repaired, only refused with `rm -rf '<data>/secrets'`. On Linux an access control list can give others no
+   more than the mode's group letters show. On Windows (Docker Desktop, where a file the container writes takes the folder's access list),
    `run_windows.ps1` first refuses a Data folder, `secrets` folder or token that is a junction or a link (any reparse
    point, the data directory itself included: it could send the look, or the repair, anywhere; nothing it leads to is
    read or changed), and one owned by anyone but you, SYSTEM or Administrators (an owner can let anyone in). Then it

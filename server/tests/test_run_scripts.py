@@ -106,6 +106,30 @@ answer(99, err=["stand-in docker: unexpected call " + " ".join(argv)])
 '''.replace("TOKEN)", repr(TOKEN) + ")")
 
 
+ACL_STANDIN = r'''
+import json, os, subprocess, sys
+# stand-ins for macOS's `ls -e` and `chmod -N` where the real ones have no such option: the access control list of each
+# path is what the state file gives it
+command, real, state, args = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+acls = json.loads(open(state, encoding="utf-8").read())
+paths = [a for a in args if not a.startswith("-")]
+if command == "chmod" and args[:1] == ["-N"]:
+    for path in paths:
+        acls.pop(os.path.realpath(path), None)
+    open(state, "w", encoding="utf-8").write(json.dumps(acls))
+    sys.exit(0)
+if command == "ls" and any(a.startswith("-") and "e" in a for a in args):
+    args = [a.replace("e", "") if a.startswith("-") else a for a in args]
+    done = subprocess.run([real, *args], capture_output=True)
+    sys.stdout.buffer.write(done.stdout)
+    for path in paths:
+        for entry in acls.get(os.path.realpath(path), []):
+            print(entry)
+    sys.exit(done.returncode)
+os.execv(real, [real, *args])
+'''
+
+
 def calls_of(state: Path) -> list[dict]:
     log = state / "calls.jsonl"
     return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
@@ -459,6 +483,155 @@ class ShellScript(ScriptCase):
         self.check_started(code, out, err, calls)
         self.assertEqual(self.mode(), 0o700)
         self.assertIn("made " + os.path.realpath(self.dirs["data"]) + " yours alone: chmod 700", out)
+
+    def stand_in(self, name: str, body: str) -> None:
+        """A stand-in for the command `name`, first on PATH: a shell script whose body runs the real one as "$REAL"."""
+        real = shutil.which(name)
+        script = self.state / name
+        script.write_text(f'#!/bin/sh\nREAL={real}\n{body}\n', encoding="utf-8")
+        script.chmod(0o755)
+        self.addCleanup(lambda: script.unlink(missing_ok=True))
+
+    def test_protect_data_changes_the_directory_that_was_looked_at_or_nothing(self):
+        """--protect-data changes the data directory that was looked at, by itself (the working directory of the
+        change, its device and inode checked), never by its name again: a link or another directory put in its place
+        meanwhile (here, by a chmod that swaps it before it runs) is neither changed nor started, and is reported."""
+        data = self.dirs["data"]
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        before = self.root / "data-before"
+        swap = f'[ -e "{before}" ] || {{ mv "{data}" "{before}" && '
+        cases = {        # label -> (the command whose stand-in swaps it, its body, the mode the original then has)
+            "a link to another directory, while it is changed":
+                ("chmod", swap + f'ln -s "{elsewhere}" "{data}"; }}\nexec "$REAL" "$@"', 0o700),
+            "another directory, while it is changed":
+                ("chmod", swap + f'mkdir "{data}" && "$REAL" 755 "{data}"; }}\nexec "$REAL" "$@"', 0o700),
+            "another directory, before it is changed":     # the last look at its mode, then the swap
+                ("ls", f'"$REAL" "$@"; status=$?\nif [ "$2" = "{os.path.realpath(data)}" ]; then '
+                       + swap + f'mkdir "{data}" && chmod 755 "{data}"; }}; fi\nexit $status', 0o755),
+        }
+        for label, (command, body, original) in cases.items():
+            with self.subTest(label):
+                data.chmod(0o755)
+                elsewhere.chmod(0o755)
+                self.stand_in(command, body)
+                try:
+                    code, out, err, calls = self.run_script(self.protect_args(self.start_args()))
+                    self.assertEqual(code, 2, out + err)
+                    self.assertIn("changed while it was being made yours alone", err)
+                    self.assertIn("nothing was started", err)
+                    self.assertEqual(calls, [])
+                    self.assertEqual(stat.S_IMODE(elsewhere.stat().st_mode), 0o755)      # nothing else was changed
+                    self.assertEqual(stat.S_IMODE(before.stat().st_mode), original)     # only what was looked at
+                    if not data.is_symlink():
+                        self.assertEqual(stat.S_IMODE(data.stat().st_mode), 0o755)      # not what took its place
+                finally:
+                    (self.state / command).unlink()
+                    if before.exists():
+                        if data.is_symlink():
+                            data.unlink()
+                        elif data.exists():
+                            shutil.rmtree(data)
+                        before.rename(data)
+        data.chmod(0o755)
+        self.stand_in("chmod", 'exec "$REAL" "$@"')                                # the control: nothing swapped
+        code, out, err, calls = self.run_script(self.protect_args(self.start_args()), image="present")
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.mode(), 0o700)
+
+    # ------------------------------------------------------------------ macOS access control lists
+
+    def acls(self) -> str:
+        """Where access control lists come from: macOS's own (`chmod +a`), or, where ls has no -e (Linux), stand-ins for
+        macOS's `ls -e` (the entries a state file gives a path, after the line of the real ls) and `chmod -N` (which
+        empties them). run_mac.sh is the script that reads them."""
+        if self.script != "run_mac.sh":
+            self.skipTest("access control lists beyond the mode are macOS's")
+        if sys.platform == "darwin":
+            return "real"
+        state = self.state / "acls.json"
+        state.write_text("{}", encoding="utf-8")
+        helper = self.state / "acl_standin.py"
+        helper.write_text(ACL_STANDIN, encoding="utf-8")
+        for name in ("ls", "chmod"):
+            self.stand_in(name, f'exec "{sys.executable}" -B "{helper}" {name} "$REAL" "{state}" "$@"')
+        return "emulated"
+
+    def give_acl(self, kind: str, path: Path, rule: str = "allow") -> None:
+        """An entry that lets everyone read what `path` holds (or, with rule "deny", one that keeps everyone from
+        deleting it, as a home folder's own folders have)."""
+        rights = ("delete" if rule == "deny" else "list,search,readattr" if path.is_dir() else "read,readattr")
+        if kind == "real":
+            subprocess.run(["chmod", "+a", f"everyone {rule} {rights}", str(path)], check=True)
+            return
+        state = self.state / "acls.json"
+        acls = json.loads(state.read_text(encoding="utf-8"))
+        acls.setdefault(os.path.realpath(path), []).append(f" {len(acls.get(os.path.realpath(path), []))}: "
+                                                          f"group:everyone {rule} {rights}")
+        state.write_text(json.dumps(acls), encoding="utf-8")
+
+    def has_acl(self, kind: str, path: Path) -> bool:
+        if kind == "real":
+            return len(subprocess.run(["ls", "-lde", str(path)], capture_output=True, check=True).stdout.splitlines()) > 1
+        return bool(json.loads((self.state / "acls.json").read_text(encoding="utf-8")).get(os.path.realpath(path)))
+
+    def clear_acl(self, kind: str, path: Path) -> None:
+        if kind == "real":
+            subprocess.run(["chmod", "-N", str(path)], check=True)
+            return
+        state = self.state / "acls.json"
+        acls = json.loads(state.read_text(encoding="utf-8"))
+        acls.pop(os.path.realpath(path), None)
+        state.write_text(json.dumps(acls), encoding="utf-8")
+
+    def test_an_access_control_list_on_the_data_directory_is_refused_or_removed(self):
+        """On macOS an access control list can let others in whatever the mode says, and the mode does not show it: a
+        data directory with one is refused with the command that removes it and makes the mode 700, and
+        --protect-data runs that command (on the directory that was looked at) and starts. A list of deny entries
+        alone lets no one in: started as it is."""
+        kind = self.acls()
+        data = self.dirs["data"]
+        self.give_acl(kind, data, "deny")
+        code, out, err, _ = self.run_script(self.start_args(), image="present")
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue(self.has_acl(kind, data))                                  # left as it was
+        self.give_acl(kind, data)
+        fix = f"chmod -N '{os.path.realpath(data)}' && chmod 700 '{os.path.realpath(data)}'"
+        code, out, err, calls = self.run_script(self.start_args())
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("has an access control list", err)
+        self.assertIn("  " + fix + "\n", err)
+        self.assertEqual(calls, [])
+        self.assertTrue(self.has_acl(kind, data))                                  # nothing was changed
+        code, out, err, calls = self.run_script(self.protect_args(self.start_args()), image="present")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("made " + os.path.realpath(data) + " yours alone: " + fix, out)
+        self.assertFalse(self.has_acl(kind, data))
+        self.assertEqual(self.mode(), 0o700)
+
+    def test_a_secrets_directory_or_token_with_an_access_control_list_is_never_repaired(self):
+        """A secrets directory or token that an access control list may open to others is refused with the command
+        that deletes the secrets directory, --protect-data included, and nothing is changed: the token may be known to
+        others already."""
+        kind = self.acls()
+        secrets = self.dirs["data"] / "secrets"
+        secrets.mkdir(mode=0o700)
+        token = secrets / "token"
+        token.write_bytes(TOKEN)
+        token.chmod(0o600)
+        for path in (secrets, token):
+            for protect in (False, True):
+                with self.subTest(path=path.name, protect=protect):
+                    self.give_acl(kind, path)
+                    args = self.protect_args(self.start_args()) if protect else self.start_args()
+                    code, out, err, calls = self.run_script(args)
+                    self.assertEqual(code, 2, out + err)
+                    self.assertIn(f"{os.path.realpath(path)} has an access control list", err)
+                    self.assertIn(f"\n  rm -rf '{os.path.realpath(secrets)}'\n", err)
+                    self.assertEqual(calls, [])
+                    self.assertTrue(self.has_acl(kind, path))                       # never repaired
+                    self.assertEqual(token.read_bytes(), TOKEN)
+                    self.clear_acl(kind, path)
 
     def test_a_line_break_in_a_mount_path_starts_nothing(self):
         """A mount source, or a component of what it resolves to (a link followed), that holds a line feed or a

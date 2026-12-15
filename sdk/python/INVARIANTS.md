@@ -357,6 +357,24 @@ could break one must go through its choke point.
   refused and 4 accepted values, for each script), `ScriptCase.test_down_needs_no_port_either` (3 cases),
   `PowerShellScript.test_inherited_uid_and_gid_are_dropped_and_root_is_refused` (6 refused values; powershell.exe
   5.1).
+- **`--protect-data` changes the directory that was looked at, by itself.** On Linux and macOS the repair of the data
+  directory runs in a subshell whose working directory is that directory, once its device and inode are found to be
+  those compared with the other mounts, on `.` and never by its name again, and the start goes on only while the name
+  still leads to it (the name is what is mounted): a link or another directory put in its place before or during the
+  change is neither changed nor started, and is reported. Enforced at: `server/run_linux.sh` and `server/run_mac.sh`
+  (the `made=$( ... )` subshell and the identity check after it). Held by: `server/tests/test_run_scripts.py`
+  `ShellScript.test_protect_data_changes_the_directory_that_was_looked_at_or_nothing` (3 cases for each script, the
+  swap made by stand-ins for `chmod` and `ls`).
+- **On macOS an access control list is judged as the mode is.** `run_mac.sh` refuses a data directory whose access
+  control list has an allow entry (`ls -le`; deny entries alone let no one in), with `chmod -N` and `chmod 700` as the
+  fix that `--protect-data` runs the same careful way, and a secrets directory or token with such a list is never
+  repaired, only refused with the command that deletes the secrets directory. On Linux an access control list can give
+  others no more than the mode's group letters show, so the mode says it all. Enforced at: `server/run_mac.sh`
+  (`has_acl` and its two uses). Held by: `server/tests/test_run_scripts.py`
+  `RunScript_run_mac_sh.test_an_access_control_list_on_the_data_directory_is_refused_or_removed` (a list of deny
+  entries started as it is; an allow entry refused, then removed by `--protect-data`),
+  `.test_a_secrets_directory_or_token_with_an_access_control_list_is_never_repaired` (4 cases); real lists on macOS,
+  stand-ins for `ls -e` and `chmod -N` elsewhere.
 
 ## NPC memory and saves (`theseed.memory`, `theseed.session`, `seed play`)
 
