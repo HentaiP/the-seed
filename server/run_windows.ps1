@@ -8,11 +8,12 @@
 #
 # Packs is the world-pack root (read only at /packs), Config a directory that may hold server.json (read only at /config),
 # Data the one writable directory (/data: the token, later the saves). Each is given as an absolute path on a drive
-# (C:\...) without a .. component, and all three must already exist: every missing or refused one is listed and nothing
-# is started. Data may neither lie inside Packs or Config nor hold one of them (compared by what each directory and every
-# directory above it is, its volume and file id, never by how it is spelled: links, junctions, 8.3 names and other
-# mounts of one volume are that directory still): through the writable /data the container could change what it may
-# only read. Data keeps the token, and on Docker Desktop a file the container writes there takes the directory's own
+# (C:\...) without a .. component and without a line feed or carriage return, and all three must already exist: every
+# missing or refused one is listed and nothing is started. Data may neither lie inside Packs or Config nor hold one of
+# them (compared by what each directory and every directory above it is, its volume and file id, never by how it is
+# spelled: links, junctions, 8.3 names and other mounts of one volume are that directory still): through the writable
+# /data the container could change what it may only read. Data keeps the token, and on Docker Desktop a file the container
+# writes there takes the directory's own
 # access list, so Data must be yours alone, and so must Data\secrets and Data\secrets\token when they are there already.
 # Before any access list is read or changed, Data\secrets and its token must be what they say (a junction or another
 # reparse point there is refused: it could send the look, or the repair, anywhere), and Data, the secrets directory and
@@ -129,6 +130,8 @@ foreach ($mount in @(@("packs", $Packs, "SEED_PACKS"), @("config", $Config, "SEE
         $missing += "  ${label}: not given (-$label or $variable)"
     } elseif ($value -notmatch '^[A-Za-z]:[\\/]') {
         $refused += "  ${label}: $value is not an absolute path on a drive (C:\...)"
+    } elseif ($value -match '[\r\n]') {
+        $refused += "  ${label}: the path holds a line break (a line feed or carriage return)"
     } elseif (@($value -split '[\\/]' | Where-Object { $_ -match '^[. ]*\.[. ]*\.[. ]*$' }).Count -gt 0) {
         # .. itself, and what Windows reads as .. once it drops a name's trailing dots and spaces
         $refused += "  ${label}: $value has a .. component"
@@ -137,7 +140,7 @@ foreach ($mount in @(@("packs", $Packs, "SEED_PACKS"), @("config", $Config, "SEE
     }
 }
 if ($refused.Count -gt 0) {
-    [Console]::Error.WriteLine("${Name}: these mount sources are refused (each must be an absolute path without ..); nothing was started:")
+    [Console]::Error.WriteLine("${Name}: these mount sources are refused (each must be an absolute path without .. or a line break); nothing was started:")
     foreach ($line in $refused) { [Console]::Error.WriteLine($line) }
 }
 if ($missing.Count -gt 0) {

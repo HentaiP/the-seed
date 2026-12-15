@@ -396,6 +396,50 @@ class ShellScript(ScriptCase):
         self.assertEqual(self.mode(), 0o700)
         self.assertIn("made " + os.path.realpath(self.dirs["data"]) + " yours alone: chmod 700", out)
 
+    def test_a_line_break_in_a_mount_path_starts_nothing(self):
+        """A mount source, or a component of what it resolves to (a link followed), that holds a line feed or a
+        carriage return cannot be passed on as one path: the shell would drop a trailing line feed and resolve the
+        directory to another one. Refused, nothing changed, nothing started."""
+        packs, config = self.dirs["packs"], self.dirs["config"]
+        trailing = self.root / "data\n"
+        trailing.mkdir()
+        trailing.chmod(0o700)
+        carriage = self.root / "carriage\rreturn"
+        carriage.mkdir()
+        carriage.chmod(0o700)
+        middle = self.root / "mid\ndir"
+        middle.mkdir()
+        nested = middle / "data"
+        nested.mkdir()
+        nested.chmod(0o700)
+        real = self.root / "real\n"
+        real.mkdir()
+        real.chmod(0o700)
+        link = self.root / "alias"
+        link.symlink_to(real, target_is_directory=True)
+        cases = {
+            "a data directory whose name ends with a line feed":
+                self.mount_args(str(packs), str(config), str(trailing)),
+            "a carriage return in the name":
+                self.mount_args(str(packs), str(config), str(carriage)),
+            "a line feed in a directory above the data directory":
+                self.mount_args(str(packs), str(config), str(nested)),
+            "a pack directory whose name ends with a line feed":
+                self.mount_args(str(trailing), str(config), str(self.dirs["data"])),
+            "a link to a directory whose name ends with a line feed":
+                self.mount_args(str(packs), str(config), str(link)),
+            "a missing directory named with a line break":
+                self.mount_args(str(packs), str(config), str(self.root / "missing\n")),
+        }
+        for label, args in cases.items():
+            with self.subTest(label):
+                code, out, err, calls = self.run_script(self.protect_args(args))
+                self.assertEqual(code, 2, out + err)
+                self.assertIn("line break", err)
+                self.assertIn("nothing was started", err)
+                self.assertEqual(calls, [])
+                self.assertEqual(self.mode(), 0o700)
+
     def test_a_quote_in_the_data_path_is_quoted_in_the_fix(self):
         odd = self.root / "it's data"
         odd.mkdir(mode=0o755)
@@ -709,6 +753,18 @@ class PowerShellScript(ScriptCase):
                 code, _, err, calls = self.run_script([*self.start_args(), *args])
                 self.assertEqual(code, 2)
                 self.assertIn("must be a number other than 0 (root)", err)
+                self.assertEqual(calls, [])
+
+    def test_a_line_break_in_a_mount_path_starts_nothing(self):
+        for label, path in (("a line feed", str(self.dirs["data"]) + "\n"),
+                            ("a carriage return", str(self.dirs["data"]) + "\r")):
+            with self.subTest(label):
+                code, out, err, calls = self.run_script([], extra={"SEED_PACKS": str(self.dirs["packs"]),
+                                                                   "SEED_CONFIG": str(self.dirs["config"]),
+                                                                   "SEED_DATA": path})
+                self.assertEqual(code, 2, out + err)
+                self.assertIn("line break", err)
+                self.assertIn("nothing was started", err)
                 self.assertEqual(calls, [])
 
     def test_protect_data_does_not_go_with_down(self):

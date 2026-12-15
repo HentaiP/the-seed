@@ -138,3 +138,10 @@ could break one must go through its choke point.
   `theseed_server.app.Health._audit` (publication before completion) and `Health._done` (the only release). Held by:
   `server/seed-server/tests/test_server.py`
   `HealthBoundTests.test_a_completed_audit_is_never_a_stale_failure_to_a_concurrent_check`.
+- **A mount path is one path, exactly as it resolves.** A mount source holding a line feed or carriage return, as
+  given or in any component of its resolved path (links followed), is refused before anything is inspected or started;
+  the physical path is read with a trailing sentinel so a line feed at its end is never dropped by command
+  substitution and turned into a sibling path. Enforced at: `server/run_linux.sh` and `server/run_mac.sh` (`check`,
+  `physical`, the resolved-path loop), `server/run_windows.ps1` (mount source check). Held by:
+  `server/tests/test_run_scripts.py` `ShellScript.test_a_line_break_in_a_mount_path_starts_nothing` (a table of 6
+  cases) and `PowerShellScript.test_a_line_break_in_a_mount_path_starts_nothing`.

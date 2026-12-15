@@ -181,11 +181,12 @@ powershell -ExecutionPolicy Bypass -File server\run_windows.ps1 -Down
 The directories can also come from `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` (arguments win). Each script, in order:
 
 1. **Checks the three mount sources**: each must be an absolute path (on Windows one on a drive, `C:\...`) without a
-   `..` component, and an existing directory. Every refused or missing one is listed before it stops (exit 2, nothing
-   started):
+   `..` component and without a line feed or carriage return in any component of the path as given or as it resolves
+   (links followed: a shell would drop a trailing one and act on another directory), and an existing directory. Every
+   refused or missing one is listed before it stops (exit 2, nothing started):
 
    ```text
-   run_linux.sh: these mount sources are refused (each must be an absolute path without ..); nothing was started:
+   run_linux.sh: these mount sources are refused (each must be an absolute path without .. or a line break); nothing was started:
      packs: packs is not an absolute path
    run_linux.sh: these mount sources are missing; nothing was started:
      data: /path/to/no-data is not an existing directory

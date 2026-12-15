@@ -6,7 +6,9 @@
 #
 # PACKS is the world-pack root (read only at /packs), CONFIG a directory that may hold server.json (read only at /config),
 # DATA the one writable directory (/data: the token, later the saves). Each is given as an absolute path without a ..
-# component, and all three must already exist: every missing or refused one is listed and nothing is started. DATA may
+# component, and all three must already exist: every missing or refused one is listed and nothing is started. A path
+# holding a line feed or a carriage return, as given or in any component of what it resolves to (links followed), is
+# refused: a line break there would not survive as one path. DATA may
 # neither lie inside PACKS or CONFIG nor hold one of them (compared by what each directory and every directory above it
 # is, its device and inode, never by how it is spelled: another mount of the same directory is that directory): through
 # the writable /data the container could change what it may only read. DATA keeps the token, so it must be yours alone:
@@ -26,6 +28,9 @@ NAME=run_linux.sh
 IMAGE=${SEED_IMAGE:-the-seed/seed-server:0.1.0}
 ENV_FILE="$HERE/compose.env"     # the only env file compose reads: never a .env beside compose.yaml
 USAGE="usage: $NAME [--protect-data] PACKS CONFIG DATA | $NAME down"
+NL='
+'
+CR=$(printf '\r')     # the two characters no mount path may hold: $(...) drops a trailing line feed
 
 protect=0
 count=0
@@ -87,6 +92,10 @@ check() {     # check LABEL VALUE VARIABLE
         return 0
     fi
     case $2 in
+        *"$NL"*|*"$CR"*)
+            refused="${refused}  $1: the path holds a line break (a line feed or carriage return)
+"
+            return 0 ;;
         /*) ;;
         *)
             refused="${refused}  $1: $2 is not an absolute path
@@ -108,7 +117,7 @@ check packs "$PACKS" SEED_PACKS
 check config "$CONFIG" SEED_CONFIG
 check data "$DATA" SEED_DATA
 if [ -n "$refused" ]; then
-    printf '%s: these mount sources are refused (each must be an absolute path without ..); nothing was started:\n%s' \
+    printf '%s: these mount sources are refused (each must be an absolute path without .. or a line break); nothing was started:\n%s' \
         "$NAME" "$refused" >&2
 fi
 if [ -n "$missing" ]; then
@@ -118,9 +127,29 @@ if [ -n "$refused$missing" ]; then
     exit 2
 fi
 
-SEED_PACKS=$(cd "$PACKS" && pwd -P)
-SEED_CONFIG=$(cd "$CONFIG" && pwd -P)
-SEED_DATA=$(cd "$DATA" && pwd -P)
+# The physical path of each, with an x after it so that $(...) keeps a line feed at its end rather than dropping
+# it (the newline pwd ends its line with is taken off after the x); what is checked below is every component
+# of what each directory resolves to (links followed).
+physical() {     # physical DIR
+    cd "$1" && pwd -P && printf x
+}
+SEED_PACKS=$(physical "$PACKS")
+SEED_PACKS=${SEED_PACKS%x}
+SEED_PACKS=${SEED_PACKS%"$NL"}
+SEED_CONFIG=$(physical "$CONFIG")
+SEED_CONFIG=${SEED_CONFIG%x}
+SEED_CONFIG=${SEED_CONFIG%"$NL"}
+SEED_DATA=$(physical "$DATA")
+SEED_DATA=${SEED_DATA%x}
+SEED_DATA=${SEED_DATA%"$NL"}
+for pair in "packs=$SEED_PACKS" "config=$SEED_CONFIG" "data=$SEED_DATA"; do
+    case "${pair#*=}" in
+        *"$NL"*|*"$CR"*)        # nothing is passed on with a line break in it, nor cut back to a sibling
+            printf '%s: the resolved %s directory holds a line break (a line feed or carriage return), which no mount path can carry; nothing was started.\n' \
+                "$NAME" "${pair%%=*}" >&2
+            exit 2 ;;
+    esac
+done
 
 # DATA is the one writable mount: it may neither lie inside a read-only one nor hold one, or the container could change
 # the packs or the configuration through /data. Directories are compared by what they are, never by how they are
