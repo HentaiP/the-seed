@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Capture the fixtures of `run_compat.py` from a checkout of main (not this tree): its example pack is copied to
 `main/mistweir` (and, with `cases.INVALID_EDITS`, to `main/mistweir-invalid`), every case of `cases.CASES` is run with
-that checkout's entry points, and what each printed is written to `main/<case>.stdout`, `.stderr` and `.exit`; the
-commit the checkout is at goes to `main/SOURCE`. Run it only to capture main again (a new main), never to make this tree
-pass: what changed on purpose is listed in EXCEPTIONS.md instead.
+that checkout's entry points (a play against the scripted model of `scripted_model.py`, on 127.0.0.1; the capture
+stops when main asks it otherwise than its replies were written for), and what each printed is written to
+`main/<case>.stdout`, `.stderr` and `.exit`; the commit the checkout is at goes to `main/SOURCE`. Run it only to capture
+main again (a new main), never to make this tree pass: what changed on purpose is listed in EXCEPTIONS.md instead.
 
     git worktree add --detach /tmp/seed-main origin/main
     python tests/compat/capture_main.py /tmp/seed-main

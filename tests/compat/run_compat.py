@@ -28,6 +28,9 @@ import cases  # noqa: E402
 from theseed.core.text import dump_json  # noqa: E402
 
 TITLE_RE = re.compile(r"你是開源虛擬世界「(.+)」的文字潛行 GM。")
+RULES_NOTICE = "（引擎：本回合不符合世界規則，已作廢，世界狀態沒有改變。請換一個行動。）"
+SERVICE_NOTICE = "（引擎：模型服務暫時無法使用，本回合沒有進行，世界狀態沒有改變。）"
+MAIN_SERVICE_NOTE_RE = re.compile(r"（模型服務錯誤：HTTP Error (\d{3}): [^）\n]*）")
 OPENING = "【開場（區域作者撰寫）】"
 PLACES = "【本區地點】"
 FLAGS = "【目前可成立的旗標（名稱：條件）】"
@@ -83,6 +86,29 @@ def author_text_as_json(expected: tuple[bytes, bytes, int]) -> tuple[bytes, byte
     return "\n".join(lines).encode("utf-8"), err, code
 
 
+def service_failure_said_as_such(expected: tuple[bytes, bytes, int]) -> tuple[bytes, bytes, int]:
+    """What main printed, with a failed call to the model service named by its kind and status (`HTTPError, HTTP 503`)
+    instead of in the words of the service's status line, and a discarded turn whose last note is such a failure
+    (its last attempt never reached the model) given the notice that the service could not be used instead of the one
+    that the turn broke the world's rules."""
+    out, err, code = expected
+    lines, changed = out.decode("utf-8").split("\n"), 0
+    for i, line in enumerate(lines):
+        if line == RULES_NOTICE:
+            end = i + 1
+            while end < len(lines) and lines[end]:
+                end += 1
+            if end > i + 1 and MAIN_SERVICE_NOTE_RE.fullmatch(lines[end - 1]):
+                lines[i], changed = SERVICE_NOTICE, changed + 1
+    for i, line in enumerate(lines):
+        new = MAIN_SERVICE_NOTE_RE.sub(lambda found: f"（模型服務錯誤：HTTPError, HTTP {found.group(1)}）", line)
+        changed += new != line
+        lines[i] = new
+    if not changed:
+        raise Different("service-failure-said-as-such changes nothing of what main printed: the exception is stale")
+    return "\n".join(lines).encode("utf-8"), err, code
+
+
 def refused_at_start(case: cases.Case, expected, actual) -> None:
     """This tree refuses the command before it starts: exit 2, nothing on standard output, and on standard error the
     case's line (`case.says`), alone, or after the usage when it is a usage error (`seed_runtime.py: error: ...`), as
@@ -120,7 +146,7 @@ def usage_lists_new_options(case: cases.Case, expected, actual) -> None:
         raise Different("the usage is what main printed: the exception is stale")
 
 
-TRANSFORMS = {"author-text-as-json": author_text_as_json}
+TRANSFORMS = {"author-text-as-json": author_text_as_json, "service-failure-said-as-such": service_failure_said_as_such}
 CHECKS = {"negative-start-minute": refused_at_start, "negative-minutes-per-turn": refused_at_start,
           "finite-temperature": refused_at_start, "extra-body-checked-at-start": refused_at_start,
           "base-url-checked-at-start": refused_at_start, "no-text-model": refused_at_start,
@@ -145,7 +171,10 @@ def compare(case: cases.Case, places: dict) -> None:
     name = case.name
     expected = ((cases.FIXTURES / f"{name}.stdout").read_bytes(), (cases.FIXTURES / f"{name}.stderr").read_bytes(),
                 int((cases.FIXTURES / f"{name}.exit").read_text(encoding="utf-8")))
-    actual = cases.run(REPO, case, places)
+    try:
+        actual = cases.run(REPO, case, places)
+    except cases.AskedOtherwise as otherwise:      # main was asked for exactly these replies when it was captured
+        raise Different(str(otherwise)) from None
     checks = [CHECKS[e] for e in case.exceptions if e in CHECKS]
     for exception in case.exceptions:
         if exception in TRANSFORMS:

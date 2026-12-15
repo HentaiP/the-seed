@@ -110,8 +110,20 @@ could break one must go through its choke point.
   field, a base URL with credentials, and playing without a text model or with a script that cannot be read, where
   main ended in a traceback); the usage listing the options added since. An exception that no longer changes anything
   fails too. Enforced at: the entry points themselves (`theseed.cli.runtime`, `theseed.session.prompts`,
-  `theseed.pack.auditing`), held to fixtures captured from main. Held by: `tests/compat/run_compat.py` (24 cases,
-  fixtures `tests/compat/main/` from the commit in `main/SOURCE`).
+  `theseed.pack.auditing`), held to fixtures captured from main. Held by: `tests/compat/run_compat.py` (26 cases with
+  the two plays below, fixtures `tests/compat/main/` from the commit in `main/SOURCE`).
+- **A play prints what main printed.** Played from a `--script` against a scripted model (a server of the runner on
+  127.0.0.1 that answers the planner's and the writer's requests with the case's replies, in order: no request leaves
+  the machine, and no proxy of the environment is used), `kernel/runtime/seed_runtime.py` prints byte for byte what
+  main printed for the same actions and replies, with the planner and without it (`--no-plan`, with other options):
+  every command (`/time`, `/npcs`, `/quests`, `/flags`, `/help`, `/wait`, `/look`, `/quit`), a flag set, a plan, a
+  writer's flag and a flag left out refused, replies retried for their shape, for magic and for repeating the last
+  turn, names given by alias, blank and padded script lines; and it asks the model for exactly the replies main asked
+  for. The one difference is `service-failure-said-as-such` (a turn whose last attempt the model service failed says
+  so, and a failed call is named by its kind and status), applied as a rule. Enforced at: `theseed.cli.runtime.play`
+  and `handle_command`, with `theseed.session.engine` (`Session.act`, `TurnResult.render`) behind them. Held by:
+  `tests/compat/run_compat.py` cases `play` (17 requests: 10 to the planner, 7 to the writer) and `play_no_plan` (9 to
+  the writer), their fixtures captured from main against the same scripted model.
 
 ## Filesystem and reports (`theseed.fs`, `theseed.probe`, `theseed.mcp`)
 

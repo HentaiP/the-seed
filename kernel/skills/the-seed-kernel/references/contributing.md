@@ -18,7 +18,7 @@ scripts/seed_mcp.py, scripts/test_seed_mcp.py      the MCP entry point and its s
 scripts/validate_world.py, nexus_convert.py, generate_nexus_card.py   repository checks and tools
 server/                                            seed-server, its image, compose file, run scripts and tests
 tests/golden/                                      golden turns: run_golden.py, scenarios.py, adapter.py, mistweir/*.json
-tests/compat/                                      the legacy command line against main: run_compat.py, cases.py, capture_main.py, EXCEPTIONS.md, main/
+tests/compat/                                      the legacy command line against main: run_compat.py, cases.py, scripted_model.py, capture_main.py, EXCEPTIONS.md, main/
 templates/                                         the templates packs are written from
 kernel/skills/the-seed-kernel/                     this skill (tested by sdk/python/tests/test_skill_docs.py)
 .github/workflows/validate.yml                     CI
@@ -95,9 +95,12 @@ described in [server-and-docker.md](server-and-docker.md). Run a single test wit
 `python tests/compat/run_compat.py` runs the entry points main has (`kernel/runtime/seed_runtime.py`,
 `scripts/nexus_convert.py`) with main's arguments against main's example pack and compares what they print with what
 main printed (`tests/compat/main/`, captured from the commit in `main/SOURCE` by `capture_main.py`), byte for byte:
-`compat: 24 of 24 cases as main printed them`. The cases include the values of old options this tree refuses when a
+`compat: 26 of 26 cases as main printed them`. The cases include the values of old options this tree refuses when a
 command starts (a negative `--minutes-per-turn`, a `--temperature` that is not finite, an `--extra-body` that is not
-a JSON object, ...), so a change of what an old option takes is caught as well. The only differences allowed are the
+a JSON object, ...), so a change of what an old option takes is caught as well, and two plays of a `--script`, with
+and without the planner, against a scripted model (`scripted_model.py`: a server of the runner on 127.0.0.1 that
+answers each request with the case's next reply, so no request leaves the machine and no proxy is used); a play must
+ask the model for exactly the replies main asked for. The only differences allowed are the
 deliberate ones of `tests/compat/EXCEPTIONS.md`, each with its reason; the runner fails when one of them no longer
 changes anything. A
 change of what a legacy command prints is either undone or added there with its reason, in the same commit; the

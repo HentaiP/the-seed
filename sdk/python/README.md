@@ -119,7 +119,7 @@ sdk/python/check_install.sh python3          # 兩個全新的 venv：editable �
 python sdk/python/tests/test_import_direction.py
 python sdk/python/tests/test_fs.py           # 以及 sdk/python/tests/ 的其他 test_*.py，每個檔案各自執行
 python tests/golden/run_golden.py            # 黃金回合：mistweir 的腳本化回合，逐欄比對 tests/golden/mistweir/*.json
-python tests/compat/run_compat.py            # 相容：舊入口印出的內容與 main 逐位元組比對（刻意的差異見 tests/compat/EXCEPTIONS.md）
+python tests/compat/run_compat.py            # 相容：舊入口印出的內容與 main 逐位元組比對，含兩段對本機（127.0.0.1）腳本化模型的 --script 遊玩（刻意的差異見 tests/compat/EXCEPTIONS.md）
 ```
 
 測試全部離線：模型一律用 `Fake*` 或本機 `http.server` 樁（`test_llm_http.py` 對每一條網路規則各有一個測試）。黃金回合裡 `memory_*` 是開啟記憶的情境；其餘情境就是記憶關閉的引擎，它們的檔案不得改變。
