@@ -698,6 +698,23 @@ class CommitPointTests(unittest.TestCase):
                 s.advance(1)
                 self.assertEqual(len(s.memory_reports), waited + 1)
 
+    def test_a_session_resumed_without_a_save_consolidates_a_day_when_it_ends(self):
+        """A session set to an in-memory snapshot by `Session.resume` alone, with no save of its own: a day that ends
+        after the resume is consolidated at the first look after it, at the minute that look sees (95), as any session
+        without a save always did; no world save is waited for."""
+        store = InMemoryStore(policy=TierPolicy({FERRY: "COMPANION"}))
+        store.record(MemoryEvent(FERRY, 30, 1, "told", "utterance", "玩家說：「小芮你好。」", importance=IMPORTANCE_TOLD))
+        snapshot = World(ZONE, seed=7, start_minute=85).snapshot()
+        s = Session(World(ZONE, seed=7), FakeText([]), memory=store, minutes_per_turn=10)
+        self.assertEqual(s.resume(snapshot, 1), [])
+        while s.world.minute < 185:
+            self.assertEqual(s.advance(10), [])
+        self.assertEqual(s.advance(2), [])                              # 185 → 187
+        self.assertEqual(s.world.minute, 187)
+        headings = [line for line in store.log(FERRY).splitlines() if line.startswith("## 整理：")]
+        self.assertEqual(headings, ["## 整理：世界時間第 95 分"])
+        self.assertEqual([r.status for r in s.memory_reports], ["consolidated", "skipped"])
+
 
 class OwedDayTests(unittest.TestCase):
     """A day that ended in the last turn or wait before a save is consolidated at the start of the next turn or wait of

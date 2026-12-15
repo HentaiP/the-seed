@@ -453,7 +453,6 @@ class Session:
         self.last_outcome, self.last_plan, self._recalled = None, None, []
         day = self.world.phase()[2]
         self._day = day if consolidated_day is None else min(consolidated_day, day)
-        self.saved(self.world.minute)       # this session rests on a save: its world minute is one that succeeded
         return self.rewind_memory(turn)
 
     def _violation(self, text: str, prev: str) -> str | None:

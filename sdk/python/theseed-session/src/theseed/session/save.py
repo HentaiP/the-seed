@@ -188,9 +188,10 @@ class SaveGame:
 
     def resume(self, session, lock: dict, *, accept_pack_change: bool = False) -> list[str]:
         """Set `session` to the saved state (`Session.resume`: its memory brought back to the save's turn, the days after
-        the save's `consolidated_day` owed); the warnings of an accepted pack change, then the notes of the memory. A
-        changed pack raises PackChanged unless `accept_pack_change`; a snapshot that does not fit the zone raises
-        SaveError (and nothing changes, the memory included)."""
+        the save's `consolidated_day` owed); the saved world minute counts as one that succeeded (`Session.saved`). The
+        warnings of an accepted pack change, then the notes of the memory. A changed pack raises PackChanged unless
+        `accept_pack_change`; a snapshot that does not fit the zone raises SaveError (and nothing changes, the memory
+        included)."""
         save = self.read()
         changes = lock_changes(save["pack"], lock)
         snapshot = save["world"]
@@ -209,5 +210,8 @@ class SaveGame:
             notes = session.resume(snapshot, save["turn"], save.get(DAY_KEY))
         except ValueError as failure:
             raise SaveError(f"the save does not fit this zone: {failure}") from None
+        saved = getattr(session, "saved", None)
+        if saved is not None:
+            saved(session.world.minute)
         self.turn = save["turn"]
         return warnings + list(notes or [])
