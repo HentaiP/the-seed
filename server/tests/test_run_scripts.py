@@ -143,7 +143,7 @@ class ScriptCase(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="seed-run-")
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(os.path.realpath(tmp.name))     # its final path: what the scripts resolve every mount to
         self.dirs = {name: self.root / name for name in ("packs", "config", "data")}
         for path in self.dirs.values():
             path.mkdir()
@@ -781,6 +781,15 @@ def icacls(*args: str) -> None:
     subprocess.run(["icacls", *args], capture_output=True, check=True)
 
 
+def short_path(path: Path) -> str | None:
+    """The 8.3 form of `path`, or None when the volume makes no short names."""
+    import ctypes
+    buffer = ctypes.create_unicode_buffer(32768)
+    if not ctypes.windll.kernel32.GetShortPathNameW(str(path), buffer, 32768):
+        return None
+    return buffer.value
+
+
 def readers(path: Path) -> set[str]:
     """The SIDs of the Allow entries of `path`'s access list."""
     literal = str(path).replace("'", "''")
@@ -844,7 +853,7 @@ class PowerShellScript(ScriptCase):
 
     @staticmethod
     def docker_path(path: Path) -> str:
-        full = str(path)            # as given (the script resolves nothing further: no long names for 8.3 ones)
+        full = os.path.realpath(path)         # the final path: links, junctions and 8.3 names resolved
         return "/" + full[0].lower() + "/" + full[3:].replace("\\", "/")
 
     def test_it_starts_with_the_directories_as_docker_desktop_shares_them(self):
@@ -852,6 +861,53 @@ class PowerShellScript(ScriptCase):
         up = self.check_started(code, out, err, calls)
         for key in ("packs", "config", "data"):
             self.assertEqual(up["env"][f"SEED_{key.upper()}"], self.docker_path(self.dirs[key]))
+
+    def test_each_mount_is_the_final_path_of_the_directory_that_was_checked(self):
+        """Each mount is handed to compose as the final path of the directory that was checked (links, junctions, 8.3
+        names and the trailing dots and spaces Windows drops all resolved), never as it was given: a directory literally
+        named with a trailing dot, beside the one Windows reads for that name, is never what is mounted. A final path
+        that holds a name ending with a dot or a space, which Windows and Docker Desktop read differently, is refused."""
+        packs, config, data = (self.dirs[k] for k in ("packs", "config", "data"))
+        literal = "\\\\?\\" + str(self.root / "data.")             # only \\?\ reaches it: Windows drops the dot
+        os.mkdir(literal)
+        self.addCleanup(shutil.rmtree, literal, True)
+        icacls(literal, "/grant", f"*{EVERYONE}:(OI)(CI)R")         # were it looked at, the start would stop
+        alias = self.alias(packs)                                       # a junction to packs
+        cases = {"as given": (packs, config, str(data)),
+                 "a trailing dot": (packs, config, str(data) + "."),
+                 "a trailing space": (packs, config, str(data) + " "),
+                 "a dot and a space": (packs, config, str(data) + ". ."),
+                 "forward slashes": (packs, config, str(data).replace("\\", "/")),
+                 "packs through a junction": (alias, config, str(data))}
+        short = short_path(data)
+        if short and short.lower() != str(data).lower():
+            cases["an 8.3 name"] = (packs, config, short)
+        for label, (p, c, d) in cases.items():
+            with self.subTest(label):
+                code, out, err, calls = self.run_script(self.mount_args(str(p), str(c), d), image="present")
+                self.assertEqual(code, 0, out + err)
+                env = calls[-3]["env"]
+                self.assertEqual([env["SEED_PACKS"], env["SEED_CONFIG"], env["SEED_DATA"]],
+                                 [self.docker_path(x) for x in (packs, config, data)])
+        weird = "\\\\?\\" + str(self.root / "weird.")
+        os.mkdir(weird)
+        os.mkdir(weird + "\\data")
+        self.addCleanup(shutil.rmtree, weird, True)
+        link = self.root / "weird-link"
+        try:
+            os.symlink(weird, link, target_is_directory=True)
+        except OSError:
+            with self.subTest("a link to a name ending with a dot"):
+                self.skipTest("a directory link cannot be made here (it needs the symbolic link privilege)")
+            return
+        for label, args in (("packs through a link to a name ending with a dot", (str(link), str(config), str(data))),
+                            ("data below such a link", (str(packs), str(config), str(link / "data")))):
+            with self.subTest(label):
+                code, out, err, calls = self.run_script(self.mount_args(*args), image="present")
+                self.assertEqual(code, 2, out + err)
+                self.assertIn("holds a name that ends with a dot or a space", err)
+                self.assertIn("nothing was started", err)
+                self.assertEqual(calls, [])
 
     def test_a_data_directory_others_can_read_starts_nothing(self):
         for sid in (USERS, AUTHENTICATED, EVERYONE):                    # an entry of the directory's own

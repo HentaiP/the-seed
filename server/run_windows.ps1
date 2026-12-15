@@ -28,7 +28,10 @@
 # image's own user (10001:10001, set explicitly), or as -Uid/-Gid when they are given (neither may be 0, root):
 # SEED_UID and SEED_GID
 # inherited from the environment are not used, and every docker compose call names the bundle's compose.env as its env
-# file, so a .env beside compose.yaml is never read. The paths are handed to Docker Desktop as /c/... (C:\... converted).
+# file, so a .env beside compose.yaml is never read. Each mount is handed to Docker Desktop as the final path of the
+# directory that was checked, read from an open handle of it (links, junctions, 8.3 names and the trailing dots and
+# spaces Windows drops all resolved), never as given, in its /c/... form; a final path that is not on a drive, or that
+# holds a name ending with a dot or a space (Windows and Docker Desktop read such a name differently), is refused.
 # The image is built from this checkout when it is not there yet (SEED_IMAGE names it), the container is published on
 # 127.0.0.1:SEED_PORT (default 8765; 1 to 65535 in ASCII digits without a leading zero, anything else is refused before
 # anything is looked at); once it is healthy the token's fingerprint is printed with where to read the token
@@ -229,9 +232,29 @@ function Get-Chain([string]$Path) {
     }
 }
 
+function Resolve-Mount([string]$Path) {
+    # The final path of the directory $Path names, as a drive path (C:\...), read from an open handle of it: links,
+    # junctions and 8.3 names resolved, and the trailing dots and spaces Windows drops dropped. That path is what is
+    # checked below and what is mounted, never $Path as given: Docker Desktop reads a name as it is written, so a
+    # trailing dot or space Windows drops would name another directory there. A final path that is not on a drive, or
+    # that holds a name ending with a dot or a space (which Windows and Docker Desktop read differently), is refused.
+    $final = Get-FinalPath $Path
+    if ($final -notmatch '\A\\\\\?\\([A-Za-z]:\\.*)\z') {
+        Stop-Script "$Path is not on a drive (its final path is $final): Docker Desktop shares C:\... paths; nothing was started"
+    }
+    $drive = $Matches[1]
+    if (@($drive.Substring(3).Split('\') | Where-Object { $_ -match '[. ]\z' }).Count -gt 0) {
+        Stop-Script "the final path of $Path, $drive, holds a name that ends with a dot or a space, which Windows and Docker Desktop read differently; nothing was started"
+    }
+    return $drive
+}
+
+# Each mount as the final path of what it names (`Resolve-Mount`), and the identity chain of that path.
+$finals = @{}
 $chains = @{}
 foreach ($mount in @(@("packs", $Packs), @("config", $Config), @("data", $Data))) {
-    $chains[$mount[0]] = Get-Chain (Resolve-Path -LiteralPath $mount[1]).ProviderPath
+    $finals[$mount[0]] = Resolve-Mount (Resolve-Path -LiteralPath $mount[1]).ProviderPath
+    $chains[$mount[0]] = Get-Chain $finals[$mount[0]]
 }
 $overlap = $false
 foreach ($mount in @(@("packs", $Packs), @("config", $Config))) {
@@ -258,7 +281,10 @@ $env:SEED_UID = $ids["SEED_UID"]
 $env:SEED_GID = $ids["SEED_GID"]
 
 # Data keeps the token: nobody but you, SYSTEM and Administrators may read or change it, what it holds, or the token.
-$DataPath = (Resolve-Path -LiteralPath $Data).ProviderPath
+# Everything below is about the data directory's final path, the one that is mounted; the path as given is looked at
+# once more only to refuse a data directory that is itself a junction or a link.
+$DataGiven = (Resolve-Path -LiteralPath $Data).ProviderPath
+$DataPath = $finals["data"]
 $Me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $Grants = @("*${Me}:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F")
 $SecretsPath = Join-Path $DataPath "secrets"
@@ -281,10 +307,10 @@ function Assert-NoReparsePoint {
     # On the way from Data to the token, the data directory itself, the secrets directory and the token must be what
     # they say: a junction or a link (any reparse point) at any of them could send the look at an access list, or its
     # repair, anywhere. Nothing it leads to is looked at or changed.
-    foreach ($path in @($DataPath, $SecretsPath, $TokenPath)) {
+    foreach ($path in @($DataGiven, $DataPath, $SecretsPath, $TokenPath)) {
         $attributes = Get-Attributes $path
         if ($null -ne $attributes -and ($attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
-            if ($path -eq $DataPath) {
+            if ($path -eq $DataGiven -or $path -eq $DataPath) {
                 Stop-Script "$path is a junction or a link (a reparse point): what it leads to is neither looked at nor changed. Give the data directory as a directory of its own; nothing was started"
             }
             Stop-Script "$path is a junction or a link (a reparse point): what it leads to is neither looked at nor changed. Remove it (the server makes what it needs there); nothing was started"
@@ -416,15 +442,14 @@ if ($exposed.Count -gt 0) {               # only the data directory can be here 
 Assert-Docker
 
 function ConvertTo-DockerPath([string]$Path) {
-    # C:\Users\me\packs -> /c/Users/me/packs: the form Docker Desktop shares a Windows drive under
-    $full = (Resolve-Path -LiteralPath $Path).ProviderPath
-    if ($full -notmatch '^([A-Za-z]):\\?(.*)$') { Stop-Script "$Path is not on a drive letter; Docker Desktop shares C:\... paths" }
+    # C:\Users\me\packs -> /c/Users/me/packs: the form Docker Desktop shares a Windows drive under, of a final path
+    if ($Path -notmatch '^([A-Za-z]):\\?(.*)$') { Stop-Script "$Path is not on a drive letter; Docker Desktop shares C:\... paths" }
     return "/" + $Matches[1].ToLower() + "/" + ($Matches[2] -replace '\\', '/')
 }
 
-$env:SEED_PACKS = ConvertTo-DockerPath $Packs
-$env:SEED_CONFIG = ConvertTo-DockerPath $Config
-$env:SEED_DATA = ConvertTo-DockerPath $Data
+$env:SEED_PACKS = ConvertTo-DockerPath $finals["packs"]
+$env:SEED_CONFIG = ConvertTo-DockerPath $finals["config"]
+$env:SEED_DATA = ConvertTo-DockerPath $finals["data"]
 $env:SEED_PORT = $Port
 $env:SEED_IMAGE = $Image
 

@@ -272,10 +272,16 @@ could break one must go through its choke point.
 - **A mount path is one path, exactly as it resolves.** A mount source holding a line feed or carriage return, as
   given or in any component of its resolved path (links followed), is refused before anything is inspected or started;
   the physical path is read with a trailing sentinel so a line feed at its end is never dropped by command
-  substitution and turned into a sibling path. Enforced at: `server/run_linux.sh` and `server/run_mac.sh` (`check`,
-  `physical`, the resolved-path loop), `server/run_windows.ps1` (mount source check). Held by:
+  substitution and turned into a sibling path. On Windows each mount is the final path of the directory that was
+  checked, read from an open handle of it (links, junctions, 8.3 names and the trailing dots and spaces Windows drops
+  all resolved), and that path, never the one given, is what is checked and what compose gets; a final path that is
+  not on a drive, or that holds a name ending with a dot or a space (which Windows and Docker Desktop read
+  differently), is refused. Enforced at: `server/run_linux.sh` and `server/run_mac.sh` (`check`, `physical`, the
+  resolved-path loop), `server/run_windows.ps1` (mount source check, `Resolve-Mount`). Held by:
   `server/tests/test_run_scripts.py` `ShellScript.test_a_line_break_in_a_mount_path_starts_nothing` (a table of 6
-  cases) and `PowerShellScript.test_a_line_break_in_a_mount_path_starts_nothing`.
+  cases), `PowerShellScript.test_a_line_break_in_a_mount_path_starts_nothing` and
+  `PowerShellScript.test_each_mount_is_the_final_path_of_the_directory_that_was_checked` (8 cases, an 8.3 name where
+  the volume makes them; powershell.exe 5.1).
 - **Access lists are changed only on the data directory that was inspected.** The data directory itself, `secrets` and
   the token are refused when any of them is a reparse point before any access list is read; a foreign-owned or exposed
   `secrets` directory or token is never repaired, only refused with the command that deletes `secrets`; `-ProtectData`

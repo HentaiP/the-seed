@@ -278,10 +278,12 @@ The directories can also come from `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` (
    (`Remove-Item -LiteralPath "<data>\secrets" -Recurse -Force`); the next start makes a new token, yours alone.
 3. Builds the image from this checkout when `SEED_IMAGE` (default `the-seed/seed-server:0.1.0`) is not there yet.
 4. Runs `docker compose -f server/compose.yaml --env-file server/compose.env up -d` (port `SEED_PORT`, default 8765;
-   on Windows the paths become the `/c/...` form Docker Desktop shares) and waits for the health check. Once the
-   container is healthy it prints the token's fingerprint and where to read it. Otherwise (`unhealthy`, or the
-   container gone) it shows nothing of the token, which the server may have refused, only where the server's log is,
-   and exits 1:
+   on Windows each path becomes the final path of the directory that was checked, read from an open handle of it
+   (links, junctions, 8.3 names and the trailing dots and spaces Windows drops resolved), never the path as given, in
+   the `/c/...` form Docker Desktop shares; a final path that is not on a drive or that holds a name ending with a dot
+   or a space is refused) and waits for the health check. Once the container is healthy it prints the token's
+   fingerprint and where to read it. Otherwise (`unhealthy`, or the container gone) it shows nothing of the token,
+   which the server may have refused, only where the server's log is, and exits 1:
 
    ```text
    the server did not become healthy; see its log: docker compose -f /path/to/server/compose.yaml --env-file /path/to/server/compose.env logs
