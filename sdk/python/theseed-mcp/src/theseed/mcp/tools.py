@@ -102,8 +102,10 @@ SCRATCH_UNAVAILABLE = ("the private scratch directory is unavailable: no trusted
 #: YAML, file and reference-analysis budgets handed to the runtime: the same defaults its own command line uses.
 LIMITS = ValidationLimits()
 
-#: relpaths accepted by validate_zone_files: the files a zone may contain (the patterns also go into the
-#: input schemas, so they are written in the dialect both Python and JSON Schema read).
+#: relpaths accepted by validate_zone_files: the README, the environment, NPC cards and quests. A zone's `personas/`
+#: are read by the runtime (validate_zone and audit_pack on the root include them), but they are deliberately not
+#: uploaded through this tool. The patterns also go into the input schemas, so they are written in the dialect both
+#: Python and JSON Schema read.
 ZONE_FILE_PATTERN = r"(?:README\.md|environment\.yaml|(?:npcs|quests)/[a-z0-9][a-z0-9-]{0,63}\.md)"
 ZONE_ID_PATTERN = r"[a-z0-9][a-z0-9-]{0,31}"
 ZONE_FILE_RE = re.compile(r"\A" + ZONE_FILE_PATTERN + r"\Z")
@@ -355,7 +357,7 @@ def windows_device_stem(name: str) -> bool:
 
 
 def check_zone_relpath(value: Any) -> str:
-    """A validate_zone_files relpath: the allowlist plus names that are safe to create."""
+    """A validate_zone_files relpath: the allowlist (no `personas/`, deliberately) plus names that are safe to create."""
     if not isinstance(value, str) or not ZONE_FILE_RE.match(value):
         raise ToolError(
             f"relpath {bounded_repr(value)} is not allowed; allowed: README.md, environment.yaml, "

@@ -101,6 +101,13 @@ could break one must go through its choke point.
   `test_a_relative_tmpdir_is_refused`, `test_a_tmpdir_that_is_a_file_is_refused`,
   `test_a_world_writable_tmpdir_without_the_sticky_bit_is_refused`,
   `test_a_tmpdir_the_server_cannot_write_to_is_refused`.
+- **The MCP upload tool takes no persona file.** `validate_zone_files` writes and validates a zone's README,
+  environment, NPC cards and quests only; a `personas/` path is refused (personas are validated where they lie, by
+  `validate_zone` and `audit_pack` on the root), and the documentation says so. Enforced at:
+  `theseed.mcp.tools.check_zone_relpath` (`ZONE_FILE_PATTERN`, also the input schema). Held by:
+  `scripts/test_seed_mcp.py` `TestTools.test_validate_zone_files_limits_and_allowlist` and
+  `TestInputSchemas.test_the_file_schema_carries_the_name_and_size_rules` (tables of refused relpaths, `personas/p.md`
+  among them).
 
 ## Zone validity (`theseed.core`, `theseed.world`, `theseed.cli`, `theseed.probe`, `theseed.mcp`, the server)
 

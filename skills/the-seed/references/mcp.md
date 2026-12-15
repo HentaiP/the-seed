@@ -72,7 +72,7 @@ failure). Copied from the session's `tools/list` answer (descriptions kept, in t
 | `get_template` | one template's text, by a name from the list (not a path) | `name`, `bytes`, `truncated`, `text` | no |
 | `get_spec` | one spec, by an allowlisted name | `name`, `path`, `bytes`, `truncated`, `text` | no |
 | `validate_zone` | the strict loader on `<root>/<path>` | `errors`, `zone_id`, `npcs`, `quests`, `flags` | no |
-| `validate_zone_files` | the strict loader on files you pass (README, environment, `npcs/`, `quests/` only; **no `personas/`**) | `errors`, `zone_id`, `npcs`, `quests`, `flags` | a private scratch directory, removed at once |
+| `validate_zone_files` | the strict loader on files you pass (README, environment, `npcs/`, `quests/` only; **no `personas/`**: persona files are deliberately not uploaded; put the zone under `--root` and use `validate_zone`, which reads them) | `errors`, `zone_id`, `npcs`, `quests`, `flags` | a private scratch directory, removed at once |
 | `audit_pack` | `seed audit --strict` on `<root>/<path>` | `exit_status` (0, 1, 2), `report` | no |
 | `nexus_convert` | converts an avatar to a target world profile | `packet` | no |
 | `scaffold_zone` | a minimal valid zone from `templates/` | `files`, `world_pack` | no |

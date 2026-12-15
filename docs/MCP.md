@@ -68,7 +68,7 @@ python3 scripts/test_seed_mcp.py
 }
 ```
 
-`ok` 為 true 時 `errors` 是空陣列。錯誤在**產生的當下**就有上限，不是事後才截：一個映射最多逐一列出 10 個未知鍵（其餘併成一行「N more unknown keys are not listed」並照實計數）、一個檔案最多留 50 則、一個區域最多留 500 則；`errors[]` 再套回傳上限（200 條，最後一條是「另有 N 個錯誤未列出（共 M 個）」，M 是**真正的**錯誤總數，不是留下來的條數）。文字結果的標題同樣寫真正的總數：錯誤超過列出的條數時是「✗ 路徑：1000 個錯誤（僅列出前 199 個）」，沒有被省略時不加括號。`validate_zone_files` 的 `files` 只收這幾種 relpath：`README.md`、`environment.yaml`、`npcs/<slug>.md`、`quests/<slug>.md`（slug 為 `[a-z0-9][a-z0-9-]{0,63}`）。`personas/` 目前不在 runtime 的資料格式裡，所以不收——等 runtime 支援再說。Windows 會把 `CON`、`PRN`、`AUX`、`NUL`、`COM1`–`COM9`、`LPT1`–`LPT9` 當成裝置名稱（有附檔名也一樣），這些 stem 一律拒絕，以免寫出的檔案在 Windows 上變成裝置而不是檔案；同一條規則也套在 `get_template` 的名稱上。
+`ok` 為 true 時 `errors` 是空陣列。錯誤在**產生的當下**就有上限，不是事後才截：一個映射最多逐一列出 10 個未知鍵（其餘併成一行「N more unknown keys are not listed」並照實計數）、一個檔案最多留 50 則、一個區域最多留 500 則；`errors[]` 再套回傳上限（200 條，最後一條是「另有 N 個錯誤未列出（共 M 個）」，M 是**真正的**錯誤總數，不是留下來的條數）。文字結果的標題同樣寫真正的總數：錯誤超過列出的條數時是「✗ 路徑：1000 個錯誤（僅列出前 199 個）」，沒有被省略時不加括號。`validate_zone_files` 的 `files` 只收這幾種 relpath：`README.md`、`environment.yaml`、`npcs/<slug>.md`、`quests/<slug>.md`（slug 為 `[a-z0-9][a-z0-9-]{0,63}`）。`personas/` 不收：runtime 會讀區域的 `personas/`，但這個工具刻意只收上列幾種檔案，人格檔不經由它上傳；要驗證含人格檔的區域，把區域放在 `--root` 底下，用 `validate_zone`（或 `audit_pack`）驗證，`personas/` 會跟其他檔案一起讀。Windows 會把 `CON`、`PRN`、`AUX`、`NUL`、`COM1`–`COM9`、`LPT1`–`LPT9` 當成裝置名稱（有附檔名也一樣），這些 stem 一律拒絕，以免寫出的檔案在 Windows 上變成裝置而不是檔案；同一條規則也套在 `get_template` 的名稱上。
 
 ### `audit_pack` 的 `exit_status`
 
