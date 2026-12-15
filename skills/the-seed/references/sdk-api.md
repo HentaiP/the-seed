@@ -246,15 +246,18 @@ e-000001 None
 The lamp warden has no persona: AMBIENT, so `record` returned `None` and kept nothing.
 
 - `MemoryEvent(npc_id, world_minute, turn, origin, kind, text, actors=(), flags=(), importance=1, supersedes=None,
-  recalled=False, evidence=())`: every rule is checked when it is made (`MemoryRuleError`). The store gives the id.
+  recalled=False, evidence=())`: every rule is checked when it is made (`MemoryRuleError`), the text one line among
+  them. The store gives the id, from the NPC's own counter.
 - `RecallQuery(text, now_minute, limit=5, max_chars=600, half_life=1440, candidates=8, embedding=None,
-  decision=None)`; `recall` returns a list of `Recalled` (`event`, `score`, `lanes`, `origin`, `layer`, `text`), best
-  first, with `notes` when the optional lane failed.
+  decision=None, budget=None)`; `budget` is a `RecallBudget(embedding_calls=16)` the recalls of one turn share (a
+  `Session` gives each turn one). `recall` returns a list of `Recalled` (`event`, `score`, `lanes`, `origin`, `layer`,
+  `text`), best first, with `notes` when the optional lane failed or reached a budget.
 - The `MemoryStore` contract: `record(event)`, `recall(npc_id, query)`, `core(npc_id)`,
   `consolidate(npc_id, *, now_minute, models=None, half_life=1440)`, `forget(npc_id, *, event_ids=None, all=False)`,
   `reset_zone(zone_id)`. `InMemoryStore(*, policy=None)` keeps it in the process; `SqliteStore(save_dir, *,
-  policy=None, read_only=False)` keeps it in `<save>/memory/` (a path, or an open `SaveRoot` it does not close). A store
-  without a policy treats every NPC as `COMPANION`; a `Session` gives its store the zone's tiers.
+  policy=None, read_only=False)` keeps it in `<save>/memory/` (a path, or an open `SaveRoot` it does not close; a
+  `VENDOR`'s under `memory/zones/<zone_id>/`). A store without a policy treats every NPC as `COMPANION`; a `Session`
+  gives its store the zone's tiers.
 - `SaveGame(root)`: `exists()`, `read()`, `write(session, lock)`, `resume(session, lock, *, accept_pack_change=False)`
   (returns the warnings; raises `PackChanged`, whose `changes` lists the files, or `SaveError`).
   `pack_lock(reads)` turns `PackRoot.record_reads()` into the lock.
@@ -285,7 +288,10 @@ print(ModelSet().configured())
 `OpenAIEmbedding(base_url, model, *, route="embeddings")`, `OpenAISpeech(base_url, model, *, voice=None)`,
 `OpenAITranscription(base_url, model)`; the fakes `FakeText`, `FakeDecision`, `FakeEmbedding`, `FakeSpeech`,
 `FakeTranscription`; the client helpers `Endpoint`, `error_category`, `sanitize_endpoint`, `resolve_api_key`,
-`check_headers`, `check_user_agent`, `new_session_id`, `bind_session`.
+`check_headers`, `check_user_agent`, `new_session_id`, `bind_session`. What a client raises is an `HTTPError` holding a
+status or a `TransportFailure` (a `URLError`) holding a category, never a key, a URL or what the endpoint sent; a reply
+is decoded by `parse_model_json`, which finds its object inside up to eight one-element arrays (deeper is
+`WrappedTooDeep`, refused like a repeated key) and reads an integer of more than 64 digits as `INVALID_NUMBER`.
 
 **An embedding endpoint given as a whole URL needs `route=None`.** `OpenAIEmbedding(url, model, route=None)` posts to
 `url` itself; the default (`route="embeddings"`) appends `/embeddings` to a base URL. `--embedding-endpoint` and the
