@@ -68,7 +68,7 @@ SaveGame(store.root).write(session, lock)              # saves/one/world.json（
 
 誰會記憶由 persona 的 `tier` 決定：沒有 persona 就是 AMBIENT（不記）；VENDOR 只記在本區、區域重置就清空，不留核心印象（只有事件帳），存在 `memory/zones/<zone_id>/<npc_id>/`，所以區域沒寫 `zone_id`（`environment.yaml` 與 `README.md` 都沒有）時它不留任何記憶（每次讀寫都 `MemoryRuleError`，該回合只少這一位 NPC 的記憶並附註），絕不改存到同名夥伴用的 `memory/<npc_id>/`；QUEST_GIVER 不另記；COMPANION 與 WORLD_UNIQUE 另有核心印象。玩家的每一句輸入都照原話記成「有人說過」（`玩家說：「…」`），整理時永遠不會變成 NPC 認定的事實。
 
-世界存檔是記憶的提交點：每筆事件帶著記下它的回合，讀檔續玩（`SaveGame.resume`／`Session.resume`）、開始一個還沒有 `world.json` 的存檔（`SaveGame.start`，回到第 0 回合）或存檔寫入失敗（`SaveGame.write`）時，比存檔回合新的記憶都在各 NPC 的鎖內丟棄：事件帳只留到存檔那一回合、建立在被丟棄事件上的推論一起移除、事件編號計數只增不減（不會重複發號）、核心印象依剩下的事件帳用規則版重建，丟掉的內容先備份到 `consolidation.md`。`seed preview --memory` 顯示的就是續玩時會有的記憶（在記憶體裡算，不寫任何東西）。
+世界存檔是記憶的提交點：每筆事件帶著記下它的回合，讀檔續玩（`SaveGame.resume`／`Session.resume`）、開始一個還沒有 `world.json` 的存檔（`SaveGame.start`，回到第 0 回合）或存檔寫入失敗（`SaveGame.write`）時，比存檔回合新的記憶都在各 NPC 的鎖內丟棄：事件帳只留到存檔那一回合、建立在被丟棄事件上的推論一起移除、事件編號計數只增不減（不會重複發號）、核心印象依剩下的事件帳用規則版重建，丟掉的內容先備份到 `consolidation.md`。一天結束後的記憶整理在下一個回合或 `/wait` 開始時才做，也就是結束那一天的回合存檔之後，所以整理不會把已提交的事件併進一個存檔可能失敗的回合。`seed preview --memory` 顯示的就是續玩時會有的記憶（在記憶體裡算，不寫任何東西）。
 
 還沒接上的部分：
 

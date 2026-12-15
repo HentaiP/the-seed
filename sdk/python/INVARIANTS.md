@@ -340,3 +340,13 @@ could break one must go through its choke point.
   the rules wrote) and `CoreAsReadTests.test_a_hand_line_that_reads_as_a_heading_never_survives_a_rebuild_as_one` (13
   x 2 stores), each read the way any reader may split it; `sdk/python/tests/test_session_memory.py`
   `WhatTheModelsSeeTests.test_a_core_forged_in_a_save_never_brings_an_unconfirmed_fact_into_a_request`.
+- **A day is consolidated only after the world save of what ended it.** When the world's main cycle completes a loop
+  in a turn or a wait, every NPC that keeps memory is consolidated at the start of the next `act()` or `advance()`,
+  never in the turn or wait that ended the day: the world save after a line (`seed play`) comes first, so a
+  consolidation never folds a committed event into one of a turn whose world save may still fail, and a failed world
+  save of that turn leaves every event the earlier saves committed as they were. Enforced at:
+  `theseed.session.engine.Session._end_of_day`, called only at the start of `Session.act` and `Session.advance`. Held
+  by: `sdk/python/tests/test_session_memory.py`
+  `CommitPointTests.test_a_day_that_ends_in_a_turn_is_consolidated_only_after_the_world_save_of_that_turn` (2 stores:
+  a turn and a wait), `EndOfDayTests`; the golden scenarios `memory_vendor` and `memory_companion` (the consolidation
+  in the step after the wait that ended the day, every request the same).

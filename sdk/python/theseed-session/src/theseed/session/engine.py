@@ -6,9 +6,10 @@ transport problems are retried within a small budget. A discarded turn changes n
 refused it (`DISCARDED_TURN`), or the model service could not be used (`SERVICE_UNAVAILABLE_TURN`).
 
 With a memory store the session also remembers (`theseed.session.memory`): the plan-mode writer gets one block per NPC on
-stage with what it recalls, a committed turn records what the validated cast witnessed and was told, and when the world's
-main cycle completes a loop every NPC that keeps memory is consolidated. The planner never sees memory, and a memory
-failure never blocks a turn: the turn goes on without it and a note says so.
+stage with what it recalls, a committed turn records what the validated cast witnessed and was told, and once the
+world's main cycle has completed a loop every NPC that keeps memory is consolidated, at the start of the next turn or
+wait: after the world save of the turn that completed it (the world save is the commit point), never before. The planner
+never sees memory, and a memory failure never blocks a turn: the turn goes on without it and a note says so.
 """
 
 from __future__ import annotations
@@ -75,7 +76,8 @@ class Session:
     proposes flags itself and never sees persona text or memory). `memory` is a MemoryStore (None: no memory, and every
     request is what it was without one); a store without a tier policy takes this zone's. `act()` plays a turn and
     returns a TurnResult; `preview()` returns the requests a turn would send, without sending anything; `advance()`
-    moves the clock outside a turn (and consolidates when a day ends); `resume()` sets the session to a saved state.
+    moves the clock outside a turn; `resume()` sets the session to a saved state. A day that ended (in a turn or a wait)
+    is consolidated at the start of the next `act()` or `advance()`, after the world save of what ended it.
     `session_id` is a random id made for this session alone: a model whose extra headers hold `{session}` sends it in
     every request of this session (`theseed.llm.bind_session`; the session uses that model's copy for it).
     """
@@ -341,7 +343,9 @@ class Session:
 
     def _end_of_day(self, notes: list[str]) -> None:
         """When the world's main cycle has completed a loop since the last look, consolidate every NPC that keeps memory
-        (a store skips one with nothing new)."""
+        (a store skips one with nothing new). Called at the start of `act` and `advance` only: what a turn or a wait
+        recorded is consolidated after the world save that commits it, so a consolidation never folds a committed
+        event into one of a turn whose world save may still fail."""
         day = self.world.phase()[2]
         if day <= self._day:
             self._day = day
@@ -386,10 +390,11 @@ class Session:
         return []
 
     def advance(self, minutes: int) -> list[str]:
-        """Move the clock on outside a turn (a wait); the notes of the end of a day, when one ended."""
+        """Move the clock on outside a turn (a wait); first the notes of the end of a day that ended before it (a day this
+        wait ends is consolidated at the start of the next turn or wait, after the world save of this one)."""
         notes: list[str] = []
-        self.world.advance(minutes)
         self._end_of_day(notes)
+        self.world.advance(minutes)
         return notes
 
     def resume(self, snapshot: dict, turn: int) -> list[str]:
@@ -461,7 +466,7 @@ class Session:
             raise RuntimeError("--base-url and --model are required to play; use --dry-run to inspect prompts")
         notes: list[str] = []
         self._recalled = []
-        self._end_of_day(notes)     # a day may have ended outside a turn
+        self._end_of_day(notes)     # a day that ended in the last turn or wait, after its world save
         plan, stage = None, None    # stage: the cast the planner was validated for; with a plan it alone decides who is present
         if self.plan:
             planned = self._plan(self.planner_messages(player_input), notes)
@@ -552,9 +557,8 @@ class Session:
         self.turn += 1
         if self.memory is not None:
             self._remember(player_input, plan, obj, cast, accepted, notes)
-        if advance:
+        if advance:                 # a day this ends is consolidated at the start of the next turn or wait
             self.world.advance(self.minutes_per_turn)
-        self._end_of_day(notes)
         return TurnResult("committed", text, tuple(accepted), tuple(notes), self.world.snapshot())
 
 

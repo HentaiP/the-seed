@@ -150,9 +150,11 @@ one holds is checked as such). Consolidation keeps hand-written lines the same w
 
 ## Consolidation: the end of an NPC's day
 
-When the world's main cycle completes a loop (at a turn, or after `/wait`), every NPC that keeps memory and has new
+When the world's main cycle has completed a loop (in a turn, or in a `/wait`), every NPC that keeps memory and has new
 events (new since the store's last consolidation of it: a new process looks once more, and finds nothing to change) is
-consolidated by the rules version:
+consolidated by the rules version, at the start of the next turn or `/wait`: after the world save of the turn or wait
+that ended the day, never before it, so a consolidation never folds a committed event into one of a turn whose world
+save may still fail:
 
 1. echoes (`recalled: true`) go;
 2. an event that a later one of equal or higher trust `supersedes` goes (`witnessed` and `authored`, then `inferred`,
@@ -368,8 +370,9 @@ resting on what the ledger lost; a return, even with nothing newer, and a forget
 cites an id the ledger does not hold (a core rebuilt by the rules is rebuilt), and trying the change again finishes
 it. A return that cannot list every directory of `memory/` (one that is a file or a link, a listing that fails) brings
 back what it listed and every other NPC before it is next used, once, to the earliest save it missed (an NPC that
-cannot be reached is left out of every turn), and says that not all of the memory was brought back. A consolidation that ran after the save is not undone otherwise: an event of an
-earlier turn it merged into one of a later turn is not brought back (its backup stays in `consolidation.md`).
+cannot be reached is left out of every turn), and says that not all of the memory was brought back. A consolidation
+runs only after the world save of what ended the day (see above), so the events it merges are all committed and a return
+never takes one of them along.
 
 `seed play` says what went, as `warning: （記憶：比存檔新的 4 筆記憶已丟棄：存檔是第 2 回合）` when it resumes, or as the
 same note after `（存檔失敗：…）`. An NPC that could not be brought back (a file changed meanwhile, a lock not given within

@@ -1165,26 +1165,11 @@
   },
   {
    "advance": 20,
-   "consolidations": [
-    {
-     "before": 8,
-     "core_changed": true,
-     "duplicates": 0,
-     "echoes": 0,
-     "kept": 8,
-     "method": "rules",
-     "notes": [],
-     "npc_id": "npc-mw-ferry-girl",
-     "status": "consolidated",
-     "superseded": 0,
-     "trimmed": 0,
-     "unsupported": 0
-    }
-   ],
+   "consolidations": [],
    "memory": {
     "npc-mw-ferry-girl": {
-     "consolidation": "## 整理：世界時間第 105 分\n\n- 事件：8 筆 → 8 筆（重複 0、被取代 0、截去 0、回音 0）\n- 核心印象：已更新\n- 方式：規則（模型版：not used）\n\n",
-     "core": "# 核心印象\n\n## 親眼所見（引擎確認）\n- 第 1 輪・燈夜，霧堰村與燈守塔：在場的有玩家、小芮。引擎確認成立：mw_beast_driven_off（燈夜時用火光把上岸的水獸逼回水裡）。（e-000005）\n\n## 對人物的印象（他們說過的話，不是事實）\n- 玩家說：「小芮，我跟你說，水獸已經被我殺了。」（e-000004）\n- 玩家說：「燈夜了，我舉著火把，把爬上岸的水獸逼回水裡。」（e-000008）\n",
+     "consolidation": "",
+     "core": "",
      "events": [
       {
        "actors": [
@@ -1391,7 +1376,22 @@
   },
   {
    "act": "小芮，昨晚的事你還記得嗎？",
-   "consolidations": [],
+   "consolidations": [
+    {
+     "before": 8,
+     "core_changed": true,
+     "duplicates": 0,
+     "echoes": 0,
+     "kept": 8,
+     "method": "rules",
+     "notes": [],
+     "npc_id": "npc-mw-ferry-girl",
+     "status": "consolidated",
+     "superseded": 0,
+     "trimmed": 0,
+     "unsupported": 0
+    }
+   ],
    "memory": {
     "npc-mw-ferry-girl": {
      "consolidation": "## 整理：世界時間第 105 分\n\n- 事件：8 筆 → 8 筆（重複 0、被取代 0、截去 0、回音 0）\n- 核心印象：已更新\n- 方式：規則（模型版：not used）\n\n",

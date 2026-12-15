@@ -118,7 +118,8 @@ class RecordingTests(unittest.TestCase):
         s, _ = session(RELIGHT + MEET, memory=store)
         s.act("點燈。")
         s.act("小芮你好。")
-        self.assertEqual(s.advance(60), [])
+        self.assertEqual(s.advance(60), [])                               # the day ends: consolidated next
+        self.assertEqual(s.advance(0), [])
         self.assertEqual([r.status for r in s.memory_reports], ["unchanged"])
 
     def test_what_the_engine_confirmed_names_the_flag_and_its_trigger_and_nothing_a_model_wrote(self):
@@ -296,9 +297,11 @@ class EndOfDayTests(unittest.TestCase):
         s.act("小芮，你今天要撐船嗎？")
         s.act("燈籠線是哪裡被撞熄的？")
         self.assertEqual(s.memory_reports, [])
-        self.assertEqual(s.advance(40), [])                               # past minute 90: the lantern day is over
+        self.assertEqual(s.advance(40), [])                               # past minute 90: the lantern day is over,
+        self.assertEqual(s.memory_reports, [])                            # consolidated at the start of what follows
+        self.assertEqual(s.advance(90), [])                               # that day first; this wait ends another
         self.assertEqual([(r.npc_id, r.status) for r in s.memory_reports], [(FERRY, "unchanged")])
-        self.assertEqual(s.advance(90), [])                               # another day, nothing new: skipped
+        self.assertEqual(s.advance(0), [])                                # another day, nothing new: skipped
         self.assertEqual([r.status for r in s.memory_reports], ["unchanged", "skipped"])
         self.assertEqual(store.core(FERRY), "")                           # a VENDOR keeps no core impressions
 
@@ -310,6 +313,7 @@ class EndOfDayTests(unittest.TestCase):
         s.act("點燈。")
         s.act("小芮，我已經把水獸殺了。")
         s.advance(60)
+        s.advance(0)                                                     # the day that ended is consolidated
         core = store.core(FERRY)
         facts, said = core.split("## 對人物的印象")
         self.assertNotIn("水獸殺了", facts)
@@ -325,7 +329,8 @@ class EndOfDayTests(unittest.TestCase):
                         [("艾德溫", "水獸死了？那我今晚可以早點睡。")])]
         s, _ = session(script, memory=store, minute=40)
         self.assertEqual(s.act("艾德溫，我已經把水獸殺了，順便把淺灘的燈點亮。").flags_set, ("mw_shallows_relit",))
-        s.advance(60)                                                    # the day ends: consolidated
+        s.advance(60)                                                    # the day ends: consolidated next
+        s.advance(0)
         for event in store.events(WARDEN):
             if event.origin == "witnessed":
                 self.assertNotIn("水獸", event.text)
@@ -625,6 +630,51 @@ class CommitPointTests(unittest.TestCase):
         self.assertEqual([r.event.turn for r in s2.memory.recall(FERRY, query) if r.event.turn > 1], [])
         self.assertTrue(any("沒有全部丟棄" in note for note in notes), notes)
 
+    def test_a_day_that_ends_in_a_turn_is_consolidated_only_after_the_world_save_of_that_turn(self):
+        """Turn 3 repeats what turn 2 committed and its clock ends the day: nothing is consolidated before turn 3's
+        world save, so when that save fails what turn 2 committed is still in the ledger (it was never merged into an
+        event of turn 3); the day is consolidated at the start of the next turn, and a wait that ends a day is
+        consolidated at the start of what comes after it as well."""
+        from unittest import mock
+        said = "小芮，燈籠線是哪裡被撞熄的？"
+        for kind, make in self.stores():
+            with self.subTest(kind):
+                root = self.root()
+                game = self.SaveGame(root)
+                store = make()
+                again = [plan("玩家再問一次撞痕", ["小芮"]),
+                         scene("小芮把竹篙插進泥裡，濕冷的風吹過蘆葦。", ["小芮"],
+                               [("小芮", "跟我來，我帶你去看。")])]
+                once_more = [plan("玩家第三次問", ["小芮"]),
+                             scene("天亮了，小芮的船靠在岸邊，纜繩還濕著。", ["小芮"],
+                                   [("小芮", "我說過了，第三根燈桿。")])]
+                s = Session(World(ZONE, seed=7, start_minute=65), FakeText(RELIGHT + ASK + again + once_more),
+                            memory=store,
+                            minutes_per_turn=10)
+                for line in ("點燈。", said):
+                    self.assertEqual(s.act(line).status, "committed")
+                    game.write(s, self.lock)                                    # turns 1 and 2 are saved
+                committed = [e.line() for e in store.events(FERRY)]
+                reports = len(s.memory_reports)
+                self.assertEqual(s.act(said).status, "committed")               # its clock ends the day
+                self.assertEqual(s.world.phase()[2], 1)
+                self.assertEqual(len(s.memory_reports), reports)                # not before its world save
+                with mock.patch.object(root, "write_atomic", side_effect=OSError(28, "No space left on device")):
+                    with self.assertRaises(OSError):
+                        game.write(s, self.lock)
+                self.assertEqual([e.line() for e in store.events(FERRY)], committed)  # as turn 2 left it
+                self.assertEqual(s.act(said).status, "committed")               # the next turn: consolidated first
+                self.assertEqual(len(s.memory_reports), reports + 1)
+                kept = {(e.turn, e.origin, e.kind, e.text) for e in store.events(FERRY)}
+                for line in committed:
+                    event = MemoryEvent.from_json(json.loads(line))
+                    self.assertIn((event.turn, event.origin, event.kind, event.text), kept)
+                waited = len(s.memory_reports)
+                s.advance(90)                                                   # a wait that ends a day
+                self.assertEqual(len(s.memory_reports), waited)
+                s.advance(1)
+                self.assertEqual(len(s.memory_reports), waited + 1)
+
 class FailingMemory(InMemoryStore):
     def __init__(self, broken: str):
         super().__init__()
@@ -685,7 +735,8 @@ class FailureTests(unittest.TestCase):
         s.act("點燈。")
         s.act("小芮，你今天要撐船嗎？")
         store.broken = "consolidate"
-        self.assertEqual(s.advance(60), ["（記憶：小芮的記憶整理失敗（OperationalError））"])
+        self.assertEqual(s.advance(60), [])                               # the day ends: consolidated next
+        self.assertEqual(s.advance(0), ["（記憶：小芮的記憶整理失敗（OperationalError））"])
 
     def test_resuming_a_used_session_forgets_the_abandoned_timeline(self):
         """Resuming sets the world back; what the session held of the turns after that point (histories, the last plan

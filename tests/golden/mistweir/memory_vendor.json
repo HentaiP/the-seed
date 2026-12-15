@@ -976,25 +976,10 @@
   },
   {
    "advance": 40,
-   "consolidations": [
-    {
-     "before": 9,
-     "core_changed": false,
-     "duplicates": 1,
-     "echoes": 1,
-     "kept": 7,
-     "method": "rules",
-     "notes": [],
-     "npc_id": "npc-mw-ferry-girl",
-     "status": "consolidated",
-     "superseded": 0,
-     "trimmed": 0,
-     "unsupported": 0
-    }
-   ],
+   "consolidations": [],
    "memory": {
     "npc-mw-ferry-girl": {
-     "consolidation": "## 整理：世界時間第 95 分\n\n- 事件：9 筆 → 7 筆（重複 1、被取代 0、截去 0、回音 1）\n- 核心印象：未變\n- 方式：規則（模型版：not used）\n\n### 改前備份：移除的事件\n```jsonl\n{\"id\":\"e-000003\",\"npc_id\":\"npc-mw-ferry-girl\",\"world_minute\":35,\"turn\":2,\"origin\":\"narrated\",\"kind\":\"said\",\"text\":\"我說：「第三根燈桿那裡，蘆葦往岸上倒，那是水獸撞的。」\",\"actors\":[\"npc-mw-ferry-girl\"],\"flags\":[],\"importance\":3,\"supersedes\":null,\"recalled\":false}\n{\"id\":\"e-000009\",\"npc_id\":\"npc-mw-ferry-girl\",\"world_minute\":45,\"turn\":3,\"origin\":\"told\",\"kind\":\"utterance\",\"text\":\"玩家說：「我在淺灘找擺渡人小芮，問她燈籠線是哪裡被撞熄的。」\",\"actors\":[\"player\",\"npc-mw-ferry-girl\"],\"flags\":[],\"importance\":4,\"supersedes\":null,\"recalled\":true}\n```\n\n",
+     "consolidation": "",
      "core": "",
      "events": [
       {
@@ -1030,6 +1015,22 @@
        "recalled": false,
        "supersedes": null,
        "text": "小芮撐船靠岸，艾德溫提著油壺站在堤上",
+       "turn": 2,
+       "world_minute": 35
+      },
+      {
+       "actors": [
+        "npc-mw-ferry-girl"
+       ],
+       "flags": [],
+       "id": "e-000003",
+       "importance": 3,
+       "kind": "said",
+       "npc_id": "npc-mw-ferry-girl",
+       "origin": "narrated",
+       "recalled": false,
+       "supersedes": null,
+       "text": "我說：「第三根燈桿那裡，蘆葦往岸上倒，那是水獸撞的。」",
        "turn": 2,
        "world_minute": 35
       },
@@ -1116,6 +1117,23 @@
        "text": "我說：「第三根燈桿那裡，蘆葦往岸上倒，那是水獸撞的。」",
        "turn": 3,
        "world_minute": 45
+      },
+      {
+       "actors": [
+        "player",
+        "npc-mw-ferry-girl"
+       ],
+       "flags": [],
+       "id": "e-000009",
+       "importance": 4,
+       "kind": "utterance",
+       "npc_id": "npc-mw-ferry-girl",
+       "origin": "told",
+       "recalled": true,
+       "supersedes": null,
+       "text": "玩家說：「我在淺灘找擺渡人小芮，問她燈籠線是哪裡被撞熄的。」",
+       "turn": 3,
+       "world_minute": 45
       }
      ],
      "files": [
@@ -1181,7 +1199,22 @@
   },
   {
    "act": "小芮，早安。昨天那段燈籠線還亮著嗎？",
-   "consolidations": [],
+   "consolidations": [
+    {
+     "before": 9,
+     "core_changed": false,
+     "duplicates": 1,
+     "echoes": 1,
+     "kept": 7,
+     "method": "rules",
+     "notes": [],
+     "npc_id": "npc-mw-ferry-girl",
+     "status": "consolidated",
+     "superseded": 0,
+     "trimmed": 0,
+     "unsupported": 0
+    }
+   ],
    "memory": {
     "npc-mw-ferry-girl": {
      "consolidation": "## 整理：世界時間第 95 分\n\n- 事件：9 筆 → 7 筆（重複 1、被取代 0、截去 0、回音 1）\n- 核心印象：未變\n- 方式：規則（模型版：not used）\n\n### 改前備份：移除的事件\n```jsonl\n{\"id\":\"e-000003\",\"npc_id\":\"npc-mw-ferry-girl\",\"world_minute\":35,\"turn\":2,\"origin\":\"narrated\",\"kind\":\"said\",\"text\":\"我說：「第三根燈桿那裡，蘆葦往岸上倒，那是水獸撞的。」\",\"actors\":[\"npc-mw-ferry-girl\"],\"flags\":[],\"importance\":3,\"supersedes\":null,\"recalled\":false}\n{\"id\":\"e-000009\",\"npc_id\":\"npc-mw-ferry-girl\",\"world_minute\":45,\"turn\":3,\"origin\":\"told\",\"kind\":\"utterance\",\"text\":\"玩家說：「我在淺灘找擺渡人小芮，問她燈籠線是哪裡被撞熄的。」\",\"actors\":[\"player\",\"npc-mw-ferry-girl\"],\"flags\":[],\"importance\":4,\"supersedes\":null,\"recalled\":true}\n```\n\n",

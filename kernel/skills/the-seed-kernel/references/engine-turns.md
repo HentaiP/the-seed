@@ -36,10 +36,11 @@ player's line
 5. **Commit.** The flag is checked once more with the validated cast, then set; the writer's text becomes the last
    reply (its last 600 characters are kept for the place lookup), both histories grow, the turn counter goes up, the
    NPCs on stage that keep memory record the turn (what the engine confirmed as `witnessed`, the beat and their lines
-   as `narrated`, what was said to them as `told`: [memory-and-saves.md](memory-and-saves.md)), the clock moves on,
-   and if the main cycle completed a loop every NPC that keeps memory is consolidated. The world save `seed play`
-   writes after the turn is the commit point of that memory: a turn whose world save fails, or that a resumed save does
-   not hold, is not remembered (its events are discarded; see "The world save is the commit point" there).
+   as `narrated`, what was said to them as `told`: [memory-and-saves.md](memory-and-saves.md)), and the clock moves
+   on; a day that ended is consolidated at the start of the next turn or `/wait`, after this turn's world save. The
+   world save `seed play` writes after the turn is the commit point of that memory: a turn whose world save fails, or
+   that a resumed save does not hold, is not remembered (its events are discarded; see "The world save is the commit
+   point" there).
 
 `attempts=2` is the budget of tries **for each of the two calls** (plan, then write). The cast with a planner is the
 validated `on_stage`: the writer's `present` can only narrow who speaks, and never decides a flag.
@@ -254,7 +255,7 @@ automatically on a new game; a resumed save starts where it stopped. Commands, w
 | Command | Effect |
 | :--- | :--- |
 | `/look` | a turn on `我停下來，仔細觀察周圍的環境。` that does not move the clock |
-| `/wait N` | moves the clock N minutes (default 30); a day that ends is consolidated |
+| `/wait N` | moves the clock N minutes (default 30); a day that ended before it is consolidated first, one it ends at the start of the next turn or wait |
 | `/time` | the clock, weather and temperature |
 | `/flags` | the flags set, and those that could be set now |
 | `/npcs` | every NPC, role, current routine, and `（未登場）` for one who may not appear yet |
