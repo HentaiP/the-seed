@@ -678,17 +678,20 @@ could break one must go through its choke point.
 
 ## World state (`theseed.world`)
 
-- **The temperature is a finite number within its phase's range.** Whatever finite ends a pack gives a phase's
-  `temp_c_range` and whatever the minute, the temperature is the range interpolated over the phase, held between its
-  two ends and rounded to a tenth: when the difference of the ends overflows a float (ends of opposite signs near the
-  largest float) each end is weighted on its own, and a result that rounding carries past an end (in a phase so long
-  that the share of it a minute stands for rounds to 1) is brought back to that end; so the state a request carries is
-  strict JSON, never NaN or Infinity. Enforced at: `theseed.world.state.World.temperature`. Held by:
-  `sdk/python/tests/test_world.py`
+- **The temperature is a finite number: its phase's range held to its ends, then rounded to a tenth.** Whatever
+  finite ends a pack gives a phase's `temp_c_range` and whatever the minute, the temperature is the range interpolated
+  over the phase, held between its two ends, and only then rounded to the nearest tenth: when the difference of the
+  ends overflows a float (ends of opposite signs near the largest float) each end is weighted on its own, and a result
+  that float arithmetic carries past an end (in a phase so long that the share of it a minute stands for rounds to 1)
+  is brought back to that end before the rounding; so the state a request carries is strict JSON, never NaN or
+  Infinity. The rounding coming last, the temperature lies within the range when its ends are tenths, and up to 0.05
+  degrees outside an end that is not (`[0.01, 0.02]` reports 0.0). Enforced at:
+  `theseed.world.state.World.temperature`. Held by: `sdk/python/tests/test_world.py`
   `TemperatureTests.test_the_temperature_and_the_state_stay_finite_for_every_finite_range` (12 ranges x 10 minutes,
   the planner request's state block parsed as strict JSON),
-  `TemperatureTests.test_a_phase_too_long_for_its_share_to_be_exact_stays_within_its_range` (3 ranges) and
-  `TemperatureTests.test_an_ordinary_range_is_interpolated_as_before`.
+  `TemperatureTests.test_a_phase_too_long_for_its_share_to_be_exact_stays_within_its_range` (3 ranges),
+  `TemperatureTests.test_the_temperature_is_held_to_its_range_and_then_rounded_to_a_tenth` (4 ranges whose ends are no
+  tenths x 10 minutes) and `TemperatureTests.test_an_ordinary_range_is_interpolated_as_before`.
 
 ## The knowledge-boundary probe (`theseed.probe`)
 

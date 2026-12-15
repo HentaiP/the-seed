@@ -72,10 +72,11 @@ class World:
         return [self.phase()[0]] + [phase_at(ph, self.minute)[0] for _, ph in self.extra_cycles]
 
     def temperature(self) -> float:
-        """The phase's range interpolated over the phase, to a tenth: always a finite number between the range's two
-        ends, whatever finite ends the pack gives. Their difference can overflow a float (two ends of opposite signs
-        near the largest one); then each end is weighted on its own, which cannot overflow, so the state a request
-        carries never holds NaN or Infinity."""
+        """The phase's range interpolated over the phase, held between the range's two ends, then rounded to a tenth:
+        always a finite number, whatever finite ends the pack gives, within the range when its ends are tenths and at
+        most 0.05 outside an end that is not ([0.01, 0.02] gives 0.0). The difference of the ends can overflow a float
+        (two ends of opposite signs near the largest one); then each end is weighted on its own, which cannot overflow,
+        so the state a request carries never holds NaN or Infinity."""
         p, t, _ = self.phase()
         a, b = p.temp_range
         share = t / p.minutes

@@ -168,9 +168,9 @@ def strict_json(text: str):
 
 
 class TemperatureTests(unittest.TestCase):
-    """The temperature is a finite number between the two ends of the phase's range (to a tenth), whatever finite ends
-    the pack gives and whatever the minute: the difference of two finite ends can overflow a float, and the state a
-    request carries must stay strict JSON."""
+    """The temperature is a finite number: the phase's range interpolated, held between its two ends, then rounded to a
+    tenth (so up to 0.05 outside an end that is no tenth), whatever finite ends the pack gives and whatever the minute:
+    the difference of two finite ends can overflow a float, and the state a request carries must stay strict JSON."""
 
     BIG = "1.7976931348623157e+308"        # the largest finite float, as YAML writes one
     RANGES = ((f"-{BIG}", BIG), (BIG, f"-{BIG}"), (f"-{BIG}", f"-{BIG}"), (BIG, BIG), ("0", BIG), (f"-{BIG}", "0"),
@@ -224,6 +224,22 @@ class TemperatureTests(unittest.TestCase):
                 ends = zone._primary[0].temp_range
                 temperature = World(zone, start_minute=long - 1).temperature()
                 self.assertTrue(min(ends) <= temperature <= max(ends), (ends, temperature))
+
+    def test_the_temperature_is_held_to_its_range_and_then_rounded_to_a_tenth(self):
+        """The rounding comes last: a range whose ends are no tenths reports the tenth nearest to the value held between
+        them, which can lie outside the range by up to 0.05 degrees ([0.01, 0.02] reports 0.0 all day)."""
+        for low, high, only in (("0.01", "0.02", 0.0), ("0.06", "0.07", 0.1), ("-0.04", "-0.01", 0.0),
+                                ("12.04", "12.06", None)):
+            zone = self.zone_with_range(low, high)
+            ends = zone._primary[0].temp_range
+            for minute in self.MINUTES:
+                with self.subTest(range=(low, high), minute=minute):
+                    temperature = World(zone, start_minute=minute).temperature()
+                    self.assertEqual(temperature, round(temperature, 1))                     # a tenth
+                    self.assertLessEqual(min(ends) - 0.05 - 1e-9, temperature)
+                    self.assertLessEqual(temperature, max(ends) + 0.05 + 1e-9)
+                    if only is not None:
+                        self.assertEqual(temperature, only)
 
     def test_an_ordinary_range_is_interpolated_as_before(self):
         zone = self.zone_with_range("12", "15")

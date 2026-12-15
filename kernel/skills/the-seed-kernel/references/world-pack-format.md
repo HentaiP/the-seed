@@ -157,8 +157,8 @@ cycles:                              # from the example pack: one 90-minute lant
 ```
 
 A phase takes `id` (a name), `duration_min` (integer >= 1), `temp_c_range` (`[start, end]` numbers; the temperature
-moves linearly across the phase, down as well as up, to a tenth of a degree and always between the two ends, however
-large they are) and optionally `name` and `note` (text). Phase ids are what
+moves linearly across the phase, down as well as up, held between the two ends however large they are and then
+rounded to a tenth of a degree, so an end that is no tenth can be passed by up to 0.05: `[0.01, 0.02]` reads 0.0) and optionally `name` and `note` (text). Phase ids are what
 `daily_routine` keys and `flag_rules.*.phases` refer to.
 
 `templates/environment.yaml` shows `cycles` as a commented-out, optional block: the default day written as one cycle,
