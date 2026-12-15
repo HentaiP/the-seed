@@ -545,3 +545,13 @@ could break one must go through its choke point.
   `QuoteSourceTests.test_a_quote_stands_only_within_one_string_the_narrator_wrote` (10 cases through `probe_npc`),
   `QuoteSourceTests.test_the_rule_takes_each_string_on_its_own` (8 cases) and
   `QuoteSourceTests.test_a_precheck_finds_a_phrase_only_within_one_string` (4 cases and 2 direct calls).
+
+## Golden turns (`tests/golden/`)
+
+- **A golden fixture does not depend on the caller's model environment.** The harness runs every command it records
+  (`seed preview`, the probe's dry run) without any SEED_ variable and gives the caller's back afterwards: an
+  endpoint, a model or a key a shell set up for playing cannot change what a fixture holds, nor can an endpoint the
+  command refuses stop it before it prints anything. Enforced at: `tests/golden/adapter.py` `_seed`
+  (`_without_seed_environment`). Held by: `sdk/python/tests/test_golden.py`
+  `CallerEnvironmentTests.test_a_command_scenario_records_its_fixture_whatever_the_callers_model_environment` (7
+  environments x the preview scenario and the probe's dry run, the environment unchanged after each).

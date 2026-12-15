@@ -115,7 +115,9 @@ for an intended change of engine behaviour, commit the fixtures in the same comm
 changed. The scenarios without memory (`normal_run`, `illegal_flag`, `writer_left_out`, `writer_format_retry`,
 `service_unavailable`, `no_plan`, `probe_ferry_girl`, `preview`) are the engine with memory off: a change that
 alters them changes what every existing pack sends, so treat that as a design change, not a refactor. The engine is
-reached only through `tests/golden/adapter.py`: when code moves, only that file changes, never a fixture.
+reached only through `tests/golden/adapter.py`: when code moves, only that file changes, never a fixture. The commands
+it records (`seed preview`, the probe's dry run) run without any `SEED_` variable of your environment, so a shell set
+up for playing (an endpoint, a model, a key) does not change a fixture.
 
 ## The install check
 

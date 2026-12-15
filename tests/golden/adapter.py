@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -153,10 +154,26 @@ def state(session) -> dict:
     }
 
 
+@contextlib.contextmanager
+def _without_seed_environment():
+    """No SEED_ variable while a command runs, and the caller's back afterwards: the model endpoint, the model, the keys
+    (and whatever variable a models file names) are the caller's, and a fixture must not depend on them. A shell set up
+    for playing gives `seed preview` its model, and an endpoint it refuses stops it before it prints anything."""
+    saved = {name: value for name, value in os.environ.items() if name.upper().startswith("SEED_")}
+    for name in saved:
+        del os.environ[name]
+    try:
+        yield
+    finally:
+        for name in [name for name in os.environ if name.upper().startswith("SEED_")]:
+            del os.environ[name]
+        os.environ.update(saved)
+
+
 def _seed(command: str, argv: list[str]) -> dict:
     """The `seed <command>` equivalent of an old entry point's `argv` (`--zone <zone> … [--dry-run]`), run in this
-    process. `<zone>` and `<pack>` stand for the example zone and pack: the fixture records the old argv with the
-    placeholders, never a path of this machine."""
+    process without the caller's SEED_ variables (`_without_seed_environment`). `<zone>` and `<pack>` stand for the
+    example zone and pack: the fixture records the old argv with the placeholders, never a path of this machine."""
     rest, i = [], 0
     while i < len(argv):
         if argv[i] == "--zone":
@@ -167,7 +184,7 @@ def _seed(command: str, argv: list[str]) -> dict:
         i += 1
     real = [str(ZONE) if a == "<zone>" else str(EXAMPLE) if a == "<pack>" else a for a in [command, "<zone>", *rest]]
     out, err = io.StringIO(), io.StringIO()
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+    with _without_seed_environment(), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         try:
             code = seed_main(real)
         except SystemExit as exc:
