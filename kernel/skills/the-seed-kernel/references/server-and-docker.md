@@ -134,8 +134,12 @@ Exit 0 only when every step answered as it should. Unless `/health` answered `20
 was refused with `401`, it stops there (`FAIL stopped before the token was sent: this is not a healthy seed-server`),
 so the token never goes to something else listening on the port. It reads the token file as the server does, and a
 file with anything around the token is refused before any request is made (`FAIL ... holds no usable token (...):
-nothing was sent`). `--port` (default 8765), `--host` and `--zone` (default `zones/zone-001`) adjust it. It uses the
-standard library only.
+nothing was sent`). `--port` (default 8765), `--host` and `--zone` (default `zones/zone-001`) adjust it. The token goes
+over plain HTTP, so `--host` (default `127.0.0.1`) must be a loopback address as written: `127.0.0.0/8` or `::1` (an
+IPv4-mapped `::ffff:127.x.y.z` too, one pair of brackets allowed), judged by the text alone, so a name, `localhost`
+included, is never looked up and never counts. Any other host is refused before the token file is read, a name looked
+up or a connection opened (exit 2: `check_server.py: error: --host '192.0.2.1' is not a loopback address (...)`),
+unless `--allow-remote` is given. It uses the standard library only.
 
 The log names each request by the client's address, the method, the route (`/mcp`, `/health`, `/play`, `/assets`, or
 `(other)`) and the status: never the request target as sent, whose query or path could carry a token. A request whose

@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Check a running seed-server from the host: /health, then one MCP session over HTTP with the token.
 
-    python server/check_server.py --token-file DATA/secrets/token [--port 8765]
+    python server/check_server.py --token-file DATA/secrets/token [--port 8765] [--host 127.0.0.1 [--allow-remote]]
 
-The token file is read as the server reads it, the token alone (32 to 256 of A-Z, a-z, 0-9, _ and -, nothing around
-it, not even a line end): anything else is refused before any request is made. It asks /health (no token) and sends
-one request without the token; unless /health answered `200 ok` and that request was refused (401), it stops there, so
-the token is never sent to something that is not the server (another service on the port). Then it opens a session (initialize, notifications/initialized), lists the tools and validates the first zone
-it is told about (--zone, default zones/zone-001). Every step is printed; the exit status is 0 only when all of them answered as they should. Standard
+The token goes over plain HTTP, readable on its way, so it is sent to a loopback address alone: a --host that is not one
+as written (127.0.0.0/8 or ::1, an IPv4-mapped 127.x.y.z too; judged by the text alone, so a name, localhost included,
+is never looked up) is refused before anything is read or sent, unless --allow-remote is given. The token file is read
+as the server reads it, the token alone (32 to 256 of A-Z, a-z, 0-9, _ and -, nothing around it, not even a line end):
+anything else is refused before any request is made. It asks /health (no token) and sends one request without the
+token; unless /health answered `200 ok` and that request was refused (401), it stops there, so the token is never sent
+to something that is not the server (another service on the port). Then it opens a session (initialize,
+notifications/initialized), lists the tools and validates the first zone it is told about (--zone, default
+zones/zone-001). Every step is printed; the exit status is 0 only when all of them answered as they should. Standard
 library only, so it runs wherever Python 3.11+ does.
 """
 
@@ -15,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import http.client
+import ipaddress
 import json
 import re
 import sys
@@ -23,13 +28,34 @@ PROTOCOL = "2025-11-25"
 TOKEN_RE = re.compile(rb"\A[A-Za-z0-9_-]{32,256}\Z")     # the whole file, as the server takes it: nothing around it
 
 
+def loopback(host: str) -> bool:
+    """Whether `host` is a loopback address as written: 127.0.0.0/8, ::1, or an IPv4-mapped 127.x.y.z, in the spellings
+    `ipaddress` takes (one pair of brackets around it allowed, as http.client takes them). Judged by the text alone: a
+    name, localhost included, is never looked up, so it is never one."""
+    text = host[1:-1] if host[:1] == "[" and host[-1:] == "]" else host
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return address.is_loopback
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--host", default="127.0.0.1",
+                    help="a loopback address (127.0.0.0/8 or ::1, as an address: a name is never looked up)")
+    ap.add_argument("--allow-remote", action="store_true",
+                    help="send the token to a --host that is not a loopback address (in cleartext: plain HTTP)")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--token-file", required=True, help="<data>/secrets/token of the server")
     ap.add_argument("--zone", default="zones/zone-001", help="a zone below the server's pack root to validate")
     args = ap.parse_args(argv)
+    if not args.allow_remote and not loopback(args.host):
+        ap.error(f"--host {args.host!r} is not a loopback address (127.0.0.0/8 or ::1, written as an address: a name "
+                 "is never looked up), and the token would go to it in cleartext: nothing was read or sent; give "
+                 "--allow-remote to send it there anyway")
     with open(args.token_file, "rb") as f:
         raw = f.read(257)
     if not TOKEN_RE.match(raw):

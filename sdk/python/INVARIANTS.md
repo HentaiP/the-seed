@@ -372,6 +372,15 @@ could break one must go through its choke point.
   (13 cases), and `server/tests/test_run_scripts.py`
   `ScriptCase.test_a_token_file_is_shown_only_when_it_is_the_token_alone` (16 cases for each script, with
   powershell.exe 5.1 on Windows).
+- **`check_server.py` sends the token to a loopback address alone.** The token goes over plain HTTP, readable on its
+  way, so a `--host` that is not a loopback address as written (`127.0.0.0/8` or `::1`, an IPv4-mapped `127.x.y.z`
+  too, one pair of brackets allowed) is refused as a usage error (exit 2) before the token file is read, a name looked
+  up or a connection opened, unless `--allow-remote` is given; a name, `localhost` included, is judged by its text
+  alone and never looked up, so it never counts as loopback. Enforced at: `server/check_server.py` (`loopback`,
+  applied in `main` right after the arguments are parsed). Held by: `server/seed-server/tests/test_server.py`
+  `CheckServerTests.test_the_token_goes_to_a_loopback_address_alone_unless_remote_is_allowed` (21 refused hosts, with
+  nothing read, looked up or connected; 8 loopback spellings; the default, a loopback address and an allowed name
+  served; an allowed remote host asked as told).
 - **The health check asks the server itself.** The image's health check asks `/health` on the container's loopback
   directly (`http.client`), never through a proxy named by the container's environment, which docker fills from its
   client's proxy settings: a proxy can neither answer for a server that is down or failing nor hide one that is

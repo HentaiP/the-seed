@@ -110,7 +110,7 @@ server/run_linux.sh down          # 停止並移除容器（run_mac.sh down；Wi
 
 `server/tests/test_run_scripts.py` 用一個假的 `docker`（照真的 docker 的方式寫 stderr、照測試指定的結束碼結束）跑三支腳本：缺掛載、路徑規則（相對路徑、`..`、data 與 packs／config 重疊，含經由連結、junction 或 bind mount 的）、`compose.yaml` 旁的 `.env` 不被讀、容器的 uid／gid（root、0、Windows 繼承來的環境變數）、data 權限（Linux／macOS 的 mode，Windows 的 ACL：讀取與修改、已經存在的 `secrets` 目錄與 token、junction、擁有者、可能外洩的 token，含 `-ProtectData` 之後資料夾裡原有的檔案）、建置與啟動的順序和參數、建置或啟動失敗、不健康、停止模式（三個目錄都刪掉了也一樣）。Windows 上用 `powershell.exe`（5.1）跑，有安裝 `pwsh` 也跑一次；CI 的三個平台都會跑它。
 
-起來之後可以從主機檢查一遍（只用標準庫）：`python server/check_server.py --token-file <data>/secrets/token`（`--port` 預設 8765）會問 `/health`、確認沒帶 token 的請求被拒（這兩步沒照預期就停下，不會把 token 送給埠上的其他東西）、開一個 session、列出工具、驗證 `zones/zone-001`，全部照預期才是結束碼 0。CI 的 docker 工作就是這樣檢查映像的，另外也確認缺掛載來源與 data 開放給別人時都不會啟動，最後刪掉三個目錄再用 `run_linux.sh down` 停止。
+起來之後可以從主機檢查一遍（只用標準庫）：`python server/check_server.py --token-file <data>/secrets/token`（`--port` 預設 8765）會問 `/health`、確認沒帶 token 的請求被拒（這兩步沒照預期就停下，不會把 token 送給埠上的其他東西）、開一個 session、列出工具、驗證 `zones/zone-001`，全部照預期才是結束碼 0。token 走的是明文的 HTTP，所以 `--host`（預設 `127.0.0.1`）必須是 loopback 位址，而且照寫出來的字面判斷：`127.0.0.0/8` 或 `::1`（含 IPv4 對應的 `::ffff:127.x.y.z`，可以加一對方括號）；名稱一律不查（`localhost` 也一樣），所以不算。其他的值在讀 token 檔、查詢任何名稱、開任何連線之前就拒絕（結束碼 2），除非另外給 `--allow-remote`。CI 的 docker 工作就是這樣檢查映像的，另外也確認缺掛載來源與 data 開放給別人時都不會啟動，最後刪掉三個目錄再用 `run_linux.sh down` 停止。
 
 ## 測試
 

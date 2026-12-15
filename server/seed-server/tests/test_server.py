@@ -1396,6 +1396,53 @@ class CheckServerTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertEqual([auth for _, _, auth in seen if auth], [])              # never sent
 
+    #: --host values that are no loopback address as written (a name among them, localhost too: none is looked up)
+    NOT_LOOPBACK = ("192.0.2.1", "10.0.0.1", "0.0.0.0", "::", "::ffff:192.0.2.1", "fe80::1", "[192.0.2.1]",
+                    "localhost", "LOCALHOST", "localhost.", "example.invalid", "127.1", "2130706433", "0x7f000001",
+                    "127.0.0.01", "127.0.0.1.", " 127.0.0.1", "127.0.0.1 ", "127.0.0.1:8765", "١٢٧.0.0.1", "")
+    #: --host values that are loopback addresses as written
+    LOOPBACK = ("127.0.0.1", "127.0.0.2", "127.255.255.254", "::1", "[::1]", "0:0:0:0:0:0:0:1", "::ffff:127.0.0.1",
+                "[127.0.0.1]")
+
+    def test_the_token_goes_to_a_loopback_address_alone_unless_remote_is_allowed(self):
+        """The token goes over plain HTTP, readable on its way: check_server.py refuses a --host that is not a loopback
+        address as written (127.0.0.0/8 or ::1, an IPv4-mapped 127.x.y.z too; judged by the text alone, a name never
+        looked up, localhost included) unless --allow-remote is given. A refusal is a usage error (exit 2) that reads no
+        token file, looks nothing up and opens no connection."""
+        sys.path.insert(0, str(HERE.parents[1]))
+        import check_server
+        base = Path(tempfile.mkdtemp(prefix="seed-check-"))
+        self.addCleanup(shutil.rmtree, base, True)
+        missing = base / "no-token"                     # were it read, the run would stop on it, not on the host
+        for host in self.NOT_LOOPBACK:
+            with self.subTest(host=host):
+                err = io.StringIO()
+                with mock.patch("http.client.HTTPConnection") as connection, \
+                        mock.patch("socket.getaddrinfo") as lookup, mock.patch("socket.create_connection") as connect, \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                    with self.assertRaises(SystemExit) as stop:
+                        check_server.main(["--host", host, "--port", "1", "--token-file", str(missing)])
+                self.assertEqual(stop.exception.code, 2)
+                self.assertIn("is not a loopback address", err.getvalue())
+                self.assertIn("--allow-remote", err.getvalue())
+                self.assertEqual((connection.call_count, lookup.call_count, connect.call_count), (0, 0, 0))
+                self.assertFalse(check_server.loopback(host))
+        for host in self.LOOPBACK:
+            with self.subTest(host=host):
+                self.assertTrue(check_server.loopback(host))
+        token = base / "token"
+        token.write_text("t" * 43, encoding="ascii")
+        for label, args in (("a loopback address", ["--host", "127.0.0.1"]), ("the default", []),
+                            ("a name, allowed", ["--host", "localhost", "--allow-remote"])):
+            with self.subTest(label):
+                port, seen = self.fake((200, b"ok\n"), 401)       # passes the first two checks: the token goes
+                with contextlib.redirect_stdout(io.StringIO()):
+                    check_server.main([*args, "--port", str(port), "--token-file", str(token)])
+                self.assertIn("Bearer " + "t" * 43, [auth for _, _, auth in seen])
+        with mock.patch("http.client.HTTPConnection") as connection, contextlib.redirect_stdout(io.StringIO()):
+            check_server.main(["--host", "192.0.2.1", "--allow-remote", "--port", "1", "--token-file", str(token)])
+        self.assertEqual(connection.call_args.args[:2], ("192.0.2.1", 1))      # allowed: asked, as told
+
 
 class SettingsTests(unittest.TestCase):
     def setUp(self):
