@@ -288,14 +288,17 @@ def plan_consolidation(npc_id: str, events: list[MemoryEvent], old_core: str, ru
 def plan_rewind(npc_id: str, events: list[MemoryEvent], old_core: str, rule: TierRule | None, turn: int, *,
                 half_life: int) -> tuple[list[MemoryEvent], list[MemoryEvent], str | None] | None:
     """What bringing one NPC's memory back to the world save of `turn` makes of it (the world save is the commit
-    point): None when its ledger holds nothing of a later turn; else (the events kept, the events that go, the new
-    core impressions or None when they stay as they are). The events of a later turn go, and every inference resting
-    on one (`dependents`); the ledger keeps the others as they are. For a tier that keeps core impressions (`rule`, of
-    the NPC the policy keeps there) the core is rebuilt from what is kept by the rules version (`plan_consolidation`,
-    at the newest minute kept: the hand-written lines stay); any other core only loses the lines resting on what went.
-    A function of the kept ledger and the old core alone, so a store that only reads gets the same as one that writes."""
+    point): None when its ledger holds nothing of a later turn and its core cites no id the ledger lacks; else (the
+    events kept, the events that go, the new core impressions or None when they stay as they are). The events of a
+    later turn go, and every inference resting on one (`dependents`); the ledger keeps the others as they are. For a
+    tier that keeps core impressions (`rule`, of the NPC the policy keeps there) the core is rebuilt from what is kept
+    by the rules version (`plan_consolidation`, at the newest minute kept: the hand-written lines stay); any other core
+    only loses the lines resting on what went or on an id the ledger does not hold (what a change that stopped part
+    way, in an earlier version, left behind). A function of the kept ledger and the old core alone, so a store that
+    only reads gets the same as one that writes."""
     later = {e.id for e in events if e.turn > turn}
-    if not later:
+    stray = cited(old_core) - {e.id for e in events}
+    if not later and not stray:
         return None
     gone = dependents(events, later)
     kept = [e for e in events if e.id not in gone]
@@ -304,7 +307,7 @@ def plan_rewind(npc_id: str, events: list[MemoryEvent], old_core: str, rule: Tie
         newest = max((e.world_minute for e in kept), default=0)
         core = plan_consolidation(npc_id, kept, old_core, rule, now_minute=newest, half_life=half_life).core or ""
     else:
-        core = without_events(old_core, gone)
+        core = without_events(old_core, gone | stray)
     return kept, removed, (core if core != old_core else None)
 
 

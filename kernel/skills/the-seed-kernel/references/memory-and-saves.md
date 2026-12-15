@@ -351,7 +351,11 @@ go, with every inference resting on one; the counter stays past every id they ha
 impressions of an NPC whose tier keeps them are rebuilt from what is left by the rules version of consolidation
 (hand-written lines stay), any other `core.md` only loses the lines resting on what went; the NPC's next consolidation
 looks at its whole ledger again; and `consolidation.md` keeps a backup first, under `## 回到存檔：第 <turn> 回合`. An NPC
-with nothing newer is not touched. A consolidation that ran after the save is not undone otherwise: an event of an
+with nothing newer is not touched. Every change writes `core.md` before `events.jsonl`, and the new core rests only on
+events the new ledger keeps, so a change that stops part way (a full disk, a process that ends) never leaves a core
+resting on what the ledger lost; a return, even with nothing newer, and a forget take out every line of `core.md` that
+cites an id the ledger does not hold (a core rebuilt by the rules is rebuilt), and trying the change again finishes
+it. A consolidation that ran after the save is not undone otherwise: an event of an
 earlier turn it merged into one of a later turn is not brought back (its backup stays in `consolidation.md`).
 
 `seed play` says what went, as `warning: （記憶：比存檔新的 4 筆記憶已丟棄：存檔是第 2 回合）` when it resumes, or as the

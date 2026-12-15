@@ -258,3 +258,17 @@ could break one must go through its choke point.
   before the world save, a save without world.json; 2 stores each); `sdk/python/tests/test_save.py`
   `CommitPointCommandTests` (an older save resumed with `seed preview` and `seed play`, a save without world.json, a
   world save failing during play).
+- **The core impressions never rest on an event the ledger lost.** A change that takes events out of an NPC's ledger
+  (a forget, a consolidation, a zone reset, a return to a save) writes the new core before the new ledger, and the new
+  core rests only on events the new ledger keeps: a change that stops part way (a write refused, the process ended)
+  leaves a core resting only on events the ledger on disk holds. A return to a save, even one with nothing newer, and
+  a forget of anything take a core that cites an id its ledger does not hold (left by an earlier version, a hand edit,
+  a save from elsewhere) as work to do: those lines go (a tier that rebuilds its core rebuilds it by the rules), the
+  hand-written lines stay, and trying the change again finishes it, in the store that failed or in one opened later.
+  Enforced at: `theseed.memory.stores.SqliteStore._replace` (the order; `InMemoryStore._replace` keeps it too) and,
+  for the lines left behind, `theseed.memory.consolidation.plan_rewind` and
+  `theseed.memory.stores._StoreLogic._forget`. Held by: `sdk/python/tests/test_memory.py`
+  `PartialChangeTests.test_a_change_that_stops_after_some_of_its_files_leaves_no_core_line_resting_on_what_went` (3
+  changes x 4 files whose write fails x 2 retries, against the change that never failed) and
+  `PartialChangeTests.test_a_core_that_cites_an_id_its_ledger_lacks_is_work_for_a_return_and_a_forget` (2 policies x 4
+  operations x 2 stores).

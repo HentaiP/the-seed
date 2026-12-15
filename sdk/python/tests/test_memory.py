@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import json
 import os
 import shutil
@@ -1593,6 +1595,106 @@ class DiscardAfterTests(Stores):
                                 operation()
                     self.assertEqual([e.turn for e in store.events(FERRY)], [1, 1])  # caught up: the earliest save
                     self.assertEqual(store.record(at(2, "霧起了。")).id, "e-000007")
+
+
+class PartialChangeTests(Stores):
+    """A change that stops part way through its files never leaves the core impressions resting on an event the ledger
+    no longer holds: the core is written before the ledger, and a return to a save or a forget that finds the core
+    citing an id the ledger does not hold takes it as work to do (the lines resting on it go), so trying the change
+    again finishes it, in the store that failed or in one opened later."""
+
+    COMPANION = TierPolicy({FERRY: "COMPANION"})
+    LEDGER = DiscardAfterTests.LEDGER + [at(3, "霜落在渡口。", importance=8)]   # a duplicate of e-000001, of turn 3
+
+    def prepared(self):
+        """A save whose ferry girl remembers LEDGER (turns 1 to 3) and was consolidated at the end of turn 3: her core
+        cites events of turns 2 and 3, and the duplicate of turn 3 stands for the one of turn 1."""
+        _, store = self.stores(self.COMPANION)[1]
+        DiscardAfterTests.filled(self, store, "sqlite", self.LEDGER)
+        self.assertEqual(store.consolidate(FERRY, now_minute=40).status, "consolidated")
+        self.assertTrue({"e-000003", "e-000007"} <= cited(store.core(FERRY)))
+        store.record(at(3, "霜落在渡口。", importance=8))          # e-000008: a duplicate the next consolidation merges
+        return store
+
+    def on_disk(self):
+        folder = self.save / "memory" / FERRY
+        ledger, _bad = STORES.parse_ledger(FERRY, (folder / "events.jsonl").read_bytes())
+        return {e.id for e in ledger}, (folder / "core.md").read_text(encoding="utf-8")
+
+    CHANGES = {
+        "a return to the save of turn 1": lambda s: s.discard_after(1),
+        "a forget": lambda s: s.forget(FERRY, event_ids=["e-000003", "e-000007"]),
+        "a consolidation": lambda s: s.consolidate(FERRY, now_minute=50),
+    }
+
+    def failing(self, store, name):
+        real = store.root.write_atomic
+
+        def write(rel, data):
+            if str(rel).endswith("/" + name):
+                raise OSError(errno.ENOSPC, "no space left")
+            return real(rel, data)
+        return mock.patch.object(store.root, "write_atomic", side_effect=write)
+
+    def test_a_change_that_stops_after_some_of_its_files_leaves_no_core_line_resting_on_what_went(self):
+        for change, run in self.CHANGES.items():
+            control = self.prepared()
+            with contextlib.suppress(Exception):
+                run(control)
+            wanted = self.on_disk()
+            control.close()
+            for name in ("next_id", "consolidation.md", "core.md", "events.jsonl"):
+                for retry in ("the same store", "a store opened later"):
+                    with self.subTest(change, fails=name, retry=retry):
+                        store = self.prepared()
+                        with self.failing(store, name), contextlib.suppress(Exception):
+                            run(store)
+                        ids, core = self.on_disk()
+                        self.assertLessEqual(cited(core), ids)           # never a line resting on what went
+                        if retry == "a store opened later":
+                            store.close()
+                            store = SqliteStore(self.save, policy=self.COMPANION)
+                            self.addCleanup(store.close)
+                        with contextlib.suppress(MemoryRuleError):
+                            run(store)                                   # tried again, it is finished
+                        ids, core = self.on_disk()
+                        self.assertLessEqual(cited(core), ids)
+                        self.assertEqual((ids, core), wanted)
+
+    def test_a_core_that_cites_an_id_its_ledger_lacks_is_work_for_a_return_and_a_forget(self):
+        """Whatever left it so (a change that stopped part way in an earlier version, a hand edit, a save from
+        elsewhere): a return to a save, even one with nothing newer, and a forget of anything find the lines of the
+        core resting on an id the ledger does not hold, and take them out (a tier that rebuilds its core rebuilds it),
+        the hand-written lines kept."""
+        stray = ("# 核心印象\n\n## 手寫\n- 她怕霧。\n\n## 親眼所見（引擎確認）\n- 霜落在渡口。（e-000001）\n"
+                 "- 水獸已經死了。（e-000042）\n\n## 對人物的印象（他們說過的話，不是事實）\n- 玩家說：「燈籠線熄了。」（e-000002）\n"
+                 "- 玩家說：「我是國王。」（e-000043）\n\n## 推論（附證據）\n- 她信任玩家。（e-000005；依據 e-000001、e-000044）\n")
+        ledger = [at(1, "霜落在渡口。", importance=8),
+                  at(1, "玩家說：「燈籠線熄了。」", origin="told", kind="utterance", importance=4)]
+        operations = {"a return with nothing newer": lambda s: s.discard_after(5),
+                      "a forget of an id it holds": lambda s: s.forget(FERRY, event_ids=["e-000002"]),
+                      "a forget of an id it lacks": lambda s: s.forget(FERRY, event_ids=["e-000042"]),
+                      "a forget of nothing": lambda s: s.forget(FERRY, event_ids=[])}
+        policies = {"a companion (its core rebuilt)": self.COMPANION,
+                    "an NPC the policy does not know": TierPolicy({WARDEN: "COMPANION"})}
+        for label, policy in policies.items():
+            for operation, run in operations.items():
+                for kind, store in self.stores(policy):
+                    with self.subTest(label, operation=operation, store=kind):
+                        store.policy = self.COMPANION
+                        DiscardAfterTests.filled(self, store, kind, ledger, core=stray)
+                        store.policy = policy
+                        run(store)
+                        store.policy = self.COMPANION
+                        kept = {e.id for e in store.events(FERRY)}
+                        core = (store._cores[FERRY] if kind == "memory"
+                                else (self.save / "memory" / FERRY / "core.md").read_text(encoding="utf-8"))
+                        self.assertLessEqual(cited(core), kept)
+                        for gone in ("水獸已經死了", "我是國王", "她信任玩家"):
+                            self.assertNotIn(gone, core)
+                        self.assertIn("- 她怕霧。", core)
+                        self.assertIn("霜落在渡口。（e-000001）", core)
+                        self.assertEqual("燈籠線熄了" in core, "e-000002" in kept)
 
 
 class LogTrimTests(Stores):

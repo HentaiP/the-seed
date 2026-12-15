@@ -49,7 +49,9 @@ the world save of `turn`, the events of a later turn and the inferences resting 
 (the counter kept past their ids, the core impressions rebuilt from what is left by the rules, a backup in
 consolidation.md, `consolidation.plan_rewind`); an NPC that could not be brought back is refused (MemoryRuleError) until
 it can be, every operation on it trying again first. A read-only store writes nothing: it shows every NPC as that would
-leave it.
+leave it. Every change writes core.md before events.jsonl, the new core resting only on events the new ledger keeps,
+so a change that stops part way never leaves a core resting on what the ledger lost; a return and a forget take a core
+that cites an id the ledger does not hold as work to do.
 
 Every directory and file is made and written through `theseed.fs.SaveRoot`: links and special files are refused, a file
 with other names (hard links) is never appended to, core.md, events.jsonl and consolidation.md are replaced atomically,
@@ -82,8 +84,8 @@ from theseed.core.errors import BudgetSpent
 from theseed.core.ids import NAME_RE
 from theseed.fs.saves import SaveRoot
 
-from .consolidation import (NOT_USED, dependents, log_entry, model_core, plan_consolidation, plan_rewind, reset_entry,
-                            without_events)
+from .consolidation import (NOT_USED, cited, dependents, log_entry, model_core, plan_consolidation, plan_rewind,
+                            reset_entry, without_events)
 from .events import (ConsolidationReport, MemoryConflict, MemoryEvent, MemoryRuleError, RecallBudgetSpent, RecallQuery,
                      Recalled, Recollection, event_id, event_number)
 from .policy import TierPolicy, rule_for
@@ -451,10 +453,11 @@ class _StoreLogic:
             events, bad, old_core, _through, fingerprint = state
             wanted = {e.id for e in events} if everything else dependents(events, set(event_ids or []))
             removed = [e for e in events if e.id in wanted]
-            if not removed and not (everything and old_core):
+            stray = cited(old_core) - {e.id for e in events}     # lines resting on what the ledger lost: work too
+            if not removed and not stray and not (everything and old_core):
                 return 0
             kept = [e for e in events if e.id not in wanted]
-            core = "" if everything else without_events(old_core, wanted)
+            core = "" if everything else without_events(old_core, wanted | stray)
             changed = core != old_core
             entry = reset_entry(title, removed=removed, old_core=old_core if changed else "", limit=MAX_ENTRY_BYTES,
                                 bad=bad)                      # the ledger is written without them: backed up
@@ -662,9 +665,9 @@ class InMemoryStore(_StoreLogic):
                  before: list[MemoryEvent]) -> None:
         self._next[place] = max(self._next.get(place, 1), _top(before) + 1)      # what goes is never given again
         self._logs[place] = trim_log(self._logs.get(place, "") + entry)
-        self._events[place] = list(events)
-        if core is not None:
+        if core is not None:                             # the core before the ledger, as SqliteStore writes them
             self._cores[place] = core
+        self._events[place] = list(events)
         self._vector_store.pop(place, None)
 
 
@@ -1123,22 +1126,26 @@ class SqliteStore(_StoreLogic):
 
     def _replace(self, place: str, events: list[MemoryEvent], core: str | None, entry: str, intents=None, *,
                  before: list[MemoryEvent]) -> None:
-        """The pre-change backup goes to consolidation.md first, then the ledger and the core are replaced atomically
-        (under the NPC's lock: the caller holds it). Every file is made and measured before any is written: one larger
-        than it is read back with (the log past MAX_LOG_BYTES once its oldest entries are gone, the ledger past
-        MAX_LEDGER_BYTES, the core past MAX_CORE_BYTES) raises MemoryRuleError and nothing is written, so the last
-        readable state stays. Before the first file is written the counter is made one past every id of `before`, the
-        ledger as it was before the change (`_hold_ids`): what this change removes is never given again. The index
-        follows the ledger the next time it is asked, by its digest: a ledger that came out the same keeps its index
-        (and the vectors held for it)."""
+        """The pre-change backup goes to consolidation.md first, then the core and the ledger are replaced atomically,
+        the core before the ledger (under the NPC's lock: the caller holds it). A change only takes events out of the
+        ledger and lines out of the core, and the new core rests on events the new ledger keeps: a change that stops
+        part way (a write refused, the process ended) leaves a core that rests on events the ledger on disk holds,
+        never one that cites what the ledger lost, and the change is made again when it is tried again (a core that
+        cites an id the ledger lacks is work for a return and a forget: `plan_rewind`, `_forget`). Every file is made
+        and measured before any is written: one larger than it is read back with (the log past MAX_LOG_BYTES once its
+        oldest entries are gone, the ledger past MAX_LEDGER_BYTES, the core past MAX_CORE_BYTES) raises
+        MemoryRuleError and nothing is written, so the last readable state stays. Before the first file is written the
+        counter is made one past every id of `before`, the ledger as it was before the change (`_hold_ids`): what this
+        change removes is never given again. The index follows the ledger the next time it is asked, by its digest: a
+        ledger that came out the same keeps its index (and the vectors held for it)."""
         rel = self._dir(place, create=False)
         log = trim_log(self._read(rel, LOG, MAX_LOG_BYTES * 2).decode("utf-8", "replace") + entry)   # oldest out first
-        files = [(LOG, log.encode("utf-8"), MAX_LOG_BYTES),
-                 (LEDGER, "".join(e.line() for e in events).encode("utf-8"), MAX_LEDGER_BYTES)]
+        files = [(LOG, log.encode("utf-8"), MAX_LOG_BYTES)]
         if core is not None:
             files.append((CORE, core.encode("utf-8"), MAX_CORE_BYTES))
         if intents is not None:
             files.append((INTENTS, intents.encode("utf-8"), MAX_LEDGER_BYTES))
+        files.append((LEDGER, "".join(e.line() for e in events).encode("utf-8"), MAX_LEDGER_BYTES))   # last
         for name, data, limit in files:
             if len(data) > limit:
                 raise MemoryRuleError(f"{name} of {_npc(place)} would be {len(data)} bytes, more than it is read back with "
