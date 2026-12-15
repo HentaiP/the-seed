@@ -1517,7 +1517,9 @@ class PathEscapeTests(unittest.TestCase):
 
     def test_ordinary_paths_read_as_they_did(self):
         with TempPack({}) as root:
-            self.assertIn(str(root / "missing"), self._message(lambda: S.load_zone(root / "missing", root)))
+            resolved = Path(os.path.realpath(root))          # the path the loader names below the temp root (the long
+            self.assertIn(str(resolved / "missing"),         # path behind Windows' 8.3 short name, or macOS' /var)
+                          self._message(lambda: S.load_zone(root / "missing", root)))
             self.assertIn("小芮", self._message(lambda: S.load_zone(root / "小芮", root)))
 
 
@@ -4354,7 +4356,8 @@ class DescriptorReadTests(unittest.TestCase):
                 S.load_zone(root / "zones" / "zone-000", root)
             self.assertGreater(len(opened), 40)
             by_name = {str(path) for path, dir_fd in opened if dir_fd is None}
-            self.assertEqual(by_name, {str(root)}, "something below the root was opened by a pathname")
+            self.assertEqual(by_name, {str(Path(os.path.realpath(root)))},
+                             "something below the root was opened by a pathname")
             for path, dir_fd in opened:
                 if dir_fd is not None:
                     self.assertNotIn("/", str(path))              # one component at a time
