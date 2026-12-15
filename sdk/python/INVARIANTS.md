@@ -172,6 +172,17 @@ could break one must go through its choke point.
   `PublishSwapTests.test_a_temporary_swapped_before_it_gets_the_name_never_gets_it` (2 backends x 4 swaps: a link to a
   file outside, a link to a file in the save, a hard link to a file outside, another file; and the control that
   publishes).
+- **A private read reads only what is this user's alone, the save directory itself included.** `read_private` (what
+  the server reads its token with) reads a file only while the save directory, every directory between it and the
+  file, and the file are this user's alone (POSIX: owned by this user, no permission for its group or for others;
+  Windows: owned by this user or the owner this process gives what it makes, no allow entry for anyone but the user,
+  SYSTEM and Administrators); the save directory is looked at first, as the root holds it, so one that others may
+  enter or change is refused, naming it, whatever lies below it. Enforced at: `theseed.fs.saves.SaveRoot.read_private`
+  (`refuse(0, ...)` on each backend). Held by: `sdk/python/tests/test_saves.py`
+  `PrivateReadTests.test_a_save_directory_others_may_use_is_refused_before_anything_below_it` (7 modes x 2 backends,
+  and another owner), `PrivateReadTests.test_a_file_or_directory_others_may_use_is_refused` (4 cases x 2 backends)
+  and, on Windows, `PrivateReadTests.test_an_access_list_that_lets_others_in_is_refused` (the save directory,
+  `secrets` and the token x the grants that let others in, inherit-only ones read through).
 
 ## Zone validity (`theseed.core`, `theseed.world`, `theseed.cli`, `theseed.probe`, `theseed.mcp`, the server)
 

@@ -593,13 +593,43 @@ class PrivateReadTests(TempSave):
                             patch.stop()
                         (where / target).chmod(0o700 if target == "secrets" else 0o600)
 
+    @unittest.skipIf(WINDOWS, "POSIX owners and modes (the Windows access list test is below)")
+    def test_a_save_directory_others_may_use_is_refused_before_anything_below_it(self):
+        """The save directory itself is looked at first: one its group or others may enter, read or change, or one
+        owned by another user, is refused (naming it) whatever is below it, on this system's backend and on the
+        fallback."""
+        for name, patches in (("this system", ()), ("fallback", fallback())):
+            for bad in (0o750, 0o705, 0o770, 0o707, 0o777, 0o710, 0o701):
+                with self.subTest(backend=name, mode=oct(bad)):
+                    where = self.base / f"{name}-{bad:o}".replace(" ", "-")
+                    for patch in patches:
+                        patch.start()
+                    try:
+                        save = self.made(where)
+                        self.assertEqual(save.read_private("secrets/token", limit=10), b"secret")
+                        where.chmod(bad)
+                        with self.assertRaises(PermissionError) as caught:
+                            save.read_private("secrets/token", limit=10)
+                        self.assertIn("the save directory itself", str(caught.exception))
+                        self.assertIn(f"{bad:04o}", str(caught.exception))
+                        where.chmod(0o700)
+                        with mock.patch("os.geteuid", return_value=os.geteuid() + 1):    # all of it another's
+                            with self.assertRaises(PermissionError) as caught:
+                                save.read_private("secrets/token", limit=10)
+                        self.assertIn("the save directory itself: it is owned by another user", str(caught.exception))
+                        self.assertEqual(save.read_private("secrets/token", limit=10), b"secret")
+                    finally:
+                        for patch in patches:
+                            patch.stop()
+                        where.chmod(0o700)
+
     @unittest.skipUnless(WINDOWS, "a Windows access list")
     def test_an_access_list_that_lets_others_in_is_refused(self):
         import subprocess
         save = self.made(self.base / "save")
-        for target in ("secrets", "secrets/token"):
+        for target in (".", "secrets", "secrets/token"):
             grants = ["*S-1-1-0:R", "*S-1-5-32-545:W", "*S-1-5-11:M", "*S-1-1-0:(WDAC)"]
-            if target == "secrets":
+            if target in (".", "secrets"):
                 grants += ["*S-1-5-32-545:(OI)(IO)F", "*S-1-5-32-545:(DC)"]     # (DC): delete what it holds, the token too
             for grant in grants:
                 with self.subTest(target=target, grant=grant):
@@ -611,7 +641,7 @@ class PrivateReadTests(TempSave):
                             continue
                         with self.assertRaises(PermissionError) as caught:
                             save.read_private("secrets/token", limit=10)
-                        self.assertIn(target, str(caught.exception))
+                        self.assertIn("the save directory itself" if target == "." else target, str(caught.exception))
                     finally:
                         subprocess.run(["icacls", path, "/remove:g", grant.split(":")[0]], capture_output=True,
                                        check=True)

@@ -19,9 +19,10 @@ is FileExistsError. `publish(rel, data)` makes a file that must not be replaced 
 the files of a scaffolded zone): `data` is written
 whole to a new temporary file, which then gets the name only if nothing has it yet (a hard link on POSIX, a rename that
 replaces nothing on Windows), so a reader sees no file or all of it and of two writers at once exactly one succeeds.
-`read_private(rel)` reads a file only while it and the directories down to it are this user's alone (POSIX: owned by
-this user, no permission for group or others; Windows: owned by this user, no allow entry for anyone but the user,
-SYSTEM and Administrators). A directory another writer makes at the same moment is taken as found, never as an error.
+`read_private(rel)` reads a file only while the save directory itself, the directories down to the file and the file
+are this user's alone (POSIX: owned by this user, no permission for group or others; Windows: owned by this user, no
+allow entry for anyone but the user, SYSTEM and Administrators). A directory another writer makes at the same moment
+is taken as found, never as an error.
 
 Everything a save holds is written through this class: `world.json` (`theseed.session`) and the NPC memory directories
 (`theseed.memory`). Nothing in a save is opened by a path handed out (`theseed.memory` keeps its search index in memory).
@@ -543,10 +544,12 @@ class SaveRoot(PackRoot):
                 os.close(dfd)
 
     def read_private(self, rel, *, limit: int) -> bytes:
-        """The bytes of the regular file `rel` (at most `limit`, EFBIG otherwise), when it and every directory between
-        the root and it are this user's alone: on POSIX owned by this user with no permission for group or others, on
-        Windows owned by this user (or the owner this process gives what it makes) with no allow entry for anyone but
-        the user, SYSTEM and Administrators. PermissionError (its strerror says what is not private) otherwise."""
+        """The bytes of the regular file `rel` (at most `limit`, EFBIG otherwise), when the save directory itself, every
+        directory between it and the file, and the file are this user's alone: on POSIX owned by this user with no
+        permission for group or others, on Windows owned by this user (or the owner this process gives what it makes)
+        with no allow entry for anyone but the user, SYSTEM and Administrators. The save directory is looked at first,
+        as the root holds it: one others may change could have had anything below it replaced. PermissionError (its
+        strerror says what is not private: a path below the root, or "the save directory itself") otherwise."""
         self._live()
         parts = _plain_parts(rel)
         if not parts:
@@ -554,10 +557,12 @@ class SaveRoot(PackRoot):
 
         def refuse(depth: int, problem: str | None) -> None:
             if problem:
-                raise PermissionError(errno.EACCES, f"{'/'.join(parts[:depth])}: {problem}")
+                where = "/".join(parts[:depth]) or "the save directory itself"
+                raise PermissionError(errno.EACCES, f"{where}: {problem}")
         if self.handle is not None:                 # one walk: each directory looked at is the one the next is in
             directory = _windows.reopen(self.handle)
             try:
+                refuse(0, _windows.privacy_problem(directory))
                 for depth, part in enumerate(parts[:-1], 1):
                     below = _windows.walk(directory, [part])
                     directory.close()
@@ -570,6 +575,7 @@ class SaveRoot(PackRoot):
                 directory.close()
         elif self.fd is None:                       # the fallback: every component looked at with lstat, then read
             here = self.path
+            refuse(0, _posix_privacy(os.lstat(here)))
             for depth, part in enumerate(parts, 1):
                 here = here / part
                 refuse(depth, _posix_privacy(os.lstat(here)))
@@ -578,6 +584,7 @@ class SaveRoot(PackRoot):
             base = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
             dfd = open_beneath(self, (), directory=True)
             try:
+                refuse(0, _posix_privacy(os.fstat(dfd)))
                 for depth, part in enumerate(parts[:-1], 1):
                     below = os.open(part, base | os.O_DIRECTORY, dir_fd=dfd)
                     os.close(dfd)
