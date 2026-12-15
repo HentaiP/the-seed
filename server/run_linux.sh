@@ -18,16 +18,17 @@
 # place meanwhile is neither changed nor started, and is reported). (On Linux an access control list gives others no
 # more than the group letters of the mode show.) The image is built from this checkout when it is not there yet
 # (SEED_IMAGE names it), the container runs as you (so the token is yours to read), or as SEED_UID:SEED_GID when they
-# are given, and never as root: run as root, the script needs SEED_UID and SEED_GID, neither 0. It is published on
-# 127.0.0.1:SEED_PORT (default 8765; 1 to 65535 in ASCII digits without a leading zero, anything else is refused
-# before anything is looked at); once it is healthy the token's fingerprint is printed with where to read the token
-# itself, and otherwise where its log is, nothing of the token (it may have refused one others could read, which must
-# never be used again). The fingerprint is printed only for a token file that holds the token alone, as the server
-# takes it (32 to 256 of A-Z, a-z, 0-9, _ and -, nothing around it, not even a line end), so it is always the one the
-# server's log shows; any other file is the script's failure, with nothing of it shown. Every docker compose call
-# names the bundle's compose.env as its env file, so a .env beside compose.yaml is never read (it could set the user
-# to root or rename the project). `down` runs docker compose down --remove-orphans: it needs none of the three
-# directories, which may be gone by then.
+# are given, and never as root: run as root, the script needs SEED_UID and SEED_GID, neither 0 (each 1 to 2147483647
+# in ASCII digits without a leading zero, the largest Docker takes; anything else is refused with the port, before
+# anything is looked at). It is published on 127.0.0.1:SEED_PORT (default 8765; 1 to 65535 in ASCII digits without a
+# leading zero, anything else is refused before anything is looked at); once it is healthy the token's fingerprint is
+# printed with where to read the token itself, and otherwise where its log is, nothing of the token (it may have
+# refused one others could read, which must never be used again). The fingerprint is printed only for a token file
+# that holds the token alone, as the server takes it (32 to 256 of A-Z, a-z, 0-9, _ and -, nothing around it, not even
+# a line end), so it is always the one the server's log shows; any other file is the script's failure, with nothing of
+# it shown. Every docker compose call names the bundle's compose.env as its env file, so a .env beside compose.yaml is
+# never read (it could set the user to root or rename the project). `down` runs docker compose down --remove-orphans:
+# it needs none of the three directories, which may be gone by then.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 REPO=$(dirname "$HERE")
@@ -101,6 +102,33 @@ if [ "$port_ok" = 0 ]; then
         "$NAME" "$port" >&2
     exit 2
 fi
+
+# The container never runs as root: as SEED_UID:SEED_GID when they are given, otherwise as you, and then you may not be
+# root. Each is 1 to 2147483647 in ASCII digits without a leading zero (0 is root, and Docker takes no larger one),
+# checked here with the port, before anything is looked at or changed: Docker would refuse a larger one only once the
+# data directory had been changed.
+uid=${SEED_UID:-}
+gid=${SEED_GID:-}
+if [ -z "$uid" ] && [ -z "$gid" ] && [ "$(id -u)" = 0 ]; then
+    printf '%s: you are root, and the container never runs as root: set SEED_UID and SEED_GID to the user and group it runs as (not 0; the owner of the data directory, who can write there); nothing was started.\n' \
+        "$NAME" >&2
+    exit 2
+fi
+uid=${uid:-$(id -u)}
+gid=${gid:-$(id -g)}
+for pair in "SEED_UID=$uid" "SEED_GID=$gid"; do
+    value=${pair#*=}
+    case $value in
+        ''|*[!0123456789]*|0*|???????????*) id_ok=0 ;;
+        ??????????) if [ "$value" -le 2147483647 ]; then id_ok=1; else id_ok=0; fi ;;
+        *) id_ok=1 ;;
+    esac
+    if [ "$id_ok" = 0 ]; then
+        printf '%s: %s must be a number from 1 to 2147483647 (ASCII digits, no leading zero; 0 is root), not '"'"'%s'"'"'; nothing was started.\n' \
+            "$NAME" "${pair%%=*}" "$value" >&2
+        exit 2
+    fi
+done
 
 PACKS=${first:-${SEED_PACKS:-}}
 CONFIG=${second:-${SEED_CONFIG:-}}
@@ -219,27 +247,6 @@ done
 if [ "$overlap" = 1 ]; then
     exit 2
 fi
-
-# The container never runs as root: as SEED_UID:SEED_GID when they are given, otherwise as you, and then you may not be
-# root.
-uid=${SEED_UID:-}
-gid=${SEED_GID:-}
-if [ -z "$uid" ] && [ -z "$gid" ] && [ "$(id -u)" = 0 ]; then
-    printf '%s: you are root, and the container never runs as root: set SEED_UID and SEED_GID to the user and group it runs as (not 0; the owner of %s, who can write there); nothing was started.\n' \
-        "$NAME" "$SEED_DATA" >&2
-    exit 2
-fi
-uid=${uid:-$(id -u)}
-gid=${gid:-$(id -g)}
-for pair in "SEED_UID=$uid" "SEED_GID=$gid"; do
-    value=${pair#*=}
-    case $value in
-        ''|*[!0-9]*|0|0*)
-            printf '%s: %s must be a number other than 0 (root), not '"'"'%s'"'"'; nothing was started.\n' \
-                "$NAME" "${pair%%=*}" "$value" >&2
-            exit 2 ;;
-    esac
-done
 
 # DATA keeps the token: neither its group nor others may enter or read it. The group and other letters of `ls -ld`
 # (r, w, x, or s and t, which include x) say whether they can; S and T alone do not let anyone in.

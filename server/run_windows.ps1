@@ -27,10 +27,12 @@
 # required again right before and right after the icacls call, and its owner is looked at once more right before it. A
 # secrets directory or token that is exposed or owned by anyone else is never repaired: it is refused with the command
 # that deletes Data\secrets (a new token, yours alone, is made on the next start), -ProtectData included. The
-# container runs as the image's own user (10001:10001, set explicitly), or as -Uid/-Gid when they are given (neither
-# may be 0, root): SEED_UID and SEED_GID inherited from the environment are not used, and every docker compose call
-# names the bundle's compose.env as its env file, so a .env beside compose.yaml is never read. Each mount is handed to
-# Docker Desktop as the final path of the directory that was checked, read from an open handle of it (links,
+# container runs as the image's own user (10001:10001, set explicitly), or as -Uid/-Gid when they are given (each 1
+# to 2147483647 in ASCII digits without a leading zero: never 0, root, nor past the largest Docker takes; checked with
+# the port, before anything is looked at): SEED_UID and SEED_GID inherited from the environment are not used, and
+# every docker compose call names the bundle's compose.env as its env file, so a .env beside compose.yaml is never
+# read. Each mount is handed to Docker Desktop as the final path of the directory that was checked, read from an open
+# handle of it (links,
 # junctions, 8.3 names and the trailing dots and spaces Windows drops all resolved), never as given, in its /c/...
 # form; a final path that is not on a drive, or that holds a name ending with a dot or a space (Windows and Docker
 # Desktop read such a name differently), is refused. The image is built from this checkout when it is not there yet
@@ -139,6 +141,23 @@ $Port = if ($env:SEED_PORT) { $env:SEED_PORT } else { "8765" }
 if ($Port -cnotmatch '\A[1-9][0-9]{0,4}\z' -or [int]$Port -gt 65535) {
     Stop-Script "SEED_PORT must be a port number from 1 to 65535 (ASCII digits, no leading zero), not '$Port'; nothing was started"
 }
+
+# The container never runs as root: as -Uid/-Gid when they are given, otherwise as the image's own user, 10001:10001,
+# said explicitly: SEED_UID and SEED_GID inherited from the environment are never used (and compose reads no .env).
+# Each is 1 to 2147483647 in ASCII digits without a leading zero (0 is root, and Docker takes no larger one), checked
+# here with the port, before anything is looked at or changed: Docker would refuse a larger one only once the data
+# directory had been changed.
+$ids = @{ "SEED_UID" = "10001"; "SEED_GID" = "10001" }
+foreach ($pair in @(@("Uid", $Uid, "SEED_UID"), @("Gid", $Gid, "SEED_GID"))) {
+    $label, $value, $variable = $pair
+    if (-not $PSBoundParameters.ContainsKey($label)) { continue }
+    if ($value -cnotmatch '\A[1-9][0-9]{0,9}\z' -or [long]$value -gt 2147483647) {   # \z: $ would let a final line feed through
+        Stop-Script "-$label must be a number from 1 to 2147483647 (ASCII digits, no leading zero; 0 is root), not '$value'; nothing was started"
+    }
+    $ids[$variable] = $value
+}
+$env:SEED_UID = $ids["SEED_UID"]
+$env:SEED_GID = $ids["SEED_GID"]
 
 $missing = @()
 $refused = @()
@@ -271,20 +290,6 @@ foreach ($mount in @(@("packs", $Packs), @("config", $Config))) {
     }
 }
 if ($overlap) { exit 2 }
-
-# The container never runs as root: as -Uid/-Gid when they are given, otherwise as the image's own user, 10001:10001,
-# said explicitly: SEED_UID and SEED_GID inherited from the environment are never used (and compose reads no .env).
-$ids = @{ "SEED_UID" = "10001"; "SEED_GID" = "10001" }
-foreach ($pair in @(@("Uid", $Uid, "SEED_UID"), @("Gid", $Gid, "SEED_GID"))) {
-    $label, $value, $variable = $pair
-    if (-not $PSBoundParameters.ContainsKey($label)) { continue }
-    if ($value -cnotmatch '\A[1-9][0-9]{0,9}\z') {         # \z: $ would let a final line feed through
-        Stop-Script "-$label must be a number other than 0 (root), not '$value'; nothing was started"
-    }
-    $ids[$variable] = $value
-}
-$env:SEED_UID = $ids["SEED_UID"]
-$env:SEED_GID = $ids["SEED_GID"]
 
 # Data keeps the token: nobody but you, SYSTEM and Administrators may read or change it, what it holds, or the token.
 # Everything below is about the data directory's final path, the one that is mounted; the path as given is looked at

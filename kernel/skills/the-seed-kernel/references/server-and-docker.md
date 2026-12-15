@@ -241,14 +241,17 @@ The directories can also come from `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` (
    they are set; neither may be 0, and run as root the script stops unless both are set (`you are root, and the
    container never runs as root: set SEED_UID and SEED_GID ...`). Windows drops `SEED_UID` and `SEED_GID` inherited
    from the environment and sets them itself: `-Uid` and `-Gid` when they are given (not 0), the image's
-   `10001:10001` otherwise. Every `docker compose` call of the three scripts names `server/compose.env` as its env file,
+   `10001:10001` otherwise. Each is 1 to 2147483647 in ASCII digits without a leading zero (the largest Docker takes),
+   matched to its very end (a final line feed is no digit), and checked with the port, before anything is looked at:
+   Docker would refuse a larger one only after `--protect-data` had changed the data directory (`run_linux.sh:
+   SEED_UID must be a number from 1 to 2147483647 (ASCII digits, no leading zero; 0 is root), not '99999999999';
+   nothing was started.`). Every `docker compose` call of the three scripts names `server/compose.env` as its env file,
    so a `.env` beside `compose.yaml` is never read (it could set the user to root or rename the project). `SEED_PORT`
    must be 1 to 65535 in ASCII digits without a leading zero (8765 when it is unset or empty), checked before the
    mount sources: compose would take `0` for any free port and `080` for 80, and refuse other values only after the
    data directory was changed (`run_linux.sh: SEED_PORT must be a port number from 1 to 65535 (ASCII digits, no leading
    zero), not '080'; nothing was started.`). The stop mode publishes nothing and replaces whatever `SEED_PORT` the
-   environment holds with a placeholder. On Windows `-Uid` and `-Gid` are matched to their very end (a final line feed
-   is no digit). All of these come before anything is changed.
+   environment holds with a placeholder. All of these come before anything is changed.
 
 2. **Checks that the data directory is yours alone**, because the token lives there. Linux and macOS refuse a
    directory its group or others may enter or read (`mode & 077`) and print the one command that fixes it:

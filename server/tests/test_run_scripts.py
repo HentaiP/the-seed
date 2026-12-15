@@ -203,6 +203,10 @@ class ScriptCase(unittest.TestCase):
         """`args` with the option that makes Data yours alone before the start."""
         raise NotImplementedError
 
+    def id_options(self, uid: str | None = None, gid: str | None = None) -> tuple[list[str], dict]:
+        """The arguments and the environment that give the container's user and group."""
+        raise NotImplementedError
+
     def open_up(self, path: Path) -> None:
         """Let others in to the directory `path` (what the protect option would undo)."""
         raise NotImplementedError
@@ -397,6 +401,39 @@ class ScriptCase(unittest.TestCase):
                 self.assertEqual(calls[-3]["env"]["SEED_PORT"], published)
                 self.assertIn(f"MCP at http://127.0.0.1:{published}/mcp", out)
 
+    #: user and group ids that are refused: anything but ASCII digits, a leading zero (0 itself is root), or one past
+    #: 2147483647, the largest Docker takes
+    BAD_IDS = ("0", "00", "007", "-1", "+1", "1e3", " 1", "1 ", "1\n", "１", "0x10", "2147483648", "4294967295",
+               "4294967296", "9999999999", "99999999999", "18446744073709551616")
+
+    def test_a_user_or_group_that_is_not_one_from_1_to_2147483647_starts_nothing(self):
+        """The container's user and group are each 1 to 2147483647 in ASCII digits without a leading zero (0 is root, and
+        Docker takes no larger one), checked next to the port, before anything is looked at, changed or started:
+        Docker would refuse a larger one only after the protect option had changed the data directory."""
+        self.open_up(self.dirs["data"])                      # what the protect option would change: it stays as it is
+        before = self.exposure(self.dirs["data"])
+        shutil.rmtree(self.dirs["config"])                   # a missing mount source: refused before it is looked at
+        for which in ("uid", "gid"):
+            for value in self.BAD_IDS:
+                with self.subTest(which=which, value=value):
+                    args, env = self.id_options(**{which: value})
+                    code, out, err, calls = self.run_script([*self.protect_args(self.start_args()), *args], extra=env)
+                    self.assertEqual(code, 2, out + err)
+                    self.assertIn("must be a number from 1 to 2147483647 (ASCII digits, no leading zero; 0 is root)",
+                                  err)
+                    self.assertIn("nothing was started", err)
+                    self.assertNotIn("mount sources", err)
+                    self.assertEqual(calls, [])
+                    self.assertEqual(self.exposure(self.dirs["data"]), before)
+        self.dirs["config"].mkdir()
+        self.protect_baseline()
+        for value in ("1", "1000", "2147483647"):
+            with self.subTest(accepted=value):
+                args, env = self.id_options(uid=value, gid=value)
+                code, out, err, calls = self.run_script([*self.start_args(), *args], extra=env, image="present")
+                self.assertEqual(code, 0, out + err)
+                self.assertEqual((calls[-3]["env"]["SEED_UID"], calls[-3]["env"]["SEED_GID"]), (value, value))
+
     def test_down_needs_no_port_either(self):
         """Stopping publishes nothing: a SEED_PORT the environment holds, usable or not, is replaced by a placeholder
         compose accepts, as the mount variables are."""
@@ -439,6 +476,9 @@ class ShellScript(ScriptCase):
 
     def protect_args(self, args):
         return ["--protect-data", *args]
+
+    def id_options(self, uid=None, gid=None):
+        return [], {k: v for k, v in (("SEED_UID", uid), ("SEED_GID", gid)) if v is not None}
 
     def open_up(self, path):
         path.chmod(0o755)
@@ -702,14 +742,14 @@ class ShellScript(ScriptCase):
             with self.subTest(extra=extra):
                 code, _, err, calls = self.run_script(self.start_args(), extra=extra)
                 self.assertEqual(code, 2)
-                self.assertIn("must be a number other than 0 (root)", err)
+                self.assertIn("must be a number from 1 to 2147483647 (ASCII digits, no leading zero; 0 is root)", err)
                 self.assertEqual(calls, [])
         fake_id.unlink()
         for extra in ({"SEED_UID": "0"}, {"SEED_GID": "0"}, {"SEED_UID": "x1"}, {"SEED_UID": "00"}):
             with self.subTest(extra=extra):
                 code, _, err, calls = self.run_script(self.start_args(), extra=extra)
                 self.assertEqual(code, 2)
-                self.assertIn("must be a number other than 0 (root)", err)
+                self.assertIn("must be a number from 1 to 2147483647 (ASCII digits, no leading zero; 0 is root)", err)
                 self.assertEqual(calls, [])
 
     @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("unshare") and shutil.which("mount"),
@@ -817,6 +857,9 @@ class PowerShellScript(ScriptCase):
 
     def protect_args(self, args):
         return [*args, "-ProtectData"]
+
+    def id_options(self, uid=None, gid=None):
+        return [*(["-Uid", uid] if uid is not None else []), *(["-Gid", gid] if gid is not None else [])], {}
 
     def open_up(self, path):
         icacls(str(path), "/grant", f"*{EVERYONE}:(OI)(CI)R")
@@ -1167,6 +1210,10 @@ class PowerShellScript(ScriptCase):
         code, out, err, calls = self.run_script(self.start_args(), extra={"SEED_UID": "0", "SEED_GID": "0"})
         up = self.check_started(code, out, err, calls)
         self.assertEqual((up["env"]["SEED_UID"], up["env"]["SEED_GID"]), ("10001", "10001"))   # the image's user, said
+        code, out, err, calls = self.run_script(self.start_args(), image="present",
+                                                extra={"SEED_UID": "99999999999", "SEED_GID": "x"})
+        up = self.check_started(code, out, err, calls, built=False)               # dropped, whatever they hold
+        self.assertEqual((up["env"]["SEED_UID"], up["env"]["SEED_GID"]), ("10001", "10001"))
         code, out, err, calls = self.run_script([*self.start_args(), "-Uid", "1000", "-Gid", "1001"],
                                                 extra={"SEED_UID": "0"}, image="present")
         up = self.check_started(code, out, err, calls, built=False)
@@ -1175,7 +1222,7 @@ class PowerShellScript(ScriptCase):
             with self.subTest(args=args):
                 code, _, err, calls = self.run_script([*self.start_args(), *args])
                 self.assertEqual(code, 2)
-                self.assertIn("must be a number other than 0 (root)", err)
+                self.assertIn("must be a number from 1 to 2147483647 (ASCII digits, no leading zero; 0 is root)", err)
                 self.assertEqual(calls, [])
 
     def test_a_line_break_in_a_mount_path_starts_nothing(self):

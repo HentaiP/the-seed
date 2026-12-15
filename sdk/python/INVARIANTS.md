@@ -400,14 +400,26 @@ could break one must go through its choke point.
 - **The published port is one number from 1 to 65535.** `SEED_PORT` is 1 to 65535 in ASCII digits without a leading
   zero (8765 when it is unset or empty); anything else is refused by each run script before anything is looked at,
   changed or started (compose takes 0 for any free port and 080 for 80, and refuses other values only after the data
-  directory was changed), and the stop mode replaces whatever `SEED_PORT` the environment holds with a placeholder. On
-  Windows `-Uid` and `-Gid` are matched to their very end as well (`$` would let a final line feed through). Enforced
-  at: `server/run_linux.sh` and `server/run_mac.sh` (the `port` check before the mount checks; `SEED_PORT=8765` in
-  `down`), `server/run_windows.ps1` (the `$Port` check; `-Down`; the `-Uid`/`-Gid` check). Held by:
+  directory was changed), and the stop mode replaces whatever `SEED_PORT` the environment holds with a placeholder.
+  Enforced at: `server/run_linux.sh` and `server/run_mac.sh` (the `port` check before the mount checks;
+  `SEED_PORT=8765` in `down`), `server/run_windows.ps1` (the `$Port` check; `-Down`). Held by:
   `server/tests/test_run_scripts.py` `ScriptCase.test_a_port_that_is_not_one_from_1_to_65535_starts_nothing` (17
-  refused and 4 accepted values, for each script), `ScriptCase.test_down_needs_no_port_either` (3 cases),
-  `PowerShellScript.test_inherited_uid_and_gid_are_dropped_and_root_is_refused` (6 refused values; powershell.exe
-  5.1).
+  refused and 4 accepted values, for each script), `ScriptCase.test_down_needs_no_port_either` (3 cases).
+- **The container's user and group are each one number from 1 to 2147483647.** The user and the group the container
+  runs as (Linux and macOS: `SEED_UID` and `SEED_GID`, or yours; Windows: `-Uid` and `-Gid`, or the image's
+  `10001:10001`, never the `SEED_UID` and `SEED_GID` the environment holds) are each 1 to 2147483647 in ASCII digits
+  without a leading zero, matched to their very end: 0 is root, and Docker takes no larger one. Anything else is
+  refused by each run script right after the port, before anything is looked at, changed or started (Docker would
+  refuse a larger one only after `--protect-data` had changed the data directory), and run as root without both set,
+  the shell scripts refuse to start. Enforced at: `server/run_linux.sh` and `server/run_mac.sh` (the `uid`/`gid` check
+  right after the `port` check), `server/run_windows.ps1` (the `-Uid`/`-Gid` check right after the `$Port` check).
+  Held by: `server/tests/test_run_scripts.py`
+  `ScriptCase.test_a_user_or_group_that_is_not_one_from_1_to_2147483647_starts_nothing` (17 refused values each for
+  the user and the group, with the protect option, a missing mount source never reported and the data directory
+  unchanged; 3 accepted values; for each script, powershell.exe 5.1 on Windows),
+  `ShellScript.test_the_container_never_runs_as_root` (the root refusal and 6 refused values),
+  `PowerShellScript.test_inherited_uid_and_gid_are_dropped_and_root_is_refused` (inherited values dropped, whatever
+  they hold; 6 refused values).
 - **`--protect-data` changes the directory that was looked at, by itself.** On Linux and macOS the repair of the data
   directory runs in a subshell whose working directory is that directory, once its device and inode are found to be
   those compared with the other mounts, on `.` and never by its name again, and the start goes on only while the name
