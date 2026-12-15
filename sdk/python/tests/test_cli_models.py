@@ -29,8 +29,8 @@ for _src in reversed(SOURCES):
         sys.path.insert(0, _src)
 
 from theseed.cli import commands, runtime  # noqa: E402
-from theseed.llm import (USER_AGENT, DecisionHTTP, ModelSet, OpenAIEmbedding, TextBackedDecision,  # noqa: E402
-                         TypedQuestionsHTTP)
+from theseed.llm import (CAPABILITIES, USER_AGENT, DecisionHTTP, ModelSet, OpenAIEmbedding,  # noqa: E402
+                         TextBackedDecision, TypedQuestionsHTTP)
 
 EXAMPLE = REPO / "kernel" / "runtime" / "examples" / "mistweir"
 ZONE = EXAMPLE / "zones" / "zone-001"
@@ -219,7 +219,9 @@ class CapabilityOptionTests(unittest.TestCase):
         models = self.configure("--decision-endpoint", url, "--decision-model", "judge-7")
         self.assertIsInstance(models.decision, TypedQuestionsHTTP)
         self.assertEqual((models.decision.endpoint.url(None), models.decision.model), (url, "judge-7"))
-        over_file = self.configure("--decision-endpoint", url, models={"decision": {"model": "d", "base_url": "http://h/v1"}})
+        elsewhere = {"decision": {"model": "d", "base_url": "http://h/v1"}}
+        self.assertIn("--api-key-env", self.refused("--decision-endpoint", url, models=elsewhere))   # another host's key
+        over_file = self.configure("--decision-endpoint", url, "--api-key-env", "SEED_LLM_API_KEY", models=elsewhere)
         self.assertIsInstance(over_file.decision, TypedQuestionsHTTP)                   # the option over the file's base_url
         self.assertIsInstance(self.configure("--decision-model", "d").decision, DecisionHTTP)
         self.assertIsInstance(self.configure("--decision-via-text").decision, TextBackedDecision)
@@ -239,14 +241,10 @@ class CapabilityOptionTests(unittest.TestCase):
         self.assertIn("do not go together", self.refused("--embedding-endpoint", url, "--embedding-base-url", url))
 
 
-class PrecedenceTests(unittest.TestCase):
-    """Explicit options, then the models file, then the environment's defaults; and a key variable the file names for a
-    host never goes to another host unless the key for that one is named too."""
+class Configured(unittest.TestCase):
+    """`seed play`'s parser and `capability_config` in process, under an environment of the test's own (ENV, or `env`)."""
 
-    FILE = {"text": {"model": "m-file", "base_url": "http://file.invalid:8001/v1", "api_key_env": "SEED_PRIVATE_KEY",
-                     "headers": {"X-Tenant": "private-tenant"}}}
-    ENV = {"SEED_LLM_BASE_URL": "http://stale.invalid:9/v1", "SEED_LLM_MODEL": "m-env", "SEED_PRIVATE_KEY": "private-key",
-           "SEED_OTHER_KEY": "other-key", "SEED_SHARED_KEY": "shared-key", "SEED_LLM_API_KEY": "default-key"}
+    ENV: dict = {}
 
     def configure(self, *argv: str, models: dict | None = None, env: dict | None = None):
         clean = {k: v for k, v in os.environ.items() if not k.startswith("SEED_")}
@@ -272,6 +270,16 @@ class PrecedenceTests(unittest.TestCase):
     def text(models: ModelSet) -> tuple:
         endpoint = models.text.endpoint
         return endpoint.url("chat/completions"), models.text.model, endpoint.api_key, endpoint.header_names
+
+
+class PrecedenceTests(Configured):
+    """Explicit options, then the models file, then the environment's defaults; and a key variable the file names for a
+    host never goes to another host unless the key for that one is named too."""
+
+    FILE = {"text": {"model": "m-file", "base_url": "http://file.invalid:8001/v1", "api_key_env": "SEED_PRIVATE_KEY",
+                     "headers": {"X-Tenant": "private-tenant"}}}
+    ENV = {"SEED_LLM_BASE_URL": "http://stale.invalid:9/v1", "SEED_LLM_MODEL": "m-env", "SEED_PRIVATE_KEY": "private-key",
+           "SEED_OTHER_KEY": "other-key", "SEED_SHARED_KEY": "shared-key", "SEED_LLM_API_KEY": "default-key"}
 
     def test_the_file_goes_over_the_environments_defaults(self):
         self.assertEqual(self.text(self.configure(models=self.FILE)),
@@ -318,6 +326,88 @@ class PrecedenceTests(unittest.TestCase):
         args = commands.build_parser().parse_args(["play", str(ZONE), "--base-url", "http://cli.invalid/v1"])
         with mock.patch.dict(os.environ, {"SEED_LLM_BASE_URL": "http://env.invalid/v1", "SEED_LLM_MODEL": "m-env"}):
             self.assertEqual(runtime.text_model_options(args), ("http://cli.invalid/v1", "m-env"))
+
+
+class OriginTests(Configured):
+    """Each of the five capabilities, present in the models file and absent from it: the host the file alone gives it (its
+    own URL, or the top-level base_url a section it lacks would inherit) is the only host its key and its headers go to.
+    An option that sends it elsewhere needs the key for that host named (--api-key-env, or the file's own entry for that
+    host) and leaves the file's headers behind; the environment's default URL takes neither a key variable nor headers
+    the file names."""
+
+    ENV = {"SEED_PRIVATE_KEY": "private-key", "SEED_OTHER_KEY": "other-key", "SEED_LLM_API_KEY": "default-key"}
+    PRIVATE, ELSE, SAME = "https://private.invalid/v1", "https://else.invalid/v1", "https://private.invalid/v2"
+    MODEL = {"text": "t", "decision": "d", "embedding": "v", "speech": "s", "transcription": "w"}
+
+    def file(self, name: str, present: bool) -> dict:
+        config = {"base_url": self.PRIVATE, "api_key_env": "SEED_PRIVATE_KEY", "text": {"model": "t"}}
+        if present:
+            config[name] = {"model": self.MODEL[name], "headers": {"X-Tenant": "private-tenant"}}
+        elif name == "text":
+            del config["text"]
+            config["embedding"] = {"model": "v"}                         # the file configures something else
+        return config
+
+    def to(self, name: str, url: str) -> list[str]:
+        if name == "text":
+            return ["--base-url", url, "--model", "t"]
+        return [f"--{name}-base-url", url, f"--{name}-model", self.MODEL[name]]
+
+    @staticmethod
+    def endpoint(models: ModelSet, name: str):
+        return getattr(models, name).endpoint
+
+    def test_another_host_for_any_capability_needs_its_key_named_and_leaves_the_files_headers(self):
+        for name in CAPABILITIES:
+            for present in (True, False):
+                with self.subTest(capability=name, in_the_file=present):
+                    why = self.refused(*self.to(name, self.ELSE), models=self.file(name, present))
+                    self.assertIn("--api-key-env", why)
+                    self.assertNotIn("private", why)
+                    moved = self.configure(*self.to(name, self.ELSE), "--api-key-env", "SEED_OTHER_KEY",
+                                           models=self.file(name, present))
+                    endpoint = self.endpoint(moved, name)
+                    self.assertEqual((endpoint.api_key, endpoint.header_names), ("other-key", ()))
+                    self.assertTrue(endpoint.url(None).startswith("https://else.invalid/"))
+                    if name != "text":
+                        self.assertEqual(self.endpoint(moved, "text").api_key, "private-key")   # not moved: as it was
+
+    def test_the_same_host_keeps_the_files_key_and_headers_for_any_capability(self):
+        for name in CAPABILITIES:
+            for present in (True, False):
+                with self.subTest(capability=name, in_the_file=present):
+                    kept = self.configure(*self.to(name, self.SAME), models=self.file(name, present))
+                    endpoint = self.endpoint(kept, name)
+                    self.assertEqual((endpoint.api_key, endpoint.header_names),
+                                     ("private-key", ("X-Tenant",) if present else ()))
+
+    def test_the_environments_default_url_takes_no_key_variable_and_no_headers_the_file_names(self):
+        stale = {"SEED_LLM_BASE_URL": "https://stale.invalid/v1", **self.ENV}
+        cases = [((), {"text": {"model": "t", "headers": {"X-Tenant": "private-tenant"}}}, "headers"),
+                 (("--embedding-model", "v"), {"api_key_env": "SEED_PRIVATE_KEY",
+                                               "text": {"model": "t", "base_url": self.PRIVATE}}, "api_key_env"),
+                 ((), {"text": {"model": "t", "base_url": self.PRIVATE},
+                       "embedding": {"model": "v", "headers": {"X-Tenant": "private-tenant"}}}, "headers"),
+                 ((), {"text": {"model": "t", "base_url": self.PRIVATE},
+                       "speech": {"model": "s", "api_key_env": "SEED_PRIVATE_KEY"}}, "api_key_env")]
+        for argv, models, named in cases:
+            with self.subTest(models=models, argv=argv):
+                why = self.refused(*argv, models=models, env=stale)
+                self.assertIn(named, why)
+                self.assertIn("SEED_LLM_BASE_URL never decides", why)
+                self.assertNotIn("private-tenant", why)
+        plain = self.configure("--embedding-model", "v", models={"text": {"model": "t", "base_url": self.PRIVATE}},
+                               env=stale)
+        self.assertEqual((plain.embedding.endpoint.url("embeddings"), plain.embedding.endpoint.api_key),
+                         ("https://stale.invalid/v1/embeddings", "default-key"))     # the default key: allowed
+
+    def test_an_option_gives_the_host_a_file_without_one_leaves_open(self):
+        """A file that gives a capability no host at all binds its key and headers to none: the host an option gives
+        is the user's own choice, and they go there."""
+        models = {"text": {"model": "t", "api_key_env": "SEED_PRIVATE_KEY", "headers": {"X-Tenant": "private-tenant"}}}
+        chosen = self.configure("--base-url", self.ELSE, models=models)
+        self.assertEqual(self.text(chosen), ("https://else.invalid/v1/chat/completions", "t", "private-key",
+                                             ("X-Tenant",)))
 
 
 if __name__ == "__main__":

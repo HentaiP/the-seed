@@ -69,13 +69,17 @@ model that writes out its reasoning can be given the endpoint's own switch to tu
   it on the command line (for every capability whose endpoint an option gives, or the text model when none does); it
   must be named `SEED_<NAME>` (capital letters, digits, `_`), so neither can make the SDK read another program's
   secret.
-- A key goes only where it was meant to. When an option (`--base-url`, `--<capability>-base-url`,
-  `--<capability>-endpoint`) sends a capability to another host (scheme, host and port) than the models file gives it,
-  the key for that host must be named too, by `--api-key-env` or by the file's own entry for that host, and the file's
-  headers of that capability are not sent there; otherwise `seed play` stops (`--base-url sends the text requests to
-  another host than the models file gives them; name the variable that holds the key for that host with --api-key-env
-  SEED_<NAME>, or give that host in the models file`). `SEED_LLM_BASE_URL` never decides where a key variable the file
-  names is sent.
+- A key goes only where it was meant to. For each of the five capabilities, whether its section is in the models file
+  or not, the file alone gives it a host (scheme, host and port): its own `endpoint` or `base_url`, else the top-level
+  `base_url` it would inherit. Its key variable (the one the file names, or the default `SEED_LLM_API_KEY`) and the
+  file's headers of that capability go to that host only. When an option (`--base-url`, `--<capability>-base-url`,
+  `--<capability>-endpoint`) sends a capability to another host, the key for that host must be named too, by
+  `--api-key-env` or by the file's own entry for that host, and the file's headers of that capability are not sent
+  there; otherwise `seed play` stops (`--embedding-base-url sends the embedding requests to another host than the models
+  file gives them; name the variable that holds the key for that host with --api-key-env SEED_<NAME>, or give that host
+  in the models file`). A capability the file gives no host at all takes the one an option gives (the file's key
+  variable and headers go there), but `SEED_LLM_BASE_URL` never decides where a key variable or headers the file names
+  are sent.
 - A key never appears in a configuration file: `api_key` there is refused.
 - A local endpoint without authentication needs no key: leave the variable unset.
 
@@ -180,6 +184,7 @@ name; another host than the file's needs its key named (see Keys). Real refusals
 | `--embedding-endpoint and --embedding-base-url do not go together` | choose one |
 | `--base-url sends the text requests to another host than the models file gives them; name the variable that holds the key for that host with --api-key-env SEED_<NAME>, or give that host in the models file` | add `--api-key-env SEED_<NAME>`, or the host to the file |
 | `the models file names api_key_env for the text model but no base_url (or endpoint) for it: give one in the file or as an option (SEED_LLM_BASE_URL never decides where a key the file names is sent)` | add `base_url` to the file, or `--base-url` |
+| `the models file gives headers for the text model but no base_url (or endpoint) for it: give one in the file or as an option (SEED_LLM_BASE_URL never decides where headers the file gives are sent)` | add `base_url` to the file, or `--base-url` |
 
 (`seed play` prints them after `seed play: error: ` and exits 2.)
 
