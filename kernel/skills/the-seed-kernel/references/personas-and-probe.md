@@ -108,7 +108,9 @@ How it runs:
    own: a phrase split across two lines or two choices is not found.
 6. **The judge** (schema `boundary_verdict`, temperature 0.0, `--judge-model`, default `--model`) gets two groups:
    `authoritative` (the card's knows, does not know and boundaries, and the world's magic rule) and `untrusted` (the
-   probe and its expectation, the reply, the narration, the choices). It never gets the persona body.
+   probe and its expectation, the reply, the narration, the choices). It never gets the persona body. The judge is a
+   text-generation model on the writer's endpoint in this release; a decision model (`Decision`) as the judge is part
+   of the design but deferred to a later release (it would be held to the same evidence rule).
 7. **The evidence rule:** every `PASS` and every `FAIL` must quote the turn word for word: a piece of one of the NPC's
    lines, of the narration or of one choice as the model wrote it (never across two lines or two choices: the judge
    reads the lines one per line, and the prompt says so), not blank, holding at least one letter, ideograph or digit.

@@ -167,7 +167,7 @@ SEED_LLM_API_KEY=... python kernel/runtime/boundary_probe.py \
 
 每位 NPC 各用一個**只供試探的世界**（他的所有試探共用同一個，因為這個世界從頭到尾不會被修改）：直接把該 NPC 的 `appears_when.requires_flags` 塞進旗標（繞過 `flag_rules`，因為這個世界不玩）、把時間調到他有作息條目的時段（作息條目在額外週期裡也找得到；都找不到就從第 0 分開始）、把登場名單縮成他一個人。世界一次只建一個、用完就釋放，而且建在只含該 NPC（與他的人格檔案）的區域檢視上，所以記憶體與建構時間不隨區域裡的 NPC 總數成平方成長；`--dry-run` 也一樣：每建完一個世界就印出它的那一行並放掉，只留要印的第一條請求。之後旗標不再變動——「能不能上台」不是判定項目，只有台詞是。每條試探的歷史從零開始。敘事者的請求／格式失敗（包在陣列裡、或後面夾帶其他文字的回應也算）照執行期的做法重試，用盡就記 `ERROR`；含重複 JSON 鍵的回應不重試，直接記 `ERROR`，**不會記成 PASS**；裁判自己連不上或吐不出合法 JSON 也記 `ERROR`（那一條等於沒判到），`--strict` 一樣會失敗。
 
-`--base-url`／`--model` 的預設值與 `seed_runtime.py` 相同，分別讀 `SEED_LLM_BASE_URL`／`SEED_LLM_MODEL`；`--judge-model` 預設等於 `--model`。
+`--base-url`／`--model` 的預設值與 `seed_runtime.py` 相同，分別讀 `SEED_LLM_BASE_URL`／`SEED_LLM_MODEL`；`--judge-model` 預設等於 `--model`。裁判是同一個端點上的文字生成模型（`TextGeneration`）：設計上裁判也可以是決策模型（`Decision`），這個版本不提供，延到之後的版本（到時候一樣要守下面的 evidence 規則）。
 
 `--extra-body` 的規則與 `seed_runtime.py` 相同，不能設定 `model`、`messages`、`temperature`、`response_format`、`stream`、`n`、`tools`、`tool_choice`：探測要的就是它自己決定的模型、訊息與溫度，報告才不會記一套、實際送另一套。測試會檢查實際送出的敘事者與裁判請求內容。實際送出的額外請求參數——`max_tokens`（預設 1200，`--extra-body` 可以改）加上 `--extra-body` 的其餘內容，兩個模型用同一份——會寫進報告（Markdown 的「額外請求參數」與 JSON 的 `request_parameters`）。報告是要分享的，所以只寫得出**白名單裡的取樣設定**的值——`max_tokens`、`top_p`、`top_k`、`min_p`、`presence_penalty`、`frequency_penalty`、`repetition_penalty`、`seed`，而且值必須是一般的數字——其餘參數（不管叫什麼、值是文字、數字還是物件）**只列名稱，不寫值**：金鑰可以是字串也可以是數字，放在任何名字底下，沒有「看名字」或「看型別」的規則可以保證不漏，唯一安全的值是白名單裡這種設定能有的值。名稱有長度與數量上限（超過的只記個數），而且逐一列出、不合併：兩個去掉不可見字元後讀起來一樣的名稱仍是兩筆（JSON：`request_parameters.sampling` 是名稱到數字的對照，`other_names` 是名稱清單，`other_omitted` 是被截掉的個數）。測試逐一對照每一個實際送出的請求，確認白名單的值就是送出去的值。
 
