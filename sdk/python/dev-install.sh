@@ -7,6 +7,8 @@
 # Extra arguments are passed to pip (for example `--no-index --find-links <wheel directory>` to install offline).
 set -eu
 
+# cd takes its path as given: a CDPATH from the environment could send a relative one elsewhere and print where it went.
+unset CDPATH
 HERE=$(cd "$(dirname "$0")" && pwd)
 PYTHON=${PYTHON:-python3}
 

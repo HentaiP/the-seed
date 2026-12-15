@@ -611,6 +611,21 @@ class InstallerTests(unittest.TestCase):
                                           log)
                 self.assertNotEqual(done.returncode, 0)
 
+    @unittest.skipIf(os.name == "nt" or shutil.which("sh") is None, "the POSIX installer")
+    def test_dev_install_sh_resolves_its_own_directory_with_cdpath_set(self):
+        """Given as a relative path with CDPATH holding the working directory, a plain cd prints where it went: the
+        installer clears CDPATH first, so its own directory is one line and pip gets this checkout's package paths."""
+        with tempfile.TemporaryDirectory() as tmp:
+            stub, log = Path(tmp) / "python", Path(tmp) / "pip.args"
+            stub.write_text(STUB_PIP_SH, encoding="utf-8")
+            stub.chmod(0o755)
+            env = {k: v for k, v in os.environ.items() if k not in ("STUB_STDERR",)}
+            env.update(PYTHON=str(stub), STUB_LOG=str(log), STUB_EXIT="0", CDPATH=".")
+            done = subprocess.run(["sh", "sdk/python/dev-install.sh"], cwd=str(REPO), env=env, capture_output=True,
+                                  text=True, encoding="utf-8", errors="replace", timeout=120)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(log.read_text(encoding="utf-8").splitlines(), self.expected_arguments([]))
+
     @unittest.skipUnless(os.name == "nt" and shutil.which("powershell.exe"), "Windows PowerShell")
     def test_dev_install_ps1_hands_pip_its_arguments_and_exits_with_pips_status(self):
         """Under Windows PowerShell 5.1 with its output redirected (here, as in CI), pip's stderr is no failure: the script
