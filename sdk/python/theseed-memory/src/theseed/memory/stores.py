@@ -74,6 +74,7 @@ MAX_LEDGER_BYTES = 16 * 1024 * 1024
 MAX_CORE_BYTES = 256 * 1024
 MAX_LOG_BYTES = 1024 * 1024
 LOG_TRIMMED = "（更早的整理紀錄已截去）\n\n"
+MAX_ENTRY_BYTES = MAX_LOG_BYTES - len(LOG_TRIMMED.encode("utf-8"))   # one entry: what a trimmed log always has room for
 EMBED_BATCH = 64
 MAX_QUERY_TOKENS = 200
 COUNTER = "next_id"
@@ -297,9 +298,7 @@ class _StoreLogic:
             if report.status == "unchanged" and not bad:
                 self._mark_consolidated(npc_id, newest)
                 return report
-            entry = log_entry(plan, old_core, now_minute=now_minute)
-            if bad:
-                entry += _bad_lines_entry(bad)
+            entry = log_entry(plan, old_core, now_minute=now_minute, bad=bad, limit=MAX_ENTRY_BYTES)
             if self._fingerprint(npc_id) != fingerprint:      # compared again, inside the lock, right before replacing
                 return replace(report, status="conflict", notes=(CONFLICT,))
             self._replace(npc_id, plan.events, plan.core, entry)
@@ -328,7 +327,7 @@ class _StoreLogic:
             kept = [e for e in events if e.id not in wanted]
             core = "" if everything else without_events(old_core, wanted)
             changed = core != old_core
-            entry = reset_entry(title, removed=removed, old_core=old_core if changed else "")
+            entry = reset_entry(title, removed=removed, old_core=old_core if changed else "", limit=MAX_ENTRY_BYTES)
             if self._fingerprint(npc_id) != fingerprint:      # compared again, inside the lock, right before replacing
                 raise MemoryConflict(CONFLICT)
             self._replace(npc_id, kept, core if changed or everything else None, entry,
@@ -348,11 +347,6 @@ class _StoreLogic:
 
     def _recallable(self, npc_id: str) -> dict[str, MemoryEvent]:
         return {e.id: e for e in self._ledger(npc_id) if e.recallable}
-
-
-def _bad_lines_entry(bad: list[str]) -> str:
-    from .consolidation import _fence
-    return f"### 改前備份：無法讀取、已移出事件帳的行（{len(bad)}）\n{_fence(chr(10).join(bad), 'text')}\n\n"
 
 
 class InMemoryStore(_StoreLogic):
@@ -751,8 +745,11 @@ class SqliteStore(_StoreLogic):
 
     def _replace(self, npc_id: str, events: list[MemoryEvent], core: str | None, entry: str, intents=None) -> None:
         """The pre-change backup goes to consolidation.md first, then the ledger and the core are replaced atomically
-        (under the NPC's lock: the caller holds it). The index follows the ledger the next time it is asked, by its digest:
-        a ledger that came out the same keeps its index (and the vectors held for it)."""
+        (under the NPC's lock: the caller holds it). Every file is made and measured before any is written: one larger
+        than it is read back with (the log past MAX_LOG_BYTES once its oldest entries are gone, the ledger past
+        MAX_LEDGER_BYTES, the core past MAX_CORE_BYTES) raises MemoryRuleError and nothing is written, so the last
+        readable state stays. The index follows the ledger the next time it is asked, by its digest: a ledger that came
+        out the same keeps its index (and the vectors held for it)."""
         rel = self._dir(npc_id, create=False)
         log = self._read(rel, LOG, MAX_LOG_BYTES * 2).decode("utf-8", "replace") + entry
         if len(log.encode("utf-8")) > MAX_LOG_BYTES:            # the oldest entries go first, whole
@@ -760,12 +757,18 @@ class SqliteStore(_StoreLogic):
             while len(entries) > 1 and len((LOG_TRIMMED + "".join(entries)).encode("utf-8")) > MAX_LOG_BYTES:
                 entries.pop(0)
             log = LOG_TRIMMED + "".join(entries)
-        self.root.write_atomic(f"{rel}/{LOG}", log.encode("utf-8"))
-        self.root.write_atomic(f"{rel}/{LEDGER}", "".join(e.line() for e in events).encode("utf-8"))
+        files = [(LOG, log.encode("utf-8"), MAX_LOG_BYTES),
+                 (LEDGER, "".join(e.line() for e in events).encode("utf-8"), MAX_LEDGER_BYTES)]
         if core is not None:
-            self.root.write_atomic(f"{rel}/{CORE}", core.encode("utf-8"))
+            files.append((CORE, core.encode("utf-8"), MAX_CORE_BYTES))
         if intents is not None:
-            self.root.write_atomic(f"{rel}/{INTENTS}", intents.encode("utf-8"))
+            files.append((INTENTS, intents.encode("utf-8"), MAX_LEDGER_BYTES))
+        for name, data, limit in files:
+            if len(data) > limit:
+                raise MemoryRuleError(f"{name} of {npc_id} would be {len(data)} bytes, more than it is read back with "
+                                      f"({limit}): nothing was written")
+        for name, data, _ in files:
+            self.root.write_atomic(f"{rel}/{name}", data)
 
     def close(self) -> None:
         with self._mutex:

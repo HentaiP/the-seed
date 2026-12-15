@@ -286,26 +286,74 @@ def _fence(text: str, info: str = "") -> str:
     return f"{marks}{info}\n{text}{'' if text.endswith(chr(10)) else chr(10)}{marks}"
 
 
-def log_entry(plan: Plan, old_core: str, *, now_minute: int) -> str:
+BACKUP_LEFT_OUT = "（另有 {count} 筆沒有備份：整理紀錄有大小上限）"
+_NOTE_ROOM = 256                  # bytes kept free for the note of a backup that was cut
+
+
+def _marks(lines: list[str]) -> str:
+    """A code fence longer than any run of backticks in `lines`."""
+    longest = max((len(run) for line in lines for run in re.findall(r"`+", line)), default=0)
+    return "`" * max(3, longest + 1)
+
+
+def _backup(title: str, lines: list[str], info: str, room: int | None) -> tuple[list[str], int]:
+    """The parts of one backup section (a blank line, its heading, its fence) holding `lines` whole and in order, as
+    many as fit in `room` bytes (all of them when `room` is None), and how many were left out. Without room for its frame
+    the section is left out, all of its lines counted."""
+    marks = _marks(lines)
+    head = f"### {title}"
+    used = len(f"\n{head}\n{marks}{info}\n{marks}".encode("utf-8")) + 1
+    kept: list[str] = []
+    for line in lines:
+        size = len(line.encode("utf-8"))
+        if room is not None and used + size > room:
+            break
+        kept.append(line)
+        used += size
+    if not kept:
+        return [], len(lines)
+    text = "".join(kept)
+    return ["", head, f"{marks}{info}\n{text}{'' if text.endswith(chr(10)) else chr(10)}{marks}"], len(lines) - len(kept)
+
+
+def _entry(lines: list[str], backups: list[tuple[str, list[str], str]], limit: int | None) -> str:
+    """An entry of consolidation.md: `lines` (what was done), then each backup (title, lines, fence info) in order, as
+    much of each as still fits in `limit` bytes with the whole entry (all of it when `limit` is None); a backup that was
+    cut is followed by a note of how many of its lines it left out."""
+    out = list(lines)
+    for title, backup, info in backups:
+        if not backup:
+            continue
+        room = None if limit is None else limit - len(("\n".join(out) + "\n\n").encode("utf-8")) - _NOTE_ROOM
+        parts, left = _backup(title, backup, info, room if room is None or room > 0 else 0)
+        out += parts
+        if left:
+            out.append(BACKUP_LEFT_OUT.format(count=left))
+    return "\n".join(out) + "\n\n"
+
+
+def log_entry(plan: Plan, old_core: str, *, now_minute: int, bad: list[str] = (), limit: int | None = None) -> str:
     """The consolidation.md entry of a consolidation that changed something: what it did, and a backup of what it
-    changed (the core before it, the events it removed)."""
+    changed (the core before it, the events it removed, the lines of the ledger that were no events), within `limit`
+    bytes when one is given: what does not fit is left out of the backup and counted."""
     r = plan.report
     lines = [f"## 整理：世界時間第 {now_minute} 分", "",
              f"- 事件：{r.before} 筆 → {r.kept} 筆（重複 {r.duplicates}、被取代 {r.superseded}、截去 {r.trimmed}、回音 {r.echoes}）",
              f"- 核心印象：{'已更新' if r.core_changed else '未變'}",
              f"- 方式：規則（模型版：{NOT_USED}）"]
+    backups = []
     if r.core_changed and old_core.strip():
-        lines += ["", "### 改前備份：core.md", _fence(old_core, "markdown")]
-    if plan.removed:
-        lines += ["", "### 改前備份：移除的事件", _fence("".join(e.line() for e in plan.removed), "jsonl")]
-    return "\n".join(lines) + "\n\n"
+        backups.append(("改前備份：core.md", [old_core], "markdown"))
+    backups.append(("改前備份：移除的事件", [e.line() for e in plan.removed], "jsonl"))
+    if bad:
+        backups.append((f"改前備份：無法讀取、已移出事件帳的行（{len(bad)}）", [line + "\n" for line in bad], "text"))
+    return _entry(lines, backups, limit)
 
 
-def reset_entry(what: str, *, removed: list[MemoryEvent], old_core: str) -> str:
-    """The consolidation.md entry of a reset or a forget: what was cleared, and a backup of it."""
+def reset_entry(what: str, *, removed: list[MemoryEvent], old_core: str, limit: int | None = None) -> str:
+    """The consolidation.md entry of a reset or a forget: what was cleared, and a backup of it, within `limit` bytes when
+    one is given (as `log_entry`)."""
     lines = [f"## {what}", "", f"- 移除事件：{len(removed)} 筆"]
-    if old_core:
-        lines += ["", "### 改前備份：core.md", _fence(old_core, "markdown")]
-    if removed:
-        lines += ["", "### 改前備份：移除的事件", _fence("".join(e.line() for e in removed), "jsonl")]
-    return "\n".join(lines) + "\n\n"
+    backups = [("改前備份：core.md", [old_core], "markdown")] if old_core else []
+    backups.append(("改前備份：移除的事件", [e.line() for e in removed], "jsonl"))
+    return _entry(lines, backups, limit)

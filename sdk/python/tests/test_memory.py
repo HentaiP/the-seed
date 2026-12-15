@@ -658,6 +658,65 @@ def forge_index(path: Path, ledger: bytes, rows: list) -> None:
     connection.close()
 
 
+class BoundedFilesTests(Stores):
+    """Every file a change writes is one its reader takes back: the backup in consolidation.md keeps what fits and
+    says how much it left out, and a ledger or a core that would be larger than it is read back with is not written,
+    nor anything else of that change."""
+
+    def test_a_backup_larger_than_the_log_is_read_with_is_cut_and_the_npc_goes_on(self):
+        policy = TierPolicy({FERRY: "COMPANION"})
+        _, store = self.stores(policy)[1]
+        store.record(ev("燈亮了。"))
+        folder = self.save / "memory" / FERRY
+        text = "霧" * 500                                              # 1,500 duplicates of a 500-character text
+        lines = [replace(ev(text, origin="told", kind="utterance", importance=4, minute=10 + n), id=f"e-{n + 2:06d}").line()
+                 for n in range(1500)]
+        (folder / "events.jsonl").write_bytes((folder / "events.jsonl").read_bytes() + "".join(lines).encode("utf-8"))
+        report = store.consolidate(FERRY, now_minute=5000)
+        self.assertEqual((report.status, report.duplicates), ("consolidated", 1499))
+        log = (folder / "consolidation.md").read_bytes()
+        self.assertLessEqual(len(log), STORES.MAX_LOG_BYTES)
+        shown = store.log(FERRY)
+        self.assertIn(text, shown)                                      # as many as fit are backed up
+        self.assertRegex(shown, r"（另有 \d+ 筆沒有備份：整理紀錄有大小上限）")
+        store.close()
+        again = SqliteStore(self.save, policy=policy)
+        self.addCleanup(again.close)
+        self.assertIsNotNone(again.record(ev("又起霧了。")))
+        again.record(ev(text, origin="told", kind="utterance", importance=4, minute=6000))     # one more duplicate
+        self.assertEqual(again.consolidate(FERRY, now_minute=6000).status, "consolidated")   # it reads its files back
+        self.assertLessEqual(len((folder / "consolidation.md").read_bytes()), STORES.MAX_LOG_BYTES)
+        self.assertIn("（更早的整理紀錄已截去）", again.log(FERRY))               # the oldest entry made room
+        self.assertEqual(again.forget(FERRY, all=True), 3)
+        self.assertLessEqual(len((folder / "consolidation.md").read_bytes()), STORES.MAX_LOG_BYTES)
+
+    def test_forgetting_a_large_ledger_leaves_a_log_that_is_read_back(self):
+        _, store = self.stores(TierPolicy({FERRY: "COMPANION"}))[1]
+        store.record(ev("燈亮了。"))
+        folder = self.save / "memory" / FERRY
+        lines = [replace(ev("霧" * 490 + f"{n:06d}", minute=10 + n), id=f"e-{n + 2:06d}").line() for n in range(1500)]
+        (folder / "events.jsonl").write_bytes((folder / "events.jsonl").read_bytes() + "".join(lines).encode("utf-8"))
+        self.assertEqual(store.forget(FERRY, all=True), 1501)
+        self.assertLessEqual(len((folder / "consolidation.md").read_bytes()), STORES.MAX_LOG_BYTES)
+        self.assertRegex(store.log(FERRY), r"（另有 \d+ 筆沒有備份：整理紀錄有大小上限）")
+        self.assertEqual(store.events(FERRY), [])
+
+    def test_a_change_whose_core_could_not_be_read_back_writes_nothing(self):
+        policy = TierPolicy({FERRY: "COMPANION"})
+        _, store = self.stores(policy)[1]
+        store.record(ev("引擎確認成立：mw_shallows_relit。", importance=8))
+        folder = self.save / "memory" / FERRY
+        hand = "# 核心印象\n\n## 手寫\n" + "".join(f"- 她記得第 {i} 件事。\n" for i in range(60))
+        (folder / "core.md").write_text(hand, encoding="utf-8")
+        names = ("core.md", "events.jsonl", "consolidation.md", "intents.jsonl")
+        before = {name: (folder / name).read_bytes() for name in names}
+        with mock.patch.object(STORES, "MAX_CORE_BYTES", len(hand.encode("utf-8")) + 20):
+            with self.assertRaises(MemoryRuleError):
+                store.consolidate(FERRY, now_minute=90)                 # the rebuilt core would not be read back
+        self.assertEqual({name: (folder / name).read_bytes() for name in names}, before)     # nothing was written
+        self.assertEqual(store.consolidate(FERRY, now_minute=91).status, "consolidated")   # with room, it goes on
+
+
 class UntrustedSaveTests(Stores):
     """A save is often downloaded: nothing in it but the ledger is believed, and nothing in it is changed through a name
     it shares with another file."""
