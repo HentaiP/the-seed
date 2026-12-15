@@ -226,7 +226,6 @@ class HandleWalkTests(WindowsTree):
 
 class SaveRootTests(WindowsTree):
     def test_what_a_save_makes_is_private_to_this_user(self):
-        user = _windows.current_user_sid()
         save = self.opened(self.base / "made" / "save", SaveRoot, create=True)
         save.write_atomic("memory/npc/core.md", b"core")
         save.append("memory/npc/events.jsonl", b"{}\n")
@@ -237,7 +236,7 @@ class SaveRootTests(WindowsTree):
             with self.subTest(rel):
                 parts = [] if rel == "." else rel.split("/")
                 with (_windows.walk(save.handle, parts) if directory else _windows.open_file(save.handle, parts)) as h:
-                    self.assertEqual(_windows.security_text(h), f"D:P(A;{'OICI' if directory else ''};FA;;;{user})")
+                    self.assertEqual(_windows.security_text(h), _windows.private_text(directory))
 
     def test_a_replaced_file_goes_where_the_save_is_and_its_directory_cannot_move_meanwhile(self):
         save = self.opened(self.base / "save", SaveRoot, create=True)
@@ -306,7 +305,7 @@ class ScratchTests(WindowsTree):
         for bad in ("zones/zone/card.md", "zones/../x.md", "aux.md", "x.", "a:b", ""):
             with self.subTest(bad), self.assertRaises(fs.ScratchError):
                 scratch.write(bad, b"x")
-        self.assertEqual(_windows.security_text(scratch.handle), f"D:P(A;OICI;FA;;;{_windows.current_user_sid()})")
+        self.assertEqual(_windows.security_text(scratch.handle), _windows.private_text(True))
         scratch.verify()
         with self.assertRaises(PermissionError):           # its directories are open: Windows will not move it
             scratch.path.rename(self.base / "moved")
@@ -349,12 +348,11 @@ class ReportTests(WindowsTree):
         self.assert_outside_untouched()
 
     def test_a_report_and_the_directories_made_for_it_are_private_to_this_user(self):
-        user = _windows.current_user_sid()
         reports.write_report(self.base / "made" / "out.md", "x", boundary=self.base)
         with _windows.open_root(self.base) as top, _windows.walk(top, ["made"]) as made, \
                 _windows.open_file(made, ["out.md"]) as written:
-            self.assertEqual(_windows.security_text(made), f"D:P(A;OICI;FA;;;{user})")
-            self.assertEqual(_windows.security_text(written), f"D:P(A;;FA;;;{user})")
+            self.assertEqual(_windows.security_text(made), _windows.private_text(True))
+            self.assertEqual(_windows.security_text(written), _windows.private_text(False))
 
     def test_a_report_is_written_and_replaced_through_handles(self):
         target = self.base / "a" / "b" / "out.md"

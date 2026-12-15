@@ -480,16 +480,26 @@ if _LOADED:        # pragma: no cover - exercised on Windows only
         if code:
             raise _error(_WIN32_ERRNO.get(code), code)
         try:
-            text = ctypes.c_void_p()
-            if not _ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, SDDL_REVISION_1, what,
-                                                                        ctypes.byref(text), None):
-                raise _last_error()
-            try:
-                return ctypes.wstring_at(text.value)
-            finally:
-                _LocalFree(text)
+            return _dacl_text(descriptor)
         finally:
             _LocalFree(descriptor)
+
+    def private_text(directory: bool) -> str:
+        """The private ACL `private_security` sets, in SDDL as `security_text` spells it. Windows writes some SIDs as
+        their short alias (the built-in Administrator account becomes LA), so a test compares with this, not with a
+        string built from the SID."""
+        return _dacl_text(private_security(directory))
+
+    def _dacl_text(descriptor) -> str:
+        text = ctypes.c_void_p()
+        if not _ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, SDDL_REVISION_1,
+                                                                    DACL_SECURITY_INFORMATION, ctypes.byref(text),
+                                                                    None):
+            raise _last_error()
+        try:
+            return ctypes.wstring_at(text.value)
+        finally:
+            _LocalFree(text)
 
     # ------------------------------------------------------------------ opening by path: the trusted roots only
 

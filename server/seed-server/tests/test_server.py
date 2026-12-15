@@ -146,7 +146,7 @@ class TokenTests(Running):
         else:
             from theseed.fs import SaveRoot, _windows
             with SaveRoot.open(self.base / "data") as data, _windows.open_file(data.handle, ["secrets", "token"]) as h:
-                self.assertEqual(_windows.security_text(h), f"D:P(A;;FA;;;{_windows.current_user_sid()})")
+                self.assertEqual(_windows.security_text(h), _windows.private_text(False))
         self.assertEqual(tokens.fingerprint(token), __import__("hashlib").sha256(token_file.read_bytes()).hexdigest()[:8])
         self.assertIn(f"fingerprint {tokens.fingerprint(token)}", self.log.getvalue())
         self.assertNotIn(token, self.log.getvalue())
