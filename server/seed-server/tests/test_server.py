@@ -468,6 +468,11 @@ class SessionTests(Running):
         later = self.session()
         status, _, body = self.rpc([{"jsonrpc": "2.0", "id": 8, "method": "ping"}], later)
         self.assertEqual(json.loads(body)["error"]["code"], -32600)                       # batches only in 2025-03-26
+        from theseed.mcp.stdio import MAX_BATCH_MEMBERS
+        status, _, body = self.rpc([1] * (MAX_BATCH_MEMBERS + 1), sid)                     # too many members: one error
+        self.assertEqual(status, 400)
+        self.assertLess(len(body), 400)
+        self.assertEqual(json.loads(body)["error"]["code"], -32600)
 
 
 class ParityTests(Running):

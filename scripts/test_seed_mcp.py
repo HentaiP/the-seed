@@ -2976,6 +2976,40 @@ class TestBatchesAndErrorIds(ServerTestCase):
             self.assertIn(str(M.MAX_BATCH_ITEMS), item["error"]["message"])
         self.assertEqual(self.server.request("ping", req_id=7)["id"], 7)
 
+    def test_a_batch_of_too_many_members_gets_one_bounded_error_and_runs_nothing(self):
+        """A line within its 1 MiB can hold hundreds of thousands of tiny members; each one that cannot be used would get
+        an error object of its own. The members are counted first: past MAX_BATCH_MEMBERS the batch gets one error."""
+        from theseed.mcp import stdio as STDIO
+        self.session(M.BATCH_PROTOCOL_VERSION)
+        self.server.send_raw(json.dumps([1] * (STDIO.MAX_BATCH_MEMBERS + 1)).encode() + b"\n")
+        answer = self.server.read()
+        self.assertIsInstance(answer, dict)
+        self.assertEqual((answer["id"], answer["error"]["code"]), (None, -32600))
+        self.assertIn(str(STDIO.MAX_BATCH_MEMBERS), answer["error"]["message"])
+        self.assertEqual(self.server.request("ping", req_id=8)["id"], 8)       # nothing else came back
+        exact = self.send_batch([self.ping(i) for i in range(3)] + [1] * (STDIO.MAX_BATCH_MEMBERS - 3))
+        self.assertEqual(len(exact), STDIO.MAX_BATCH_MEMBERS)                   # at the limit: every member answered
+
+    def test_the_answers_of_a_batch_are_bounded_before_they_are_built(self):
+        """The answers of one batch, encoded, are counted as they are made: past MAX_BATCH_RESPONSE_BYTES the batch
+        gets one bounded error instead of a list that size."""
+        from theseed.mcp import stdio as STDIO
+        server = STDIO.SeedServer(EXAMPLE, REPO)
+        self.addCleanup(server.close)
+        server.process(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": M.BATCH_PROTOCOL_VERSION, "capabilities": {},
+            "clientInfo": {"name": "t", "version": "1"}}}).encode())
+        batch = json.dumps([self.ping(i) for i in range(12)]).encode()
+        full = server.process(batch)
+        size = len(M.encode_message(full))
+        with mock.patch.object(STDIO, "MAX_BATCH_RESPONSE_BYTES", size):
+            self.assertEqual(len(server.process(batch)), 12)                    # exactly at the limit: answered
+        with mock.patch.object(STDIO, "MAX_BATCH_RESPONSE_BYTES", size - 1):
+            answer = server.process(batch)
+        self.assertIsInstance(answer, dict)
+        self.assertEqual(answer["error"]["code"], -32600)
+        self.assertLess(len(M.encode_message(answer)), 400)
+
     def test_seventeen_notifications_are_not_an_error(self):
         """Notifications never get a response, so a batch of nothing but them is answered with nothing, however long."""
         self.session(M.BATCH_PROTOCOL_VERSION)

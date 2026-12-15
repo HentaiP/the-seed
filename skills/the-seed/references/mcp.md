@@ -36,7 +36,8 @@ A client configuration (the command is any Python 3.11+ interpreter; on Windows 
 Newline-delimited JSON-RPC 2.0, one message per line (at most 1 MiB). Methods: `initialize`,
 `notifications/initialized`, `ping`, `tools/list`, `tools/call`. Protocol versions `2025-11-25`, `2025-06-18` and
 `2025-03-26` (another requested version is answered with `2025-11-25`); batches only in a `2025-03-26` session (at most
-16 requests each). `tools/list` has no pagination. A real session against the example pack, request then response:
+16 requests run, at most 1,024 members, and the answers bounded in bytes: past either bound the batch gets one error).
+`tools/list` has no pagination. A real session against the example pack, request then response:
 
 ```json
 {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "example-agent", "version": "1.0"}}}

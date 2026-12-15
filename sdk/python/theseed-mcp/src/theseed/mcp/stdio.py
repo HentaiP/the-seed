@@ -35,7 +35,7 @@ from typing import Any
 
 from . import termination
 from .termination import TerminationSignal
-from .tools import (INSTRUCTIONS, MAX_ECHO_CHARS, SeedTools, StartupError, clip_chars)
+from .tools import (INSTRUCTIONS, MAX_ECHO_CHARS, MAX_RESULT_BYTES, SeedTools, StartupError, clip_chars)
 
 SERVER_NAME = "the-seed"
 SERVER_VERSION = "0.1.0"   # the packages' version
@@ -46,6 +46,10 @@ OPTIONAL_ID_PROTOCOL_VERSION = "2025-11-25"  # its error schema: id is optional,
 
 MAX_REQUEST_BYTES = 1_048_576      # one JSON-RPC line, terminator not counted
 MAX_BATCH_ITEMS = 16               # requests one batch gets to run (2025-03-26 sessions only); more get an error each
+MAX_BATCH_MEMBERS = 1024           # members one batch may hold at all; more: one error for the whole batch, nothing run
+#: The answers of one batch, encoded: its requests' results at their largest, and room for an error for every other
+#: member. Counted as each answer is made; past it, one error for the whole batch.
+MAX_BATCH_RESPONSE_BYTES = MAX_BATCH_ITEMS * MAX_RESULT_BYTES + 1_048_576
 
 
 class RpcError(Exception):
@@ -268,6 +272,11 @@ class SeedServer(SeedTools):
         an error of its own without taking the answers to its neighbours with it. The size limit is a
         limit on the *work*: the first MAX_BATCH_ITEMS requests run, a later one is answered with an
         error and not run. Notifications and responses cost nothing and do not count.
+
+        Two more bounds keep the answer in proportion to the work: a batch of more than MAX_BATCH_MEMBERS
+        members is refused whole, before any member is looked at, and the answers are counted, encoded, as
+        they are made: one that would take them past MAX_BATCH_RESPONSE_BYTES ends the batch with one
+        error instead of a list that size. Either way the answer is one bounded error.
         """
         if self.protocol_version != BATCH_PROTOCOL_VERSION:
             return self.error(None, -32600, "invalid request: batch arrays are only accepted in a session "
@@ -275,9 +284,21 @@ class SeedServer(SeedTools):
                                             "(send one object per line)")
         if not items:
             return self.error(None, -32600, "invalid request: an empty batch")
+        if len(items) > MAX_BATCH_MEMBERS:
+            return self.error(None, -32600, f"invalid request: a batch holds at most {MAX_BATCH_MEMBERS} members; "
+                                            "this one was not run (send fewer in one line)")
         gate = _BatchGate(MAX_BATCH_ITEMS)
-        responses = [response for response in (self.process_message(item, gate) for item in items)
-                     if response is not None]            # notifications (and responses) get none
+        omit = self.protocol_version == OPTIONAL_ID_PROTOCOL_VERSION
+        responses, size = [], 2                          # the brackets and the line end of the array
+        for item in items:
+            response = self.process_message(item, gate)
+            if response is None:                         # notifications (and responses) get none
+                continue
+            size += len(encode_message(response, omit_null_id=omit))      # the answer and its separator
+            if size > MAX_BATCH_RESPONSE_BYTES:
+                return self.error(None, -32600, f"invalid request: the answers to this batch would pass "
+                                                f"{MAX_BATCH_RESPONSE_BYTES} bytes; send fewer requests in one line")
+            responses.append(response)
         return responses or None                         # never an empty array
 
     def unusable(self, message, problem: str) -> dict | None:

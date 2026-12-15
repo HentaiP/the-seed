@@ -57,7 +57,8 @@ from theseed.mcp.tools import (audit_truncation_header, AVATAR_ID_RE, AVATAR_KEY
                                ZONE_EMPTY, ZONE_FILE_PATTERN, ZONE_FILE_RE, ZONE_ID_PATTERN, ZONE_ID_RE, ZONE_OUTPUT,
                                ZONE_OUTPUT_REQUIRED, zone_summary, zone_text)
 from theseed.mcp.stdio import (BATCH_PROTOCOL_VERSION, _BatchGate, DEFAULT_PROTOCOL_VERSION, encode_message,  # noqa: E402,F401
-                               install_termination_handlers, main, MAX_BATCH_ITEMS, MAX_REQUEST_BYTES,
+                               install_termination_handlers, main, MAX_BATCH_ITEMS, MAX_BATCH_MEMBERS,
+                               MAX_BATCH_RESPONSE_BYTES, MAX_REQUEST_BYTES,
                                _NonFiniteNumber, OPTIONAL_ID_PROTOCOL_VERSION, OVERSIZE, _Oversize, _reject_constant,
                                rpc_error, RpcError, SeedServer, SERVER_NAME, SERVER_VERSION,
                                SUPPORTED_PROTOCOL_VERSIONS, _SURROGATE_RE, unwritable_reason, _valid_id)
