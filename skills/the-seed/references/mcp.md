@@ -154,6 +154,11 @@ unknown tool; `-32601` an unknown method; `-32700` invalid JSON; `-32600` an inv
 {"jsonrpc":"2.0","id":14,"error":{"code":-32602,"message":"unknown tool: write_file"}}
 ```
 
+If no trusted temporary directory can be made for `validate_zone_files` (`TMPDIR` absent, unusable or untrusted, or
+the system defaults all refuse), the tool result is that same stable message every time — the private scratch
+directory is unavailable — and it names no host path; which candidate was tried and why it was refused (bounded) is
+written to the server's stderr for its operator. The other tools, which do not write, are not affected.
+
 ## Limits
 
 | Limit | Value |

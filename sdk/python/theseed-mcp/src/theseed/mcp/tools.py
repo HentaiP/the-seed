@@ -94,6 +94,10 @@ TRUNCATION_MARKER = "\n…（內容超過上限，已截斷）"
 OMISSION_PREFIX = "…另有 "           # starts the last errors[] entry when some errors are not listed
 RESULT_TOO_LARGE = ("the result would exceed the 256 KiB response budget; "
                     "narrow the request and call the tool again")
+#: What a caller is told when the private scratch directory cannot be made: one stable message, with no host
+#: path in it. Which candidate was tried and why it was refused is written to the server operator's stderr.
+SCRATCH_UNAVAILABLE = ("the private scratch directory is unavailable: no trusted temporary directory could "
+                       "be created; the server operator's stderr says which")
 
 #: YAML, file and reference-analysis budgets handed to the runtime: the same defaults its own command line uses.
 LIMITS = ValidationLimits()
@@ -441,13 +445,17 @@ def private_scratch():
     removal. One that lands in the instant before the removal's section begins is raised by the
     handler there, so that is caught and the section is entered anyway. Nothing here covers SIGKILL or
     a filesystem that refuses the removal: that is reported on stderr and the directory stays.
+
+    A directory that cannot be made is a tool error with one stable message (`SCRATCH_UNAVAILABLE`), no host path in
+    it; which candidate was tried and why it was refused is written to the operator's stderr, bounded.
     """
     termination._hold()
     try:
         scratch = create_scratch()
     except ScratchError as exc:            # no directory could be made: a tool error, like every other refusal
         termination._release()
-        raise ToolError(str(exc)) from None
+        print(f"seed_mcp: private scratch directory unavailable: {exc}", file=sys.stderr)
+        raise ToolError(SCRATCH_UNAVAILABLE) from None
     except BaseException:
         termination._release()
         raise

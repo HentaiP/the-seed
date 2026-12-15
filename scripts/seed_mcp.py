@@ -40,6 +40,7 @@ from theseed.fs.scratch import (_CREATE_FLAGS, create_scratch, _DIR_FLAGS, _empt
 from theseed.mcp.termination import (_exit_on_signal, _hold, _release, TerminationSignal)  # noqa: E402,F401
 from theseed.mcp.tools import (audit_truncation_header, AVATAR_ID_RE, AVATAR_KEYS, AVATAR_REQUIRED, AVATAR_SCHEMA,  # noqa: E402,F401
                                build_result, cap_errors, check_avatar, check_packet, check_scaffold_inputs,
+                               SCRATCH_UNAVAILABLE,
                                check_zone_relpath, _checkout, clean_relpath, clip_bytes, clip_chars, clip_text,
                                COMBAT_LEVEL_RANGE, describe_names, DISPLAY_NAME_MAX, HEIGHT_RANGE, input_schema,
                                INSTRUCTIONS, INTEGRITY_RE, LIMITS, MARKER_RESERVE_BYTES, MAX_AUDIT_ZONES,

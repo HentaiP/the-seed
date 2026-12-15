@@ -92,3 +92,12 @@ could break one must go through its choke point.
   `test_a_boundary_that_disappears_or_is_replaced_refuses_publication`,
   `test_a_boundary_that_cannot_be_looked_up_is_a_refusal_never_no_fence`,
   `test_the_probe_publishes_only_while_the_root_alias_still_names_the_pack` (a table of alias states).
+- **A scratch failure tells the caller only that the scratch directory is unavailable.** When the private scratch
+  directory cannot be made, the tool result is one stable message with no host path in it, and the bounded diagnostic
+  (which candidate was tried, why it was refused) goes only to the operator's stderr. Enforced at:
+  `theseed.mcp.tools.private_scratch` (`SCRATCH_UNAVAILABLE`). Held by: `scripts/test_seed_mcp.py`
+  `TestSigtermDeferral.test_an_unusable_temporary_directory_is_a_tool_error_without_the_host_path`,
+  `TestTempDirSelection.test_an_unusable_tmpdir_is_a_tool_error_and_never_falls_back_to_somewhere_else`,
+  `test_a_relative_tmpdir_is_refused`, `test_a_tmpdir_that_is_a_file_is_refused`,
+  `test_a_world_writable_tmpdir_without_the_sticky_bit_is_refused`,
+  `test_a_tmpdir_the_server_cannot_write_to_is_refused`.

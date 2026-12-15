@@ -3605,16 +3605,26 @@ class TestSigtermDeferral(unittest.TestCase):
         with self.assertRaises(M.TerminationSignal):
             M._exit_on_signal(signal.SIGTERM, None)     # outside any section it raises at once
 
-    def test_an_unusable_temporary_directory_is_a_tool_error(self):
-        with mock.patch.dict(os.environ, {"TMPDIR": str(Path(self.tmp) / "nowhere" / "at" / "all")}):
-            with self.assertRaises(M.ToolError) as caught:
-                with M.private_scratch():
-                    self.fail("no directory could have been created")
-            self.assertIn("TMPDIR", str(caught.exception))
-            server = M.SeedServer(REPO)
-            result = call(server, "validate_zone_files", files=MINIMAL_FILES, world_pack=MINIMAL_WORLD)
+    def test_an_unusable_temporary_directory_is_a_tool_error_without_the_host_path(self):
+        """The caller gets one stable message: the scratch directory is unavailable. Which path was tried and why it
+        was refused is the operator's (stderr), never part of the tool result."""
+        bad = str(Path(self.tmp) / "nowhere" / "at" / "all")
+        with mock.patch.dict(os.environ, {"TMPDIR": bad}):
+            with mock.patch.object(sys, "stderr", io.StringIO()) as err:
+                with self.assertRaises(M.ToolError) as caught:
+                    with M.private_scratch():
+                        self.fail("no directory could have been created")
+                server = M.SeedServer(REPO)
+                result = call(server, "validate_zone_files", files=MINIMAL_FILES, world_pack=MINIMAL_WORLD)
+            self.assertEqual(str(caught.exception), M.SCRATCH_UNAVAILABLE)
             self.assertTrue(result["isError"])
-            self.assertIn("cannot create the private temporary directory", result["content"][0]["text"])
+            self.assertEqual(result["content"][0]["text"], M.SCRATCH_UNAVAILABLE)
+            self.assertEqual(result["structuredContent"]["error"], M.SCRATCH_UNAVAILABLE)
+            for text in (str(caught.exception), result["content"][0]["text"]):
+                self.assertNotIn(bad, text)
+                self.assertNotIn(self.tmp, text)
+            self.assertIn("TMPDIR", err.getvalue())             # the bounded diagnostic is on the operator's stderr
+            self.assertIn(repr(bad)[1:-1], err.getvalue())      # quoted as repr() quotes it
 
     def test_a_removal_that_fails_is_reported_on_stderr_and_does_not_hide_the_result(self):
         if SCRATCH._windows_scratch():                    # the scratch directory goes through its own handle there
@@ -4121,9 +4131,12 @@ class TestTempDirSelection(unittest.TestCase):
         result, server = self.run_with(bad, self.validate)
         self.assertTrue(result["isError"], result)
         text = result["content"][0]["text"]
-        self.assertIn("cannot create the private temporary directory", text)
-        self.assertIn("TMPDIR", text)
-        self.assertIn(repr(bad)[1:-1], text)                                   # quoted as repr() quotes it
+        self.assertEqual(text, M.SCRATCH_UNAVAILABLE)                          # one stable message, no host path in it
+        self.assertNotIn(bad, text)
+        self.assertNotIn(str(self.base), text)
+        diagnostic = server.stderr_text                                      # the bounded reason is the operator's
+        self.assertIn("TMPDIR", diagnostic)
+        self.assertIn(repr(bad)[1:-1], diagnostic)                             # quoted as repr() quotes it
         self.assertEqual(self.scratch_dirs_in(REPO), repo_before)               # not the working directory (the server's cwd)
         self.assertEqual(self.scratch_dirs_in(DEFAULT_TEMP) - tmp_before, set())  # and not the default behind its back
         self.assertEqual(server.proc.poll(), None)
@@ -4138,32 +4151,36 @@ class TestTempDirSelection(unittest.TestCase):
                     server.call_tool("validate_zone", {"path": "zones/zone-a"}),
                     server.call_tool("audit_pack", {"path": "."})]
 
-        results, _ = self.run_with(bad, all_three)
+        results, server = self.run_with(bad, all_three)
         self.assertTrue(results[0]["isError"])                    # validate_zone_files writes: it needs the directory
-        self.assertIn("TMPDIR", results[0]["content"][0]["text"])
+        self.assertEqual(results[0]["content"][0]["text"], M.SCRATCH_UNAVAILABLE)
+        self.assertIn("TMPDIR", server.stderr_text)
         for result in results[1:]:                                # the two that only read do not
             self.assertFalse(result["isError"], result)
 
     def test_a_relative_tmpdir_is_refused(self):
-        result, _ = self.run_with("relative/dir", self.validate)
+        result, server = self.run_with("relative/dir", self.validate)
         self.assertTrue(result["isError"])
-        self.assertIn("absolute", result["content"][0]["text"])
+        self.assertEqual(result["content"][0]["text"], M.SCRATCH_UNAVAILABLE)
+        self.assertIn("absolute", server.stderr_text)
 
     def test_a_tmpdir_that_is_a_file_is_refused(self):
         file = self.base / "afile"
         file.write_text("x", encoding="utf-8")
-        result, _ = self.run_with(str(file), self.validate)
+        result, server = self.run_with(str(file), self.validate)
         self.assertTrue(result["isError"])
-        self.assertIn("cannot be opened", result["content"][0]["text"])
+        self.assertEqual(result["content"][0]["text"], M.SCRATCH_UNAVAILABLE)
+        self.assertIn("cannot be opened", server.stderr_text)
 
     @unittest.skipIf(WINDOWS, POSIX_TRUST)
     def test_a_world_writable_tmpdir_without_the_sticky_bit_is_refused(self):
         shared = self.base / "shared"
         shared.mkdir()
         os.chmod(shared, 0o777)
-        result, _ = self.run_with(str(shared), self.validate)
+        result, server = self.run_with(str(shared), self.validate)
         self.assertTrue(result["isError"])
-        self.assertIn("writable by other users", result["content"][0]["text"])
+        self.assertEqual(result["content"][0]["text"], M.SCRATCH_UNAVAILABLE)
+        self.assertIn("writable by other users", server.stderr_text)
         self.assertEqual(list(shared.iterdir()), [])
 
     def test_a_sticky_world_writable_tmpdir_is_fine(self):
@@ -4180,9 +4197,10 @@ class TestTempDirSelection(unittest.TestCase):
         locked.mkdir()
         os.chmod(locked, 0o500)
         self.addCleanup(os.chmod, locked, 0o700)
-        result, _ = self.run_with(str(locked), self.validate)
+        result, server = self.run_with(str(locked), self.validate)
         self.assertTrue(result["isError"])
-        self.assertIn("Permission denied", result["content"][0]["text"])
+        self.assertEqual(result["content"][0]["text"], M.SCRATCH_UNAVAILABLE)
+        self.assertIn("Permission denied", server.stderr_text)
 
     def test_without_tmpdir_the_system_default_is_used_and_cleaned_up(self):
         before = self.scratch_dirs_in(DEFAULT_TEMP) if DEFAULT_TEMP.is_dir() else set()
