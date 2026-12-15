@@ -288,9 +288,18 @@ class ScriptCase(unittest.TestCase):
         self.assertEqual(calls[-1]["argv"], self.compose("up", "-d"))
 
     def test_an_unhealthy_server_is_a_failure(self):
-        code, out, _, _ = self.run_script(self.start_args(), image="present", health="unhealthy")
-        self.assertEqual(code, 1)
-        self.assertIn("seed-server: unhealthy", out)
+        """A server that did not become healthy may have refused its token (one others could read must never be used
+        again): the script shows nothing of that token, nor tells where to read it to send it, but where the server's
+        log is, read the way every compose call of the scripts is made."""
+        for health in ("unhealthy", "gone"):
+            with self.subTest(health=health):
+                code, out, err, _ = self.run_script(self.start_args(), image="present", health=health)
+                self.assertEqual(code, 1)
+                self.assertIn(f"seed-server: {health}", out)
+                self.assertNotIn("token fingerprint", out + err)
+                self.assertNotIn("Authorization", out + err)
+                self.assertIn("did not become healthy; see its log: docker compose -f ", err)
+                self.assertIn(" --env-file ", err)
 
     def test_a_stray_env_file_beside_compose_yaml_is_never_read(self):
         """docker compose reads a .env beside its compose file unless it is given another env file: one planted in the

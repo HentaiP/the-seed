@@ -14,10 +14,11 @@
 # --protect-data runs that chmod first (after every check above). The image is built from this checkout when it is not
 # there yet (SEED_IMAGE names it), the container runs as you (so the token is yours to read), or as SEED_UID:SEED_GID
 # when they are given, and never as root: run as root, the script needs SEED_UID and SEED_GID, neither 0. It is
-# published on 127.0.0.1:SEED_PORT (default 8765), and the token's fingerprint is printed with where to read the token
-# itself. Every docker compose call names the bundle's compose.env as its env file, so a .env beside compose.yaml is
-# never read (it could set the user to root or rename the project). `down` runs docker compose down --remove-orphans: it
-# needs none of the three directories, which may be gone by then.
+# published on 127.0.0.1:SEED_PORT (default 8765); once it is healthy the token's fingerprint is printed with where to
+# read the token itself, and otherwise where its log is, nothing of the token (it may have refused one others could
+# read, which must never be used again). Every docker compose call names the bundle's compose.env as its env file, so
+# a .env beside compose.yaml is never read (it could set the user to root or rename the project). `down` runs docker
+# compose down --remove-orphans: it needs none of the three directories, which may be gone by then.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 REPO=$(dirname "$HERE")
@@ -237,10 +238,14 @@ while [ "$tries" -lt 90 ]; do
 done
 token="$SEED_DATA/secrets/token"
 echo "seed-server: $status, MCP at http://127.0.0.1:$SEED_PORT/mcp"
+if [ "$status" != healthy ]; then
+    # it may have refused its token (one others could read must never be used again): nothing of the token is shown
+    echo "the server did not become healthy; see its log: docker compose -f $HERE/compose.yaml --env-file $ENV_FILE logs" >&2
+    exit 1
+fi
 if [ -r "$token" ]; then
     echo "token fingerprint: $(sha256sum < "$token" | cut -c1-8) (the server's log shows the same)"
     echo "the token itself is in $token: read it there and send it as the header 'Authorization: Bearer <token>'"
 else
     echo "the token is not there yet; see: docker compose -f $HERE/compose.yaml --env-file $ENV_FILE logs" >&2
 fi
-[ "$status" = healthy ]

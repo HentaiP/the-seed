@@ -6,9 +6,11 @@ only if no token is there yet, so of two servers started at once on a new data d
 the other reads that one back. On every later start it is read back only while it and its directory are the server's
 alone (POSIX: owned by the server's user, no permission for group or others; Windows: owned by this user, no access
 entry for anyone but the user, SYSTEM and Administrators): a token that others could read, change or replace is not a
-secret any more, and the start stops with a TokenError saying how to make it private again. The file holds the token
-and nothing else (no line end), so `sha256(<the file>)` is the token's fingerprint: what the log and the run scripts
-print is its first 8 hexadecimal digits, never the token itself. Requests are compared with it in constant time.
+secret any more and must never be used again, so the start stops with a TokenError saying so and how to have a new one
+made (remove the secrets directory, which holds the token alone), never how to make that one private again. The file
+holds the token and nothing else (no line end), so `sha256(<the file>)` is the token's fingerprint: what the log and
+the run scripts print is its first 8 hexadecimal digits, never the token itself. Requests are compared with it in
+constant time.
 """
 
 from __future__ import annotations
@@ -49,9 +51,9 @@ def load_or_create(data: SaveRoot) -> tuple[str, bool]:
             return token, True
         except PermissionError as failure:
             raise TokenError(f"{TOKEN_FILE} below the data directory is not private to the server's user "
-                             f"({failure.strerror}): make it yours alone (the directory 0700 and the file 0600; on "
-                             "Windows nobody but you, SYSTEM and Administrators), or remove it and a new one is made on "
-                             "the next start") from None
+                             f"({failure.strerror}), so others may have read or replaced the token and it must never "
+                             "be used again: remove the secrets directory below the data directory (it holds the token "
+                             "alone) and a new token, private, is made on the next start") from None
         break
     else:
         raise TokenError(f"{TOKEN_FILE} below the data directory could not be published or read: start again")

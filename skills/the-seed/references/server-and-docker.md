@@ -85,9 +85,11 @@ request.
   owned by the server's uid with no permission for group or others (`mode & 077 == 0`); on Windows owned by the current
   user, with no allow entry that lets anyone but the user, SYSTEM and Administrators read or change them. Otherwise
   the start stops (exit 2), without the token, with: `secrets/token below the data directory is not private to the
-  server's user (secrets/token: its group or others have permissions on it (mode 0644)): make it yours alone (the
-  directory 0700 and the file 0600; on Windows nobody but you, SYSTEM and Administrators), or remove it and a new one is
-  made on the next start`.
+  server's user (secrets/token: its group or others have permissions on it (mode 0644)), so others may have read or
+  replaced the token and it must never be used again: remove the secrets directory below the data directory (it holds
+  the token alone) and a new token, private, is made on the next start`. It never offers to make that token private
+  and keep it, and removing the directory, not the token alone, is also the way out when it is `secrets/` that others
+  could get into.
 - The file holds the token alone, without a line end, so its SHA-256 is the fingerprint; the log and the run scripts
   show its first 8 hex digits and never the token.
 - Send it as `Authorization: Bearer <token>`; it is compared in constant time.
@@ -230,9 +232,15 @@ The directories can also come from `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` (
    script prints the command that deletes it (`Remove-Item -LiteralPath "<data>\secrets\token"`); the next start makes
    a new one, yours alone.
 3. Builds the image from this checkout when `SEED_IMAGE` (default `the-seed/seed-server:0.1.0`) is not there yet.
-4. Runs `docker compose -f server/compose.yaml --env-file server/compose.env up -d` (port `SEED_PORT`, default 8765; on Windows the paths become the
-   `/c/...` form Docker Desktop shares), waits for the health check, then prints the token's fingerprint and where to
-   read it.
+4. Runs `docker compose -f server/compose.yaml --env-file server/compose.env up -d` (port `SEED_PORT`, default 8765;
+   on Windows the paths become the `/c/...` form Docker Desktop shares) and waits for the health check. Once the
+   container is healthy it prints the token's fingerprint and where to read it. Otherwise (`unhealthy`, or the
+   container gone) it shows nothing of the token, which the server may have refused, only where the server's log is,
+   and exits 1:
+
+   ```text
+   the server did not become healthy; see its log: docker compose -f /path/to/server/compose.yaml --env-file /path/to/server/compose.env logs
+   ```
 
 The script's own lines from a full run, with the test suite's stand-in `docker` (no Docker daemon was available
 here; docker's own progress lines, on stderr, came in between and are left out):

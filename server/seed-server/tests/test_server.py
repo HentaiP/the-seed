@@ -196,6 +196,40 @@ class TokenTests(Running):
             with self.assertRaises(tokens.TokenError):
                 start(Settings(root=EXAMPLE, data=self.base / "data", checkout=REPO, port=0).check(), log=io.StringIO())
 
+    @unittest.skipIf(WINDOWS, "POSIX modes (the Windows access-list test is below)")
+    def test_a_token_that_is_not_private_is_never_offered_back_and_the_way_out_makes_a_new_one(self):
+        """A token others could read or replace is no secret any more: the start stops saying it must never be used
+        again, without offering to make it private and keep it, and what it says to do (remove the secrets directory)
+        makes a new token on the next start, also when it is the directory that others could get into: there, removing
+        the token alone would leave the start stopping on the directory."""
+        for name, mode in (("secrets/token", 0o644), ("secrets", 0o755)):
+            with self.subTest(open=name, mode=oct(mode)):
+                data = self.base / name.replace("/", "-")
+
+                def again():
+                    server, app, made = start(Settings(root=EXAMPLE, data=data, checkout=REPO, port=0).check(),
+                                              log=io.StringIO())
+                    server.server_close()
+                    app.close()
+                    return made
+                self.assertTrue(again())
+                old = (data / "secrets" / "token").read_text(encoding="ascii")
+                (data / name).chmod(mode)
+                with self.assertRaises(tokens.TokenError) as caught:
+                    again()
+                message = str(caught.exception)
+                self.assertIn("must never be used again", message)
+                self.assertIn("remove the secrets directory", message)
+                self.assertNotIn("yours alone", message)
+                self.assertNotIn(old, message)
+                if name == "secrets":
+                    (data / "secrets" / "token").unlink()
+                    with self.assertRaises(tokens.TokenError):              # the token alone: still stopped
+                        again()
+                shutil.rmtree(data / "secrets")
+                self.assertTrue(again())
+                self.assertNotEqual((data / "secrets" / "token").read_text(encoding="ascii"), old)
+
     @unittest.skipUnless(WINDOWS, "a Windows access list")
     def test_a_token_whose_access_list_lets_others_in_is_refused(self):
         self.start()
@@ -209,6 +243,8 @@ class TokenTests(Running):
                     with self.assertRaises(tokens.TokenError) as caught:
                         start(Settings(root=EXAMPLE, data=self.base / "data", checkout=REPO, port=0).check(), log=io.StringIO())
                     self.assertIn("private", str(caught.exception))
+                    self.assertIn("must never be used again", str(caught.exception))
+                    self.assertIn("remove the secrets directory", str(caught.exception))
                 finally:
                     subprocess.run(["icacls", str(token_file), "/remove:g", grant.split(":")[0]], capture_output=True,
                                    check=True)

@@ -28,8 +28,10 @@
 # inherited from the environment are not used, and every docker compose call names the bundle's compose.env as its env
 # file, so a .env beside compose.yaml is never read. The paths are handed to Docker Desktop as /c/... (C:\... converted).
 # The image is built from this checkout when it is not there yet (SEED_IMAGE names it), the container is published on
-# 127.0.0.1:SEED_PORT (default 8765), and the token's fingerprint is printed with where to read the token itself. -Down
-# runs docker compose down --remove-orphans: it needs none of the three directories, which may be gone.
+# 127.0.0.1:SEED_PORT (default 8765); once it is healthy the token's fingerprint is printed with where to read the token
+# itself, and otherwise where its log is, nothing of the token (it may have refused one others could read, which must
+# never be used again). -Down runs docker compose down --remove-orphans: it needs none of the three directories, which
+# may be gone.
 #
 # Windows PowerShell 5.1 turns what a native command writes to stderr into error records once its output is redirected,
 # and under $ErrorActionPreference = "Stop" the first of them ends the script: docker writes its progress there, and "No
@@ -421,6 +423,11 @@ for ($try = 0; $try -lt 90; $try++) {
 }
 $token = Join-Path $DataPath "secrets\token"
 Write-Output "seed-server: $status, MCP at http://127.0.0.1:$($env:SEED_PORT)/mcp"
+if ($status -ne "healthy") {
+    # it may have refused its token (one others could read must never be used again): nothing of the token is shown
+    [Console]::Error.WriteLine("the server did not become healthy; see its log: docker compose -f $Compose --env-file $EnvFile logs")
+    exit 1
+}
 if (Test-Path -LiteralPath $token -PathType Leaf) {
     $fingerprint = (Get-FileHash -Algorithm SHA256 -LiteralPath $token).Hash.Substring(0, 8).ToLower()
     Write-Output "token fingerprint: $fingerprint (the server's log shows the same)"
@@ -428,5 +435,4 @@ if (Test-Path -LiteralPath $token -PathType Leaf) {
 } else {
     [Console]::Error.WriteLine("the token is not there yet; see: docker compose -f $Compose --env-file $EnvFile logs")
 }
-if ($status -ne "healthy") { exit 1 }
 exit 0
