@@ -124,6 +124,43 @@ def every_route() -> dict:
             "/v1/decide": json_answer({"status": "selected", "answers": {"pick": {"choice": "a"}}})}
 
 
+def raw_server(case: unittest.TestCase, answer: bytes) -> int:
+    """A local TCP server (127.0.0.1) that reads one request whole (its head, then its Content-Length body), sends
+    `answer` as it is and closes; its port."""
+    import socket
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(4)
+    case.addCleanup(server.close)
+
+    def serve():
+        try:
+            connection, _ = server.accept()
+        except OSError:
+            return
+        with connection:
+            connection.settimeout(10)
+            data = b""
+            while b"\r\n\r\n" not in data:
+                chunk = connection.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+            head, _, body = data.partition(b"\r\n\r\n")
+            length = re.search(rb"(?im)^content-length:\s*(\d+)", head)
+            while length and len(body) < int(length.group(1)):
+                chunk = connection.recv(65536)
+                if not chunk:
+                    break
+                body += chunk
+            if answer:
+                connection.sendall(answer)
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    case.addCleanup(thread.join, 10)
+    return server.getsockname()[1]
+
+
 class NetworkRuleTests(unittest.TestCase):
     """Every rule of the shared client, as one adapter or another meets it."""
 
@@ -279,6 +316,62 @@ class NetworkRuleTests(unittest.TestCase):
         text = "\n".join(shown) + log.getvalue()
         self.assertNotIn(KEY, text)
         self.assertIn("URLError (ConnectionRefusedError)", text)
+
+    def test_a_key_or_a_url_a_request_cannot_carry_is_refused_when_configured_without_quoting_it(self):
+        """A key with a line break, a space or a character a header cannot hold, and a URL whose path or query holds
+        a space, a control character or what is not ASCII, are refused when the endpoint is made: the message quotes
+        neither, and no other error travels with it (as context or cause) that would."""
+        secret = "SECRET-7f3a"
+        for key in (f"sk-{secret}\nX", f"sk-{secret} ", f"sk-{secret}ē", f"sk-{secret}\x00", f"\t{secret}"):
+            with self.subTest(key=repr(key)), self.assertRaises(ValueError) as caught:
+                Endpoint("http://127.0.0.1:9/v1", api_key=key)
+            self.assert_quiet(caught.exception, secret)
+        for url in (f"http://127.0.0.1:9/v1 path?token={secret}", f"http://127.0.0.1:9/v1/\x01?sig={secret}",
+                    f"http://127.0.0.1:9/v1/燈?sig={secret}", f"http://127.0.0.1:9/v1?sig={secret}\n",
+                    f"http://127.0.0.1:9/v1?a=\t{secret}", f"http://127.0.0.1:9/{secret}\x7f"):
+            with self.subTest(url=repr(url)), self.assertRaises(ValueError) as caught:
+                OpenAICompatible(url, "m")
+            self.assert_quiet(caught.exception, secret)
+        Endpoint("http://127.0.0.1:9/v1?api-version=2024-01-01&a=%E7%87%88", api_key="sk-abc_DEF.123~+/=")   # all fine
+
+    def assert_quiet(self, failure: BaseException, secret: str) -> None:
+        """Nothing `failure` says, carries or chains holds `secret`."""
+        seen = set()
+        while failure is not None and id(failure) not in seen:
+            seen.add(id(failure))
+            shown = [str(failure), repr(failure), error_category(failure), repr(failure.args)]
+            shown += [repr(getattr(failure, name, "")) for name in ("object", "reason", "filename", "partial", "line")]
+            self.assertFalse([s for s in shown if secret in s], shown)
+            failure = failure.__cause__ or failure.__context__
+
+    def test_a_transport_or_protocol_failure_says_its_category_and_carries_nothing_else(self):
+        """What reaches a caller of the client is a URLError that says the failure's category (and an HTTPError its
+        status) and nothing the request or the endpoint carried: a status line the endpoint made up, a connection
+        closed early, a body cut short. Nothing else is chained to it."""
+        secret = "SECRET-ECHO-7f3a"
+        answers = {"made-up status line": (b"HTTP/1.1 2OO " + secret.encode() + b"\r\n\r\n", "BadStatusLine"),
+                   "not HTTP at all": (secret.encode() + b" " + KEY.encode() + b"\r\n\r\n", "BadStatusLine"),
+                   "closed at once": (b"", "RemoteDisconnected"),
+                   "a body cut short": (b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"" + secret.encode(),
+                                        "IncompleteRead")}
+        for label, (answer, category) in answers.items():
+            with self.subTest(label):
+                port = raw_server(self, answer)
+                endpoint = Endpoint(f"http://127.0.0.1:{port}/v1?sig={secret}", api_key=KEY)
+                with self.assertRaises(urllib.error.URLError) as caught:
+                    endpoint.post_json("x", {"q": 1})
+                failure = caught.exception
+                self.assertEqual(error_category(failure), category)
+                self.assertIsNone(failure.__cause__)
+                self.assertIsNone(failure.__context__)
+                self.assert_quiet(failure, secret)
+                self.assert_quiet(failure, KEY)
+        refused = Endpoint(f"http://127.0.0.1:9/v1?sig={secret}", api_key=KEY)          # nothing listens on port 9
+        with self.assertRaises(urllib.error.URLError) as caught:
+            refused.post_json("x", {})
+        self.assertEqual(error_category(caught.exception), "URLError (ConnectionRefusedError)")
+        self.assertIsNone(caught.exception.__context__)
+        self.assert_quiet(caught.exception, secret)
 
     def test_the_key_comes_from_a_seed_variable_only(self):
         with mock.patch.dict(os.environ, {"SEED_LLM_API_KEY": "a", "SEED_VOICE_KEY": "b", "OPENAI_API_KEY": "c"}, clear=True):

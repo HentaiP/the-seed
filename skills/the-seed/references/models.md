@@ -97,8 +97,14 @@ Every adapter talks through one client, `theseed.llm.client.Endpoint`:
 - Proxy settings from the environment are ignored.
 - A response is read up to 8 MiB (audio: 32 MiB); JSON is checked for depth and Unicode before anything walks it.
 - A failure is reported by its category and HTTP status only (`HTTPError, HTTP 401`, `URLError (ConnectionRefusedError)`,
-  `TimeoutError`): never its message, URL or body, which could carry a credential. A report shows an endpoint as
-  scheme, host, port and path only.
+  `TimeoutError`, `BadStatusLine`, `IncompleteRead`): never its message, URL or body, which could carry a credential.
+  What the client raises carries nothing more either: an `HTTPError` with its status, or a `TransportFailure` (a
+  `URLError`) with its category, no other error chained to it. A report shows an endpoint as scheme, host, port and
+  path only.
+- A key or a URL that a request could not carry is refused when the endpoint is configured, without being quoted: a key
+  with a space, a line break or a non-ASCII character (`the key holds a space, a line break or a character a request
+  header cannot carry (it is not shown): the variable must hold the key alone`), a URL with a space or a control
+  character, or a path or query that is not ASCII (percent-encode it).
 
 ## User-Agent
 

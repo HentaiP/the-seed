@@ -9,7 +9,9 @@ shown; every request says `User-Agent: the-seed/<version>` (`USER_AGENT`) unless
 library's own; extra headers (`check_headers`) are sent as configured, never shown, and `{session}` in one of their
 values is an id made once per Session (`new_session_id`, `bind_session`); a response is read up to a byte limit and no
 further; JSON is checked for nesting depth and Unicode before anyone walks it; and a failure says its category and HTTP
-status, never its message, its URL or its body.
+status, never its message, its URL or its body: what the client raises is an HTTPError with a status alone or a
+TransportFailure with a category alone, nothing chained to either, and a key or a URL a request could not carry is
+refused when the endpoint is made.
 """
 
 from __future__ import annotations
@@ -190,6 +192,34 @@ BAD_BASE_URL = "base URL must be http(s)://host/... (the value is not echoed: it
 BAD_BASE_PARTS = "base URL may not carry user:password@ credentials or a #fragment (the value is not echoed)"
 
 
+BAD_TARGET = ("base URL may hold no space or control character, and its path and query ASCII only: percent-encode the "
+              "rest (the value is not echoed)")
+
+
+BAD_KEY = ("the key holds a space, a line break or a character a request header cannot carry (it is not shown): the "
+           "variable must hold the key alone")
+_KEY_RE = re.compile(r"\A[!-~]+\Z")              # what a bearer credential may be: visible ASCII, nothing else
+_UNSENDABLE_RE = re.compile(r"[\x00-\x20\x7f]")   # what no request line or Host header can carry
+
+
+class TransportFailure(urllib.error.URLError):
+    """A request to a model service that failed before a status came back, or whose answer could not be read whole: a
+    refused or cut connection, a timeout, a status line or a body the endpoint got wrong. It says the category of what
+    failed (`error_category`: a class, and for a URLError its reason's class) and nothing else: no message, no URL, no
+    header, nothing the endpoint sent. It is raised outside the handler of the original failure, so that one is neither
+    its cause nor its context. A URLError, so every handler of a transport failure handles it."""
+
+    def __init__(self, category: str):
+        super().__init__(category)
+        self.category = category
+
+    def __str__(self) -> str:
+        return f"model service request failed: {self.category}"
+
+    def __repr__(self) -> str:
+        return f"TransportFailure({self.category!r})"
+
+
 def _split_endpoint(url) -> tuple[urllib.parse.SplitResult, str | None, int | None]:
     """(parts, host, port) of an endpoint URL. A URL that cannot be parsed raises a ValueError that says nothing about
     it: the parser's own message can quote the authority (and so its credentials), and an exception chain would carry
@@ -362,8 +392,10 @@ class Endpoint:
     (UnusableResponse when there are more); `post_json`, `post_multipart` and `post_for_bytes` build on it. Every request
     says `User-Agent: <user_agent>` (`USER_AGENT` when None; `check_user_agent` decides what may be sent) and carries the
     extra `headers` (`check_headers`), each `{session}` in a value replaced by `session_id` (a new random one when None;
-    `for_session` makes a copy that says another). Redirects are refused, environment proxies ignored, and an error status
-    is an HTTPError holding the status alone (`error_category` is what a report may say about any failure). `repr()`
+    `for_session` makes a copy that says another). Redirects are refused, environment proxies ignored, an error status
+    is an HTTPError holding the status alone, and every other failure of the request or of reading its answer is a
+    TransportFailure holding its category alone (`error_category` is what a report may say about any failure); a key or
+    a URL that a request could not carry is refused here, when the endpoint is made, without being quoted. `repr()`
     shows the sanitised endpoint, never the key, never a header."""
 
     def __init__(self, base_url: str, *, api_key: str | None = None, timeout: float = 600, user_agent: str | None = None,
@@ -373,6 +405,12 @@ class Endpoint:
             raise ValueError(BAD_BASE_URL) from None
         if "@" in parsed.netloc or "#" in base_url:      # userinfo never reaches a request, and a fragment would swallow the path
             raise ValueError(BAD_BASE_PARTS) from None
+        # what the request line and the Host header cannot carry is refused here: the library would refuse it at the
+        # first request with an error that quotes the URL (urlsplit even drops a tab or a line break without a word)
+        if _UNSENDABLE_RE.search(base_url) or not (parsed.path + parsed.query).isascii():
+            raise ValueError(BAD_TARGET) from None
+        if api_key is not None and api_key != "" and (not isinstance(api_key, str) or not _KEY_RE.match(api_key)):
+            raise ValueError(BAD_KEY) from None
         self._base = f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}"
         self._exact = f"{parsed.scheme}://{parsed.netloc}{parsed.path or '/'}"
         self._query = parsed.query
@@ -419,10 +457,21 @@ class Endpoint:
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         req = urllib.request.Request(self.url(route), data=body, headers=headers, method="POST")
-        with self.opener.open(req, timeout=self.timeout) as resp:
-            data = resp.read(limit + 1)
-            info = getattr(resp, "headers", None)
-            kind = info.get_content_type() if isinstance(info, email.message.Message) else ""
+        failed = None
+        try:
+            with self.opener.open(req, timeout=self.timeout) as resp:
+                data = resp.read(limit + 1)
+                info = getattr(resp, "headers", None)
+                kind = info.get_content_type() if isinstance(info, email.message.Message) else ""
+                left = getattr(resp, "length", None)        # what its Content-Length promised and has not come
+                if isinstance(left, int) and left > 0 and len(data) <= limit:
+                    failed = "IncompleteRead"               # the connection ended before the body did
+        except urllib.error.HTTPError:
+            raise                                         # a status alone: the handlers above made it so
+        except Exception as failure:                      # whatever else failed, only its category goes on
+            failed = error_category(failure)
+        if failed is not None:                            # raised here, outside the handler: nothing chained to it
+            raise TransportFailure(failed)
         if len(data) > limit:
             raise UnusableResponse(f"the response is larger than {limit} bytes")
         return data, kind
@@ -536,6 +585,8 @@ def error_category(e: BaseException) -> str:
     """All that a report, a player's screen or a prompt may say about a failed call: the exception's class and, for an
     HTTP error, its status code. Never the message and never a URL: a refused redirect names its destination, an
     invalid URL echoes part of itself, and either can carry a credential or a token (userinfo, query string)."""
+    if isinstance(e, TransportFailure):
+        return e.category
     name = type(e).__name__
     if isinstance(e, urllib.error.HTTPError):
         code = e.code
