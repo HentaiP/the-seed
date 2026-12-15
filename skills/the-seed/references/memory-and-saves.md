@@ -146,8 +146,11 @@ consolidated by the rules version:
 1. echoes (`recalled: true`) go;
 2. an event that a later one `supersedes` goes;
 3. duplicates go: of the events with the same origin, kind and visible text the newest stays, with the highest
-   importance and the flags of them all;
-4. the ledger is trimmed to the tier's cap, keeping the highest importance x decay;
+   importance and the flags of them all; an `inferred` event that cited one that went cites the one that stays;
+4. the ledger is trimmed to the tier's cap, keeping the highest importance x decay; an `inferred` event resting on an
+   event that went with no equivalent (an echo, a superseded or trimmed event, an id the ledger never held) goes too,
+   and so does every inference resting on it in turn, so every inference the ledger keeps cites events it keeps
+   (the entry of `consolidation.md` counts them as `失去依據 <n>`, the report as `unsupported`);
 5. for a tier with core impressions, `core.md` is rebuilt: a `witnessed` event of importance 6 or more (what the
    engine confirmed: in practice the turns that set a flag) becomes a line under `## 親眼所見（引擎確認）`, a `told`
    one of importance 3 or more a line under `## 對人物的印象（他們說過的話，不是事實）`; a `narrated` event never

@@ -1177,7 +1177,8 @@
      "npc_id": "npc-mw-ferry-girl",
      "status": "consolidated",
      "superseded": 0,
-     "trimmed": 0
+     "trimmed": 0,
+     "unsupported": 0
     }
    ],
    "memory": {

@@ -258,7 +258,8 @@ class ConsolidationReport:
     """What one consolidation did. `status`: "consolidated" (something changed), "unchanged" (it ran, nothing to change),
     "skipped" (no new events since the last one), "conflict" (a file changed while it ran: nothing was written) or
     "not_kept" (this NPC's tier keeps no memory). `method` is "rules", or the model version's name once it is used
-    (phase 2: never; its interface answers "not used")."""
+    (phase 2: never; its interface answers "not used"). `unsupported` counts the inferred events that went because
+    what they rested on went (an echo, a superseded or trimmed event, an id the ledger never held)."""
 
     npc_id: str
     status: str
@@ -271,9 +272,10 @@ class ConsolidationReport:
     core_changed: bool = False
     method: str = "rules"
     notes: tuple[str, ...] = field(default=())
+    unsupported: int = 0
 
     def to_json(self) -> dict:
         return {"npc_id": self.npc_id, "status": self.status, "before": self.before, "kept": self.kept,
                 "duplicates": self.duplicates, "superseded": self.superseded, "trimmed": self.trimmed,
-                "echoes": self.echoes, "core_changed": self.core_changed, "method": self.method,
-                "notes": list(self.notes)}
+                "echoes": self.echoes, "unsupported": self.unsupported, "core_changed": self.core_changed,
+                "method": self.method, "notes": list(self.notes)}

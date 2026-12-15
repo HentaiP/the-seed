@@ -5,8 +5,11 @@ The rules version (`plan_consolidation`), in order:
 1. echoes go: an event marked `recalled` came back from a recall and is not a memory of its own;
 2. `supersedes`: an event that a later one supersedes goes;
 3. duplicates go: of the events with the same origin, kind and text (as a reader sees it) the newest stays, with the
-   highest importance of them and their flags;
+   highest importance of them and their flags; an inference that cited one that went cites the one that stays;
 4. the ledger is trimmed to its tier's cap, keeping the highest importance x decay (newer first on a tie);
+   an inferred event resting on an event that went with no equivalent (an echo, a superseded event, a trimmed one, or
+   an id the ledger never held) goes too, and so does every inference resting on it in turn (`settle`), so every
+   inference the ledger keeps cites events it keeps;
 5. for a tier that keeps them, the core impressions (core.md) are rebuilt from what is left: a `witnessed` event of
    importance FACT_IMPORTANCE or more (what the engine itself confirmed) becomes a line under 親眼所見（引擎確認）, a
    `told` one of IMPRESSION_IMPORTANCE or more a line under the impressions of people (what they said, never a fact),
@@ -164,16 +167,41 @@ def without_events(core: str, gone: set[str]) -> str:
 
 
 def dependents(events: list[MemoryEvent], gone: set[str]) -> set[str]:
-    """`gone` and every inferred event resting, directly or through another inference, on one of them."""
-    out = set(gone)
-    changed = True
-    while changed:
-        changed = False
-        for event in events:
-            if event.id not in out and event.origin == "inferred" and set(event.evidence) & out:
-                out.add(event.id)
-                changed = True
+    """`gone` and every inferred event resting, directly or through another inference, on one of them: found in one
+    pass over `events` and one over what rests on what (a long chain of inferences costs no more than its length)."""
+    citing: dict[str, list[str]] = {}
+    for event in events:
+        if event.origin == "inferred":
+            for source in event.evidence:
+                citing.setdefault(source, []).append(event.id)
+    out, waiting = set(gone), list(gone)
+    while waiting:
+        for dependent in citing.get(waiting.pop(), ()):
+            if dependent not in out:
+                out.add(dependent)
+                waiting.append(dependent)
     return out
+
+
+def settle(events: list[MemoryEvent], merged: dict[str, str] | None = None) -> tuple[list[MemoryEvent], set[str]]:
+    """The events of `events` that stand on what `events` holds, and the ids of those that do not. Every inferred
+    event's evidence is first read through `merged` (the id of a duplicate that went -> the id of the event that stands
+    for it), each id once and never its own; then an inference citing an id that is not among `events` (an echo, a
+    superseded or trimmed event, one forgotten or discarded, one the ledger never held), or nothing at all, goes, and
+    so does every inference resting on it, through any chain (`dependents`). What stands cites only what stands."""
+    merged = merged or {}
+    present = {e.id for e in events}
+    remapped, unsupported = [], set()
+    for event in events:
+        if event.origin == "inferred":
+            evidence = tuple(dict.fromkeys(merged.get(s, s) for s in event.evidence if merged.get(s, s) != event.id))
+            if not evidence or any(s not in present for s in evidence):
+                unsupported.add(event.id)
+            elif evidence != event.evidence:
+                event = replace(event, evidence=evidence)
+        remapped.append(event)
+    gone = dependents(remapped, unsupported)
+    return [e for e in remapped if e.id not in gone], gone
 
 
 def build_core(events: list[MemoryEvent], old_core: str, cap: int) -> str:
@@ -223,19 +251,24 @@ def plan_consolidation(npc_id: str, events: list[MemoryEvent], old_core: str, ru
     groups: dict[tuple, list[MemoryEvent]] = {}
     for event in live:
         groups.setdefault((event.origin, event.kind, compact(event.text)), []).append(event)
-    kept, duplicates = [], []
+    kept, duplicates, merged = [], [], {}
     for group in groups.values():
         newest = max(group, key=lambda e: (e.world_minute, event_number(e.id)))
         flags = tuple(dict.fromkeys(f for e in group for f in e.flags))[:MAX_FLAGS]
         kept.append(replace(newest, importance=max(e.importance for e in group), flags=flags))
-        duplicates += [e for e in group if e is not newest]
-    trimmed: list[MemoryEvent] = []
+        for event in group:
+            if event is not newest:
+                duplicates.append(event)
+                merged[event.id] = newest.id
+    kept, unsupported = settle(kept, merged)      # what cited a duplicate cites the one that stays; what rested on
+    trimmed: list[MemoryEvent] = []                # an echo or a superseded event goes
     if len(kept) > rule.max_events:
         ranked = sorted(kept, key=lambda e: (e.importance * decay(now_minute, e.world_minute, half_life), e.world_minute,
                                              event_number(e.id)), reverse=True)
         keep = {e.id for e in ranked[:rule.max_events]}
         trimmed = [e for e in kept if e.id not in keep]
-        kept = [e for e in kept if e.id in keep]
+        kept, more = settle([e for e in kept if e.id in keep])     # and what rested on a trimmed one
+        unsupported |= more
     kept.sort(key=lambda e: event_number(e.id))
     core = build_core(kept, old_core, rule.max_core_chars) if rule.core else None
     core_changed = core is not None and core != old_core
@@ -243,8 +276,9 @@ def plan_consolidation(npc_id: str, events: list[MemoryEvent], old_core: str, ru
     report = ConsolidationReport(npc_id, "consolidated" if (ledger_changed or core_changed) else "unchanged",
                                  before=len(events), kept=len(kept), duplicates=len(duplicates),
                                  superseded=len(superseded), trimmed=len(trimmed), echoes=len(echoes),
-                                 core_changed=core_changed)
-    removed = sorted(echoes + superseded + duplicates + trimmed, key=lambda e: event_number(e.id))
+                                 unsupported=len(unsupported), core_changed=core_changed)
+    removed = sorted(echoes + superseded + duplicates + trimmed + [e for e in events if e.id in unsupported],
+                     key=lambda e: event_number(e.id))
     return Plan(kept, removed, core, report)
 
 
@@ -339,7 +373,8 @@ def log_entry(plan: Plan, old_core: str, *, now_minute: int, bad: list[str] = ()
     bytes when one is given: what does not fit is left out of the backup and counted."""
     r = plan.report
     lines = [f"## 整理：世界時間第 {now_minute} 分", "",
-             f"- 事件：{r.before} 筆 → {r.kept} 筆（重複 {r.duplicates}、被取代 {r.superseded}、截去 {r.trimmed}、回音 {r.echoes}）",
+             f"- 事件：{r.before} 筆 → {r.kept} 筆（重複 {r.duplicates}、被取代 {r.superseded}、截去 {r.trimmed}、回音 {r.echoes}"
+             + (f"、失去依據 {r.unsupported}" if r.unsupported else "") + "）",
              f"- 核心印象：{'已更新' if r.core_changed else '未變'}",
              f"- 方式：規則（模型版：{NOT_USED}）"]
     backups = []

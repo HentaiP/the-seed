@@ -204,3 +204,14 @@ could break one must go through its choke point.
   `IdCounterTests.test_a_counter_that_cannot_be_read_stops_every_change` (4 read failures x record, forget,
   consolidate), `IdCounterTests.test_a_counter_without_a_number_lets_the_ledger_decide` (9 contents, and the exhausted
   counter).
+- **Every inference the ledger keeps cites events the ledger keeps.** After a consolidation (and a forget), every
+  inferred event of the ledger cites only events of the ledger, and every line of the core impressions rests only on
+  them: what cited a duplicate that was merged cites the event that stays for it; an inference whose evidence went
+  with no equivalent (an echo, a superseded event, one the tier's cap trimmed, one forgotten or discarded, an id the
+  ledger never held) goes too, through any chain of inferences, before the core is made; what rests on what goes is
+  found in time linear in the ledger. Enforced at: `theseed.memory.consolidation.settle` (with `dependents`), called
+  by `plan_consolidation` after the merge and after the trim (forget: `_StoreLogic._forget` through `dependents`).
+  Held by: `sdk/python/tests/test_memory.py`
+  `EvidenceTests.test_after_a_consolidation_every_inference_cites_the_ledger` (a table of 8 ledgers x 2 stores, each
+  consolidated then forgotten from), `EvidenceTests.test_the_report_and_the_log_count_the_inferences_that_went`,
+  `EvidenceTests.test_what_rests_on_what_goes_is_found_in_linear_time` (a chain of 20,000 inferences).

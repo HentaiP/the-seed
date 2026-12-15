@@ -978,6 +978,128 @@ class ConsolidationTests(Stores):
                 self.assertEqual(store.forget("npc-nobody", all=True), 0)
 
 
+def inferred(text, evidence, minute=40, importance=5, **kw) -> MemoryEvent:
+    return ev(text, origin="inferred", kind="impression", minute=minute, importance=importance,
+              evidence=tuple(evidence), **kw)
+
+
+W = "第 1 輪・白晝，淺灘：在場的有玩家、小芮。引擎確認成立：mw_shallows_relit。"
+X = "霜落在渡口。"
+
+
+class EvidenceTests(Stores):
+    """After a consolidation every inferred event the ledger keeps cites only events the ledger keeps, and every line
+    of the core rests only on them: what cited a duplicate that was merged cites the event that stands for it now, and
+    an inference whose evidence went with no equivalent (an echo, a superseded event, one the tier's cap trimmed, one
+    that was never an event of the ledger) goes too, through any chain of inferences, before the core is made. A
+    forget then takes what rests on the event it removes, whatever it cited before the merge."""
+
+    # each case: (label, the ledger in order (e-000001 first), the ids it keeps, {inference: its evidence after it},
+    # what a forget of the first id given removes, the ids it leaves)
+    CASES = [
+        ("a duplicate merged into a newer one",
+         lambda: [ev(W, minute=10, importance=8), inferred("她覺得玩家點燈很可靠。", ["e-000001"]),
+                  ev(W, minute=20, importance=8)],
+         ["e-000002", "e-000003"], {"e-000002": ("e-000003",)}, "e-000003", []),
+        ("a duplicate merged into an older one",
+         lambda: [ev(W, minute=20, importance=8), ev(X, minute=5), ev(W, minute=10, importance=8),
+                  inferred("她覺得玩家點燈很可靠。", ["e-000003", "e-000002"])],
+         ["e-000001", "e-000002", "e-000004"], {"e-000004": ("e-000001", "e-000002")}, "e-000001",
+         ["e-000002"]),
+        ("two inferences merged, and one that cites the older",
+         lambda: [ev(W, minute=10, importance=8), inferred("她信任玩家。", ["e-000001"], minute=20),
+                  inferred("她信任玩家。", ["e-000001"], minute=30),
+                  inferred("她會請玩家幫忙。", ["e-000002"], minute=40)],
+         ["e-000001", "e-000003", "e-000004"], {"e-000003": ("e-000001",), "e-000004": ("e-000003",)}, "e-000001",
+         []),
+        ("an echo that goes",
+         lambda: [ev(W, minute=10, importance=8, recalled=True), ev(X, minute=12),
+                  inferred("她覺得玩家點燈很可靠。", ["e-000001", "e-000002"])],
+         ["e-000002"], {}, "e-000002", []),
+        ("a superseded event",
+         lambda: [ev(X, minute=10), ev("霜化了，渡口很滑。", minute=20, supersedes="e-000001"),
+                  inferred("她要玩家小心霧。", ["e-000001"])],
+         ["e-000002"], {}, "e-000002", []),
+        ("an event the cap trims",
+         lambda: [ev(X, minute=0, importance=1), ev(W, minute=20, importance=8), ev("渡船靠岸。", minute=30, importance=8),
+                  inferred("她要玩家小心霧。", ["e-000001"], importance=10)],
+         ["e-000003"], {}, "e-000003", []),
+        ("a chain of inferences on an echo",
+         lambda: [ev(W, minute=10, importance=8, recalled=True), inferred("她信任玩家。", ["e-000001"]),
+                  inferred("她會請玩家幫忙。", ["e-000002"]), inferred("她會等玩家回來。", ["e-000003"]),
+                  ev(X, minute=50)],
+         ["e-000005"], {}, "e-000005", []),
+        ("evidence that was never an event of the ledger",
+         lambda: [ev(X, minute=10), inferred("她信任玩家。", ["e-000099"]), inferred("她會請玩家幫忙。", ["e-000002"])],
+         ["e-000001"], {}, "e-000001", []),
+    ]
+
+    def ledger(self, kind, store, events):
+        """`events` as the ledger, numbered from e-000001 (written as is: an id of their evidence may point anywhere)."""
+        numbered = [replace(e, id=f"e-{n:06d}") for n, e in enumerate(events, 1)]
+        if kind == "memory":
+            store._events[FERRY] = list(numbered)
+            store._next[FERRY] = len(numbered) + 1
+        else:
+            store.record(ev("起頭。"))
+            (self.save / "memory" / FERRY / "events.jsonl").write_bytes("".join(e.line() for e in numbered).encode("utf-8"))
+
+    def assert_consistent(self, store):
+        events = store.events(FERRY)
+        ids = {e.id for e in events}
+        for event in events:
+            self.assertLessEqual(set(event.evidence), ids, event.id)          # every inference cites the ledger
+        self.assertLessEqual(cited(store.core(FERRY)), ids)                     # every line of the core rests on it
+
+    def test_after_a_consolidation_every_inference_cites_the_ledger(self):
+        tight = POLICY.TierRule(True, True, False, False, 2, 1200)
+        for label, make, kept, evidence, forget, left in self.CASES:
+            for kind, store in self.stores(TierPolicy({FERRY: "COMPANION"})):
+                with self.subTest(label, store=kind):
+                    self.ledger(kind, store, make())
+                    rules = {"COMPANION": tight} if label == "an event the cap trims" else {}
+                    with mock.patch.dict(POLICY.TIER_RULES, rules):
+                        report = store.consolidate(FERRY, now_minute=60, half_life=1000)
+                    self.assertEqual(report.status, "consolidated")
+                    self.assertEqual([e.id for e in store.events(FERRY)], kept)
+                    self.assertEqual({e.id: e.evidence for e in store.events(FERRY) if e.origin == "inferred"}, evidence)
+                    self.assert_consistent(store)
+                    self.assertEqual(report.kept, len(kept))
+                    store.forget(FERRY, event_ids=[forget])                    # what rests on it goes with it
+                    self.assertEqual([e.id for e in store.events(FERRY)], left)
+                    self.assert_consistent(store)
+
+    def test_the_report_and_the_log_count_the_inferences_that_went(self):
+        _, store = self.stores(TierPolicy({FERRY: "COMPANION"}))[1]
+        self.ledger("sqlite", store, self.CASES[6][1]())                        # the chain on an echo
+        report = store.consolidate(FERRY, now_minute=60)
+        self.assertEqual((report.before, report.kept, report.echoes, report.unsupported), (5, 1, 1, 3))
+        self.assertEqual(report.to_json()["unsupported"], 3)
+        self.assertIn("回音 1、失去依據 3）", store.log(FERRY))
+        for gone in ("她信任玩家。", "她會請玩家幫忙。", "她會等玩家回來。"):
+            self.assertIn(gone, store.log(FERRY))                                  # backed up first
+
+    def test_what_rests_on_what_goes_is_found_in_linear_time(self):
+        """A ledger of a save that was downloaded can hold a long chain of inferences, each citing the next: what rests
+        on the last one is found in one pass over the ledger, not one pass per link."""
+        import threading
+        from theseed.memory.consolidation import dependents, settle
+        size = 20_000
+        chain = [replace(inferred(f"第 {n} 個推論。", [f"e-{n + 2:06d}"]), id=f"e-{n + 1:06d}") for n in range(size)]
+        chain.append(replace(ev(X, recalled=True), id=f"e-{size + 1:06d}"))
+        results = {}
+
+        def run():
+            results["dependents"] = dependents(chain, {f"e-{size + 1:06d}"})
+            results["settle"] = settle(chain[:-1])
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(20)
+        self.assertFalse(worker.is_alive(), "what rests on an event was not found within 20 seconds")
+        self.assertEqual(len(results["dependents"]), size + 1)
+        self.assertEqual(results["settle"], ([], {e.id for e in chain[:-1]}))
+
+
 def forge_index(path: Path, ledger: bytes, rows: list) -> None:
     """An index.sqlite the way a store of an earlier version kept one in the save: its meta claims it was built from
     `ledger` (the digest matches), and it holds `rows`, events the ledger never had."""
