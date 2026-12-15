@@ -77,6 +77,7 @@ import sqlite3
 import threading
 import warnings
 from array import array
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from typing import Protocol, runtime_checkable
 
@@ -110,6 +111,7 @@ MAX_VECTOR_EVENTS = 256          # events of one recall compared by vector: the 
 MAX_VECTOR_CELLS = 1 << 20       # numbers of vectors an NPC holds (8 MiB): fewer events are compared when they are long
 MAX_VECTOR_DIMENSIONS = 16_384   # numbers of one vector
 MAX_MEMORY_ENTRIES = 4096        # entries of one directory of memory/ that are listed
+MAX_RETURN_ENTRIES = 4 * MAX_MEMORY_ENTRIES     # entries one return to a save lists in all (`_places`)
 COUNTER = "next_id"
 MAX_EVENT_NUMBER = 999_999_999                             # e- and nine digits
 #: The counter as it is written: a number and a line feed, from 1 to one past the last id (every id given).
@@ -812,25 +814,45 @@ class SqliteStore(_StoreLogic):
     def _places(self) -> tuple[list[str], bool]:
         """The place of every NPC whose memory the save keeps that could be listed (the directories of memory/ named by
         an NPC id, and those of every zone below memory/zones/ named by a zone id), and whether every place could be: a
-        directory of the memory that is not one (a file, a link), that cannot be listed (any OSError) or that holds more
-        entries than a store lists (nothing in it is read either, `_listing`) makes the listing incomplete, and the
-        return brings back what it holds when it is used (`discard_after`). Nothing here raises for a listing."""
-        places: list[str] = []
-        complete = True
-        try:
-            places += [entry.name for entry in self._listing("memory") if entry.kind == "dir" and _is_npc_id(entry.name)]
-        except (MemoryRuleError, OSError):
-            complete = False
-        try:
-            zones = [zone.name for zone in self._listing(f"memory/{ZONES_DIR}")
-                     if zone.kind == "dir" and _is_zone_id(zone.name)]
-        except (MemoryRuleError, OSError):
-            zones, complete = [], False
-        for zone in zones:
+        directory of the memory that is not one (a file, a link), that cannot be listed (any OSError), that holds more
+        entries than a store lists (nothing in it is read either, `_listing`), or one past MAX_RETURN_ENTRIES entries
+        listed in all makes the listing incomplete, and the return brings back what it holds when it is used
+        (`discard_after`). Nothing here raises for a listing. Each directory is listed once, and the listing that found
+        a place is the one its directory is checked by (a directory, no sibling whose name differs only in case, the
+        same for every directory above it, as `_walk` checks them): its place is known from then on (`_dir`), so a
+        return costs time linear in what it lists."""
+        room, complete = MAX_RETURN_ENTRIES, True
+
+        def listed(rel: str):
+            nonlocal room, complete
             try:
-                places += self._zone_places(zone)
+                entries = self._listing(rel, min(MAX_MEMORY_ENTRIES, room))
             except (MemoryRuleError, OSError):
                 complete = False
+                return []
+            room -= len(entries)
+            return entries
+
+        def named(entries, is_id) -> list[tuple[str, bool]]:
+            """(name, checked) of the directories of `entries` named by an id: checked when no sibling's name differs
+            from it only in case."""
+            folded = Counter(entry.name.casefold() for entry in entries)
+            return [(entry.name, folded[entry.name.casefold()] == 1) for entry in entries
+                    if entry.kind == "dir" and is_id(entry.name)]
+
+        places: list[str] = []
+        top = listed("memory")
+        for name, checked in named(top, _is_npc_id):
+            places.append(name)
+            if checked:
+                self._dirs.setdefault(name, f"memory/{name}")
+        zones_checked = [checked for name, checked in named(top, lambda n: n == ZONES_DIR)] == [True]
+        for zone, zone_checked in named(listed(f"memory/{ZONES_DIR}"), _is_zone_id):
+            for name, checked in named(listed(f"memory/{ZONES_DIR}/{zone}"), _is_npc_id):
+                place = f"{ZONES_DIR}/{zone}/{name}"
+                places.append(place)
+                if zones_checked and zone_checked and checked:
+                    self._dirs.setdefault(place, f"memory/{place}")
         return places, complete
 
     def discard_after(self, turn: int, *, half_life: int = 1440) -> int:
@@ -869,13 +891,14 @@ class SqliteStore(_StoreLogic):
             self._views[place] = (key, (ledger, core))
             return ledger, core
 
-    def _listing(self, rel: str):
-        """The entries of a directory of memory/, at most MAX_MEMORY_ENTRIES of them (MemoryRuleError past that: the
-        listing stops there, nothing more of it is read)."""
+    def _listing(self, rel: str, limit: int | None = None):
+        """The entries of a directory of memory/, at most `limit` of them (MAX_MEMORY_ENTRIES unless given;
+        MemoryRuleError past that: the listing stops there, nothing more of it is read)."""
+        limit = MAX_MEMORY_ENTRIES if limit is None else limit
         try:
-            return self.root.listdir(rel, limit=MAX_MEMORY_ENTRIES)
+            return self.root.listdir(rel, limit=limit)
         except BudgetSpent:
-            raise MemoryRuleError(f"{rel} holds more than {MAX_MEMORY_ENTRIES} entries: it is not read") from None
+            raise MemoryRuleError(f"{rel} holds more than {limit} entries: it is not read") from None
 
     @contextlib.contextmanager
     def _changing(self, place: str, *, create: bool = False):

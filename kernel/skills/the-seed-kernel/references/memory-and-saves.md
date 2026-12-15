@@ -114,7 +114,9 @@ sees memory**, and `--no-plan` sends none.
   one is not read (a memory failure, noted as any other), and none is ever made larger: every directory below
   `memory/` is made under `memory/.lock`, once the directory it goes in has been listed again and has room for it (the
   lock file counted), so a record that would need one more directory where there is none is refused
-  (`MemoryRuleError`, a memory note of the turn) and a save opened later reads every NPC an earlier session made.
+  (`MemoryRuleError`, a memory note of the turn) and a save opened later reads every NPC an earlier session made. A
+  return to a save lists each directory of `memory/` once, and 16,384 entries in all; past that it brings back what
+  it listed and every other NPC when it is next used (see the commit point below).
 - **Echoes:** what was recalled into a turn and then repeated in what the turn records is stored with
   `"recalled": true`: kept for the record, never recalled or consolidated again. A memory the core impressions already
   cite, within the part of the core the request carries (its first 1,200 characters), is not recalled a second time.

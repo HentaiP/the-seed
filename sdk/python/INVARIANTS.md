@@ -286,3 +286,13 @@ could break one must go through its choke point.
   `UnlistedPlacesTests.test_each_place_is_brought_back_to_the_earliest_save_it_was_not_brought_back_for`;
   `sdk/python/tests/test_session_memory.py`
   `CommitPointTests.test_a_directory_of_memory_that_cannot_be_listed_never_lets_a_companion_remember_past_the_save`.
+- **A return to a save costs time linear in what it lists, and what it lists is bounded in all.** A return lists each
+  directory of the memory once (memory/, memory/zones/ and every zone's directory), and the listing that found a place
+  is the one its directory is checked by, as the walk to it would check it (a directory, no sibling whose name differs
+  from it only in case, nor from one above it): the place is known from then on, never found again by listing every
+  directory above it. It lists at most MAX_RETURN_ENTRIES entries in all (each directory at most MAX_MEMORY_ENTRIES);
+  past that it is incomplete, and what it did not list is brought back when it is used (the rule above). Enforced at:
+  `theseed.memory.stores.SqliteStore._places` (through `_listing`). Held by: `sdk/python/tests/test_memory.py`
+  `ReturnCostTests.test_a_return_lists_each_directory_of_the_memory_once` (3 saves, every entry it lists counted),
+  `ReturnCostTests.test_a_return_lists_no_more_than_its_budget_and_brings_back_the_rest_when_used` and
+  `ReturnCostTests.test_a_return_never_takes_a_directory_another_differs_from_only_in_case` (3 NPCs x 2 operations).

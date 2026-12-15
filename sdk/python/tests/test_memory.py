@@ -1786,6 +1786,88 @@ class UnlistedPlacesTests(Stores):
         self.assertEqual(self.turns(fresh, WARDEN), [1])     # never brought back: the earliest, turn 1
 
 
+class ReturnCostTests(Stores):
+    """A return to a save costs time linear in what it lists, and what it lists is bounded in all: every directory of
+    the memory is listed once (the listing that found a place is the one its directory is checked by, never one listing
+    per place of every directory above it), and a return lists at most MAX_RETURN_ENTRIES entries in all; past that it
+    is incomplete, and what it did not list is brought back when it is used."""
+
+    POLICY = TierPolicy({FERRY: "COMPANION", WARDEN: "VENDOR"}, {WARDEN: "zone-z"})
+
+    def counted(self, store):
+        """A listdir that counts the entries it hands out (in `self.listed`)."""
+        real = store.root.listdir
+        self.listed = 0
+
+        def listdir(path=".", **kw):
+            entries = real(path, **kw)
+            self.listed += len(entries)
+            return entries
+        return mock.patch.object(store.root, "listdir", side_effect=listdir)
+
+    def directories(self, companions, zones, vendors):
+        memory = self.save / "memory"
+        for n in range(companions):
+            (memory / f"npc-c{n:04d}").mkdir(parents=True)
+        for z in range(zones):
+            for n in range(vendors):
+                (memory / "zones" / f"zone-{z:03d}" / f"npc-v{n:04d}").mkdir(parents=True)
+        return companions + 1 + zones + zones * vendors          # every entry of every directory of memory/
+
+    def test_a_return_lists_each_directory_of_the_memory_once(self):
+        for companions, zones, vendors in ((300, 0, 0), (0, 12, 25), (150, 6, 20)):
+            with self.subTest(companions=companions, zones=zones, vendors=vendors):
+                _, store = self.stores(self.POLICY)[1]
+                store.record(at(1, "霜落在渡口。"))
+                store.record(at(2, "霧起了。"))
+                entries = self.directories(companions, zones, vendors) + 1      # and the ferry girl's
+                fresh = SqliteStore(self.save, policy=self.POLICY)
+                self.addCleanup(fresh.close)
+                with self.counted(fresh):
+                    fresh.discard_after(1)
+                self.assertLessEqual(self.listed, entries + 2)
+                self.assertEqual([e.turn for e in fresh.events(FERRY)], [1])
+
+    def test_a_return_lists_no_more_than_its_budget_and_brings_back_the_rest_when_used(self):
+        _, store = self.stores(self.POLICY)[1]
+        store.record(at(1, "霜落在渡口。"))
+        store.record(at(2, "霧起了。"))
+        store.record(replace(at(1, "燈油還剩半桶。"), npc_id=WARDEN))
+        store.record(replace(at(2, "塔頂的燈亮了。"), npc_id=WARDEN))            # memory/zones/zone-z/: listed last
+        self.directories(0, 30, 10)
+        fresh = SqliteStore(self.save, policy=self.POLICY)
+        self.addCleanup(fresh.close)
+        with mock.patch.object(STORES, "MAX_MEMORY_ENTRIES", 32), mock.patch.object(STORES, "MAX_RETURN_ENTRIES", 128):
+            with self.counted(fresh), self.assertRaises(MemoryRuleError):
+                fresh.discard_after(1)                                  # more than 128 entries: incomplete
+            self.assertLessEqual(self.listed, 128 + 32)
+            self.assertEqual([e.turn for e in fresh.events(FERRY)], [1])
+            self.assertEqual([e.turn for e in fresh.events(WARDEN)], [1])  # brought back when used
+
+
+    def test_a_return_never_takes_a_directory_another_differs_from_only_in_case(self):
+        """The listing that finds a place checks it as the walk to it would: a directory whose name another one's
+        differs from only in case, there or above it, is never taken for an NPC's own, and every operation on it is
+        refused."""
+        policy = TierPolicy({"npc-A": "COMPANION", "npc-a": "COMPANION", WARDEN: "VENDOR"}, {WARDEN: "zone-z"})
+        _, store = self.stores(policy)[1]
+        store.record(replace(at(1, "燈亮了。"), npc_id="npc-A"))
+        store.record(replace(at(1, "燈油還剩半桶。"), npc_id=WARDEN))
+        memory = self.save / "memory"
+        try:
+            shutil.copytree(memory / "npc-A", memory / "npc-a")
+            shutil.copytree(memory / "zones", memory / "Zones")
+        except FileExistsError:
+            self.skipTest("this file system does not keep names that differ only in case apart")
+        fresh = SqliteStore(self.save, policy=policy)
+        self.addCleanup(fresh.close)
+        with self.assertRaises(MemoryRuleError):
+            fresh.discard_after(1)
+        for npc in ("npc-A", "npc-a", WARDEN):
+            for operation in ("events", "core"):
+                with self.subTest(npc, operation=operation), self.assertRaises(MemoryRuleError):
+                    getattr(fresh, operation)(npc)
+
 class LogTrimTests(Stores):
     """consolidation.md is kept within MAX_LOG_BYTES by keeping the newest whole entries that fit (always the newest one)
     after a line that says older ones were cut; each entry is measured once and the log put together once, so the cost
