@@ -587,6 +587,26 @@ class CommitPointTests(unittest.TestCase):
                 self.assertNotIn(fresh.id, given)
 
 
+    def test_a_directory_of_memory_that_cannot_be_listed_never_lets_a_companion_remember_past_the_save(self):
+        """memory/zones is a file when a save whose last turn was never saved is resumed: the companion is brought back
+        to the save all the same (what was listed at once, anything else before it is used), and the notes say that
+        not all of the memory could be brought back."""
+        policy = TierPolicy({FERRY: "COMPANION"})
+        game = self.SaveGame(self.root())
+        store = self.opened(SqliteStore(self.root(), policy=policy))
+        s, _ = self.turns(store, RELIGHT + MEET, ["點燈。"])
+        game.write(s, self.lock)                                        # the save of turn 1
+        self.assertEqual(s.act("小芮，你今天要撐船嗎？").status, "committed")
+        self.assertTrue(self.later(store, 1))                          # turn 2 was recorded, and never saved
+        (self.base / "save" / "memory" / "zones").write_bytes(b"not a directory\n")
+        s2 = Session(World(ZONE, seed=7, start_minute=25), FakeText([]),
+                     memory=self.opened(SqliteStore(self.root(), policy=policy)), minutes_per_turn=10)
+        notes = self.SaveGame(self.root()).resume(s2, self.lock)
+        self.assertEqual(self.later(s2.memory, 1), [])
+        query = RecallQuery("小芮 撐船 燈 艾德溫", now_minute=s2.world.minute)
+        self.assertEqual([r.event.turn for r in s2.memory.recall(FERRY, query) if r.event.turn > 1], [])
+        self.assertTrue(any("沒有全部丟棄" in note for note in notes), notes)
+
 class FailingMemory(InMemoryStore):
     def __init__(self, broken: str):
         super().__init__()

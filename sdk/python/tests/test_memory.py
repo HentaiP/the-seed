@@ -1697,6 +1697,95 @@ class PartialChangeTests(Stores):
                         self.assertEqual("燈籠線熄了" in core, "e-000002" in kept)
 
 
+class UnlistedPlacesTests(Stores):
+    """A return to a save that cannot list every place of the memory (a directory of it that is a file or a link, a
+    listing that fails, one that holds more than a store lists) brings back what it listed and marks the whole store
+    behind: every other place is brought back to that save before it is used again (or refused while it cannot be),
+    each place once, to the earliest save it was not brought back for, until a return lists every place again."""
+
+    POLICY = TierPolicy({FERRY: "COMPANION", WARDEN: "VENDOR"}, {WARDEN: "zone-a"})
+
+    def remembered(self, store, *npcs):
+        for npc in npcs:
+            for turn in (1, 2, 3):
+                store.record(replace(at(turn, f"第 {turn} 回合的霧。"), npc_id=npc))
+
+    def failing_once(self, store, rel, error):
+        """`store.root.listdir(rel)` raising `error` the first time it is asked, as it is otherwise."""
+        real, left = store.root.listdir, [1]
+
+        def listdir(path=".", **kw):
+            if str(path) == rel and left:
+                left.pop()
+                raise error
+            return real(path, **kw)
+        return mock.patch.object(store.root, "listdir", side_effect=listdir)
+
+    def turns(self, store, npc):
+        return [e.turn for e in store.events(npc)]
+
+    def test_a_place_that_was_not_listed_never_remembers_past_the_save(self):
+        cases = {
+            "memory/zones is a file": ("file", None),
+            "memory/zones is a link": ("link", None),
+            "memory/ cannot be listed once": ("memory", OSError(errno.EMFILE, "too many open files")),
+            "memory/zones cannot be listed once": ("memory/zones", OSError(errno.EIO, "input/output error")),
+            "a zone's directory cannot be listed once": ("memory/zones/zone-a", PermissionError(errno.EACCES, "no")),
+        }
+        for label, (what, error) in cases.items():
+            if what == "link" and not POSIX:
+                continue
+            with self.subTest(label):
+                _, store = self.stores(self.POLICY)[1]
+                self.remembered(store, FERRY, WARDEN)
+                zones = self.save / "memory" / "zones"
+                if what == "file":
+                    shutil.rmtree(zones)
+                    zones.write_bytes(b"not a directory\n")
+                elif what == "link":
+                    zones.rename(self.save / "memory" / "elsewhere")
+                    zones.symlink_to(self.save / "memory" / "elsewhere", target_is_directory=True)
+                fresh = SqliteStore(self.save, policy=self.POLICY)          # a session resuming the save
+                self.addCleanup(fresh.close)
+                listing = (self.failing_once(fresh, what, error) if error is not None
+                           else contextlib.nullcontext())
+                with listing, self.assertRaises(MemoryRuleError):
+                    fresh.discard_after(1)
+                self.assertEqual(self.turns(fresh, FERRY), [1])
+                found = fresh.recall(FERRY, RecallQuery("霧 回合", now_minute=100))
+                self.assertEqual([r.event.turn for r in found], [1])
+                if what in ("file", "link"):                                 # a vendor that cannot be reached: refused
+                    for operation in (lambda: fresh.events(WARDEN), lambda: fresh.core(WARDEN),
+                                      lambda: fresh.recall(WARDEN, RecallQuery("霧", now_minute=100)),
+                                      lambda: fresh.record(replace(at(2, "霧起了。"), npc_id=WARDEN))):
+                        with self.assertRaises(MemoryRuleError):
+                            operation()
+                else:
+                    self.assertEqual(self.turns(fresh, WARDEN), [1])
+                fresh.record(at(2, "第二天的霧。"))                              # play goes on: turn 2 is new
+                self.assertEqual(self.turns(fresh, FERRY), [1, 2])             # brought back once, not again
+                if what not in ("file", "link"):
+                    fresh.discard_after(2)                                      # every place listed: nothing pending
+                    self.assertEqual(self.turns(fresh, FERRY), [1, 2])
+
+    def test_each_place_is_brought_back_to_the_earliest_save_it_was_not_brought_back_for(self):
+        _, store = self.stores(self.POLICY)[1]
+        self.remembered(store, FERRY, WARDEN)
+        store.close()
+        fresh = SqliteStore(self.save, policy=self.POLICY)
+        self.addCleanup(fresh.close)
+        with self.failing_once(fresh, "memory/zones", OSError(errno.EIO, "input/output error")):
+            with self.assertRaises(MemoryRuleError):
+                fresh.discard_after(1)                       # the companion is brought back, the vendor is not listed
+        fresh.record(at(2, "第二天的霧。"))
+        fresh.record(at(3, "第三天的霧。"))                    # turns 2 and 3 played again, then their save fails
+        with self.failing_once(fresh, "memory", OSError(errno.EMFILE, "too many open files")):
+            with self.assertRaises(MemoryRuleError):
+                fresh.discard_after(2)                       # nothing listed this time
+        self.assertEqual(self.turns(fresh, FERRY), [1, 2])   # back to the save of turn 2: brought back for turn 1
+        self.assertEqual(self.turns(fresh, WARDEN), [1])     # never brought back: the earliest, turn 1
+
+
 class LogTrimTests(Stores):
     """consolidation.md is kept within MAX_LOG_BYTES by keeping the newest whole entries that fit (always the newest one)
     after a line that says older ones were cut; each entry is measured once and the log put together once, so the cost

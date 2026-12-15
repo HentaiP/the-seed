@@ -355,7 +355,9 @@ with nothing newer is not touched. Every change writes `core.md` before `events.
 events the new ledger keeps, so a change that stops part way (a full disk, a process that ends) never leaves a core
 resting on what the ledger lost; a return, even with nothing newer, and a forget take out every line of `core.md` that
 cites an id the ledger does not hold (a core rebuilt by the rules is rebuilt), and trying the change again finishes
-it. A consolidation that ran after the save is not undone otherwise: an event of an
+it. A return that cannot list every directory of `memory/` (one that is a file or a link, a listing that fails) brings
+back what it listed and every other NPC before it is next used, once, to the earliest save it missed (an NPC that
+cannot be reached is left out of every turn), and says that not all of the memory was brought back. A consolidation that ran after the save is not undone otherwise: an event of an
 earlier turn it merged into one of a later turn is not brought back (its backup stays in `consolidation.md`).
 
 `seed play` says what went, as `warning: （記憶：比存檔新的 4 筆記憶已丟棄：存檔是第 2 回合）` when it resumes, or as the

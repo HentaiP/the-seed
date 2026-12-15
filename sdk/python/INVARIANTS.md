@@ -272,3 +272,17 @@ could break one must go through its choke point.
   changes x 4 files whose write fails x 2 retries, against the change that never failed) and
   `PartialChangeTests.test_a_core_that_cites_an_id_its_ledger_lacks_is_work_for_a_return_and_a_forget` (2 policies x 4
   operations x 2 stores).
+- **A place of memory that a return could not list is brought back before it is used.** A return to a save
+  (`discard_after`) that cannot list every place of the memory (a directory of it that is a file or a link, a listing
+  that fails for any reason, a directory holding more entries than a store lists) brings back what it listed and marks
+  the whole store behind: every other place is brought back to that save before it is next used (or refused while it
+  cannot be), once, to the earliest save it was not brought back for, until a return lists every place again; the
+  return raises MemoryRuleError, so the session says that not all of the memory was brought back. Enforced at:
+  `theseed.memory.stores._StoreLogic._place` through `_pending` (the marker: `_unlisted` and `_reached`, set by
+  `_StoreLogic.discard_after`) and `theseed.memory.stores.SqliteStore._places` (no listing failure escapes it). Held
+  by: `sdk/python/tests/test_memory.py`
+  `UnlistedPlacesTests.test_a_place_that_was_not_listed_never_remembers_past_the_save` (5 failures: memory/zones a
+  file, a link, and memory/, memory/zones and a zone's directory failing to list once) and
+  `UnlistedPlacesTests.test_each_place_is_brought_back_to_the_earliest_save_it_was_not_brought_back_for`;
+  `sdk/python/tests/test_session_memory.py`
+  `CommitPointTests.test_a_directory_of_memory_that_cannot_be_listed_never_lets_a_companion_remember_past_the_save`.

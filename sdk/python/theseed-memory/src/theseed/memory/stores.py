@@ -247,28 +247,44 @@ def _unique(pairs):
 class _StoreLogic:
     """What both stores share: the rules of recording, recall, consolidation, forgetting, zone resets and the return to
     a save. A store provides the persistence (`_ledger`, `_append_event`, `_replace`, `_keyword`, `_vectors`, `_state`,
-    `_fingerprint`, `_places`, `_zone_places`) and `_behind`, its NPCs not yet brought back to a save."""
+    `_fingerprint`, `_places`, `_zone_places`) and what it has not yet brought back to a save: `_behind`, the places a
+    return could not bring back, `_unlisted`, the returns since the last one that listed every place that could not,
+    and `_reached`, how many of those each place has been brought back for."""
 
     policy: TierPolicy | None = None
 
     def _writable(self) -> None:
         """Raise MemoryRuleError when this store may not be written (a read-only SqliteStore)."""
 
+    def _pending(self, place: str) -> tuple[int, int] | None:
+        """The save (turn, half_life) the place must still be brought back to before it is used, None when it is not
+        behind: the earliest of the one a return could not bring it back to (`_behind`) and of the returns that could not
+        list every place since it was last brought back (`_unlisted` past `_reached`)."""
+        owed = list(self._unlisted[self._reached.get(place, 0):])
+        if place in self._behind:
+            owed.append(self._behind[place])
+        return min(owed, key=lambda due: due[0]) if owed else None
+
     def _place(self, npc_id: str) -> str:
         """Where the NPC's memory lives (`_where`), once it is known to hold nothing newer than the save the store was
         last brought back to (`discard_after`): every operation of a store on an NPC starts here. An NPC whose memory
-        could not be brought back then is brought back now, or MemoryRuleError: it is never read or written while it may
-        remember a turn the save does not hold."""
+        could not be brought back then (a failure of its own, or a return that could not list every place of the
+        memory) is brought back now, once, to the earliest save it was not brought back for, or MemoryRuleError: it is
+        never read or written while it may remember a turn the save does not hold."""
         place = self._where(npc_id)
-        if place in self._behind:
-            turn, half_life = self._behind[place]
+        due = self._pending(place)
+        if due is not None:
+            turn, half_life = due
             try:
                 self._discard_place(place, turn, half_life)
             except Exception as failure:
+                self._behind[place] = due
+                self._reached[place] = len(self._unlisted)
                 raise MemoryRuleError(f"the memory of {npc_id} may hold turns after the save (turn {turn}) and could not "
                                       f"be brought back to it ({_category(failure)}): it is not used until it can be") \
                     from None
-            del self._behind[place]
+            self._behind.pop(place, None)
+            self._reached[place] = len(self._unlisted)
         return place
 
     def _where(self, npc_id: str) -> str:
@@ -476,6 +492,7 @@ class _StoreLogic:
         for place in self._zone_places(zone_id):
             self._forget(place, None, True, f"區域重置：{zone_id}")
             self._behind.pop(place, None)                    # nothing of it is left to bring back
+            self._reached[place] = len(self._unlisted)
 
     # ------------------------------------------------------------------ the world save is the commit point
 
@@ -488,23 +505,36 @@ class _StoreLogic:
         consolidation of the NPC looks at its whole ledger again; a backup of what went is written to consolidation.md
         first. An NPC with nothing newer is not touched. How many events went. An NPC that could not be brought back is
         refused until it can be (every operation on it tries again first), and MemoryRuleError says how many there are
-        once the others are done. A read-only store writes nothing: from then on it shows every NPC as it would be
-        once brought back."""
+        once the others are done. A return that cannot list every place of the memory (a directory of it that is a file
+        or a link, a listing that fails, one that holds more than a store lists) brings back the places it listed and
+        marks the whole store behind: every other place is brought back before it is used again, to the earliest such
+        save (`_place`), until a return lists every place; MemoryRuleError says so. Each place is brought back to the
+        earliest save it was not brought back for. A read-only store writes nothing: from then on it shows every NPC as
+        it would be once brought back."""
         _check_return(turn, half_life)
-        places, failed = self._places()
-        gone = 0
+        places, complete = self._places()
+        if not complete:                          # what was not listed is brought back when it is used
+            self._unlisted.append((turn, half_life))
+        gone, failed = 0, 0
         for place in places:
+            due = min([(turn, half_life)] + [d for d in [self._pending(place)] if d is not None], key=lambda d: d[0])
             try:
-                gone += self._discard_place(place, turn, half_life)
+                gone += self._discard_place(place, *due)
             except Exception:                     # this NPC waits, refused, until it can be brought back
-                earlier = self._behind.get(place, (turn, half_life))[0]
-                self._behind[place] = (min(turn, earlier), half_life)
+                self._behind[place] = due
                 failed += 1
             else:
                 self._behind.pop(place, None)
-        if failed:
-            raise MemoryRuleError(f"the memory kept in {failed} place(s) could not be brought back to the save of turn "
-                                  f"{turn}: it is not used until it can be")
+            self._reached[place] = len(self._unlisted)
+        if complete:                              # every place was listed: nothing is owed for an unlisted one
+            self._unlisted.clear()
+            self._reached.clear()
+        if failed or not complete:
+            raise MemoryRuleError((f"the memory kept in {failed} place(s) could not be brought back to the save of turn "
+                                   f"{turn}: it is not used until it can be" if failed else
+                                   f"some places of the memory could not be listed: each is brought back to the save of "
+                                   f"turn {turn} before it is used, or not used until it can be")
+                                  + ("; some places could not be listed either" if failed and not complete else ""))
         return gone
 
     def _discard_place(self, place: str, turn: int, half_life: int) -> int:
@@ -600,6 +630,8 @@ class InMemoryStore(_StoreLogic):
     def __init__(self, *, policy: TierPolicy | None = None):
         self.policy = policy
         self._behind: dict[str, tuple[int, int]] = {}    # NPCs not yet brought back to a save (`discard_after`)
+        self._unlisted: list[tuple[int, int]] = []
+        self._reached: dict[str, int] = {}
         self._events: dict[str, list[MemoryEvent]] = {}
         self._cores: dict[str, str] = {}
         self._logs: dict[str, str] = {}
@@ -634,8 +666,8 @@ class InMemoryStore(_StoreLogic):
         prefix = f"{ZONES_DIR}/{zone_id}/"
         return sorted(p for p in set(self._events) | set(self._cores) if p.startswith(prefix))
 
-    def _places(self) -> tuple[list[str], int]:
-        return sorted(set(self._events) | set(self._cores)), 0
+    def _places(self) -> tuple[list[str], bool]:
+        return sorted(set(self._events) | set(self._cores)), True
 
     def _keyword(self, place: str, wanted: list[str], events: dict[str, MemoryEvent]) -> dict[str, float]:
         return keyword_scores(wanted, {key: e.text for key, e in events.items()})
@@ -710,6 +742,8 @@ class SqliteStore(_StoreLogic):
         self._dirs: dict[str, str] = {}
         self._mutex = threading.RLock()           # one thread at a time uses the private indexes
         self._behind: dict[str, tuple[int, int]] = {}    # NPCs not yet brought back to a save (`discard_after`)
+        self._unlisted: list[tuple[int, int]] = []       # returns that could not list every place (`_pending`)
+        self._reached: dict[str, int] = {}
         self._shown: tuple[int, int] | None = None       # read only: the save's turn every NPC is shown as of
         self._views: dict[str, tuple] = {}
 
@@ -775,24 +809,29 @@ class SqliteStore(_StoreLogic):
         return [f"{ZONES_DIR}/{zone_id}/{entry.name}" for entry in self._listing(f"memory/{ZONES_DIR}/{zone_id}")
                 if entry.kind == "dir" and _is_npc_id(entry.name)]
 
-    def _places(self) -> tuple[list[str], int]:
-        """The place of every NPC whose memory the save keeps (the directories of memory/ named by an NPC id, and those
-        of every zone below memory/zones/ named by a zone id), and how many directories of zones could not be listed
-        (more entries than a store lists: nothing in them is read either, `_listing`). MemoryRuleError when memory/
-        itself cannot be: nothing of it is read."""
-        places = [entry.name for entry in self._listing("memory") if entry.kind == "dir" and _is_npc_id(entry.name)]
-        unlisted = 0
+    def _places(self) -> tuple[list[str], bool]:
+        """The place of every NPC whose memory the save keeps that could be listed (the directories of memory/ named by
+        an NPC id, and those of every zone below memory/zones/ named by a zone id), and whether every place could be: a
+        directory of the memory that is not one (a file, a link), that cannot be listed (any OSError) or that holds more
+        entries than a store lists (nothing in it is read either, `_listing`) makes the listing incomplete, and the
+        return brings back what it holds when it is used (`discard_after`). Nothing here raises for a listing."""
+        places: list[str] = []
+        complete = True
+        try:
+            places += [entry.name for entry in self._listing("memory") if entry.kind == "dir" and _is_npc_id(entry.name)]
+        except (MemoryRuleError, OSError):
+            complete = False
         try:
             zones = [zone.name for zone in self._listing(f"memory/{ZONES_DIR}")
                      if zone.kind == "dir" and _is_zone_id(zone.name)]
-        except MemoryRuleError:
-            zones, unlisted = [], 1
+        except (MemoryRuleError, OSError):
+            zones, complete = [], False
         for zone in zones:
             try:
                 places += self._zone_places(zone)
-            except MemoryRuleError:
-                unlisted += 1
-        return places, unlisted
+            except (MemoryRuleError, OSError):
+                complete = False
+        return places, complete
 
     def discard_after(self, turn: int, *, half_life: int = 1440) -> int:
         """See `_StoreLogic.discard_after`. A read-only store writes nothing: from then on it shows every NPC (its
