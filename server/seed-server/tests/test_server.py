@@ -1164,7 +1164,9 @@ class LimitTests(Running):
             second.sendall(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
             try:
                 got = second.recv(100)
-            except (ConnectionResetError, ConnectionAbortedError):          # Windows resets a socket closed unread
+            except (ConnectionResetError, ConnectionAbortedError):          # Windows and macOS reset a socket
+                if sys.platform not in ("win32", "darwin"):                     # closed unread; Linux ends it
+                    raise
                 got = b""
             self.assertEqual(got, b"")                                          # closed, nothing answered
 
@@ -1267,7 +1269,7 @@ class FailureTests(Running):
                         except (ConnectionResetError, ConnectionAbortedError):
                             # Windows and macOS reset a connection closed with the request unread, and may drop what
                             # was sent before the reset
-                            if label not in unread:
+                            if label not in unread or sys.platform not in ("win32", "darwin"):
                                 raise
                             reset = True
                 logged = self.log.getvalue()[before:]

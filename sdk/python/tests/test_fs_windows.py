@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import errno
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -225,6 +226,15 @@ class HandleWalkTests(WindowsTree):
 
 
 class SaveRootTests(WindowsTree):
+    def test_the_private_acl_grants_this_user_alone(self):
+        """What the tests below compare with: one protected entry, full access, for this user (inherited by what a
+        directory holds). The built-in Administrator account is spelled LA there, any other account by its SID."""
+        user = _windows.current_user_sid()
+        names = [re.escape(user)] + (["LA"] if user.endswith("-500") else [])
+        for directory, flags in ((True, "OICI"), (False, "")):
+            with self.subTest(directory=directory):
+                self.assertRegex(_windows.private_text(directory), rf"^D:P\(A;{flags};FA;;;(?:{'|'.join(names)})\)$")
+
     def test_what_a_save_makes_is_private_to_this_user(self):
         save = self.opened(self.base / "made" / "save", SaveRoot, create=True)
         save.write_atomic("memory/npc/core.md", b"core")
