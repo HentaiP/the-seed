@@ -177,6 +177,9 @@ def slow_server(case: unittest.TestCase, pieces: list[bytes], pause: float) -> i
             return
         with connection:
             connection.settimeout(10)
+            # Each piece goes out as it is sent: with Nagle's rule a small piece waits for the client's delayed
+            # acknowledgement (up to some 200 ms on macOS), and twenty of them would outlast the timeout.
+            connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             data = b""
             while b"\r\n\r\n" not in data:
                 chunk = connection.recv(65536)
@@ -586,8 +589,10 @@ class NetworkRuleTests(unittest.TestCase):
                     "x", b"x" * (64 << 20), "application/octet-stream")
             self.assertLess(time.monotonic() - started, 1.6, "the send was given a whole timeout of its own")
             self.assertIn("TimeoutError", error_category(caught.exception))
+        # Twenty pauses of 0.05 s are a second in theory; a laptop that coalesces its timers can take three, so the
+        # deadline is well above that: what is checked is that a slow answer within it is not cut, not how fast.
         for label, pieces, limit in (("slow but whole within the timeout", bytewise(b"HTTP/1.1 200 OK\r\n")
-                                      + [b"Content-Length: 2\r\n\r\n", b"{", b"}"], 3.0),
+                                      + [b"Content-Length: 2\r\n\r\n", b"{", b"}"], 10.0),
                                      ("at once", [b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"], 0.6)):
             with self.subTest(label):
                 port = slow_server(self, pieces, 0.05 if len(pieces) > 1 else 0)

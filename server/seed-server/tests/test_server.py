@@ -1265,8 +1265,9 @@ class FailureTests(Running):
                             while chunk := s.recv(65536):
                                 answer += chunk
                         except (ConnectionResetError, ConnectionAbortedError):
-                            # Windows resets a connection closed with the request unread, and may drop what came first
-                            if not (WINDOWS and label in unread):
+                            # Windows and macOS reset a connection closed with the request unread, and may drop what
+                            # was sent before the reset
+                            if label not in unread:
                                 raise
                             reset = True
                 logged = self.log.getvalue()[before:]
