@@ -1013,5 +1013,75 @@ class ScratchRootTests(TempTree):
         self.assertFalse((self.base / "moved").exists())
 
 
+@unittest.skipIf(os.name == "nt", "descriptors of directories are POSIX's")
+class RemovedDirectoryTests(TempTree):
+    """A removed root is refused on every POSIX system. macOS keeps a link count on a removed directory, so there the
+    check asks where the descriptor is now (F_GETPATH); these cases play macOS on any POSIX system."""
+
+    def macos(self, where):
+        """macOS for `removed_directory`: a link count that never drops and F_GETPATH answering `where()`."""
+        from theseed.fs import access
+        real_fstat = os.fstat
+
+        def fstat(fd):
+            info = real_fstat(fd)
+            return os.stat_result((info.st_mode, info.st_ino, info.st_dev, max(info.st_nlink, 2), *tuple(info)[4:]))
+
+        def fcntl_call(fd, op, arg):
+            found = where()
+            if isinstance(found, OSError):
+                raise found
+            return os.fsencode(found) + b"\0" * (len(arg) - len(os.fsencode(found)))
+
+        fake = type(sys)("fcntl")
+        fake.F_GETPATH, fake.fcntl = 50, fcntl_call
+        return [mock.patch.object(access.sys, "platform", "darwin"), mock.patch.object(access.os, "fstat", fstat),
+                mock.patch.dict(sys.modules, {"fcntl": fake})]
+
+    def check(self, where, removed: bool, before=None):
+        from contextlib import ExitStack
+        from theseed.fs.access import removed_directory
+        root = self.base / "root"
+        root.mkdir()
+        fd = os.open(root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        self.addCleanup(os.close, fd)
+        if before:
+            before(root)
+        with ExitStack() as stack:
+            for patch in self.macos(lambda: where(root)):
+                stack.enter_context(patch)
+            self.assertIs(removed_directory(fd), removed)
+
+    def test_a_directory_still_where_it_was_is_there(self):
+        self.check(lambda root: str(root), False)
+
+    def test_a_directory_moved_elsewhere_is_still_there(self):
+        self.check(lambda root: str(self.base / "moved"), False, before=lambda root: root.rename(self.base / "moved"))
+
+    def test_a_removed_directory_whose_old_path_names_nothing_is_removed(self):
+        self.check(lambda root: str(root), True, before=lambda root: root.rmdir())
+
+    def test_a_removed_directory_whose_old_path_names_a_link_now_is_removed(self):
+        def swap(root):
+            root.rmdir()
+            (self.base / "elsewhere").mkdir()
+            os.symlink(self.base / "elsewhere", root)
+        self.check(lambda root: str(root), True, before=swap)
+
+    def test_a_directory_whose_path_cannot_be_had_is_removed(self):
+        self.check(lambda root: OSError(errno.ENOENT, "gone"), True)
+
+    def test_a_root_removed_from_under_its_descriptor_is_no_directory_on_macos(self):
+        from contextlib import ExitStack
+        from theseed.fs.access import is_dir_beneath, kind_beneath
+        pack = self.opened(self.tree(self.base / "pack", {"world-pack.yaml": "x: 1\n"}))
+        shutil.rmtree(self.base / "pack")
+        with ExitStack() as stack:
+            for patch in self.macos(lambda: str(self.base / "pack")):
+                stack.enter_context(patch)
+            self.assertIsNone(kind_beneath(pack, []))
+            self.assertFalse(is_dir_beneath(pack, []))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -21,6 +21,7 @@ import errno
 import hashlib
 import os
 import stat
+import sys
 from pathlib import Path
 from typing import NamedTuple
 
@@ -237,6 +238,24 @@ def _state(root: "PackRoot") -> str:
     return "closed" if root.closed else "open" if _pinned(root) else "no descriptor"
 
 
+def removed_directory(fd: int) -> bool:
+    """Whether the directory open as `fd` has been removed. Linux drops a removed directory's link count to 0; macOS
+    keeps a count on it, so there the path the descriptor has now (F_GETPATH) must still name this very directory. A
+    descriptor whose path cannot be had, or names something else, counts as removed: it is refused, never served."""
+    info = os.fstat(fd)
+    if info.st_nlink == 0:
+        return True
+    if sys.platform != "darwin":
+        return False
+    try:
+        import fcntl
+        raw = fcntl.fcntl(fd, fcntl.F_GETPATH, b"\0" * 1024)
+        now = os.lstat(os.fsdecode(raw.split(b"\0", 1)[0]))
+    except (ImportError, AttributeError, OSError, ValueError):
+        return True
+    return (now.st_dev, now.st_ino) != (info.st_dev, info.st_ino) or not stat.S_ISDIR(now.st_mode)
+
+
 def _live(root) -> None:
     """ValueError when `root` is a PackRoot that was closed (a root given as a path is opened for each call)."""
     if isinstance(root, PackRoot):
@@ -276,7 +295,7 @@ def kind_beneath(root, parts) -> str | None:
             return _windows.kind(handle, parts)
     if _descriptors(root) and (parts or _pinned(root)):
         if not parts:
-            return "dir" if os.fstat(root.fd).st_nlink > 0 else None
+            return None if removed_directory(root.fd) else "dir"
         parent = open_beneath(root, parts[:-1], directory=True)
         try:
             info = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
