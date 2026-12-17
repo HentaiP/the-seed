@@ -34,13 +34,13 @@
 
 ## 🧭 Vision: Why `The Seed` Exists
 
-Ambitious virtual world projects usually stall for one of two reasons: every team reinvents core RPG mechanics and 3D runtime tooling from scratch, or engine code gets tangled with specific third-party IP.
+Virtual-world projects usually stall on one of two things: every team rebuilds the same core mechanics and 3D tooling, or the engine gets tangled up with someone else's IP.
 
-**`The Seed`** enforces a clean **Core Engine × Independent World-Pack** separation:
+`The Seed` splits the job in two: a **core engine** and **independent world packs** (World-Packs):
 
-1. **100% Trademark-Free Core**: Zero third-party trademarks or copyrighted lore inside this repository — only clean open specifications, mathematical combat & progression baselines, cross-world conversion protocols, Web3D PBR runtime modules, and 10 starter templates.
-2. **Fork & Plant in 5 Minutes**: Drop a `world-pack.yaml` manifest into any standalone repo to launch a 100-zone tower RPG, open-world fantasy realm, sci-fi arena, or social hub.
-3. **Connected Worlds via Seed Nexus**: Any two worlds adhering to the `Seed Nexus` protocol can convert player levels, skill proficiencies, and cross-world reputation cleanly via open JSON schemas.
+1. **A trademark-free core**: this repository holds only original specifications, math, cross-world conversion protocols, Web3D PBR modules and 10 templates — no third-party trademarks or copyrighted lore.
+2. **Fork and start**: drop a `world-pack.yaml` into any repo and grow your own tower RPG, fantasy realm, sci-fi arena or social hub.
+3. **Connected worlds (Seed Nexus)**: any two worlds that follow the protocol can move player levels, proficiencies and reputation across via plain JSON.
 
 ---
 
@@ -73,7 +73,7 @@ Ambitious virtual world projects usually stall for one of two reasons: every tea
 
 ## 🏅 Contributor Recognition & Live SVG Passports
 
-Every merged core PR or certified external World-Pack earns a permanent inscription in **[`ARCHITECTS_OF_THE_SEED.md`](./ARCHITECTS_OF_THE_SEED.md)** and an auto-generated embeddable **Seed Nexus Architect Passport SVG** (`GENESIS`, `KERNEL_MASTER`, `WORLD_FOUNDER`, `SEED_BUILDER` — see [`docs/REWARDS.md`](./docs/REWARDS.md)):
+A merged core PR or certified external World-Pack gets your name written into **[`ARCHITECTS_OF_THE_SEED.md`](./ARCHITECTS_OF_THE_SEED.md)** for good, plus an embeddable **Seed Nexus Architect Passport SVG** (`GENESIS`, `KERNEL_MASTER`, `WORLD_FOUNDER`, `SEED_BUILDER` — see [`docs/REWARDS.md`](./docs/REWARDS.md)):
 
 <p align="center">
   <a href="./ARCHITECTS_OF_THE_SEED.md">
@@ -102,13 +102,13 @@ python scripts/nexus_convert.py --demo
 python scripts/generate_nexus_card.py
 ```
 
-Ready to contribute? Read **[`CONTRIBUTING.md`](./CONTRIBUTING.md)**, open an RFC via [`rfcs/0000-template.md`](./rfcs/0000-template.md), or register your own World-Pack in **[`ECOSYSTEM.md`](./ECOSYSTEM.md)**.
+Want to contribute? Read **[`CONTRIBUTING.md`](./CONTRIBUTING.md)**, open an RFC via [`rfcs/0000-template.md`](./rfcs/0000-template.md), or register your World-Pack in **[`ECOSYSTEM.md`](./ECOSYSTEM.md)**.
 
 ---
 
 ## 🌍 Ecosystem Worlds (Powered by The Seed)
 
-External World-Packs live in completely independent community repositories:
+External World-Packs live in independent community repositories:
 
 | ID | External Community Repository | Genre | Status |
 | :--- | :--- | :--- | :--- |
@@ -121,4 +121,4 @@ External World-Packs live in completely independent community repositories:
 
 - **Engine code, protocols, schemas, and scripts** (`kernel/`, `nexus/`, `engine/`, `scripts/`): **[MIT License](./LICENSE)**
 - **System specifications & 10 starter templates** (`systems/`, `templates/`, `docs/`): **CC BY-SA 4.0**
-- **Strict IP Firewall**: `The Seed` is a 100% original, trademark-free open-source engine. Independent World-Pack maintainers are solely responsible for content licensing in their own external repositories.
+- **IP firewall**: the `The Seed` core is original and trademark-free. Each external World-Pack's maintainers are responsible for their own content licensing.
