@@ -38,7 +38,7 @@ Virtual-world projects usually stall on one of two things: every team rebuilds t
 
 `The Seed` splits the job in two: a **core engine** and **independent world packs** (World-Packs):
 
-1. **A trademark-free core**: this repository holds only original specifications, math, cross-world conversion protocols, Web3D PBR modules and 10 templates — no third-party trademarks or copyrighted lore.
+1. **A trademark-free core**: this repository holds only original specifications, math, cross-world conversion protocols, Web3D PBR modules and 11 templates — no third-party trademarks or copyrighted lore.
 2. **Fork and start**: drop a `world-pack.yaml` into any repo and grow your own tower RPG, fantasy realm, sci-fi arena or social hub.
 3. **Connected worlds (Seed Nexus)**: any two worlds that follow the protocol can move player levels, proficiencies and reputation across via plain JSON.
 
@@ -52,7 +52,7 @@ Virtual-world projects usually stall on one of two things: every team rebuilds t
 | **2. Seed Nexus Protocol** | [`nexus/`](./nexus/) · [`scripts/nexus_convert.py`](./scripts/nexus_convert.py) | Cross-world avatar conversion schema, proficiency weight mapping, genre-safe inventory vaulting CLI | Protocol & Python/Rust engineers |
 | **3. Universal RPG Systems** | [`systems/`](./systems/) · [`progression-curve.yaml`](./systems/progression-curve.yaml) | Lv.1–100 curves, telegraphed action combat frames, Just Parry, Switch/Relay, multi-bar bosses, guilds | Game designers & combat programmers |
 | **4. Web3D PBR Runtime** | [`engine/web3d/`](./engine/web3d/) | Humanoid auto-rig loader, world-space PBR weathering shader, blade trails & digital dissolution VFX | Three.js / WebGPU / GLSL engineers |
-| **5. 10 Plug-and-Play Templates** | [`templates/`](./templates/) | `world-pack`, zone, environment, boss, skill, item, quest, NPC persona, guild, and spatial audio specs | Worldbuilders & technical writers |
+| **5. 11 Plug-and-Play Templates** | [`templates/`](./templates/) | `world-pack`, zone, environment, boss, skill, item, quest, NPC persona, guild, and spatial audio specs | Worldbuilders & technical writers |
 | **6. Validation & Honor Tooling** | [`scripts/`](./scripts/) · [`.github/workflows/`](./.github/workflows/validate.yml) | Schema/world-pack validator, unit tests, automated SVG Architect Passport generator | DevOps & tooling contributors |
 | **7. Open Governance & Ecosystem** | [`GOVERNANCE.md`](./GOVERNANCE.md) · [`rfcs/`](./rfcs/) · [`ECOSYSTEM.md`](./ECOSYSTEM.md) | Open RFC review, community-editable roadmap, certified external World-Pack registry | Maintainers & World-Pack Founders |
 
@@ -89,7 +89,7 @@ A merged core PR or certified external World-Pack gets your name written into **
 git clone https://github.com/waterdolphinkiller/the-seed.git
 cd the-seed
 
-# 1. Validate core architecture, systems specs, and all 10 templates
+# 1. Validate core architecture, systems specs, and all 11 templates
 python scripts/validate_world.py
 
 # 2. Run Seed Nexus cross-world conversion self-tests
@@ -100,6 +100,11 @@ python scripts/nexus_convert.py --demo
 
 # 4. Generate Seed Nexus Architect Passport SVG cards
 python scripts/generate_nexus_card.py
+
+# 5. Python SDK (Python 3.11+) and MCP server
+sdk/python/dev-install.sh
+seed audit kernel/runtime/examples/mistweir --strict
+seed-mcp --root kernel/runtime/examples/mistweir
 ```
 
 Want to contribute? Read **[`CONTRIBUTING.md`](./CONTRIBUTING.md)**, open an RFC via [`rfcs/0000-template.md`](./rfcs/0000-template.md), or register your World-Pack in **[`ECOSYSTEM.md`](./ECOSYSTEM.md)**.
@@ -113,12 +118,13 @@ External World-Packs live in independent community repositories:
 | ID | External Community Repository | Genre | Status |
 | :--- | :--- | :--- | :--- |
 | **World-Pack #001** | [`waterdolphinkiller/sao-100-floors`](https://github.com/waterdolphinkiller/sao-100-floors) | Non-commercial 100-floor floating citadel co-creation RPG (28+ floors illuminated + live browser 3D demos) | 🟢 Active |
-| **World-Pack #002+** | *Plant your own world!* | Fantasy / Sci-Fi / Cultivation / Original | 🌱 Register via PR to [`ECOSYSTEM.md`](./ECOSYSTEM.md) |
+| **World-Pack #002** | [`kttcat/ProjectGO`](https://github.com/kttcat/ProjectGO) (Townplace) | Urban Fantasy archipelago · social-crafting settlement | 🟢 Active |
+| **World-Pack #003+** | *Plant your own world!* | Fantasy / Sci-Fi / Cultivation / Original | 🌱 Register via PR to [`ECOSYSTEM.md`](./ECOSYSTEM.md) |
 
 ---
 
 ## ⚖️ Dual License & IP Firewall
 
 - **Engine code, protocols, schemas, and scripts** (`kernel/`, `nexus/`, `engine/`, `scripts/`): **[MIT License](./LICENSE)**
-- **System specifications & 10 starter templates** (`systems/`, `templates/`, `docs/`): **CC BY-SA 4.0**
+- **System specifications & 11 starter templates** (`systems/`, `templates/`, `docs/`): **CC BY-SA 4.0**
 - **IP firewall**: the `The Seed` core is original and trademark-free. Each external World-Pack's maintainers are responsible for their own content licensing.

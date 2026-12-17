@@ -37,6 +37,7 @@
 | **瀏覽器 Web3D 與特效引擎** | `the-seed/engine/web3d/` | `glb-rig-loader.js`、`pbr-weathering.js`、`optical-vfx.js`（未來擴充 WebGPU/TSL、Rapier3D WASM、SparkJS） | MIT |
 | **開箱模板與治理法典** | `the-seed/templates/` & `GOVERNANCE.md` | 10 套標準模板、公平接力 3:1 分波法典、四級設定衝突裁決、AI 協作規範 | CC BY-SA 4.0 |
 | **自動化校驗與榮譽工具** | `the-seed/scripts/` | `validate_world.py`、`nexus_convert.py`、`generate_nexus_card.py` | MIT |
+| **Python SDK 與伺服器** | `the-seed/sdk/python/`、`the-seed/server/` | `theseed.*` 11 個套件（Python 3.11+）、`seed`／`seed-mcp` CLI、`seed-server`（MCP over HTTP＋Docker） | MIT |
 | **具體世界觀／劇情／專屬模型** | **各獨立 World-Pack 倉庫** | 特定世界的樓層/區域、劇情任務、NPC、原創音樂、專屬 3D 場景與品牌美術（透過 `world-pack.yaml` 宣告相容） | 由各世界倉庫自訂 |
 
 ---

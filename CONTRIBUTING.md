@@ -37,6 +37,12 @@
    node --check engine/web3d/glb-rig-loader.js
    node --check engine/web3d/pbr-weathering.js
    node --check engine/web3d/optical-vfx.js
+
+   sdk/python/dev-install.sh
+   python sdk/python/tests/test_import_direction.py
+   python sdk/python/tests/test_fs.py
+   python tests/golden/run_golden.py
+   python tests/compat/run_compat.py
    ```
 3. **如實標註 AI 協作**：若使用 AI 輔助撰寫程式碼或規格，請遵守 [`AI_COLLABORATION.md`](./AI_COLLABORATION.md) 並完成人工審校與測試。
 4. **遵循治理法典**：修改既有核心架構或治理規則請參照 [`GOVERNANCE.md`](./GOVERNANCE.md) 的四級修改原則。

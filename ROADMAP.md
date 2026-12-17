@@ -9,7 +9,7 @@
 - [x] 確立 [`kernel/`](./kernel/) 五感物理匯流排、動作戰鬥幀數據與通用世界包 `world-pack.yaml` Schema
 - [x] 實作 [`nexus/`](./nexus/) **The Seed Nexus 跨世界角色轉移協議** 與可執行 Python CLI（`scripts/nexus_convert.py` + 3 組單元測試）
 - [x] 抽離 MIT 授權瀏覽器 Web3D 核心模組（`glb-rig-loader.js` GPU 9 骨骼自動綁骨、`pbr-weathering.js`、`optical-vfx.js`）
-- [x] 落地 7 大通用遊戲系統規格（[`systems/`](./systems/)）、10 套開箱模板（[`templates/`](./templates/)）與繁中／英文／日本語三語首頁
+- [x] 落地 7 大通用遊戲系統規格（[`systems/`](./systems/)）、11 套開箱模板（[`templates/`](./templates/)）與繁中／英文／日本語三語首頁
 - [x] 對接首個外部社群旗艦世界實例（World #001）
 
 ---
@@ -18,8 +18,8 @@
 - [ ] **通用世界包校驗器升級（`scripts/validate_world.py`）**：支援跨倉庫讀取任意 `world-pack.yaml`，自動驗證五感 YAML、NPC 知識邊界、Boss 招式前搖與跨區引用
 - [ ] **Seed Nexus 網頁互動轉換器（Web UI）**：讓玩家在瀏覽器匯入／匯出 JSON 角色護照，即時預覽跨體裁技能換算與 SHA-256 簽章
 - [ ] **通用 3D 場景載入殼（`engine/web3d/world-shell.js`）**：只要傳入一份 `environment.yaml` + `map.yaml`，就能一鍵在瀏覽器長出對應天空、霧效、地形、HDRI 光照與 WASD 探索角色
-- [ ] **AI Agent 協作標準接口（MCP / JSON Schema）**：讓任何 LLM / 程式碼代理讀取 `the-seed` 規格即可直接幫社群生成 100% 合規的新區域與測試
-- [ ] 招募第 2、第 3 個不同體裁的外部社群世界（奇幻空島、深淵探索、科幻軌道站）完成真實跨世界角色互轉測試
+- [x] **AI Agent 協作標準接口（MCP / JSON Schema）**：讓任何 LLM / 程式碼代理讀取 `the-seed` 規格即可直接幫社群生成 100% 合規的新區域與測試（2026-12：Python SDK、`seed-server`、kernel skill 已進）
+- [ ] 招募第 2、第 3 個不同體裁的外部社群世界（奇幻空島、深淵探索、科幻軌道站）完成真實跨世界角色互轉測試（第 2 個已登錄：Townplace #002）
 
 ---
 

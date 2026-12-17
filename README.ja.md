@@ -38,7 +38,7 @@
 
 **`The Seed`** は、**「クリーンな汎用コアエンジン × 独立ワールドパック（World-Packs）」の完全分離アーキテクチャ**を採用しています：
 
-1. **商標クリーンなコア**：本リポジトリにはオリジナルのカーネル仕様・数式・クロスワールド変換プロトコル・Web3D PBRランタイム・10種のテンプレートだけを置き、第三者の商標や特定作品の固有名詞は含みません。
+1. **商標クリーンなコア**：本リポジトリにはオリジナルのカーネル仕様・数式・クロスワールド変換プロトコル・Web3D PBRランタイム・11種のテンプレートだけを置き、第三者の商標や特定作品の固有名詞は含みません。
 2. **Fork すれば始められる**：独立したリポジトリに `world-pack.yaml` を置けば、塔攻略RPG・ファンタジー世界・SFアリーナ・ソーシャルハブまで作れます。
 3. **世界をつなぐ（Seed Nexus）**：`Seed Nexus` プロトコルに準拠する二つの世界なら、レベル・熟練度・評判を標準JSONで移せます。
 
@@ -52,7 +52,7 @@
 | **2. Seed Nexus 変換網** | [`nexus/`](./nexus/) · [`scripts/nexus_convert.py`](./scripts/nexus_convert.py) | 異世界アバター変換スキーマ、熟練度マッピング、装備隔離変換CLI | プロトコル・Python/Rust 開発者 |
 | **3. 汎用RPGシステム仕様** | [`systems/`](./systems/) · [`progression-curve.yaml`](./systems/progression-curve.yaml) | Lv.1〜100成長曲線、予兆型アクション戦闘フレーム、ジャストパリィ、スイッチ交代、多段ボス | 数値企画・バトルシステム設計者 |
 | **4. Web3D PBR ランタイム** | [`engine/web3d/`](./engine/web3d/) | 人型オートリグ読込、ワールド空間PBRウェザリング、斬撃軌跡＆ポリゴン消滅演出 | Three.js / WebGPU / GLSL 開発者 |
-| **5. 10種の即戦力テンプレート** | [`templates/`](./templates/) | `world-pack`・エリア・環境・ボス・スキル・アイテム・クエスト・NPC・ギルド・音響 | 世界観デザイナー・技術ライター |
+| **5. 11種の即戦力テンプレート** | [`templates/`](./templates/) | `world-pack`・エリア・環境・ボス・スキル・アイテム・クエスト・NPC・ギルド・音響 | 世界観デザイナー・技術ライター |
 | **6. 自動検証＆表彰ツール** | [`scripts/`](./scripts/) · [`.github/workflows/`](./.github/workflows/validate.yml) | 世界パック自動バリデータ、単体テスト、動的SVGパスポート生成器 | DevOps・ツール開発者 |
 | **7. オープンガバナンス＆生態系** | [`GOVERNANCE.md`](./GOVERNANCE.md) · [`rfcs/`](./rfcs/) · [`ECOSYSTEM.md`](./ECOSYSTEM.md) | オープンRFC審査、コミュニティ編集可能ロードマップ、認定外部ワールドパック登録 | メンテナー・ワールド創設者 |
 
@@ -87,7 +87,7 @@
 git clone https://github.com/waterdolphinkiller/the-seed.git
 cd the-seed
 
-# 1. コア構成・システム仕様・全10種テンプレートを検証
+# 1. コア構成・システム仕様・全11種テンプレートを検証
 python scripts/validate_world.py
 
 # 2. Seed Nexus コンバート自己テストを実行
@@ -98,6 +98,11 @@ python scripts/nexus_convert.py --demo
 
 # 4. 建築家SVGパスポートを再生成
 python scripts/generate_nexus_card.py
+
+# 5. Python SDK（Python 3.11+）と MCP サーバー
+sdk/python/dev-install.sh
+seed audit kernel/runtime/examples/mistweir --strict
+seed-mcp --root kernel/runtime/examples/mistweir
 ```
 
 参加したい方は **[`CONTRIBUTING.md`](./CONTRIBUTING.md)**、RFC は [`rfcs/0000-template.md`](./rfcs/0000-template.md)、ワールド登録は **[`ECOSYSTEM.md`](./ECOSYSTEM.md)** へ。
@@ -111,12 +116,13 @@ python scripts/generate_nexus_card.py
 | ID | 外部コミュニティリポジトリ | ジャンル | 状態 |
 | :--- | :--- | :--- | :--- |
 | **World-Pack #001** | [`waterdolphinkiller/sao-100-floors`](https://github.com/waterdolphinkiller/sao-100-floors) | 非商用・100層浮遊城アクションRPG共創ワールド（28層以上点灯・ブラウザ3Dデモ稼働中） | 🟢 稼働中 |
-| **World-Pack #002+** | *あなたの世界をここに！* | ファンタジー / SF / オリジナル冒険世界 | 🌱 [`ECOSYSTEM.md`](./ECOSYSTEM.md) へPR登録 |
+| **World-Pack #002** | [`kttcat/ProjectGO`](https://github.com/kttcat/ProjectGO)（Townplace） | アーバンファンタジー群島・ソーシャルクラフト集落 | 🟢 稼働中 |
+| **World-Pack #003+** | *あなたの世界をここに！* | ファンタジー / SF / オリジナル冒険世界 | 🌱 [`ECOSYSTEM.md`](./ECOSYSTEM.md) へPR登録 |
 
 ---
 
 ## ⚖️ デュアルライセンスと厳格なIP分離
 
 - **エンジンコード・プロトコル・スキーマ・スクリプト**（`kernel/`、`nexus/`、`engine/`、`scripts/`）：**[MIT License](./LICENSE)**
-- **システム設計書および10種テンプレート**（`systems/`、`templates/`、`docs/`）：**CC BY-SA 4.0**
+- **システム設計書および11種テンプレート**（`systems/`、`templates/`、`docs/`）：**CC BY-SA 4.0**
 - **IPファイアウォール**：`The Seed` のコアはオリジナルかつ商標フリーです。外部ワールドパックの内容と権利管理は、各リポジトリのメンテナーが責任を負います。
