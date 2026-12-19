@@ -47,7 +47,7 @@ from theseed.pack.loader import ValidationSession, parse_manifest
 from theseed.pack.yaml_loader import load_yaml
 
 from .canonical import MAX_PACKET_BYTES, CanonicalError, parse_json
-from .exchange import (LedgerIndex, NexusError, World, _checked_for_writing, check_record, split_entries,
+from .exchange import (LedgerIndex, NexusError, World, _checked_for_writing, _split_checked, check_record,
                        world_from_manifest)
 from .profiles import ProfileError
 from .trust import DeploymentKey, NexusTrustError, TrustList, key_from_file_bytes, parse_trust_list
@@ -262,7 +262,8 @@ class FileLedger:
                     raise NexusError(f"{safe_line(self.directory)}: there is no ledger in that directory "
                                      f"({LEDGER_FILE}: nothing was ever recorded there): name the directory this "
                                      "deployment's imports and exports use")
-                self._root, self._index, self._rewrite = root, LedgerIndex(entries or []), False
+                # every entry was checked as it was read (`_ledger_records`, naming its line): not again
+                self._root, self._index, self._rewrite = root, LedgerIndex._of_checked(entries or []), False
                 self._archive = []
                 try:
                     yield self
@@ -290,9 +291,9 @@ class FileLedger:
         """Drop what `exchange.split_entries` no longer needs; the next `record` appends what it archives to
         `nexus-archive.jsonl` and then rewrites the ledger (atomically)."""
         index = self._live()
-        kept, archived = split_entries(index.entries, moment)
+        kept, archived = _split_checked(index.entries, moment)          # the index holds checked entries only
         if len(kept) != len(index.entries):
-            self._index, self._rewrite = LedgerIndex(kept), True
+            self._index, self._rewrite = LedgerIndex._of_checked(kept), True
             self._archive.extend(archived)
 
     @staticmethod
