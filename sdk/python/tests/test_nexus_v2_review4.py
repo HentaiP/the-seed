@@ -52,7 +52,7 @@ sys.dont_write_bytecode = True
 import yaml  # noqa: E402
 
 from test_nexus_v2 import (EXAMPLE, FANTASY, MAGE, MIST, NEEDS_SIGNING, NOW, PROFILES, REPO, Keys,  # noqa: E402
-                           export, seed)
+                           export, ledger_import, seed)
 from test_nexus_v2_review2 import FailingOutput, seed_with  # noqa: E402
 from theseed.nexus import (ExportRefused, FileLedger, ImportRefused, MemoryLedger, NexusError, World,  # noqa: E402
                            check_character, generate_key, import_avatar, is_away, load_domains, parse_trust_list,
@@ -319,15 +319,17 @@ class ArchiveTests(unittest.TestCase):
 
 
 class UnknownEventTests(unittest.TestCase):
-    """S-m6: a record of a kind this version does not know is kept, expired or not."""
+    """S-m6, as the eighth round decided: a record of a kind this version does not know is neither kept nor dropped
+    unread; the whole ledger is refused (a newer version may have written it: open it with that one)."""
 
-    def test_kept(self):
+    def test_refused(self):
         old = "2026-01-01T00:00:00Z"
         entries = [{"event": "a_later_kind", "avatar_id": "aaa", "expires_at": old},
-                   {"imported_at": old, "avatar_id": "bbb", "packet_id": "p1", "expires_at": old,
-                    "deployment_id": "mw-main", "origin_world": "fw", "trust": "signed"}]
-        kept, archived = exchange.split_entries(entries, NOW)
-        self.assertEqual((kept, archived), ([entries[0]], []))
+                   ledger_import("bbb", imported_at=old, expires_at=old)]
+        with self.assertRaises(exchange.NexusError) as caught:
+            exchange.split_entries(entries, NOW)
+        self.assertIn("record 1 is a kind of record this version does not know", str(caught.exception))
+        self.assertIn("a newer version", str(caught.exception))
 
 
 @NEEDS_SIGNING

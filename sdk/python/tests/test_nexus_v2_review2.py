@@ -36,7 +36,7 @@ sys.dont_write_bytecode = True
 import yaml  # noqa: E402
 
 from test_nexus_v2 import (EXAMPLE, FANTASY, MAGE, MIST, NEEDS_SIGNING, NOW, PROFILES, Keys, export,  # noqa: E402
-                           seed)
+                           ledger_import, seed)
 from theseed.nexus import (ImportRefused, MemoryLedger, NexusError, ProfileError, audit_problem,  # noqa: E402
                            check_packet_v2, import_avatar, load_domains, verify_packet)
 from theseed.nexus.profiles import Profile, parse_domains, parse_profile  # noqa: E402
@@ -405,8 +405,11 @@ class ExtremeTimeTests(unittest.TestCase):
 
     def test_a_ledger_entry_with_an_extreme_expiry_is_kept_not_a_crash(self):
         from theseed.nexus.exchange import prune_entries
-        entries = [{"packet_id": "p", "expires_at": "9999-12-31T23:59:59Z"}]
+        entries = [ledger_import(expires_at="9000-12-31T23:59:59Z")]                 # the latest time: kept
         self.assertEqual(prune_entries(entries, NOW), entries)
+        with self.assertRaises(NexusError) as caught:                                 # past it: refused, one error
+            prune_entries([ledger_import(expires_at="9999-12-31T23:59:59Z")], NOW)
+        self.assertIn("record 1 (an import) has a field expires_at that is not a UTC time", str(caught.exception))
 
 
 class OutputThenRecordTests(CommandLineSetup):
@@ -472,7 +475,7 @@ class LedgerDamageTests(unittest.TestCase):
             directory = Path(tmp) / "ledger"
             ledger = FileLedger(directory)
             with ledger.transaction():
-                ledger.record({"packet_id": "a", "nonce": "n"})
+                ledger.record(ledger_import())
             with open(directory / "nexus-imports.jsonl", "ab") as handle:
                 handle.write(b'{"packet_id": "b", "no')
             with self.assertRaises(NexusError) as caught:

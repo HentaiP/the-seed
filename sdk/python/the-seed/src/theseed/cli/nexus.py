@@ -23,9 +23,11 @@ with `--ledger` leaves that deployment once per visit (refused: `departed`); a c
 is refused (`unexportable`). `status` prints whether an avatar is away and whether the packet it left with is still
 valid; `release` is the operator's explicit release, of what this deployment (`--deployment`) recorded only (`--packet`
 names which export, when a snapshot and a departure are both pending; it says when that packet is still valid).
-Neither makes anything in the ledger directory: one that is not there, or holds no ledger, is an error. A ledger
-holding a record an unreleased development version wrote (a departure, an arrival or a home event without its
-deployment) is refused whole (exit status 2): delete it and start a new one. `verify`
+Neither makes anything in the ledger directory: one that is not there, or holds no ledger, is an error. Every
+command that reads a ledger refuses it whole (exit status 2, one line naming the line) when a line is not a record
+this version writes, exactly: a field missing, of the wrong type or unknown, or an `event` this version does not know
+(the message says what to do: a newer version may have written it; an unreleased development version of v2 did;
+or the ledger was edited or damaged). `verify`
 prints what was checked; `import` prints the converted character and the report, then records the import in the
 ledger directory; `--deployment` (this deployment's id, the one its key was made for) is required. An avatar at home
 here whose snapshot cannot be restored is refused (`home_not_restorable`) unless `--as-visitor` (the copy is marked
@@ -451,7 +453,7 @@ def _undo_export(packet: dict, ledger, ledger_dir) -> str:
         if record is None:
             return "the packet was not delivered, and the ledger holds nothing of it to undo: export again"
         what = (f"its home snapshot is recorded and avatar {avatar} is now away: give that snapshot up"
-                if record.get("event") == "home_sealed"
+                if record["event"] == "home_sealed"
                 else f"avatar {avatar} is recorded as gone from this deployment (a visitor): undo that")
     command = paste_command(_release_parts(avatar, ledger_dir, deployment, packet_id))
     return f"the packet was not delivered, but {what} with {command}, then export again"
@@ -516,10 +518,10 @@ def _status(args, parser) -> int:
     away = away_status(FileLedger(args.ledger), avatar_id)
     shown = {"avatar_id": avatar_id, "away": away is not None}
     if away is not None:
-        shown.update({k: away.get(k) for k in ("deployment_id", "sealed_at", "target_world", "snapshot_id",
-                                               "exported_packet_id")})
+        shown.update({k: away[k] for k in ("deployment_id", "sealed_at", "target_world", "snapshot_id",
+                                           "exported_packet_id")})
         valid = packet_still_valid(away, datetime.now(timezone.utc))
-        shown.update(packet_expires_at=away.get("expires_at"), packet_expired=None if valid is None else not valid)
+        shown.update(packet_expires_at=away["expires_at"], packet_expired=None if valid is None else not valid)
     _print_json(shown)
     return 0
 
@@ -531,7 +533,7 @@ def _release(args, parser) -> int:
     shown = {"avatar_id": entry["avatar_id"], "released": True, "what": entry["event"],
              "released_at": entry["released_at"],
              "deployment_id": entry["deployment_id"],
-             "exported_packet_id": entry.get("exported_packet_id")}
+             "exported_packet_id": entry["exported_packet_id"]}
     shown.update({k: entry.get(k) for k in ("snapshot_id", "sealed_at", "departed_at") if k in entry})
     shown.update(target_world=entry["target_world"], packet_expires_at=entry["expires_at"],
                  packet_still_valid=entry["packet_still_valid"])
