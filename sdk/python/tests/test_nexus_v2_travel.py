@@ -40,7 +40,7 @@ import yaml  # noqa: E402
 
 from test_nexus_v2 import EXAMPLE, FANTASY, MAGE, MIST, NEEDS_SIGNING, NOW, PROFILES, TOWER, Keys, export, seed  # noqa: E402
 from test_nexus_v2_review2 import FailingOutput, seed_with  # noqa: E402
-from theseed.nexus import (ExportRefused, MemoryLedger, NexusError, World, away_status, export_avatar,  # noqa: E402
+from theseed.nexus import (ExportRefused, ImportRefused, MemoryLedger, NexusError, World, away_status, export_avatar,  # noqa: E402
                            generate_key, import_avatar, is_away, load_domains, parse_trust_list, release_avatar,
                            returned_value)
 from theseed.nexus.profiles import parse_profile  # noqa: E402
@@ -100,8 +100,13 @@ class AwayTests(unittest.TestCase):
         out = self.leave()
         visiting = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), now=NOW)
         unsigned = export_avatar(visiting.character, MIST, None, target_world="winged-realm", now=NOW, unsigned=True)
-        result = import_avatar(unsigned, FANTASY, self.keys.trust, self.home, allow_unsigned=True, now=NOW)
+        with self.assertRaises(ImportRefused) as caught:                    # never over the avatar kept at home
+            import_avatar(unsigned, FANTASY, self.keys.trust, self.home, allow_unsigned=True, now=NOW)
+        self.assertEqual(caught.exception.reason, "home_not_restorable")
+        result = import_avatar(unsigned, FANTASY, self.keys.trust, self.home, allow_unsigned=True, now=NOW,
+                               as_visitor=True)
         self.assertFalse(result.report["returned_home"])
+        self.assertTrue(result.report["still_away"])                          # the report says so (third review R4)
         self.assertTrue(is_away(self.home, "sylph_07"))
 
     def test_release_gives_the_snapshot_up_and_lets_it_leave_again(self):
@@ -109,15 +114,26 @@ class AwayTests(unittest.TestCase):
         entry = release_avatar(self.home, "sylph_07", now=NOW + timedelta(minutes=1))
         self.assertEqual((entry["event"], entry["snapshot_id"]), ("home_released", out["home"]["snapshot_id"]))
         self.assertFalse(is_away(self.home, "sylph_07"))
-        result = import_avatar(self.come_back(out), FANTASY, self.keys.trust, self.home, now=NOW + timedelta(minutes=2))
+        late = self.come_back(out)
+        with self.assertRaises(ImportRefused) as caught:                    # a late return never overwrites
+            import_avatar(late, FANTASY, self.keys.trust, self.home, now=NOW + timedelta(minutes=2))
+        self.assertEqual(caught.exception.reason, "home_not_restorable")
+        self.assertIn("released by this world's operator", str(caught.exception))
+        result = import_avatar(late, FANTASY, self.keys.trust, self.home, now=NOW + timedelta(minutes=2),
+                               as_visitor=True)
         self.assertFalse(result.report["returned_home"])
+        self.assertFalse(result.report["still_away"])
         self.assertIn("released by this world's operator", result.report["home"])
         with self.assertRaises(NexusError):
             release_avatar(self.home, "sylph_07", now=NOW)                      # not away: nothing to release
+        self.assertTrue(entry["packet_still_valid"])                             # it could still be imported there
+        record = {k: v for k, v in entry.items() if k != "packet_still_valid"}
+        self.assertEqual(record["expires_at"], out["expires_at"])
         self.leave(at=NOW + timedelta(minutes=3))
         with self.home.transaction():
             self.home.prune(NOW + timedelta(days=400))
-        self.assertIn(entry, self.home.entries)                                  # a release is kept for good
+        self.assertNotIn(record, self.home.entries)                             # superseded by the new seal:
+        self.assertIn(record, self.home.archived)                               # archived, not lost (R1)
 
     def test_two_exports_at_once_leave_once(self):
         outcomes: list[str] = []
@@ -138,13 +154,23 @@ class AwayTests(unittest.TestCase):
         self.assertEqual(sorted(outcomes), ["away"] * 5 + ["left"])
         self.assertEqual(len([e for e in self.home.entries if e.get("event") == "home_sealed"]), 1)
 
-    def test_an_avatar_away_from_another_world_is_not_away_here(self):
+    def test_an_avatar_away_from_another_world_is_not_away_here_and_a_visitor_leaves_once_per_visit(self):
+        """Third review R6: a visitor exported with the ledger is recorded as gone, and that deployment exports it
+        again only after it was imported there again."""
         out = self.leave()
-        visiting = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), now=NOW)
         mist_ledger = MemoryLedger()
-        export(visiting.character, MIST, self.keys.mist, FANTASY, ledger=mist_ledger)     # not its home: no seal
-        export(visiting.character, MIST, self.keys.mist, FANTASY, ledger=mist_ledger)     # nor a lock
-        self.assertEqual(mist_ledger.entries, [])
+        visiting = import_avatar(out, MIST, self.keys.trust, mist_ledger, now=NOW)
+        self.assertFalse(is_away(mist_ledger, "sylph_07"))
+        gone = export(visiting.character, MIST, self.keys.mist, FANTASY, ledger=mist_ledger)   # not its home: no seal
+        with self.assertRaises(ExportRefused) as caught:                                        # but once per visit
+            export(visiting.character, MIST, self.keys.mist, FANTASY, ledger=mist_ledger)
+        self.assertEqual(caught.exception.reason, "departed")
+        self.assertEqual([e.get("event") for e in mist_ledger.entries if "event" in e], ["visitor_departed"])
+        self.assertEqual(mist_ledger.entries[-1]["exported_packet_id"], gone["packet_id"])
+        export(visiting.character, MIST, self.keys.mist, FANTASY)                  # without the ledger: not limited
+        again = export(MAGE, FANTASY, self.keys.fantasy, MIST, now=NOW + timedelta(minutes=1))
+        import_avatar(again, MIST, self.keys.trust, mist_ledger, now=NOW + timedelta(minutes=1))   # here again
+        export(visiting.character, MIST, self.keys.mist, FANTASY, ledger=mist_ledger, now=NOW + timedelta(minutes=2))
 
 
 @NEEDS_SIGNING
@@ -168,12 +194,17 @@ class AwayCommandLineTests(unittest.TestCase):
         return json.loads(out)
 
     def test_export_status_release(self):
-        self.assertEqual(self.status(), {"avatar_id": "sylph_07", "away": False})
+        code, out, err = seed("nexus", "status", "sylph_07", "--ledger", str(self.ledger))   # no ledger there yet:
+        self.assertEqual((code, out), (2, ""))                                                # not "not away" (R5)
+        self.assertIn("no ledger directory", err)
+        self.assertFalse(self.ledger.exists())                                                # and none was made
         code, packet, err = seed(*self.export_argv)
         self.assertEqual(code, 0, err)
         status = self.status()
         self.assertTrue(status["away"])
         self.assertEqual(status["snapshot_id"], json.loads(packet)["home"]["snapshot_id"])
+        self.assertEqual((status["packet_expires_at"], status["packet_expired"]),
+                         (json.loads(packet)["expires_at"], False))                          # R8
         code, out, err = seed(*self.export_argv)
         self.assertEqual((code, out), (1, ""))
         self.assertIn("refused (away)", err)
@@ -183,7 +214,7 @@ class AwayCommandLineTests(unittest.TestCase):
         self.assertFalse(self.status()["away"])
         code, out, err = seed("nexus", "release", "sylph_07", "--ledger", str(self.ledger))
         self.assertEqual((code, out), (2, ""))
-        self.assertIn("not away", err)
+        self.assertIn("neither away nor a departed visitor", err)
         self.assertEqual(seed(*self.export_argv)[0], 0)
         self.assertEqual(seed("nexus", "status", "../x", "--ledger", str(self.ledger))[0], 2)
 

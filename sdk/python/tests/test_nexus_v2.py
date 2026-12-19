@@ -503,8 +503,13 @@ class RoundTripTests(unittest.TestCase):
         forged = copy.deepcopy(visiting.character)
         forged["home"]["native_skills"]["elemental_magic"] = 1000            # the visited world lies about home
         back = export(forged, MIST, self.keys.mist, FANTASY)
-        result = import_avatar(back, FANTASY, self.keys.trust, home, now=NOW)
+        with self.assertRaises(ImportRefused) as caught:                    # it would replace the avatar kept here
+            import_avatar(back, FANTASY, self.keys.trust, home, now=NOW)
+        self.assertEqual(caught.exception.reason, "home_not_restorable")
+        self.assertIn("signature does not match", str(caught.exception))
+        result = import_avatar(back, FANTASY, self.keys.trust, home, now=NOW, as_visitor=True)
         self.assertFalse(result.report["returned_home"])
+        self.assertTrue(result.report["imported_as_visitor"])
         self.assertIn("signature does not match", result.report["home"])
         self.assertEqual(result.character["skills"]["elemental_magic"], 810)  # converted, not the forged 1000
 
@@ -514,9 +519,12 @@ class RoundTripTests(unittest.TestCase):
         visiting = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), now=NOW)
         first = import_avatar(export(visiting.character, MIST, self.keys.mist, FANTASY), FANTASY,
                               self.keys.trust, home, now=NOW)
-        second = import_avatar(export(visiting.character, MIST, self.keys.mist, FANTASY), FANTASY,
-                               self.keys.trust, home, now=NOW)
         self.assertTrue(first.report["returned_home"])
+        again = export(visiting.character, MIST, self.keys.mist, FANTASY)
+        with self.assertRaises(ImportRefused) as caught:
+            import_avatar(again, FANTASY, self.keys.trust, home, now=NOW)
+        self.assertEqual(caught.exception.reason, "home_not_restorable")
+        second = import_avatar(again, FANTASY, self.keys.trust, home, now=NOW, as_visitor=True)
         self.assertFalse(second.report["returned_home"])
         self.assertIn("already restored", second.report["home"])
 
@@ -851,7 +859,10 @@ class HomeSnapshotTests(unittest.TestCase):
         second = import_avatar(back_s2, FANTASY, self.keys.trust, self.home, now=later)
         self.assertTrue(second.report["returned_home"])
         self.assertEqual(second.character["skills"]["elemental_magic"], 100)
-        first = import_avatar(back_s1, FANTASY, self.keys.trust, self.home, now=later)  # S2, then S1: S1 not used
+        with self.assertRaises(ImportRefused) as caught:                    # S2, then S1: S1 not used
+            import_avatar(back_s1, FANTASY, self.keys.trust, self.home, now=later)
+        self.assertEqual(caught.exception.reason, "home_not_restorable")
+        first = import_avatar(back_s1, FANTASY, self.keys.trust, self.home, now=later, as_visitor=True)
         self.assertFalse(first.report["returned_home"])
         self.assertIn("not the latest one", first.report["home"])
         self.assertNotIn("glide", first.character["skills"])                    # converted, not the native 900 set
@@ -861,7 +872,10 @@ class HomeSnapshotTests(unittest.TestCase):
         release_avatar(self.home, "sylph_07", now=NOW)
         back_s2 = self.leave_and_come_back(MAGE, NOW + timedelta(minutes=1))
         later = NOW + timedelta(minutes=2)
-        first = import_avatar(back_s1, FANTASY, self.keys.trust, self.home, now=later)
+        with self.assertRaises(ImportRefused) as caught:
+            import_avatar(back_s1, FANTASY, self.keys.trust, self.home, now=later)
+        self.assertIn("not the latest one", str(caught.exception))
+        first = import_avatar(back_s1, FANTASY, self.keys.trust, self.home, now=later, as_visitor=True)
         self.assertFalse(first.report["returned_home"])
         self.assertIn("not the latest one", first.report["home"])
         self.assertTrue(import_avatar(back_s2, FANTASY, self.keys.trust, self.home, now=later).report["returned_home"])
@@ -909,8 +923,11 @@ class HomeSnapshotTests(unittest.TestCase):
         self.assertEqual(early.character["skills"], MAGE["skills"])              # what it left with, no more
         restored = [e for e in self.home.entries if "home_snapshot_id" in e]
         self.assertEqual(restored[0]["origin_world"], "mistweir-example")
-        late = import_avatar(export(visiting.character, MIST, self.keys.mist, FANTASY), FANTASY, self.keys.trust,
-                             self.home, now=NOW)
+        late_packet = export(visiting.character, MIST, self.keys.mist, FANTASY)
+        with self.assertRaises(ImportRefused) as caught:                     # never over the avatar kept here
+            import_avatar(late_packet, FANTASY, self.keys.trust, self.home, now=NOW)
+        self.assertEqual(caught.exception.reason, "home_not_restorable")
+        late = import_avatar(late_packet, FANTASY, self.keys.trust, self.home, now=NOW, as_visitor=True)
         self.assertFalse(late.report["returned_home"])
         self.assertIn("already restored", late.report["home"])
 

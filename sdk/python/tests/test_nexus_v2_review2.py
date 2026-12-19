@@ -487,7 +487,8 @@ class LedgerDamageTests(unittest.TestCase):
 
 @NEEDS_SIGNING
 class RestoreEvidenceTests(unittest.TestCase):
-    """N5: the record of who used a home snapshot names the key too, and is never pruned."""
+    """N5: the record of who used a home snapshot names the key too, and is never lost: superseded, it is archived
+    (third review R1), never dropped."""
 
     def test_the_restore_record_is_complete_and_outlives_pruning(self):
         keys = Keys()
@@ -505,7 +506,8 @@ class RestoreEvidenceTests(unittest.TestCase):
         export(MAGE, FANTASY, keys.fantasy, MIST, ledger=home, now=later)        # a newer home event for the avatar
         with home.transaction():
             home.prune(later + timedelta(days=90))
-        self.assertIn(restored[0], home.entries)                              # still there
+        self.assertNotIn(restored[0], home.entries)                           # superseded, its packet long expired:
+        self.assertIn(restored[0], home.archived)                             # archived, not lost
 
 
 class VisibleTextTests(unittest.TestCase):
