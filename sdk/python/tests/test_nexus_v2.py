@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import copy
+import errno
 import io
 import json
 import os
@@ -34,14 +35,14 @@ sys.dont_write_bytecode = True
 
 from theseed.cli.commands import main as seed_main  # noqa: E402
 from theseed.nexus import (FileLedger, ImportRefused, MemoryLedger, NexusError, ProfileError,  # noqa: E402
-                           SigningUnavailable, World, audit_problem, check_packet_v2, convert_avatar, export_avatar,
-                           generate_key, import_avatar, integrity_of, load_domains, load_profile, parse_trust_list,
-                           read_world, signing_available, verify_packet)
+                           SigningUnavailable, World, audit_problem, check_character, check_packet_v2, convert_avatar,
+                           export_avatar, generate_key, import_avatar, integrity_of, load_domains, load_profile,
+                           parse_trust_list, read_world, signing_available, verify_packet)
 from theseed.nexus import convert as legacy  # noqa: E402
 from theseed.nexus.canonical import CanonicalError, canonical_bytes, parse_json  # noqa: E402
-from theseed.nexus.packet import HOME_KEYS, PACKET_KEYS, PACKET_REQUIRED, PacketError  # noqa: E402
+from theseed.nexus.packet import HOME_KEYS, PACKET_KEYS, PACKET_REQUIRED, TARGET_KEYS, PacketError  # noqa: E402
 from theseed.nexus.profiles import ProfileCatalog, default_dir, list_profiles  # noqa: E402
-from theseed.nexus.trust import sign_packet  # noqa: E402
+from theseed.nexus.trust import NexusTrustError, sign_packet  # noqa: E402
 from theseed.pack.auditing import run_audit  # noqa: E402
 
 EXAMPLE = REPO / "kernel" / "runtime" / "examples" / "mistweir"
@@ -61,6 +62,14 @@ MAGE = {"avatar_id": "sylph_07", "display_name": "Aeria", "titles": ["Wind Rider
         "skills": {"elemental_magic": 810, "melee_blade": 700, "wind_navigation": 640, "glide": 500},
         "currency": {"gold": 12000}, "inventory": [{"item": "storm_staff", "exclusive": True}],
         "quests": {"q1": "done"}}
+
+
+def export(character, world, key, to, ledger=None, **options):
+    """`export_avatar` for the world `to` (a World or a world id) at NOW, the home snapshot (if one is sealed) recorded in
+    `ledger` (a fresh one when None: then it can never be restored)."""
+    options.setdefault("now", NOW)
+    return export_avatar(character, world, key, target_world=getattr(to, "world_id", to),
+                         ledger=MemoryLedger() if ledger is None else ledger, **options)
 
 
 def seed(*argv: str) -> tuple[int, str, str]:
@@ -278,7 +287,10 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(set(schema["properties"]), PACKET_KEYS)
         self.assertEqual(set(schema["required"]), PACKET_REQUIRED)
         self.assertEqual(set(schema["properties"]["home"]["properties"]), HOME_KEYS)
-        for name in ("origin", "appearance", "home", "signature"):
+        self.assertEqual(set(schema["properties"]["target"]["properties"]), TARGET_KEYS)
+        self.assertEqual(schema["properties"]["target"]["required"], ["world_id"])
+        self.assertIn("expires_at", schema["required"])
+        for name in ("origin", "target", "appearance", "home", "signature"):
             self.assertFalse(schema["properties"][name]["additionalProperties"], name)
         self.assertEqual(schema["properties"]["schema"]["const"], "the-seed/nexus-avatar/v2")
 
@@ -287,7 +299,7 @@ class SchemaTests(unittest.TestCase):
 class SigningTests(unittest.TestCase):
     def setUp(self):
         self.keys = Keys()
-        self.packet = export_avatar(MAGE, FANTASY, self.keys.fantasy, now=NOW, expires_in=timedelta(hours=1))
+        self.packet = export(MAGE, FANTASY, self.keys.fantasy, MIST, expires_in=timedelta(hours=1))
 
     def test_a_signed_packet_verifies_and_carries_no_currency_or_items(self):
         check_packet_v2(self.packet, require_signature=True)
@@ -321,7 +333,7 @@ class SigningTests(unittest.TestCase):
         self.assertEqual(caught.exception.reason, "bad_signature")
 
     def test_a_key_not_in_the_trust_list_is_refused(self):
-        packet = export_avatar(MAGE, World("elsewhere-world", FANTASY.profile), self.keys.stranger, now=NOW)
+        packet = export(MAGE, World("elsewhere-world", FANTASY.profile), self.keys.stranger, MIST)
         with self.assertRaises(ImportRefused) as caught:
             verify_packet(packet, self.keys.trust, now=NOW)
         self.assertEqual(caught.exception.reason, "untrusted_key")
@@ -331,7 +343,7 @@ class SigningTests(unittest.TestCase):
         self.assertEqual(caught.exception.reason, "no_trust_list")
 
     def test_a_trusted_key_signing_for_another_world_is_refused(self):
-        packet = export_avatar(MAGE, World("not-its-world", FANTASY.profile), self.keys.fantasy, now=NOW)
+        packet = export(MAGE, World("not-its-world", FANTASY.profile), self.keys.fantasy, MIST)
         with self.assertRaises(ImportRefused) as caught:
             verify_packet(packet, self.keys.trust, now=NOW)
         self.assertEqual(caught.exception.reason, "world_not_allowed")
@@ -373,7 +385,7 @@ class SigningTests(unittest.TestCase):
                 self.assertEqual(mode, 0o600)
 
     def test_unsigned_packets_are_refused_unless_in_development_mode(self):
-        unsigned = export_avatar(MAGE, FANTASY, None, unsigned=True, now=NOW)
+        unsigned = export(MAGE, FANTASY, None, MIST, unsigned=True)
         self.assertNotIn("signature", unsigned)
         with self.assertRaises(ImportRefused) as caught:
             import_avatar(unsigned, MIST, self.keys.trust, MemoryLedger(), now=NOW)
@@ -384,7 +396,7 @@ class SigningTests(unittest.TestCase):
         with self.assertRaises(ImportRefused):
             verify_packet(stripped, self.keys.trust, now=NOW)
         with self.assertRaises(NexusError):
-            export_avatar(MAGE, FANTASY, None, now=NOW)                     # no key and not asked for unsigned
+            export(MAGE, FANTASY, None, MIST)                               # no key and not asked for unsigned
 
     def test_development_mode_never_accepts_a_bad_signature(self):
         edited = copy.deepcopy(self.packet)
@@ -400,7 +412,7 @@ class SigningTests(unittest.TestCase):
             import_avatar(self.packet, closed, self.keys.trust, MemoryLedger(), now=NOW)
         self.assertEqual(caught.exception.reason, "closed")
         with self.assertRaises(NexusError):
-            export_avatar(MAGE, World("winged-realm", FANTASY.profile, exports_outbound=False), self.keys.fantasy)
+            export(MAGE, World("winged-realm", FANTASY.profile, exports_outbound=False), self.keys.fantasy, MIST)
 
 
 class LegacyPacketTests(unittest.TestCase):
@@ -440,7 +452,8 @@ class RoundTripTests(unittest.TestCase):
         self.keys = Keys()
 
     def test_magic_is_suspended_in_a_world_without_it_and_restored_at_home(self):
-        out = export_avatar(MAGE, FANTASY, self.keys.fantasy, now=NOW)
+        home = MemoryLedger()                                            # the fantasy world's own ledger
+        out = export(MAGE, FANTASY, self.keys.fantasy, MIST, ledger=home)
         visiting = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), now=NOW)
         self.assertEqual(visiting.suspended, {"elemental_magic": 810})
         self.assertEqual(visiting.report["suspended"], {"elemental_magic": "suspended by this world's rules"})
@@ -449,10 +462,9 @@ class RoundTripTests(unittest.TestCase):
         self.assertFalse(visiting.report["returned_home"])
         self.assertNotIn("glide", json.dumps(visiting.character["skills"]))     # native snapshot not used elsewhere
 
-        back = export_avatar(visiting.character, MIST, self.keys.mist, now=NOW)
+        back = export(visiting.character, MIST, self.keys.mist, FANTASY)
         self.assertEqual(back["suspended_skills"], {"elemental_magic": 810})
         self.assertEqual(back["home"], out["home"])                      # carried unread
-        home = MemoryLedger()
         result = import_avatar(back, FANTASY, self.keys.trust, home, now=NOW)
         self.assertTrue(result.report["returned_home"])
         self.assertEqual(result.character["skills"], MAGE["skills"])     # as it left, glide included
@@ -463,52 +475,52 @@ class RoundTripTests(unittest.TestCase):
     def test_a_suspended_domain_wakes_in_a_world_that_has_it(self):
         key = generate_key("st-main", "k1")
         trust = parse_trust_list({"nexus_trust": 1, "keys": [key.trust_entry(["steel-tower"])]})
-        packet = export_avatar({**MAGE, "skills": {"one_handed_sword": 900}, "suspended_skills":
-                                {"elemental_magic": 640}}, TOWER, key, now=NOW)
+        packet = export({**MAGE, "skills": {"one_handed_sword": 900}, "suspended_skills": {"elemental_magic": 640}},
+                        TOWER, key, FANTASY)
         woken = import_avatar(packet, FANTASY, trust, MemoryLedger(), now=NOW)
         self.assertEqual(woken.character["skills"], {"melee_blade": 855, "elemental_magic": 640})
         self.assertEqual(woken.suspended, {})
 
     def test_a_home_snapshot_edited_on_the_way_is_not_restored(self):
-        out = export_avatar(MAGE, FANTASY, self.keys.fantasy, now=NOW)
+        home = MemoryLedger()
+        out = export(MAGE, FANTASY, self.keys.fantasy, MIST, ledger=home)
         visiting = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), now=NOW)
         forged = copy.deepcopy(visiting.character)
         forged["home"]["native_skills"]["elemental_magic"] = 1000            # the visited world lies about home
-        back = export_avatar(forged, MIST, self.keys.mist, now=NOW)
-        result = import_avatar(back, FANTASY, self.keys.trust, MemoryLedger(), now=NOW)
+        back = export(forged, MIST, self.keys.mist, FANTASY)
+        result = import_avatar(back, FANTASY, self.keys.trust, home, now=NOW)
         self.assertFalse(result.report["returned_home"])
         self.assertIn("signature does not match", result.report["home"])
         self.assertEqual(result.character["skills"]["elemental_magic"], 810)  # converted, not the forged 1000
 
     def test_a_home_snapshot_is_restored_once(self):
-        out = export_avatar(MAGE, FANTASY, self.keys.fantasy, now=NOW)
-        visiting = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), now=NOW)
         home = MemoryLedger()
-        first = import_avatar(export_avatar(visiting.character, MIST, self.keys.mist, now=NOW), FANTASY,
+        out = export(MAGE, FANTASY, self.keys.fantasy, MIST, ledger=home)
+        visiting = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), now=NOW)
+        first = import_avatar(export(visiting.character, MIST, self.keys.mist, FANTASY), FANTASY,
                               self.keys.trust, home, now=NOW)
-        second = import_avatar(export_avatar(visiting.character, MIST, self.keys.mist, now=NOW), FANTASY,
+        second = import_avatar(export(visiting.character, MIST, self.keys.mist, FANTASY), FANTASY,
                                self.keys.trust, home, now=NOW)
         self.assertTrue(first.report["returned_home"])
         self.assertFalse(second.report["returned_home"])
         self.assertIn("already restored", second.report["home"])
 
     def test_currency_and_exclusive_items_stay_and_their_vault_is_named(self):
-        out = export_avatar(MAGE, FANTASY, self.keys.fantasy, vault_ref="vault/wr/0042", now=NOW)
+        out = export(MAGE, FANTASY, self.keys.fantasy, MIST, vault_ref="vault/wr/0042")
         result = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), now=NOW)
         for key in ("currency", "inventory", "quests"):
             self.assertNotIn(key, out)
             self.assertNotIn(key, result.character)
-        self.assertEqual(result.report["vault"], {"origin_vault_ref": "vault/wr/0042",
-                                                  "home_vault_ref": "vault/wr/0042"})
+        self.assertEqual(result.report["vault"], {"origin_vault_ref": "vault/wr/0042"})   # home's: not read here
         self.assertEqual(result.report["not_transferred"], ["currency", "world_exclusive_items"])
-        onward = export_avatar(result.character, MIST, self.keys.mist, vault_ref="vault/mw/7", now=NOW)
+        onward = export(result.character, MIST, self.keys.mist, FANTASY, vault_ref="vault/mw/7")
         self.assertEqual(onward["origin_vault_ref"], "vault/mw/7")
         self.assertEqual(onward["home"]["origin_vault_ref"], "vault/wr/0042")
 
     def test_appearance_crosses_and_a_value_out_of_range_is_clamped_with_its_original_kept(self):
         tall = {**MAGE, "appearance": {"height_cm": 230, "proportions": {"leg_length": 1.35, "head": 1.0},
                                        "appearance_ref": "humanoid:tall"}}
-        out = export_avatar(tall, FANTASY, self.keys.fantasy, now=NOW)
+        out = export(tall, FANTASY, self.keys.fantasy, MIST)
         visiting = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), now=NOW)
         self.assertEqual(visiting.character["appearance"], {"height_cm": 210,
                                                             "proportions": {"head": 1, "leg_length": 1.25},
@@ -516,12 +528,12 @@ class RoundTripTests(unittest.TestCase):
         self.assertEqual(visiting.character["appearance_original"], {"height_cm": 230,
                                                                      "proportions": {"leg_length": 1.35}})
         self.assertEqual(visiting.report["appearance_clamped"]["height_cm"], {"original": 230, "applied": 210})
-        onward = export_avatar(visiting.character, MIST, self.keys.mist, now=NOW)
+        onward = export(visiting.character, MIST, self.keys.mist, FANTASY)
         self.assertEqual(onward["appearance"], tall["appearance"])          # the next world sees the original
         home = import_avatar(onward, FANTASY, self.keys.trust, MemoryLedger(), now=NOW)
         self.assertEqual(home.character["appearance"], tall["appearance"])
         self.assertNotIn("appearance_original", home.character)
-        plain = import_avatar(export_avatar(MAGE, FANTASY, self.keys.fantasy, now=NOW), MIST, self.keys.trust,
+        plain = import_avatar(export(MAGE, FANTASY, self.keys.fantasy, MIST), MIST, self.keys.trust,
                               MemoryLedger(), now=NOW)
         self.assertEqual(plain.character["appearance"], MAGE["appearance"])  # in range: unchanged
         self.assertEqual(plain.report["appearance_clamped"], {})
@@ -533,7 +545,7 @@ class RoundTripTests(unittest.TestCase):
 class BoundedInputTests(unittest.TestCase):
     def setUp(self):
         self.keys = Keys()
-        self.packet = export_avatar(MAGE, FANTASY, self.keys.fantasy, now=NOW)
+        self.packet = export(MAGE, FANTASY, self.keys.fantasy, MIST)
 
     def test_out_of_range_values_are_refused(self):
         cases = [
@@ -571,13 +583,13 @@ class BoundedInputTests(unittest.TestCase):
     def test_an_oversized_home_snapshot_or_character_is_refused(self):
         huge = {**MAGE, "skills": {f"skill_{i}": 1000 for i in range(513)}}
         with self.assertRaises(NexusError):
-            export_avatar(huge, FANTASY, self.keys.fantasy, now=NOW)
+            export(huge, FANTASY, self.keys.fantasy, MIST)
         for bad in ({**MAGE, "display_name": "x" * 49}, {**MAGE, "appearance": {"height_cm": float("nan"),
                                                                                 "proportions": {}}},
                     {**MAGE, "skills": {"elemental_magic": 10**20}}, {**MAGE, "avatar_id": "../x"}, []):
             with self.subTest(bad=str(bad)[:40]):
                 with self.assertRaises(NexusError):
-                    export_avatar(bad, FANTASY, self.keys.fantasy, now=NOW)
+                    export(bad, FANTASY, self.keys.fantasy, MIST)
 
 
 # --------------------------------------------------------------------------------------------------- fail closed
@@ -587,7 +599,7 @@ class FailClosedTests(unittest.TestCase):
         signed = None
         if SIGNING:
             keys = Keys()
-            signed = export_avatar(MAGE, FANTASY, keys.fantasy, now=NOW)
+            signed = export(MAGE, FANTASY, keys.fantasy, MIST)
             key = keys.fantasy
         with no_cryptography():
             self.assertFalse(signing_available())
@@ -602,7 +614,7 @@ class FailClosedTests(unittest.TestCase):
                 with self.assertRaises(SigningUnavailable):
                     import_avatar(signed, MIST, keys.trust, MemoryLedger(), now=NOW)
                 with self.assertRaises(SigningUnavailable):
-                    export_avatar(MAGE, FANTASY, key, now=NOW)
+                    export(MAGE, FANTASY, key, MIST)
                 with tempfile.TemporaryDirectory() as tmp:
                     path = Path(tmp) / "p.json"
                     path.write_text(json.dumps(signed), encoding="utf-8")
@@ -613,7 +625,7 @@ class FailClosedTests(unittest.TestCase):
             self.assertEqual((code, out), (2, ""))
             self.assertIn("cryptography", err)
             # an unsigned packet still needs development mode, and it verifies nothing
-            unsigned = export_avatar(MAGE, FANTASY, None, unsigned=True, now=NOW)
+            unsigned = export(MAGE, FANTASY, None, MIST, unsigned=True)
             with self.assertRaises(ImportRefused):
                 verify_packet(unsigned, None, now=NOW)
 
@@ -652,8 +664,10 @@ class CommandLineTests(unittest.TestCase):
         trust.write_text(out, encoding="utf-8")
         character = self.tmp / "character.json"
         character.write_text(json.dumps(MAGE), encoding="utf-8")
+        ledger = self.tmp / "ledger"                      # this deployment's: its home snapshots and its imports
         code, packet_text, err = seed("nexus", "export", str(character), "--pack", str(EXAMPLE), "--key",
-                                      str(keys / "k1.key"), "--expires-in", "2")
+                                      str(keys / "k1.key"), "--ledger", str(ledger), "--target-world",
+                                      "mistweir-example", "--expires-in", "2")
         self.assertEqual(code, 0, err)
         packet = self.tmp / "packet.json"
         packet.write_text(packet_text, encoding="utf-8")
@@ -661,10 +675,13 @@ class CommandLineTests(unittest.TestCase):
         code, out, err = seed("nexus", "verify", str(packet), "--trust", str(trust))
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)["trust"], "signed")
+        self.assertEqual(json.loads(out)["target"], {"world_id": "mistweir-example"})
+        code, out, err = seed("nexus", "verify", str(packet), "--trust", str(trust), "--world", "winged-realm")
+        self.assertEqual(code, 1)
+        self.assertIn("refused (wrong_target)", err)
         code, out, err = seed("nexus", "verify", str(packet))
         self.assertEqual(code, 1)
         self.assertIn("refused (no_trust_list)", err)
-        ledger = self.tmp / "ledger"
         code, out, err = seed("nexus", "import", str(packet), "--pack", str(EXAMPLE), "--trust", str(trust),
                               "--ledger", str(ledger))
         self.assertEqual(code, 0, err)
@@ -688,7 +705,8 @@ class CommandLineTests(unittest.TestCase):
         os.chmod(keys / "k1.key", 0o644)
         character = self.tmp / "character.json"
         character.write_text(json.dumps(MAGE), encoding="utf-8")
-        code, out, err = seed("nexus", "export", str(character), "--pack", str(EXAMPLE), "--key", str(keys / "k1.key"))
+        code, out, err = seed("nexus", "export", str(character), "--pack", str(EXAMPLE), "--key", str(keys / "k1.key"),
+                              "--ledger", str(self.tmp / "ledger"), "--target-world", "winged-realm")
         self.assertEqual((code, out), (2, ""))
         self.assertIn("not private", err)
 
@@ -699,7 +717,12 @@ class CommandLineTests(unittest.TestCase):
                      ["nexus", "export", str(character), "--pack", str(EXAMPLE), "--unsigned", "--key", "k"],
                      ["nexus", "--test", "verify", "x.json"],
                      ["nexus", "keygen", "--keys", "k", "--deployment", "../x", "--world", "w"],
-                     ["nexus", "export", str(character), "--pack", str(EXAMPLE), "--unsigned", "--expires-in", "-1"]):
+                     ["nexus", "export", str(character), "--pack", str(EXAMPLE), "--unsigned", "--expires-in", "-1",
+                      "--target-world", "w"],
+                     ["nexus", "export", str(character), "--pack", str(EXAMPLE), "--unsigned", "--expires-in", "721",
+                      "--target-world", "w"],
+                     ["nexus", "export", str(character), "--pack", str(EXAMPLE), "--unsigned", "--target-world", "../w"],
+                     ["nexus", "verify", "x.json", "--deployment", "d"]):
             with self.subTest(argv):
                 self.assertEqual(seed(*argv)[0], 2)
 
@@ -707,6 +730,509 @@ class CommandLineTests(unittest.TestCase):
         code, out, _ = seed("nexus", "--test")
         self.assertEqual(code, 0)
         self.assertIn("PASSED", out)
+
+
+# --------------------------------------------------------------------------------------------------- review 1: M1
+
+@NEEDS_SIGNING
+class TargetTests(unittest.TestCase):
+    """A packet is for one world (and, when named, one deployment); it expires within 30 days."""
+
+    def setUp(self):
+        self.keys = Keys()
+        self.tower_trust = parse_trust_list({"nexus_trust": 1, "keys": [self.keys.fantasy.trust_entry(["winged-realm"])]})
+
+    def test_a_packet_imported_by_its_target_is_refused_by_another_world_that_trusts_the_same_key(self):
+        packet = export(MAGE, FANTASY, self.keys.fantasy, MIST)
+        self.assertEqual(packet["target"], {"world_id": "mistweir-example"})
+        import_avatar(packet, MIST, self.keys.trust, MemoryLedger(), now=NOW)            # its target takes it
+        other = MemoryLedger()
+        with self.assertRaises(ImportRefused) as caught:                                 # a second world does not
+            import_avatar(packet, TOWER, self.tower_trust, other, now=NOW)
+        self.assertEqual(caught.exception.reason, "wrong_target")
+        self.assertIn("for world mistweir-example, not steel-tower", str(caught.exception))
+        self.assertEqual(other.entries, [])                                              # a refusal records nothing
+
+    def test_a_packet_for_one_deployment_is_refused_by_the_others(self):
+        packet = export(MAGE, FANTASY, self.keys.fantasy, MIST, target_deployment="mw-a")
+        self.assertEqual(packet["target"], {"world_id": "mistweir-example", "deployment_id": "mw-a"})
+        for deployment in ("mw-b", None):
+            with self.subTest(deployment=deployment):
+                with self.assertRaises(ImportRefused) as caught:
+                    import_avatar(packet, MIST, self.keys.trust, MemoryLedger(), deployment_id=deployment, now=NOW)
+                self.assertEqual(caught.exception.reason, "wrong_target")
+        import_avatar(packet, MIST, self.keys.trust, MemoryLedger(), deployment_id="mw-a", now=NOW)
+        verify_packet(packet, self.keys.trust, now=NOW)                  # no world asked for: the check is not made
+
+    def test_the_target_is_covered_by_the_signature(self):
+        packet = export(MAGE, FANTASY, self.keys.fantasy, MIST)
+        edited = copy.deepcopy(packet)
+        edited["target"]["world_id"] = "steel-tower"
+        edited["integrity"] = integrity_of(edited)
+        with self.assertRaises(ImportRefused) as caught:
+            import_avatar(edited, TOWER, self.tower_trust, MemoryLedger(), now=NOW)
+        self.assertEqual(caught.exception.reason, "bad_signature")
+        for bad in ({}, {"world_id": "../x"}, {"world_id": "w", "extra": 1}, {"world_id": "w", "deployment_id": ""}):
+            with self.subTest(target=bad):
+                edited = copy.deepcopy(packet)
+                edited["target"] = bad
+                with self.assertRaises(PacketError):
+                    check_packet_v2(edited)
+        with self.assertRaises(NexusError):
+            export(MAGE, FANTASY, self.keys.fantasy, "../elsewhere")
+
+    def test_expiry_is_required_defaults_to_seven_days_and_is_at_most_thirty(self):
+        packet = export(MAGE, FANTASY, self.keys.fantasy, MIST)
+        self.assertEqual(packet["exported_at"], "2026-12-19T03:00:00Z")
+        self.assertEqual(packet["expires_at"], "2026-12-26T03:00:00Z")                   # DEFAULT_LIFETIME
+        self.assertEqual(export(MAGE, FANTASY, self.keys.fantasy, MIST, expires_in=timedelta(days=30))["expires_at"],
+                         "2027-01-18T03:00:00Z")
+        for lifetime in (timedelta(days=30, seconds=1), timedelta(0), timedelta(hours=-1)):
+            with self.subTest(lifetime=lifetime):
+                with self.assertRaises(NexusError):
+                    export(MAGE, FANTASY, self.keys.fantasy, MIST, expires_in=lifetime)
+        without = {k: v for k, v in packet.items() if k not in ("expires_at", "signature")}
+        without["integrity"] = integrity_of(without)
+        with self.assertRaises(ImportRefused) as caught:
+            verify_packet(sign_packet(without, self.keys.fantasy), self.keys.trust, now=NOW)
+        self.assertEqual(caught.exception.reason, "invalid")
+        self.assertIn("missing expires_at", str(caught.exception))
+        too_long = {k: v for k, v in packet.items() if k != "signature"}                # signed by a trusted key,
+        too_long["expires_at"] = "2027-01-18T03:00:01Z"                                  # but 30 days and a second
+        too_long["integrity"] = integrity_of(too_long)
+        with self.assertRaises(ImportRefused) as caught:
+            verify_packet(sign_packet(too_long, self.keys.fantasy), self.keys.trust, now=NOW)
+        self.assertEqual(caught.exception.reason, "invalid")
+        self.assertIn("at most 30 days", str(caught.exception))
+        with self.assertRaises(ImportRefused) as caught:
+            verify_packet(packet, self.keys.trust, now=NOW + timedelta(days=7))
+        self.assertEqual(caught.exception.reason, "expired")
+
+
+# --------------------------------------------------------------------------------------------------- review 1: M2
+
+@NEEDS_SIGNING
+class HomeSnapshotTests(unittest.TestCase):
+    """Only the latest snapshot the home world's ledger recorded for an avatar is restored, once."""
+
+    def setUp(self):
+        self.keys = Keys()
+        self.home = MemoryLedger()                     # the fantasy world's ledger: its home seals and its imports
+
+    def leave_and_come_back(self, character, at):
+        """`character` leaves the fantasy world at `at` (a snapshot sealed and recorded), visits the example world,
+        and comes back: the packet that brings it home."""
+        out = export(character, FANTASY, self.keys.fantasy, MIST, ledger=self.home, now=at)
+        visiting = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), now=at)
+        return export(visiting.character, MIST, self.keys.mist, FANTASY, now=at)
+
+    def test_an_older_snapshot_cannot_roll_the_avatar_back(self):
+        strong = {**MAGE, "skills": {**MAGE["skills"], "elemental_magic": 900}}
+        weak = {**MAGE, "skills": {**MAGE["skills"], "elemental_magic": 100}}
+        back_s1 = self.leave_and_come_back(strong, NOW)                         # S1: sealed at 900
+        back_s2 = self.leave_and_come_back(weak, NOW + timedelta(minutes=1))    # S2: sealed later at 100
+        later = NOW + timedelta(minutes=2)
+        second = import_avatar(back_s2, FANTASY, self.keys.trust, self.home, now=later)
+        self.assertTrue(second.report["returned_home"])
+        self.assertEqual(second.character["skills"]["elemental_magic"], 100)
+        first = import_avatar(back_s1, FANTASY, self.keys.trust, self.home, now=later)  # S2, then S1: S1 not used
+        self.assertFalse(first.report["returned_home"])
+        self.assertIn("not the latest one", first.report["home"])
+        self.assertNotIn("glide", first.character["skills"])                    # converted, not the native 900 set
+
+    def test_the_older_snapshot_is_refused_in_either_order(self):
+        back_s1 = self.leave_and_come_back(MAGE, NOW)
+        back_s2 = self.leave_and_come_back(MAGE, NOW + timedelta(minutes=1))
+        later = NOW + timedelta(minutes=2)
+        first = import_avatar(back_s1, FANTASY, self.keys.trust, self.home, now=later)
+        self.assertFalse(first.report["returned_home"])
+        self.assertIn("not the latest one", first.report["home"])
+        self.assertTrue(import_avatar(back_s2, FANTASY, self.keys.trust, self.home, now=later).report["returned_home"])
+
+    def test_a_snapshot_this_ledger_did_not_record_is_not_restored(self):
+        back = self.leave_and_come_back(MAGE, NOW)
+        result = import_avatar(back, FANTASY, self.keys.trust, MemoryLedger(), now=NOW)   # another deployment's ledger
+        self.assertFalse(result.report["returned_home"])
+        self.assertIn("no record of sealing", result.report["home"])
+
+    def test_a_signed_export_at_home_needs_the_ledger(self):
+        with self.assertRaises(NexusError) as caught:
+            export_avatar(MAGE, FANTASY, self.keys.fantasy, target_world="mistweir-example", now=NOW)
+        self.assertIn("ledger", str(caught.exception))
+        visiting = import_avatar(export(MAGE, FANTASY, self.keys.fantasy, MIST), MIST, self.keys.trust,
+                                 MemoryLedger(), now=NOW)
+        export_avatar(visiting.character, MIST, self.keys.mist, target_world="winged-realm", now=NOW)  # no seal: none
+        sealed = [e for e in self.home.entries if e.get("event") == "home_sealed"]
+        self.assertEqual(sealed, [])
+        self.leave_and_come_back(MAGE, NOW)
+        sealed = [e for e in self.home.entries if e.get("event") == "home_sealed"]
+        self.assertEqual(len(sealed), 1)
+        self.assertEqual(sealed[0]["avatar_id"], "sylph_07")
+        self.assertNotIn("packet_id", sealed[0])            # the outgoing packet is not one this ledger imported
+
+    def test_a_home_block_sealed_after_the_packet_carrying_it_is_invalid(self):
+        packet = export(MAGE, FANTASY, self.keys.fantasy, MIST)
+        edited = copy.deepcopy(packet)
+        edited["home"]["sealed_at"] = "2026-12-19T03:05:01Z"         # exported_at + 5 minutes + 1 second
+        with self.assertRaises(PacketError) as caught:
+            check_packet_v2(edited)
+        self.assertIn("sealed_at must not come after exported_at", str(caught.exception))
+        edited["home"]["sealed_at"] = "2026-12-19T03:05:00Z"         # within the skew: well formed
+        check_packet_v2(edited)
+
+    def test_another_trusted_world_can_use_up_the_snapshot_but_not_read_a_different_one(self):
+        """The known limit (NEXUS_PROTOCOL.md): a world the home trusts and the avatar visited holds the sealed block
+        and may send it home first. The home restores it once, as it would for the avatar (no skill is gained), and
+        the ledger names who sent it; the avatar's own return is then converted."""
+        out = export(MAGE, FANTASY, self.keys.fantasy, MIST, ledger=self.home)
+        visiting = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), now=NOW)
+        early = import_avatar(export(visiting.character, MIST, self.keys.mist, FANTASY), FANTASY, self.keys.trust,
+                              self.home, now=NOW)
+        self.assertTrue(early.report["returned_home"])
+        self.assertEqual(early.character["skills"], MAGE["skills"])              # what it left with, no more
+        restored = [e for e in self.home.entries if "home_snapshot_id" in e]
+        self.assertEqual(restored[0]["origin_world"], "mistweir-example")
+        late = import_avatar(export(visiting.character, MIST, self.keys.mist, FANTASY), FANTASY, self.keys.trust,
+                             self.home, now=NOW)
+        self.assertFalse(late.report["returned_home"])
+        self.assertIn("already restored", late.report["home"])
+
+
+# --------------------------------------------------------------------------------------------------- review 1: MINOR
+
+class StrictFormTests(unittest.TestCase):
+    """MINOR 1-4 and 9: one written form for a time, a signature and a key; no invisible text; signing prefixes."""
+
+    def test_a_time_takes_ascii_digits_only(self):
+        from theseed.nexus.packet import parse_time
+        self.assertEqual(parse_time("2026-12-19T03:00:00Z", "t"), NOW)
+        for bad in ("\uff12\uff10\uff12\uff16-12-19T03:00:00Z",          # full-width digits
+                    "2026-12-19T03:00:0\u0660Z",                          # an Arabic-Indic zero
+                    "2026-12-19T03:00:00", "2026-12-19 03:00:00Z"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(PacketError):
+                    parse_time(bad, "t")
+
+    def test_text_with_bidi_zero_width_or_line_separators_is_refused(self):
+        from theseed.nexus.packet import _clean_text
+        for bad in ("Ae\u202eria", "Ae\u200bria", "Ae\u2028ria", "Ae\u2029ria", "\ufeffAeria", "Ae\u2066ria",
+                    "Ae\u00adria", "Ae\u2060ria", "Ae\x85ria", "Ae\x1bria", "\u200b", "\u3164", " "):
+            with self.subTest(bad=repr(bad)):
+                with self.assertRaises(PacketError):
+                    _clean_text(bad, "display_name", 48)
+                with self.assertRaises(NexusError):
+                    check_character({**MAGE, "display_name": bad})
+                with self.assertRaises(NexusError):
+                    check_character({**MAGE, "titles": [bad]})
+        for good in ("\u9727\u5830\u306e\u30a2\u30a8\u30ea\u30a2", "Aeria the Wind",
+                     "\U0001f469\u200d\U0001f680",                     # an emoji sequence: the joiner is allowed
+                     "\u0645\u0631\u062d\u0628\u0627", "Zo\u00eb", "Aeria\u00a0II"):
+            with self.subTest(good=good):
+                self.assertEqual(_clean_text(good, "display_name", 48), good)
+
+    def test_a_float_has_no_exponent_form(self):
+        self.assertEqual(canonical_bytes(0.0001), b"0.0001")
+        self.assertEqual(canonical_bytes(123456789012345.5), b"123456789012345.5")
+        for value in (1e-5, 9.99e-5, 1e15 + 0.5):
+            with self.subTest(value=value):
+                with self.assertRaises(CanonicalError):
+                    canonical_bytes(value)
+        for value in (0.0001, 0.00012345, 0.5, 1.25, 174.5, 9999.999, 123456789012345.5):
+            self.assertNotIn(b"e", canonical_bytes(value))
+
+    @NEEDS_SIGNING
+    def test_a_signature_or_a_key_has_one_base64_form(self):
+        keys = Keys()
+        packet = export(MAGE, FANTASY, keys.fantasy, MIST)
+        value = packet["signature"]["value"]
+        self.assertIn(value[-3], "AQgw")
+        other = {"A": "B", "Q": "R", "g": "h", "w": "x"}[value[-3]]       # the same 64 bytes, another spelling
+        self.assertEqual(base64.b64decode(value[:-3] + other + "=="), base64.b64decode(value))
+        edited = copy.deepcopy(packet)
+        edited["signature"]["value"] = value[:-3] + other + "=="
+        with self.assertRaises(PacketError):
+            check_packet_v2(edited)
+        entry = keys.fantasy.trust_entry(["winged-realm"])
+        public = entry["public_key"]
+        bits = "AEIMQUYcgkosw048"
+        self.assertIn(public[-2], bits)
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        spelled = public[:-2] + alphabet[alphabet.index(public[-2]) + 1] + "="     # same 32 bytes, non-zero pad bits
+        self.assertEqual(base64.b64decode(spelled), base64.b64decode(public))
+        with self.assertRaises(NexusTrustError):
+            parse_trust_list({"nexus_trust": 1, "keys": [{**entry, "public_key": spelled}]})
+
+    @NEEDS_SIGNING
+    def test_packet_signatures_and_home_seals_are_made_over_different_prefixes(self):
+        from theseed.nexus.packet import (HOME_SIGNING_PREFIX, PACKET_SIGNING_PREFIX, home_signing_bytes,
+                                          signing_bytes)
+        keys = Keys()
+        packet = export(MAGE, FANTASY, keys.fantasy, MIST)
+        self.assertTrue(signing_bytes(packet).startswith(PACKET_SIGNING_PREFIX))
+        self.assertTrue(home_signing_bytes(packet["home"]).startswith(HOME_SIGNING_PREFIX))
+        self.assertNotEqual(PACKET_SIGNING_PREFIX, HOME_SIGNING_PREFIX)
+        body = {k: v for k, v in packet.items() if k != "signature"}
+        bare = {**body, "signature": {"alg": "ed25519", "value": keys.fantasy.sign(canonical_bytes(body))}}
+        with self.assertRaises(ImportRefused) as caught:                 # signed without the prefix: refused
+            verify_packet(bare, keys.trust, now=NOW)
+        self.assertEqual(caught.exception.reason, "bad_signature")
+        home = packet["home"]                                            # a seal's bytes never verify as a packet's
+        as_packet = {**body, "signature": {"alg": "ed25519", "value": home["seal"]["value"]}}
+        with self.assertRaises(ImportRefused):
+            verify_packet(as_packet, keys.trust, now=NOW)
+
+
+class LedgerTests(unittest.TestCase):
+    """MINOR 5 and 8: the ledger forgets what expired, stays bounded, and a MemoryLedger is one step per thread."""
+
+    @NEEDS_SIGNING
+    def test_expired_imports_are_pruned_so_the_ledger_does_not_fill(self):
+        keys = Keys()
+        ledger = MemoryLedger()
+        first = export(MAGE, FANTASY, keys.fantasy, MIST, expires_in=timedelta(hours=1))
+        import_avatar(first, MIST, keys.trust, ledger, now=NOW)
+        self.assertEqual([e["packet_id"] for e in ledger.entries], [first["packet_id"]])
+        later = NOW + timedelta(hours=1) + timedelta(days=1)                 # expired, and the grace day gone
+        second = export(MAGE, FANTASY, keys.fantasy, MIST, now=later)
+        import_avatar(second, MIST, keys.trust, ledger, now=later + timedelta(seconds=1))
+        self.assertEqual([e["packet_id"] for e in ledger.entries], [second["packet_id"]])
+        with self.assertRaises(ImportRefused) as caught:                      # the forgotten one is still refused
+            import_avatar(first, MIST, keys.trust, ledger, now=later)
+        self.assertEqual(caught.exception.reason, "expired")
+
+    def test_pruning_keeps_the_latest_home_event_of_every_avatar(self):
+        from theseed.nexus.exchange import prune_entries
+        old = "2026-01-01T00:00:00Z"
+        entries = [
+            {"event": "home_sealed", "avatar_id": "aaa", "snapshot_id": "s1"},               # superseded by s2
+            {"event": "home_sealed", "avatar_id": "aaa", "snapshot_id": "s2"},               # superseded: restored
+            {"event": "import", "avatar_id": "aaa", "packet_id": "p1", "expires_at": old,
+             "home_snapshot_id": "s2"},                                                       # latest: kept, expired
+            {"event": "home_sealed", "avatar_id": "bbb", "snapshot_id": "s3"},               # latest: kept
+            {"event": "import", "avatar_id": "ccc", "packet_id": "p2", "expires_at": old},    # expired: dropped
+            {"event": "import", "avatar_id": "ccc", "packet_id": "p3", "expires_at": "2026-12-19T00:00:00Z"},  # grace
+            {"legacy_integrity": "sha256:x", "avatar_id": "ddd"},                             # no expiry: kept
+        ]
+        kept = prune_entries(entries, NOW)
+        self.assertEqual(kept, [entries[2], entries[3], entries[5], entries[6]])
+
+    @NEEDS_SIGNING
+    def test_the_file_ledger_is_rewritten_without_what_was_pruned(self):
+        keys = Keys()
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "ledger"
+            for hour in range(3):
+                at = NOW + timedelta(hours=hour)
+                import_avatar(export(MAGE, FANTASY, keys.fantasy, MIST, expires_in=timedelta(hours=1), now=at),
+                              MIST, keys.trust, FileLedger(directory), now=at)
+            path = directory / "nexus-imports.jsonl"
+            self.assertEqual(len(path.read_text(encoding="utf-8").splitlines()), 3)
+            later = NOW + timedelta(days=3)
+            last = export(MAGE, FANTASY, keys.fantasy, MIST, now=later)
+            import_avatar(last, MIST, keys.trust, FileLedger(directory), now=later)
+            lines = path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual([json.loads(line)["packet_id"] for line in lines], [last["packet_id"]])
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            with self.assertRaises(ImportRefused):
+                import_avatar(last, MIST, keys.trust, FileLedger(directory), now=later)
+
+    @NEEDS_SIGNING
+    def test_a_memory_ledger_shared_by_threads_takes_a_packet_once(self):
+        import threading
+        keys = Keys()
+        packet = export(MAGE, FANTASY, keys.fantasy, MIST)
+        ledger = MemoryLedger()
+        outcomes: list[str] = []
+        start = threading.Barrier(8)
+
+        def take():
+            start.wait()
+            try:
+                import_avatar(packet, MIST, keys.trust, ledger, now=NOW)
+                outcomes.append("taken")
+            except ImportRefused as exc:
+                outcomes.append(exc.reason)
+        threads = [threading.Thread(target=take) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(sorted(outcomes), ["replay"] * 7 + ["taken"])
+        self.assertEqual(len(ledger.entries), 1)
+
+
+class FormatTests(unittest.TestCase):
+    """MINOR 8 and 12: a format number is an integer, and a time without a zone is refused."""
+
+    def test_true_is_not_format_1(self):
+        for value in (True, 1.0, "1"):
+            with self.subTest(value=value):
+                with self.assertRaises(NexusTrustError):
+                    parse_trust_list({"nexus_trust": value, "keys": []})
+        parse_trust_list({"nexus_trust": 1, "keys": []})
+        from theseed.nexus.trust import key_from_file_bytes
+        doc = {"nexus_key": True, "algorithm": "ed25519", "deployment_id": "d", "key_id": "k",
+               "private_key": base64.b64encode(bytes(32)).decode(), "public_key": "x"}
+        with self.assertRaises(NexusTrustError) as caught:
+            key_from_file_bytes(json.dumps(doc).encode())
+        self.assertIn("nexus_key: 1", str(caught.exception))
+
+    def test_a_naive_now_is_refused(self):
+        naive = datetime(2026, 12, 19, 3, 0, 0)
+        with self.assertRaises(NexusError):
+            export_avatar(MAGE, FANTASY, None, target_world="w", unsigned=True, now=naive)
+        unsigned = export(MAGE, FANTASY, None, MIST, unsigned=True)
+        with self.assertRaises(NexusError):
+            verify_packet(unsigned, None, allow_unsigned=True, now=naive)
+        with self.assertRaises(NexusError):
+            import_avatar(unsigned, MIST, None, MemoryLedger(), allow_unsigned=True, now=naive)
+        taipei = timezone(timedelta(hours=8))
+        verify_packet(unsigned, None, allow_unsigned=True, now=datetime(2026, 12, 19, 11, 0, 0, tzinfo=taipei))
+
+
+class LazyProfileTests(unittest.TestCase):
+    """MINOR 11: importing the package reads no profile; a damaged one fails only what uses it."""
+
+    def test_a_broken_profiles_directory_does_not_break_the_import(self):
+        import importlib
+        from theseed.nexus import profiles
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "domains.yaml").write_text("nexus_domains: [unclosed\n", encoding="utf-8")
+            try:
+                with mock.patch.object(profiles, "default_dir", lambda: Path(tmp)):
+                    importlib.reload(legacy)                       # what importing the package runs: nothing read
+                    with self.assertRaises(ProfileError):
+                        legacy.WORLD_PROFILES
+                    import theseed.nexus as package
+                    with self.assertRaises(ProfileError):
+                        package.WORLD_PROFILES
+                    from theseed.nexus.rules import AvatarError, check_target
+                    with self.assertRaises((ProfileError, AvatarError)):
+                        check_target("winged_fantasy_realm")
+            finally:
+                importlib.reload(legacy)
+        self.assertIn("winged_fantasy_realm", legacy.WORLD_PROFILES)
+
+    def test_importing_the_package_in_a_fresh_interpreter_builds_no_v1_target(self):
+        code = ("import sys; sys.path[:0] = %r\n"
+                "import theseed.nexus, theseed.nexus.convert as c, theseed.pack.auditing\n"
+                "print(c._built is None)\n"
+                "theseed.nexus.WORLD_PROFILES\n"
+                "print(c._built is None)\n") % [str(p) for p in sorted(HERE.parent.glob("*/src"), reverse=True)]
+        import subprocess
+        out = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.split(), ["True", "False"])
+
+
+@NEEDS_SIGNING
+class CommandLineFixTests(unittest.TestCase):
+    """MINOR 6, 7 and 8 on the command line; M1 and M2 through it."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.character = self.tmp / "character.json"
+        self.character.write_text(json.dumps(MAGE), encoding="utf-8")
+
+    def keygen(self, keys: Path, key_id: str = "k1", world: str = "mistweir-example") -> tuple[int, str, str]:
+        return seed("nexus", "keygen", "--keys", str(keys), "--deployment", "mw-main", "--key-id", key_id,
+                    "--world", world)
+
+    def test_a_system_error_is_one_line_and_exit_3(self):
+        keys = self.tmp / "keys"
+        code, trust_text, err = self.keygen(keys)
+        self.assertEqual(code, 0, err)
+        trust = self.tmp / "trust.yaml"
+        trust.write_text(trust_text, encoding="utf-8")
+        code, packet_text, err = seed("nexus", "export", str(self.character), "--pack", str(EXAMPLE), "--key",
+                                      str(keys / "k1.key"), "--ledger", str(self.tmp / "ledger"),
+                                      "--target-world", "mistweir-example")
+        self.assertEqual(code, 0, err)
+        packet = self.tmp / "packet.json"
+        packet.write_text(packet_text, encoding="utf-8")
+        from theseed.fs import SaveRoot
+        timeout = TimeoutError(errno.ETIMEDOUT, "the lock was not obtained in time", "nexus-imports.lock")
+        with mock.patch.object(SaveRoot, "lock", side_effect=timeout):
+            code, out, err = seed("nexus", "import", str(packet), "--pack", str(EXAMPLE), "--trust", str(trust),
+                                  "--ledger", str(self.tmp / "ledger"))
+        self.assertEqual((code, out), (3, ""))
+        self.assertIn("seed nexus import: system error: nexus-imports.lock: the lock was not obtained in time", err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(len(err.strip().splitlines()), 1)
+        with mock.patch.object(SaveRoot, "append", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+            code, out, err = seed("nexus", "import", str(packet), "--pack", str(EXAMPLE), "--trust", str(trust),
+                                  "--ledger", str(self.tmp / "ledger"))
+        self.assertEqual(code, 3)
+        self.assertIn("No space left on device", err)
+        code, out, err = seed("nexus", "import", str(packet), "--pack", str(EXAMPLE), "--trust", str(trust),
+                              "--ledger", str(self.tmp / "ledger"))
+        self.assertEqual(code, 0, err)                                       # nothing was recorded by the failures
+
+    def test_keygen_refuses_an_existing_directory_others_may_use(self):
+        if os.name != "posix":
+            self.skipTest("POSIX permissions")
+        keys = self.tmp / "shared"
+        keys.mkdir()
+        os.chmod(keys, 0o755)
+        code, out, err = self.keygen(keys)
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("is not private", err)
+        self.assertIn("chmod 700", err)
+        self.assertEqual(list(keys.iterdir()), [])                            # nothing written
+        os.chmod(keys, 0o700)
+        self.assertEqual(self.keygen(keys)[0], 0)
+        os.chmod(keys / "k1.key", 0o644)                                        # an existing key: never overwritten
+        code, out, err = self.keygen(keys)
+        self.assertEqual(code, 2)
+        self.assertIn("already in", err)
+
+    def test_a_trust_list_others_may_write_is_not_used(self):
+        if os.name != "posix":
+            self.skipTest("POSIX permissions")
+        keys = self.tmp / "keys"
+        code, trust_text, err = self.keygen(keys)
+        self.assertEqual(code, 0, err)
+        trust = self.tmp / "trust.yaml"
+        trust.write_text(trust_text, encoding="utf-8")
+        code, packet_text, err = seed("nexus", "export", str(self.character), "--pack", str(EXAMPLE), "--key",
+                                      str(keys / "k1.key"), "--ledger", str(self.tmp / "ledger"),
+                                      "--target-world", "mistweir-example")
+        packet = self.tmp / "packet.json"
+        packet.write_text(packet_text, encoding="utf-8")
+        os.chmod(trust, 0o666)
+        code, out, err = seed("nexus", "verify", str(packet), "--trust", str(trust))
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("group or others may write to it", err)
+        os.chmod(trust, 0o644)
+        self.assertEqual(seed("nexus", "verify", str(packet), "--trust", str(trust))[0], 0)
+
+    def test_export_names_its_target_and_another_world_refuses_it(self):
+        keys = self.tmp / "keys"
+        code, trust_text, err = self.keygen(keys)
+        trust = self.tmp / "trust.yaml"
+        trust.write_text(trust_text.replace("[mistweir-example]", "[mistweir-example, other-world]"),
+                         encoding="utf-8")
+        code, packet_text, err = seed("nexus", "export", str(self.character), "--pack", str(EXAMPLE), "--key",
+                                      str(keys / "k1.key"), "--ledger", str(self.tmp / "ledger"),
+                                      "--target-world", "other-world", "--target-deployment", "ow-1")
+        self.assertEqual(code, 0, err)
+        packet = json.loads(packet_text)
+        self.assertEqual(packet["target"], {"world_id": "other-world", "deployment_id": "ow-1"})
+        path = self.tmp / "packet.json"
+        path.write_text(packet_text, encoding="utf-8")
+        code, out, err = seed("nexus", "import", str(path), "--pack", str(EXAMPLE), "--trust", str(trust),
+                              "--ledger", str(self.tmp / "elsewhere"))
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("refused (wrong_target)", err)
+        code, out, err = seed("nexus", "verify", str(path), "--trust", str(trust), "--world", "other-world",
+                              "--deployment", "ow-1")
+        self.assertEqual(code, 0, err)
+        code, out, err = seed("nexus", "export", str(self.character), "--pack", str(EXAMPLE), "--key",
+                              str(keys / "k1.key"), "--target-world", "other-world")       # home, but no ledger
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("ledger", err)
 
 
 if __name__ == "__main__":
