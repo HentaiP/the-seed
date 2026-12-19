@@ -536,20 +536,41 @@ def _read_regular(path, limit: int) -> bytes:
     return _read_open(fd, limit)
 
 
-def read_named(path, *, limit: int) -> bytes:
+class SharedWrite(PermissionError):
+    """What `read_named(..., unshared_write=True)` raises for a file another user may change: owned by someone other than
+    this user or root, or writable by its group or by others (POSIX). Its strerror says which."""
+
+
+def _shared_write(info: os.stat_result) -> str | None:
+    if os.name != "posix":
+        return None
+    if info.st_uid not in (os.geteuid(), 0):
+        return f"it is owned by another user (uid {info.st_uid})"
+    if info.st_mode & 0o022:
+        return f"its group or others may write to it (mode {stat.S_IMODE(info.st_mode):04o})"
+    return None
+
+
+def read_named(path, *, limit: int, unshared_write: bool = False) -> bytes:
     """The bytes of the regular file at `path`, a file the user named (on the command line, like a pack root: its
     owner's word, so a link in the path is followed), at most `limit` of them: OSError EFBIG when it is larger, of which
     no more than `limit + 1` bytes are read. A directory, a FIFO, a device or a socket is refused (OSError EINVAL)
     without waiting on it: the open does not block (nor makes a terminal the controlling one), and the file is checked
     with fstat before a byte is read. So is a path no file can have (`_posix.unspellable`), before anything is
-    opened."""
+    opened. With `unshared_write` the opened file must also be one no other user may change (POSIX: owned by this user
+    or root, no write permission for group or others), or SharedWrite: a file that decides what is trusted (a trust
+    list)."""
     flags = (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
              | NOCTTY)
     fd = os.open(check_spelling(os.fspath(path)), flags)
     chunks, size = [], 0
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
             raise OSError(errno.EINVAL, "not a regular file", os.fspath(path))
+        problem = _shared_write(info) if unshared_write else None
+        if problem:
+            raise SharedWrite(errno.EACCES, problem, os.fspath(path))
         while size <= limit:
             chunk = os.read(fd, min(1 << 20, limit + 1 - size))
             if not chunk:
