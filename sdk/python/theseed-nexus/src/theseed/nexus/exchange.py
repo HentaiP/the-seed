@@ -13,6 +13,8 @@
     skills: {local skill: proficiency}                      # this world's own skills
     suspended_skills: {domain: proficiency}                 # domains this world holds suspended (kept whole)
     home: {...}                                             # the sealed home block it arrived with, carried as it is
+    imported_as_visitor: true                               # a copy of an avatar of this deployment, imported as a
+                                                            # visitor (`as_visitor`): it never seals a home snapshot
 
 Any other key (currency, inventory, quest state...) is never read: it stays in this world, and the packet names where
 (`origin_vault_ref`). `import_avatar` returns a character of the same shape for the target world.
@@ -28,24 +30,33 @@ The rules:
   the signature covers. Another world, or another deployment than the one named, refuses it (`wrong_target`), so one
   packet cannot put the avatar into several worlds whose ledgers do not know of each other. It expires: `expires_at` is
   required, `DEFAULT_LIFETIME` after the export unless asked otherwise, `MAX_LIFETIME` at most.
-- The home block: when an avatar leaves the deployment that is its home (no home block yet, or one of this world and
-  this deployment), that deployment seals (signs) a snapshot of its native skills and suspended domains with its
-  vault reference, and records it in its own ledger (`home_sealed`): a later export of the same avatar records a newer
+- The home block: when an avatar leaves the deployment that is its home (it carries no home block: an avatar at
+  home never does, a restore takes it off), that deployment seals (signs) a snapshot of its native skills and
+  suspended domains with its vault reference, and records it in its own ledger (`home_sealed`): a later export of the same avatar records a newer
   snapshot, which supersedes every older one. Other worlds, and other deployments of the same world, carry the block
-  unread (they never seal over it). Back home, the snapshot is restored (skills and suspended domains as they were when it left) instead of
-  converting the domains only when the home world's trust list accepts the seal for that world id and the ledger's
-  latest record for the avatar is that very snapshot, sealed by the same deployment and key at the same time, and not
-  yet restored; restoring records it, so it is used once. An older snapshot, one this ledger never sealed, or one
+  unread (they never seal over it). So does this deployment for a character that carries its own home block (a copy
+  imported as a visitor, `imported_as_visitor`, or one whose snapshot was restored or released since): it leaves as a
+  visitor with that block, which can never be restored again, and the avatar this deployment keeps is not marked
+  away. Back home, the snapshot is restored (skills and suspended domains as they were when it left) instead of
+  converting the domains only when the home world's trust list accepts the seal for that world id, the importing
+  deployment is the one that sealed it (`deployment_id`, when given: a ledger several deployments share holds the
+  others' snapshots too), and the ledger's latest record for the avatar is that very snapshot, sealed by the same
+  deployment and key at the same time, and not yet restored; restoring records it, so it is used once. An older snapshot, one this ledger never sealed, or one
   already restored is not used: playing an older packet cannot roll the avatar back. Such a packet of an avatar whose
   home is this deployment is refused (`home_not_restorable`): imported, it would replace the avatar this world keeps
   with an older or unchecked copy. The operator may import it as a visitor instead (`as_visitor`: the domains are
-  converted, the report says why). An avatar whose home is another deployment of this world is a visitor here.
+  converted, the report says why; the character is marked `imported_as_visitor`). An avatar whose home is another
+  deployment of this world is a visitor here. Without `deployment_id`, the ledger tells (`report["deployment_checked"]`
+  is false then): a ledger several deployments share cannot, so each of them must give its id.
 - Away: from a signed export from its home until that snapshot is restored there, or the home's operator releases it
   (`release_avatar`: the snapshot is given up, never restored), the avatar is away (`is_away`, `away_status`) and its
   home refuses to export it again (`ExportRefused`, reason `away`), so it never has two snapshots out at once. An
   export given a ledger checks this whatever home block the character carries. A visiting avatar a deployment exported
   with its ledger is recorded as gone (`visitor_departed`): that deployment refuses to export it again (`departed`)
-  until it is imported there again, so one visit does not send out several copies.
+  until it is imported there again, so one visit does not send out several copies. Another deployment sharing the
+  ledger may still send on a visitor that carries the very snapshot the avatar is away with.
+- The character an import returns can always leave again: one the next export would refuse (more suspended domains
+  than a packet holds, say) is refused (`unexportable`), nothing recorded.
 - Progress comes home: restored, each native skill takes max(its sealed value, `returned_value` of its domain as the
   packet carries it back: times the home profile's ratio, rounded half up, at most the cap). The home profile may close
   a domain to it (`returns: false`); a domain suspended at home, or carried back suspended, keeps its sealed value. The
@@ -56,8 +67,8 @@ The rules:
   (times the home ratio, rounded half up, at most the cap) only when the home world declares the world that signed the
   packet a partner (`nexus_compatibility.partners`) and that world declares the home world a partner inside the
   signed packet (`origin.partners`, which the exporter takes from its own world pack). Otherwise, and for a domain the
-  home profile suspends, does not know, does not map or closes (`returns: false`), it is listed in `not_taken` with
-  the reason.
+  home profile suspends, does not know, does not map or closes (`returns: false`), or one past what a packet carries,
+  it is listed in `not_taken` with the reason; so is a domain carried back suspended (not a native skill's).
 - Refused: a packet outside the schema, damaged (integrity), unsigned (unless `allow_unsigned`: development only), signed
   by a key not on the trust list or not for its world id, with a signature that does not match, for another world or
   deployment, expired, exported in the future, already imported (its packet_id or its nonce in the ledger), or into a
@@ -96,7 +107,8 @@ FUTURE_SKEW = timedelta(minutes=5)
 DEFAULT_LIFETIME = timedelta(days=7)          # a packet's expires_at, unless the exporter asks for another
 PRUNE_GRACE = timedelta(days=1)               # how long after its packet expired an import is still remembered
 CHARACTER_KEYS = {"avatar_id", "display_name", "titles", "appearance", "appearance_original", "skills",
-                  "suspended_skills", "home"}
+                  "suspended_skills", "home", "imported_as_visitor"}
+VISITOR_COPY = "imported_as_visitor"         # the mark an `as_visitor` import puts on the character it returns
 NOT_TRANSFERRED = ["currency", "world_exclusive_items"]
 # Every ratio is computed in this context, never the caller's (`decimal.getcontext()` is theirs to change): 28 digits
 # hold any value times any ratio exactly, and an impossible operation raises instead of rounding quietly.
@@ -213,6 +225,16 @@ def _away(latest: dict | None) -> dict | None:
     return latest if latest is not None and latest.get("event") == "home_sealed" else None
 
 
+def _carries_away_snapshot(away: dict, home: dict | None, world_id: str, deployment: str, sealed_here: bool) -> bool:
+    """Whether an export may go ahead although the ledger says the avatar is away: only when the ledger is shared by
+    several deployments of a world, the avatar is away from another one of them, and the character carries the very
+    snapshot it is away with (a visitor on its way, which the deployment that sealed it may still restore). Away from
+    this deployment, or carrying anything else (no block, another snapshot, a block of another world), it is refused."""
+    return (not sealed_here and home is not None and home["world_id"] == world_id
+            and away.get("deployment_id") != deployment
+            and all(home.get(k) == away.get(k) for k in ("snapshot_id", "deployment_id", "sealed_at", "key_id")))
+
+
 def _departed(latest: dict | None) -> dict | None:
     """The `visitor_departed` record that keeps a visitor from being exported again (its latest presence event)."""
     return latest if latest is not None and latest.get("event") == DEPARTED else None
@@ -241,6 +263,8 @@ def split_entries(entries: list[dict], moment: datetime) -> tuple[list[dict], li
       then its packet id and nonce still refuse a replay).
     - The latest presence event of every avatar is kept when it is a departure; a superseded departure, and every
       release of one (which says no more than no record would), is archived.
+    - An entry with an `event` this version does not know is kept: a newer version wrote it, and decides when it
+      goes.
 
     So the ledger holds one record per avatar that ever left or passed through, plus the imports of the last month."""
     latest_home: dict[str, int] = {}
@@ -262,6 +286,8 @@ def split_entries(entries: list[dict], moment: datetime) -> tuple[list[dict], li
             archived.append(entry)
         elif entry.get("event") in HOME_EVENTS:
             archived.append(entry)
+        elif "event" in entry:                            # a kind of record this version does not know: a newer
+            kept.append(entry)                            # one wrote it, and only that one may let it go
         elif _expired_long_ago(entry, moment):
             if isinstance(entry.get("home_snapshot_id"), str):
                 archived.append(entry)
@@ -409,6 +435,12 @@ def check_character(character: Any) -> dict:
                  SKILL_RANGE)
         if "home" in character:
             check_home(character["home"])
+        if VISITOR_COPY in character:
+            if character[VISITOR_COPY] is not True:
+                raise PacketError(f"character.{VISITOR_COPY} must be true when present")
+            if "home" not in character:
+                raise PacketError(f"character.{VISITOR_COPY}: a copy imported as a visitor carries the home block "
+                                  "it came with")
     except PacketError as exc:
         raise NexusError(str(exc)) from None
     return character
@@ -437,10 +469,13 @@ def export_avatar(character: Any, world: World, key: DeploymentKey | None, *, ta
     development mode.
 
     The packet expires `expires_in` after now (`DEFAULT_LIFETIME` when None; at most `MAX_LIFETIME`). When this
-    deployment is the avatar's home (the character has no home block, or one of this world and this deployment), the
-    new snapshot it seals is recorded in `ledger`, this deployment's ledger (the one its imports use), which a signed
-    export of that kind needs: only the latest snapshot recorded there is ever restored. A home block of another world,
-    or of another deployment of this world, is carried unread.
+    deployment is the avatar's home (the character carries no home block), the new snapshot it seals is recorded in
+    `ledger`, this deployment's ledger (the one its imports use), which a signed export of that kind needs: only the
+    latest snapshot recorded there is ever restored. A home block of another world, or of another deployment of this
+    world, is carried unread; so is one of this deployment (a copy imported `as_visitor`, marked
+    `imported_as_visitor`, or a snapshot restored or released since): that character leaves as a visitor and never
+    seals a new snapshot over the avatar this deployment keeps. A signed export of a character carrying this
+    deployment's block needs the ledger as well, unless it is marked a copy.
 
     With `ledger`, the export is refused (`ExportRefused`) while the avatar is away from this deployment (`away`,
     whatever home block the character carries), and while a visitor this deployment already sent on has not been
@@ -480,10 +515,19 @@ def export_avatar(character: Any, world: World, key: DeploymentKey | None, *, ta
     suspended = {d: v for d, v in character.get("suspended_skills", {}).items() if d not in skills}
 
     home = character.get("home")
-    sealed_here = home is None or (home["world_id"] == world.world_id and home["deployment_id"] == deployment)
-    if sealed_here and key is not None and ledger is None:
+    copy = character.get(VISITOR_COPY) is True
+    home_here = home is not None and home["world_id"] == world.world_id and home["deployment_id"] == deployment
+    # A new snapshot only for an avatar that carries no home block (an avatar at home never does: a restore takes it
+    # off). A character carrying a block of this deployment is a copy whose snapshot was not restored here (imported
+    # as a visitor, or the snapshot restored or released since): sealed, it would come back `returned_home` and
+    # replace the avatar this deployment keeps. It leaves as a visitor with its block, which is never restored again.
+    # (An unsigned block, development only, is never restored at all: an unsigned export still makes a new one.)
+    sealed_here = not copy and (home is None or (home_here and key is None))
+    if (sealed_here or (home_here and not copy)) and key is not None and ledger is None:
         raise NexusError(f"world {world.world_id} is this avatar's home: the snapshot it seals must be recorded in this "
-                         "deployment's ledger (the one its imports use), or it could never be restored")
+                         "deployment's ledger (the one its imports use), or it could never be restored; and a "
+                         "character that carries this deployment's home block is told from the avatar it keeps "
+                         "only by that ledger")
     if sealed_here:                                             # this world is the avatar's home: a new snapshot
         home = {"world_id": world.world_id, "deployment_id": deployment, "key_id": key_id, "avatar_id": avatar_id,
                 "snapshot_id": str(uuid.uuid4()), "sealed_at": utc_text(moment), "origin_vault_ref": vault,
@@ -528,7 +572,7 @@ def export_avatar(character: Any, world: World, key: DeploymentKey | None, *, ta
         with ledger.transaction():     # checked and recorded as one step, before the packet is handed out
             ledger.prune(moment)
             away = _away(ledger.latest_home(avatar_id))
-            if away is not None:
+            if away is not None and not _carries_away_snapshot(away, home, world.world_id, deployment, sealed_here):
                 raise ExportRefused("away", f"avatar {avatar_id} is away: it left at {away.get('sealed_at')} for "
                                             f"{away.get('target_world')} and has not come back; it leaves again once "
                                             "it is home (its snapshot restored), or once this world's operator "
@@ -755,7 +799,9 @@ def _restore_home(home: dict, view: dict, world: World, signed: bool) -> tuple[d
 
     A domain the avatar took up away but has no native skill for is added only between partners (`partnership`):
     at `returned_value`, when the home profile knows the domain, does not suspend it, maps it to a skill the snapshot
-    does not hold and lets it return. Every other one is listed in `not_taken` with the reason."""
+    does not hold and lets it return, while the skills stand for at most `MAX_DOMAINS` domains (a packet's most).
+    Every other one is listed in `not_taken` with the reason, and so is every domain the packet carries back suspended
+    that is no native skill's (a suspended skill comes home as no new one)."""
     profile = world.profile
     extra = world.extra_suspended_categories()
     carried = view["skills"]
@@ -787,6 +833,13 @@ def _restore_home(home: dict, view: dict, world: World, signed: bool) -> tuple[d
     partners = partnership(world, view["origin"], signed)
     added: dict[str, dict] = {}
     not_taken: dict[str, dict] = {}
+    domains = {d for d in (profile.domain_of(local) for local in skills) if d is not None}
+    natives = {row["domain"] for row in rows.values()}       # their rows say already that they stayed as sealed
+    for domain, value in sorted(view.get("suspended_skills", {}).items()):
+        if domain not in home["native_suspended"] and domain not in carried and domain not in natives:
+            not_taken[domain] = {"carried": value, "note": "carried back suspended (the world that signed the packet "
+                                                             "holds it suspended): a suspended skill does not come "
+                                                             "home as a new one"}
     for domain, value in sorted(carried.items()):
         if domain in used:
             continue
@@ -807,8 +860,12 @@ def _restore_home(home: dict, view: dict, world: World, signed: bool) -> tuple[d
             why = f"this world's skill {target[0]} comes back from the snapshot (its own domain), not from this one"
         elif len(skills) >= MAX_NATIVE:
             why = f"the avatar already holds {MAX_NATIVE} skills, the most a character may hold"
+        elif profile.domain_of(target[0]) not in domains | {None} and len(domains) >= MAX_DOMAINS:
+            why = (f"the avatar's skills already stand for {MAX_DOMAINS} domains, the most a packet carries: added, "
+                   "it could not leave again")
         else:
             local, ratio = target
+            domains |= {profile.domain_of(local)} - {None}
             skills[local] = returned_value(value, ratio, profile.cap)
             added[local] = {"domain": domain, "carried": value, "converted": skills[local], "adopted": skills[local]}
             continue
@@ -818,12 +875,15 @@ def _restore_home(home: dict, view: dict, world: World, signed: bool) -> tuple[d
 
 
 def _home_restorable(packet: dict, world: World, trust: TrustList | None, ledger: Ledger,
-                     level: str) -> tuple[bool, str]:
+                     level: str, deployment_id: str | None) -> tuple[bool, str]:
     home = packet.get("home")
     if home is None:
         return False, "no home block"
     if home["world_id"] != world.world_id:
         return False, f"home is {home['world_id']}"
+    if deployment_id is not None and home["deployment_id"] != deployment_id:
+        return False, (f"home is deployment {home['deployment_id']} of this world, not this deployment "
+                       f"({deployment_id}): only the deployment that sealed the snapshot restores it")
     if level != "signed":
         return False, "the packet is not signed, so the home snapshot is not used"
     try:
@@ -862,6 +922,18 @@ def _home_is_here(home: dict | None, world: World, ledger: Ledger, deployment_id
     return recorded is None or recorded == home["deployment_id"]
 
 
+def _leaves_again(character: dict, world: World) -> None:
+    """NexusError when the next export of `character` (checked) from `world` could not be made: its skills standing for
+    more domains than a packet carries, or more suspended domains than that besides."""
+    domains = {d for d in (world.profile.domain_of(local) for local in character.get("skills", {})) if d is not None}
+    if len(domains) > MAX_DOMAINS:
+        raise NexusError(f"its skills stand for {len(domains)} domains, and a packet carries at most {MAX_DOMAINS}")
+    suspended = [d for d in character.get("suspended_skills", {}) if d not in domains]
+    if len(suspended) > MAX_DOMAINS:
+        raise NexusError(f"it would hold {len(suspended)} suspended domains, and a packet carries at most "
+                         f"{MAX_DOMAINS}")
+
+
 def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Ledger, *,
                   deployment_id: str | None = None, allow_unsigned: bool = False, as_visitor: bool = False,
                   now: datetime | None = None,
@@ -875,9 +947,15 @@ def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Le
     or released, an unsigned packet, a seal that does not verify...) is refused (`home_not_restorable`): the save layer
     keeps that avatar already, and the packet would replace it with a copy this world cannot vouch for. With
     `as_visitor` (the operator's explicit choice) it is imported like any visitor instead: its domains converted,
-    `report["imported_as_visitor"]` true. Only a result with `report["returned_home"]` true may overwrite the avatar
-    this world keeps. `report["still_away"]` says whether the avatar is still away from this deployment after the
-    import (a visitor import of an away avatar leaves it away).
+    `report["imported_as_visitor"]` true, and the character marked `imported_as_visitor` (its next export leaves as a
+    visitor and never seals a snapshot over the avatar this world keeps). Only a result with
+    `report["returned_home"]` true may overwrite the avatar this world keeps. `report["still_away"]` says whether the avatar is still away from this deployment after the
+    import (a visitor import of an away avatar leaves it away). `report["deployment_checked"]` is false when the
+    packet's home block names this world and `deployment_id` was not given: whether its home is this deployment was
+    then taken from the ledger, which a ledger several deployments share cannot tell.
+
+    A character the next export would refuse (more suspended domains than a packet carries...) is refused
+    (`unexportable`) before anything is delivered or recorded.
 
     `deliver`, when given, is called with the result inside the ledger's transaction, before the import is recorded:
     the caller hands the character over there (writes it out, stores it). If `deliver` raises, nothing is recorded, so
@@ -904,7 +982,12 @@ def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Le
         if view.get("schema") == SCHEMA_V1 and ledger.seen("legacy_integrity", packet["integrity_hash"]):
             raise ImportRefused("replay", "this v1 packet was already imported")
 
-        at_home, home_note = _home_restorable(view, world, trust, ledger, level)
+        at_home, home_note = _home_restorable(view, world, trust, ledger, level, deployment_id)
+        home_of_world = "home" in view and view["home"]["world_id"] == world.world_id
+        deployment_checked = deployment_id is not None or not home_of_world
+        if not deployment_checked:
+            home_note += ("; this deployment's id was not given (deployment_id, --deployment): whether the avatar's "
+                          "home is this deployment was taken from the ledger")
         visitor_at_home = False
         if not at_home and _home_is_here(view.get("home"), world, ledger, deployment_id):
             if not as_visitor:
@@ -975,6 +1058,14 @@ def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Le
             character["appearance_original"] = original
         if not at_home and "home" in view:
             character["home"] = view["home"]          # carried unread to the next world
+        if visitor_at_home:
+            character[VISITOR_COPY] = True            # never sealed over the avatar this world keeps
+        try:
+            check_character(character)
+            _leaves_again(character, world)
+        except NexusError as exc:
+            raise ImportRefused("unexportable", f"imported here, avatar {view['avatar_id']} could never leave again "
+                                                f"({exc}), so it is not taken") from None
 
         vault = {"origin_vault_ref": view["origin_vault_ref"]}
         if at_home:                                   # elsewhere the home block is carried, not read
@@ -982,7 +1073,7 @@ def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Le
         still_away = not at_home and _away(ledger.latest_home(view["avatar_id"])) is not None
         report = {**verified.report, "target_world": world.world_id, "profile": profile.profile_id,
                   "returned_home": at_home, "home": home_note, "imported_as_visitor": visitor_at_home,
-                  "still_away": still_away, "converted": converted,
+                  "deployment_checked": deployment_checked, "still_away": still_away, "converted": converted,
                   **({"returned": returned} if returned is not None else {}),
                   "suspended": newly_suspended, "appearance_clamped": clamped, "vault": vault,
                   "not_transferred": list(NOT_TRANSFERRED), "imported_at": utc_text(moment)}
