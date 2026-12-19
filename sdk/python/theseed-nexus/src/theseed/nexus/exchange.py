@@ -1350,6 +1350,7 @@ def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Le
             entry.update(home_snapshot_id=view["home"]["snapshot_id"], origin_key_id=view["origin"]["key_id"],
                          home_sealed_at=view["home"]["sealed_at"],
                          home_deployment_id=view["home"]["deployment_id"])
+        _checked_for_writing(entry)                   # before anything is delivered: a record it could not write
         result = ImportResult(character, suspended, report)
         if deliver is not None:
             deliver(result)                           # raises: nothing recorded, the packet can come again
