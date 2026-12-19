@@ -53,6 +53,7 @@ FORMAT_VERSION = 1
 STATUSES = ("stable", "provisional", "demo")
 STAYS = "stays_in_origin"
 MAX_FILE_BYTES = 65_536
+MAX_PROFILES = 256                   # profiles one directory may hold
 HEIGHT_LIMITS = (50.0, 300.0)        # what a packet may carry at all (cm)
 PROPORTION_LIMITS = (0.5, 2.0)
 PROFILE_KEYS = {"nexus_profile", "profile_id", "display_name", "status", "legacy_v1", "revision", "skills",
@@ -132,18 +133,7 @@ def check_profile_id(value: Any) -> str:
     return value
 
 
-def _read_yaml(directory: Path | None, name: str, what: str) -> Any:
-    base = Path(directory) if directory is not None else default_dir()
-    try:
-        with PackRoot.open(base) as root:
-            raw = root.read_bytes(name, limit=MAX_FILE_BYTES)
-    except OSError as exc:
-        if exc.errno == errno.ENOENT:
-            raise ProfileError(f"{what}: not found", missing=True) from None
-        if exc.errno == errno.EFBIG:
-            raise ProfileError(f"{what}: larger than {MAX_FILE_BYTES // 1024} KiB") from None
-        raise ProfileError(f"{what}: cannot be read ({exc.strerror or type(exc).__name__})",
-                           missing=exc.errno in (errno.ENOTDIR,)) from None
+def _decode_yaml(raw: bytes, what: str) -> Any:
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
@@ -152,6 +142,28 @@ def _read_yaml(directory: Path | None, name: str, what: str) -> Any:
         return load_yaml(text, ValidationLimits())
     except yaml.YAMLError as exc:
         raise ProfileError(f"{what}: does not parse ({str(exc).splitlines()[0][:160]})") from None
+
+
+def _read_at(root: PackRoot, name: str, what: str) -> Any:
+    """The YAML file `name` of the open profiles directory `root`, parsed (ProfileError)."""
+    try:
+        raw = root.read_bytes(name, limit=MAX_FILE_BYTES)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            raise ProfileError(f"{what}: not found", missing=True) from None
+        if exc.errno == errno.EFBIG:
+            raise ProfileError(f"{what}: larger than {MAX_FILE_BYTES // 1024} KiB") from None
+        raise ProfileError(f"{what}: cannot be read ({exc.strerror or type(exc).__name__})") from None
+    return _decode_yaml(raw, what)
+
+
+def _open_dir(directory: Path | None) -> PackRoot:
+    base = Path(directory) if directory is not None else default_dir()
+    try:
+        return PackRoot.open(base)
+    except OSError as exc:
+        raise ProfileError(f"the profiles directory cannot be opened ({exc.strerror or type(exc).__name__})",
+                           missing=True) from None
 
 
 def _number(value: Any) -> bool:
@@ -171,7 +183,12 @@ def _range(value: Any, where: str, limits: tuple[float, float]) -> tuple[float, 
 
 def load_domains(directory: Path | None = None) -> Domains:
     """The canonical skill domains (`domains.yaml`), checked, or ProfileError."""
-    data = _read_yaml(directory, "domains.yaml", "domains.yaml")
+    with _open_dir(directory) as root:
+        return load_domains_at(root)
+
+
+def load_domains_at(root: PackRoot) -> Domains:
+    data = _read_at(root, "domains.yaml", "domains.yaml")
     if not isinstance(data, dict) or data.get("nexus_domains") != FORMAT_VERSION:
         raise ProfileError(f"domains.yaml: must be a mapping with nexus_domains: {FORMAT_VERSION}")
     if set(data) - {"nexus_domains", "categories", "domains"}:
@@ -283,19 +300,81 @@ def load_profile(profile_id: Any, directory: Path | None = None, domains: Domain
     """The profile `profile_id` from `directory` (default: the shipped profiles), checked, or ProfileError
     (`missing` set when there is no such file)."""
     check_profile_id(profile_id)
-    if domains is None:
-        domains = load_domains(directory)
-    data = _read_yaml(directory, f"{profile_id}.yaml", f"conversion profile {profile_id}")
+    with _open_dir(directory) as root:
+        if domains is None:
+            domains = load_domains_at(root)
+        data = _read_at(root, f"{profile_id}.yaml", f"conversion profile {profile_id}")
     return parse_profile(data, profile_id, domains)
+
+
+def _list_at(root: PackRoot) -> list[str]:
+    names = [entry.name for entry in root.listdir(".", limit=MAX_PROFILES + 16)]
+    return sorted(n[:-5] for n in names
+                  if n.endswith(".yaml") and n != "domains.yaml" and PROFILE_ID_RE.match(n[:-5]))
 
 
 def list_profiles(directory: Path | None = None) -> list[str]:
     """The ids of the profiles in `directory` (every `<id>.yaml` but domains.yaml), sorted. Not checked."""
-    base = Path(directory) if directory is not None else default_dir()
-    with PackRoot.open(base) as root:
-        names = [entry.name for entry in root.listdir(".", limit=4096)]
-    return sorted(n[:-5] for n in names
-                  if n.endswith(".yaml") and n != "domains.yaml" and PROFILE_ID_RE.match(n[:-5]))
+    with _open_dir(directory) as root:
+        return _list_at(root)
+
+
+def _problem(profile_id: Any, exc: ProfileError) -> str:
+    if exc.missing:
+        return f"conversion_profile {bounded_repr(profile_id)} is not a known profile ({exc})"
+    return f"conversion_profile {bounded_repr(profile_id)}: {exc}"
+
+
+class ProfileCatalog:
+    """Every profile of a directory, read once (`load`): what a long-running server holds, so a request checks or
+    converts without touching the file system. `get(id)` is the profile or the ProfileError loading it gave."""
+
+    def __init__(self, profiles: dict[str, Profile], errors: dict[str, ProfileError], domains: Domains | None,
+                 domains_error: ProfileError | None = None):
+        self.profiles, self.errors, self.domains, self.domains_error = profiles, errors, domains, domains_error
+
+    @classmethod
+    def load(cls, directory: Path | None = None) -> "ProfileCatalog":
+        """Read the directory once; never raises: a directory or domain list that cannot be read makes every `get`
+        raise that error."""
+        profiles: dict[str, Profile] = {}
+        errors: dict[str, ProfileError] = {}
+        try:
+            opened = _open_dir(directory)
+        except ProfileError as exc:            # every check then says why: nothing is taken as valid
+            return cls({}, {}, None, exc)
+        with opened as root:
+            try:
+                domains = load_domains_at(root)
+            except ProfileError as exc:
+                return cls({}, {}, None, exc)
+            for profile_id in _list_at(root)[:MAX_PROFILES]:
+                try:
+                    profiles[profile_id] = parse_profile(
+                        _read_at(root, f"{profile_id}.yaml", f"conversion profile {profile_id}"), profile_id, domains)
+                except ProfileError as exc:
+                    errors[profile_id] = exc
+        return cls(profiles, errors, domains)
+
+    def ids(self) -> list[str]:
+        return sorted(self.profiles)
+
+    def get(self, profile_id: Any) -> Profile:
+        check_profile_id(profile_id)
+        if self.domains_error is not None:
+            raise self.domains_error
+        if profile_id in self.errors:
+            raise self.errors[profile_id]
+        if profile_id not in self.profiles:
+            raise ProfileError(f"conversion profile {profile_id}: not found", missing=True)
+        return self.profiles[profile_id]
+
+    def audit_problem(self, profile_id: Any) -> str | None:
+        try:
+            self.get(profile_id)
+        except ProfileError as exc:
+            return _problem(profile_id, exc)
+        return None
 
 
 def audit_problem(profile_id: Any, directory: Path | None = None) -> str | None:
@@ -303,7 +382,5 @@ def audit_problem(profile_id: Any, directory: Path | None = None) -> str | None:
     try:
         load_profile(profile_id, directory)
     except ProfileError as exc:
-        if exc.missing:
-            return f"conversion_profile {bounded_repr(profile_id)} is not a known profile ({exc})"
-        return f"conversion_profile {bounded_repr(profile_id)}: {exc}"
+        return _problem(profile_id, exc)
     return None

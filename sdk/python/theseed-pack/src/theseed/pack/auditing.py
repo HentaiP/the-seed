@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 from theseed.core.errors import BudgetSpent
 from theseed.core.limits import Meter, ValidationLimits
@@ -131,8 +132,13 @@ class _ReportBuffer:
         return "\n".join(self.lines).rstrip()
 
 
+#: What an audit asks of a world pack's `nexus_compatibility.conversion_profile`: None when it is usable, else why not.
+#: The command line and the MCP server pass `theseed.nexus.audit_problem` (this package does not import Nexus).
+ProfileCheck = Callable[[object], "str | None"]
+
+
 def run_audit_report(root, strict: bool = False, max_zones: int | None = None,
-                     limits: ValidationLimits | None = None) -> AuditReport:
+                     limits: ValidationLimits | None = None, profile_check: ProfileCheck | None = None) -> AuditReport:
     """Validate every zone below `root`: the report and the counters (see AuditReport).
 
     The zones of one audit share a ValidationSession, so a manifest is parsed once and the YAML, the entries
@@ -140,20 +146,40 @@ def run_audit_report(root, strict: bool = False, max_zones: int | None = None,
     entry budget of its own; spending it, or the depth cap, is an audit that could not run: status 2). With
     limits the report is accumulated under a byte cap while the counters keep the full totals; without them
     nothing is capped. `root` is a path, opened here once for the whole audit, or a PackRoot that is open already:
-    every zone of the audit is found, looked at and read through that one descriptor.
+    every zone of the audit is found, looked at and read through that one descriptor. With `profile_check`, the
+    conversion profile every world-pack.yaml of the audit names is checked too: one it refuses is a failed block
+    ("## ✗ nexus conversion profile"), so `--strict` exits 1.
     """
     if isinstance(root, PackRoot):
-        return _run_audit_report(root.path, root, strict, max_zones, limits)
+        return _run_audit_report(root.path, root, strict, max_zones, limits, profile_check)
     try:
         pack = PackRoot.open(root)
     except OSError:
         return AuditReport(f"audit root not found: {safe_line(root)}", 2)
     with pack:
-        return _run_audit_report(root, pack, strict, max_zones, limits)
+        return _run_audit_report(root, pack, strict, max_zones, limits, profile_check)
+
+
+def _profile_problems(session: ValidationSession, root: Path, profile_check: ProfileCheck) -> list[str]:
+    """Why the conversion profile named by each manifest of the audit cannot be used (none when all can)."""
+    problems = []
+    base = Path(root) if Path(root).is_absolute() else Path(os.getcwd()) / root
+    for key, data in session.manifests():
+        nexus = data.get("nexus_compatibility") if isinstance(data, dict) else None
+        if not isinstance(nexus, dict) or "conversion_profile" not in nexus:
+            continue
+        try:
+            label = Path(key).relative_to(base).as_posix()
+        except ValueError:
+            label = Path(key).name
+        problem = profile_check(nexus["conversion_profile"])
+        if problem:
+            problems.append(f"{label}: {problem}")
+    return problems
 
 
 def _run_audit_report(root: Path, pack: PackRoot, strict: bool, max_zones: int | None,
-                      limits: ValidationLimits | None) -> AuditReport:
+                      limits: ValidationLimits | None, profile_check: ProfileCheck | None = None) -> AuditReport:
     """`run_audit_report` once the audit root is open: the zones are found, looked at and read through `pack`."""
     discovery: list[str] = []
     try:
@@ -205,6 +231,14 @@ def _run_audit_report(root: Path, pack: PackRoot, strict: bool, max_zones: int |
         out.add("## ✗ audit stopped")
         out.add(f"- the work of this audit passed its budget; {left} more zones were not validated")
         out.add("")
+    profile_problems = _profile_problems(session, root, profile_check) if profile_check is not None else []
+    if profile_problems:
+        failed += 1
+        found += len(profile_problems)
+        out.add("## ✗ nexus conversion profile")
+        for e in profile_problems:
+            out.add(f"- {safe_line(e)}")
+        out.add("")
     if discovery:
         failed += 1
         found += len(discovery)
@@ -221,15 +255,15 @@ def _run_audit_report(root: Path, pack: PackRoot, strict: bool, max_zones: int |
 
 
 def run_audit(root: Path, strict: bool = False, max_zones: int | None = None,
-              limits: ValidationLimits | None = None) -> tuple[str, int]:
+              limits: ValidationLimits | None = None, profile_check: ProfileCheck | None = None) -> tuple[str, int]:
     """`run_audit_report` as (report text, exit status): 0 passed, 1 a zone failed (or none found, in
     strict mode), 2 the audit could not start."""
-    report = run_audit_report(root, strict, max_zones, limits)
+    report = run_audit_report(root, strict, max_zones, limits, profile_check)
     return report.text, report.code
 
 
 def audit(root, rel: str = ".", *, strict: bool = False, limits: ValidationLimits | None = ValidationLimits(),
-          max_zones: int | None = None) -> AuditReport:
+          max_zones: int | None = None, profile_check: ProfileCheck | None = None) -> AuditReport:
     """Validate every zone below `rel` (a `/`-separated path below the pack root `root`, `.` for all of it): the report
     and its counters (see AuditReport). `root` is a PackRoot, or a path that is opened for this call; the directory
     audited is reached from it without following a link. `limits` defaults to the budgets the command line uses."""
@@ -245,7 +279,7 @@ def audit(root, rel: str = ".", *, strict: bool = False, limits: ValidationLimit
         except OSError:
             return AuditReport(f"audit root not found: {safe_line(rel)}", 2)
         try:
-            return run_audit_report(target if target is not None else root, strict, max_zones, limits)
+            return run_audit_report(target if target is not None else root, strict, max_zones, limits, profile_check)
         finally:
             if target is not None:
                 target.close()
