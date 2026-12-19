@@ -350,8 +350,10 @@ rounded half up, the cap)): `returned_value`, `report["returned"]`; a skill lear
 worlds (`nexus_compatibility.partners`, `origin.partners` in the signed packet, `partnership`); `report["still_away"]`;
 `deliver` hands the result over before the import is recorded), queries never make a ledger (`transaction(create=False)`),
 the ledger archives what no longer decides anything (`split_entries`, `nexus-archive.jsonl`) and refuses, whole, a
-ledger with any line that is not exactly a record this version writes (`check_record`, `RECORD_FIELDS`: every field of
-its kind, of its type, no other, a known `event`; the format starts with v2's first release), the files through
+ledger with any line that does not read as strictly as a packet (`parse_json`: a repeated key, bytes that are not
+UTF-8, nesting too deep, NaN or Infinity), whose last line does not end with a line feed, or that is not exactly a
+record this version writes (`check_record`, `RECORD_FIELDS`: every field of its kind, of its type, no other, a known `event`;
+the format starts with v2's first release), the files through
 `read_world`, `read_key`, `read_trust`, `read_packet`, `write_key`,
 `FileLedger`; signing needs the `sign` extra (`cryptography`) and raises `SigningUnavailable` without it. The legacy
 v1 converter: `convert_checked(avatar, target)` (the rules the MCP tool and `seed nexus --convert` share),

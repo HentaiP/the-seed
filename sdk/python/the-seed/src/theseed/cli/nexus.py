@@ -23,12 +23,15 @@ with `--ledger` leaves that deployment once per visit (refused: `departed`); a c
 is refused (`unexportable`). `status` prints whether an avatar is away and whether the packet it left with is still
 valid; `release` is the operator's explicit release, of what this deployment (`--deployment`) recorded only (`--packet`
 names which export, when a snapshot and a departure are both pending; it says when that packet is still valid).
-Neither changes the ledger or its archive: a directory that is not there, or holds no ledger, is an error, and
+`status` never changes the ledger or its archive; `release` changes them only when it succeeds (it appends its
+record, and like every write may archive what no longer decides anything and rewrite the ledger), and one that is
+refused leaves both as they were. For either, a directory that is not there, or holds no ledger, is an error, and
 nothing is made in it; on a ledger that is there they take its lock (making the lock file when it is missing). Every
-command that reads a ledger refuses it whole (exit status 2, one line naming the line) when a line is not a record
-this version writes, exactly: a field missing, of the wrong type or unknown, or an `event` this version does not know
-(the message says what to do: a newer version may have written it; an unreleased development version of v2 did;
-or the ledger was edited or damaged). `verify`
+command that reads a ledger refuses it whole (exit status 2, one line naming the line) when a line does not read
+strictly (one JSON object, ending with a line feed: a repeated key, bytes that are not UTF-8, nesting too deep, NaN
+or Infinity, a last line without its line feed) or is not a record this version writes, exactly: a field missing, of
+the wrong type or unknown, or an `event` this version does not know (the message says what to do: a newer version
+may have written it; an unreleased development version of v2 did; or the ledger was edited or damaged). `verify`
 prints what was checked; `import` prints the converted character and the report, then records the import in the
 ledger directory; `--deployment` (this deployment's id, the one its key was made for) is required. An avatar at home
 here whose snapshot cannot be restored is refused (`home_not_restorable`) unless `--as-visitor` (the copy is marked
@@ -262,7 +265,8 @@ def add_subcommands(parser: argparse.ArgumentParser) -> None:
                                    "left with a home snapshot that has not come back): its home then exports it no "
                                    "more until the snapshot is restored or released. Also which deployment sealed it "
                                    "and when the packet it left with expires. DIR must hold a ledger (nothing is made "
-                                   "there; on a ledger, only its lock file when it is missing). " + EXIT_HELP)
+                                   "there; on a ledger, only its lock file when it is missing); the ledger and its "
+                                   "archive are never changed. " + EXIT_HELP)
     p.add_argument("avatar_id", metavar="AVATAR_ID")
     p.add_argument("--ledger", type=Path, required=True, metavar="DIR", help="this deployment's ledger directory")
     p.set_defaults(nexus_handler=_status, nexus_parser=p)
@@ -277,7 +281,9 @@ def add_subcommands(parser: argparse.ArgumentParser) -> None:
                                    "still valid, a world may still import it: the avatar is then there as well as "
                                    "here (a note says so). Exit 2 when this deployment recorded nothing to release, "
                                    "or DIR holds no ledger (nothing is made there; on a ledger, only its lock file when it "
-                                   "is missing). " + EXIT_HELP)
+                                   "is missing). A release that succeeds appends its record to the ledger (and may "
+                                   "archive what no longer decides anything); one that is refused changes nothing. "
+                                   + EXIT_HELP)
     p.add_argument("avatar_id", metavar="AVATAR_ID")
     p.add_argument("--ledger", type=Path, required=True, metavar="DIR", help="this deployment's ledger directory")
     p.add_argument("--deployment", type=_id, required=True, metavar="ID",
