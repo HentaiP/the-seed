@@ -88,6 +88,15 @@ class ImportRefused(NexusError):
         self.reason = reason
 
 
+class ExportRefused(NexusError):
+    """An export the home world refuses: `reason` is a short code (exit status 1). `away`: the avatar left with a
+    snapshot that has not come back, so it cannot leave again until it returns or the operator releases it."""
+
+    def __init__(self, reason: str, message: str):
+        super().__init__(message)
+        self.reason = reason
+
+
 @dataclass(frozen=True)
 class World:
     """What Nexus needs of a world pack: its id, its profile, its magic rule, and whether avatars may come and go."""
@@ -137,9 +146,14 @@ SEEN_KEYS = ("packet_id", "nonce", "legacy_integrity")
 
 
 def _home_event(entry: dict) -> bool:
-    """An entry that says what became of an avatar's home snapshot: sealed here, or restored here."""
-    return isinstance(entry.get("avatar_id"), str) and (entry.get("event") == "home_sealed"
+    """An entry that says what became of an avatar's home snapshot: sealed here, restored here, or released here."""
+    return isinstance(entry.get("avatar_id"), str) and (entry.get("event") in ("home_sealed", "home_released")
                                                          or isinstance(entry.get("home_snapshot_id"), str))
+
+
+def _away(latest: dict | None) -> dict | None:
+    """The `home_sealed` record that makes an avatar away (its latest home event, neither restored nor released)."""
+    return latest if latest is not None and latest.get("event") == "home_sealed" else None
 
 
 def _kept_for_good(entry: dict) -> bool:
@@ -407,14 +421,58 @@ def export_avatar(character: Any, world: World, key: DeploymentKey | None, *, ta
         packet = check_packet_v2(packet, require_signature=key is not None)
     except PacketError as exc:
         raise NexusError(f"the packet would be invalid: {exc}") from None
-    if sealed_here and key is not None:
-        with ledger.transaction():  # type: ignore[union-attr]                 # recorded before the packet is handed out: none leaves unrecorded
+    if sealed_here and ledger is not None:
+        with ledger.transaction():     # checked and recorded as one step, before the packet is handed out
             ledger.prune(moment)
-            ledger.record({"event": "home_sealed", "recorded_at": utc_text(moment), "avatar_id": avatar_id,
-                           "snapshot_id": home["snapshot_id"], "sealed_at": home["sealed_at"],
-                           "deployment_id": home["deployment_id"], "key_id": home["key_id"],
-                           "exported_packet_id": packet["packet_id"], "target_world": target["world_id"]})
+            away = _away(ledger.latest_home(avatar_id))
+            if away is not None:
+                raise ExportRefused("away", f"avatar {avatar_id} is away: it left at {away.get('sealed_at')} for "
+                                            f"{away.get('target_world')} and has not come back; it leaves again once "
+                                            "it is home (its snapshot restored), or once this world's operator "
+                                            "releases it (seed nexus release), which gives that snapshot up")
+            if key is not None:        # an unsigned packet carries no seal: nothing to restore, nothing to record
+                ledger.record({"event": "home_sealed", "recorded_at": utc_text(moment), "avatar_id": avatar_id,
+                               "snapshot_id": home["snapshot_id"], "sealed_at": home["sealed_at"],
+                               "deployment_id": home["deployment_id"], "key_id": home["key_id"],
+                               "exported_packet_id": packet["packet_id"], "target_world": target["world_id"]})
     return packet
+
+
+# ------------------------------------------------------------------------------------------------ away and release
+
+def away_status(ledger: Ledger, avatar_id: str) -> dict | None:
+    """Whether `avatar_id`, at home in the world of `ledger`, is away: None when it is not, else what its home world
+    recorded when it left (`snapshot_id`, `sealed_at`, `target_world`, `exported_packet_id`...). The avatar is away
+    from a signed export from home until its snapshot is restored here or the operator releases it. The save layer
+    asks this to keep an away avatar out of play."""
+    with ledger.transaction():
+        away = _away(ledger.latest_home(avatar_id))
+        return dict(away) if away is not None else None
+
+
+def is_away(ledger: Ledger, avatar_id: str) -> bool:
+    """`away_status(ledger, avatar_id) is not None`."""
+    return away_status(ledger, avatar_id) is not None
+
+
+def release_avatar(ledger: Ledger, avatar_id: str, *, now: datetime | None = None) -> dict:
+    """Give up the snapshot an away avatar left with (the home world's operator, explicitly): recorded as
+    `home_released`, after which that snapshot is never restored and the avatar may leave again (a new snapshot).
+    NexusError when the avatar is not away. Returns the record."""
+    moment = _now(now)
+    if not isinstance(avatar_id, str) or not AVATAR_ID_RE.match(avatar_id):
+        raise NexusError("avatar_id must match [a-z0-9_-]{3,40}")
+    with ledger.transaction():
+        ledger.prune(moment)
+        away = _away(ledger.latest_home(avatar_id))
+        if away is None:
+            raise NexusError(f"avatar {avatar_id} is not away in this ledger: nothing to release")
+        entry = {"event": "home_released", "released_at": utc_text(moment), "avatar_id": avatar_id,
+                 "snapshot_id": away.get("snapshot_id"), "sealed_at": away.get("sealed_at"),
+                 "deployment_id": away.get("deployment_id"), "key_id": away.get("key_id"),
+                 "exported_packet_id": away.get("exported_packet_id"), "target_world": away.get("target_world")}
+        ledger.record(entry)
+    return entry
 
 
 # ------------------------------------------------------------------------------------------------ verify
@@ -534,6 +592,9 @@ def _home_restorable(packet: dict, world: World, trust: TrustList | None, ledger
     if latest.get("snapshot_id", latest.get("home_snapshot_id")) != home["snapshot_id"]:
         return False, ("the home snapshot is not used: it is not the latest one this world sealed for the avatar (an "
                        "older snapshot is never restored)")
+    if latest.get("event") == "home_released":
+        return False, ("the home snapshot was released by this world's operator (seed nexus release); it is not used "
+                       "(the domains are converted)")
     if latest.get("event") != "home_sealed":
         return False, "the home snapshot was already restored once; it is not used again"
     if any(latest.get(k) != home[k] for k in ("sealed_at", "deployment_id", "key_id")):
@@ -660,6 +721,6 @@ def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Le
     return result
 
 
-__all__ = ["DEFAULT_LIFETIME", "ImportRefused", "ImportResult", "Ledger", "LedgerIndex", "MemoryLedger", "NexusError",
-           "Verified", "World", "check_character", "export_avatar", "import_avatar", "prune_entries", "verify_packet",
-           "world_from_manifest"]
+__all__ = ["DEFAULT_LIFETIME", "ExportRefused", "ImportRefused", "ImportResult", "Ledger", "LedgerIndex",
+           "MemoryLedger", "NexusError", "Verified", "World", "away_status", "check_character", "export_avatar",
+           "import_avatar", "is_away", "prune_entries", "release_avatar", "verify_packet", "world_from_manifest"]

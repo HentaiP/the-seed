@@ -1,19 +1,24 @@
-"""`seed nexus keygen | export | verify | import`: signed avatar exchange (the-seed/nexus-avatar/v2) on the command line.
+"""`seed nexus keygen | export | verify | import | status | release`: signed avatar exchange (the-seed/nexus-avatar/v2)
+on the command line.
 
     seed nexus keygen --keys DIR --deployment ID --world WORLD_ID [--world ...] [--key-id ID]
     seed nexus export CHARACTER.json --pack PACK_DIR --target-world WORLD_ID [--target-deployment ID]
                       (--key KEY_FILE --ledger DIR | --unsigned) [--vault-ref REF] [--expires-in HOURS]
     seed nexus verify PACKET.json [--trust TRUST.yaml] [--world WORLD_ID [--deployment ID]] [--allow-unsigned]
     seed nexus import PACKET.json --pack PACK_DIR --ledger DIR [--deployment ID] [--trust TRUST.yaml] [--allow-unsigned]
+    seed nexus status AVATAR_ID --ledger DIR
+    seed nexus release AVATAR_ID --ledger DIR
 
 `keygen` writes the private key to `DIR/<key_id>.key` (0600, the directory 0700; an existing key is never overwritten,
 an existing directory others may use is refused) and prints, on standard output, the trust-list entry a target world
 adds (the public key only; the private key is never printed). `export` prints the signed packet, for the one world (and,
 when named, the one deployment) that may import it, valid for `--expires-in` hours (default 168, at most 720); when this
 world is the avatar's home, the snapshot it seals is recorded in `--ledger` (this deployment's ledger, the one its
-imports use), which only then can restore it. `verify` prints what was checked; `import` prints the converted character
-and the report, and records the import in the ledger directory. Exit status: 0 done, 1 the packet was refused (not
-trusted, damaged, for another world, expired, replayed...), 2 anything else that is wrong with the request (bad
+imports use), which only then can restore it, and the avatar is away from then on: its home will not export it again
+(refused: `away`) until its snapshot is restored there, or until `release` gives the snapshot up. `status` prints
+whether an avatar is away; `release` is the operator's explicit release. `verify` prints what was checked; `import`
+prints the converted character and the report, then records the import in the ledger directory. Exit status: 0 done,
+1 refused (the packet: not trusted, damaged, for another world, expired, replayed...; or the export: away), 2 anything else that is wrong with the request (bad
 arguments or files, no `cryptography` to sign or verify with), 3 a system error (a file that cannot be written, a ledger
 lock not obtained in time...): one line, no traceback; try again once it is fixed. `--unsigned` and `--allow-unsigned`
 are for development only.
@@ -119,6 +124,22 @@ def add_subcommands(parser: argparse.ArgumentParser) -> None:
     p.add_argument("--profiles", type=Path, metavar="DIR", help=argparse.SUPPRESS)
     p.set_defaults(nexus_handler=_import, nexus_parser=p)
 
+    p = sub.add_parser("status", help="whether an avatar is away from its home world",
+                       description="Print whether AVATAR_ID, at home in the world whose ledger is DIR, is away (it "
+                                   "left with a home snapshot that has not come back): its home then exports it no "
+                                   "more until the snapshot is restored or released. " + EXIT_HELP)
+    p.add_argument("avatar_id", metavar="AVATAR_ID")
+    p.add_argument("--ledger", type=Path, required=True, metavar="DIR", help="this deployment's ledger directory")
+    p.set_defaults(nexus_handler=_status, nexus_parser=p)
+
+    p = sub.add_parser("release", help="give up the snapshot an away avatar left with (operator only)",
+                       description="The home world's operator gives up the snapshot AVATAR_ID left with: it is never "
+                                   "restored after this, and the avatar may be exported again (with a new snapshot). "
+                                   "Exit 2 when the avatar is not away. " + EXIT_HELP)
+    p.add_argument("avatar_id", metavar="AVATAR_ID")
+    p.add_argument("--ledger", type=Path, required=True, metavar="DIR", help="this deployment's ledger directory")
+    p.set_defaults(nexus_handler=_release, nexus_parser=p)
+
 
 class AfterTheFact(Exception):
     """A system error that came after something was already done or printed: `note` says what the operator must do."""
@@ -141,11 +162,11 @@ def run(args, parser) -> int:
     wrong (a lock not obtained, a full disk, a closed output, an output that cannot hold the text, anything unforeseen)
     is a system error: one line, exit 3, never a traceback."""
     from theseed.core.text import safe_line
-    from theseed.nexus import ImportRefused, NexusError, ProfileError, SigningUnavailable
+    from theseed.nexus import ExportRefused, ImportRefused, NexusError, ProfileError, SigningUnavailable
     name = f"seed nexus {args.nexus_action}"
     try:
         return args.nexus_handler(args, args.nexus_parser)
-    except ImportRefused as exc:
+    except (ImportRefused, ExportRefused) as exc:
         print(f"{name}: refused ({exc.reason}): {safe_line(exc)}", file=sys.stderr)
         return 1
     except SigningUnavailable as exc:
@@ -239,8 +260,9 @@ def _export(args, parser) -> int:
         _write_out(_json_text(packet))
     except Exception as exc:            # noqa: BLE001
         if "home" in packet and packet["home"].get("world_id") == world.world_id and "signature" in packet:
-            raise AfterTheFact(exc, "the packet was not delivered, but the home snapshot it carries is recorded: "
-                                    "export again (the new snapshot supersedes it)") from None
+            raise AfterTheFact(exc, f"the packet was not delivered, but its home snapshot is recorded and avatar "
+                                    f"{packet['avatar_id']} is now away: give that snapshot up with `seed nexus "
+                                    f"release {packet['avatar_id']} --ledger DIR`, then export again") from None
         raise
     return 0
 
@@ -279,4 +301,31 @@ def _import(args, parser) -> int:
             raise AfterTheFact(exc, "the character printed above was NOT recorded: do not use it, and import the "
                                     "packet again once this is fixed") from None
         raise
+    return 0
+
+
+def _avatar_id(value: str, parser) -> str:
+    from theseed.nexus.rules import AVATAR_ID_RE
+    if not AVATAR_ID_RE.match(value):
+        parser.error("AVATAR_ID must match [a-z0-9_-]{3,40}")
+    return value
+
+
+def _status(args, parser) -> int:
+    from theseed.nexus import FileLedger, away_status
+    avatar_id = _avatar_id(args.avatar_id, parser)
+    away = away_status(FileLedger(args.ledger), avatar_id)
+    shown = {"avatar_id": avatar_id, "away": away is not None}
+    if away is not None:
+        shown.update({k: away.get(k) for k in ("sealed_at", "target_world", "snapshot_id", "exported_packet_id")})
+    _print_json(shown)
+    return 0
+
+
+def _release(args, parser) -> int:
+    from theseed.nexus import FileLedger, release_avatar
+    entry = release_avatar(FileLedger(args.ledger), _avatar_id(args.avatar_id, parser))
+    _print_json({"avatar_id": entry["avatar_id"], "released": True, "released_at": entry["released_at"],
+                 "snapshot_id": entry["snapshot_id"], "sealed_at": entry["sealed_at"],
+                 "target_world": entry["target_world"]})
     return 0
