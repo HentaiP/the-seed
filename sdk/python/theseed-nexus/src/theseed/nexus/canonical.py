@@ -88,6 +88,8 @@ def _no_constant(name: str):
 
 
 def _too_deep(text: str) -> bool:
+    if text.count("[") + text.count("{") <= MAX_DEPTH:     # never deeper than it opens: no need to walk it
+        return False
     depth = 0
     in_string = escaped = False
     for ch in text:
