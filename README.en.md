@@ -40,7 +40,7 @@ Virtual-world projects usually stall on one of two things: every team rebuilds t
 
 1. **A trademark-free core**: this repository holds only original specifications, math, cross-world conversion protocols, Web3D PBR modules and 11 templates — no third-party trademarks or copyrighted lore.
 2. **Fork and start**: drop a `world-pack.yaml` into any repo and grow your own tower RPG, fantasy realm, sci-fi arena or social hub.
-3. **Connected worlds (Seed Nexus)**: any two worlds that follow the protocol can move player levels, proficiencies and reputation across via plain JSON.
+3. **Connected worlds (Seed Nexus)**: any two worlds that follow the protocol let a player's avatar travel between them as a signed JSON packet, carrying its identity, appearance, titles and skill proficiencies (converted by the target world's profile; currency and world-exclusive items stay home).
 
 ---
 
