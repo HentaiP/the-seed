@@ -6,10 +6,10 @@
     seed nexus export CHARACTER.json --pack PACK_DIR --target-world WORLD_ID [--target-deployment ID]
                       (--key KEY_FILE --ledger DIR | --unsigned) [--vault-ref REF] [--expires-in HOURS]
     seed nexus verify PACKET.json [--trust TRUST.yaml] [--world WORLD_ID [--deployment ID]] [--allow-unsigned]
-    seed nexus import PACKET.json --pack PACK_DIR --ledger DIR [--deployment ID] [--trust TRUST.yaml] [--allow-unsigned]
+    seed nexus import PACKET.json --pack PACK_DIR --ledger DIR --deployment ID [--trust TRUST.yaml] [--allow-unsigned]
                       [--as-visitor]
     seed nexus status AVATAR_ID --ledger DIR
-    seed nexus release AVATAR_ID --ledger DIR
+    seed nexus release AVATAR_ID --ledger DIR --deployment ID [--packet PACKET_ID]
 
 `keygen` writes the private key to `DIR/<key_id>.key` (0600, the directory 0700; an existing key is never overwritten,
 an existing directory others may use is refused) and prints, on standard output, the trust-list entry a target world
@@ -19,17 +19,22 @@ when named, the one deployment) that may import it, valid for `--expires-in` hou
 world is the avatar's home, the snapshot it seals is recorded in `--ledger` (this deployment's ledger, the one its
 imports use), which only then can restore it, and the avatar is away from then on: its home will not export it again
 (refused: `away`) until its snapshot is restored there, or until `release` gives the snapshot up; a visitor exported
-with `--ledger` leaves that deployment once per visit (refused: `departed`). `status` prints whether an avatar is away
-and whether the packet it left with is still valid; `release` is the operator's explicit release (it says when that
-packet is still valid). Neither makes a ledger directory: one that is not there is an error. `verify` prints what was
-checked; `import` prints the converted character and the report, then records the import in the ledger directory. An
-avatar at home here whose snapshot cannot be restored is refused (`home_not_restorable`) unless `--as-visitor`
-(the copy is marked `imported_as_visitor`: exported again, it leaves as a visitor); a character that could not be
-exported again is refused (`unexportable`); give `--deployment` on a ledger several deployments share. Exit status: 0 done,
-1 refused (the packet: not trusted, damaged, for another world, expired, replayed...; or the export: away), 2 anything else that is wrong with the request (bad
-arguments or files, no `cryptography` to sign or verify with), 3 a system error (a file that cannot be written, a ledger
-lock not obtained in time...): one line, no traceback; try again once it is fixed. `--unsigned` and `--allow-unsigned`
-are for development only.
+with `--ledger` leaves that deployment once per visit (refused: `departed`); a character whose packet could not be made
+is refused (`unexportable`). `status` prints whether an avatar is away and whether the packet it left with is still
+valid; `release` is the operator's explicit release, of what this deployment (`--deployment`) recorded only (`--packet`
+names which export, when a snapshot and a departure are both pending; it says when that packet is still valid).
+Neither makes anything in the ledger directory: one that is not there, or holds no ledger, is an error. `verify`
+prints what was checked; `import` prints the converted character and the report, then records the import in the
+ledger directory; `--deployment` (this deployment's id, the one its key was made for) is required. An avatar at home
+here whose snapshot cannot be restored is refused (`home_not_restorable`) unless `--as-visitor` (the copy is marked
+`imported_as_visitor`: exported again, it leaves as a visitor); a visitor that could not be exported again is refused
+(`unexportable`), an avatar restored at home never (a warning says its next export will be). Exit status: 0 done,
+1 refused (the packet: not trusted, damaged, for another world, expired, replayed...; or the export: away, departed,
+unexportable), 2 anything else that is wrong with the request (bad arguments or files, no `cryptography` to sign or
+verify with), 3 a system error (a file that cannot be written, a ledger lock not obtained in time...): one line, no
+traceback; try again once it is fixed. A command printed for the operator to run (after a failure) is quoted for this
+platform's shell: POSIX sh, or on Windows the command prompt. `--unsigned` and `--allow-unsigned` are for development
+only.
 
 The older `seed nexus --test | --demo | --convert` print legacy v1 packets (see `theseed.nexus.convert`).
 """
@@ -162,8 +167,9 @@ def add_subcommands(parser: argparse.ArgumentParser) -> None:
     p = sub.add_parser("status", help="whether an avatar is away from its home world",
                        description="Print whether AVATAR_ID, at home in the world whose ledger is DIR, is away (it "
                                    "left with a home snapshot that has not come back): its home then exports it no "
-                                   "more until the snapshot is restored or released. Also when the packet it left "
-                                   "with expires. DIR must exist (it is never made here). " + EXIT_HELP)
+                                   "more until the snapshot is restored or released. Also which deployment sealed it "
+                                   "and when the packet it left with expires. DIR must hold a ledger (nothing is made "
+                                   "here). " + EXIT_HELP)
     p.add_argument("avatar_id", metavar="AVATAR_ID")
     p.add_argument("--ledger", type=Path, required=True, metavar="DIR", help="this deployment's ledger directory")
     p.set_defaults(nexus_handler=_status, nexus_parser=p)

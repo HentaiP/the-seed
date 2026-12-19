@@ -3,7 +3,7 @@
     world = world_from_manifest(manifest)                              # a world pack's world-pack.yaml, parsed
     packet = export_avatar(character, world, key, target_world="mistweir-example", ledger=ledger)   # signed v2 packet
     report = verify_packet(packet, trust)                              # who signed it, and that it is intact
-    result = import_avatar(packet, target_world, trust, ledger)        # result.character, result.suspended, result.report
+    result = import_avatar(packet, target_world, trust, ledger, deployment_id="mw-main")   # .character, .report
 
 `character` is the avatar as the player layer of a save holds it (a dict, read, never changed):
 
@@ -46,17 +46,21 @@ The rules:
   home is this deployment is refused (`home_not_restorable`): imported, it would replace the avatar this world keeps
   with an older or unchecked copy. The operator may import it as a visitor instead (`as_visitor`: the domains are
   converted, the report says why; the character is marked `imported_as_visitor`). An avatar whose home is another
-  deployment of this world is a visitor here. Without `deployment_id`, the ledger tells (`report["deployment_checked"]`
-  is false then): a ledger several deployments share cannot, so each of them must give its id.
+  deployment of this world is a visitor here. Every import names its deployment (`deployment_id`, required: the id
+  this deployment's key was made for), so whether a home block is this deployment's is never guessed from a ledger.
 - Away: from a signed export from its home until that snapshot is restored there, or the home's operator releases it
   (`release_avatar`: the snapshot is given up, never restored), the avatar is away (`is_away`, `away_status`) and its
   home refuses to export it again (`ExportRefused`, reason `away`), so it never has two snapshots out at once. An
   export given a ledger checks this whatever home block the character carries. A visiting avatar a deployment exported
   with its ledger is recorded as gone (`visitor_departed`): that deployment refuses to export it again (`departed`)
   until it is imported there again, so one visit does not send out several copies. Another deployment sharing the
-  ledger may still send on a visitor that carries the very snapshot the avatar is away with.
-- The character an import returns can always leave again: one the next export would refuse (more suspended domains
-  than a packet holds, say) is refused (`unexportable`), nothing recorded.
+  ledger may still send on a visitor that carries the very snapshot the avatar is away with (a signed export only).
+  A release (`release_avatar`, which names the deployment) undoes only a record that deployment wrote: the snapshot
+  it sealed, or the departure it recorded; when both are pending, the packet id says which.
+- A visitor an import returns can always leave again: one the next export would refuse (more suspended domains than
+  a packet holds, say) is refused (`unexportable`), nothing recorded. An avatar restored at home is never refused for
+  that (it is home): the report warns (`report["warnings"]`), and its next export is refused (`unexportable`) until
+  the home's profile or the avatar's skills change.
 - Progress comes home: restored, each native skill takes max(its sealed value, `returned_value` of its domain as the
   packet carries it back: times the home profile's ratio, rounded half up, at most the cap). The home profile may close
   a domain to it (`returns: false`); a domain suspended at home, or carried back suspended, keeps its sealed value. The
@@ -71,8 +75,9 @@ The rules:
   it is listed in `not_taken` with the reason; so is a domain carried back suspended (not a native skill's).
 - Refused: a packet outside the schema, damaged (integrity), unsigned (unless `allow_unsigned`: development only), signed
   by a key not on the trust list or not for its world id, with a signature that does not match, for another world or
-  deployment, expired, exported in the future, already imported (its packet_id or its nonce in the ledger), or into a
-  world that takes no avatars in.
+  deployment, expired, exported in the future, already imported (its packet_id or its nonce in the ledger, among the
+  packets of the same origin world and deployment: another origin cannot use up an id it saw), or into a world that
+  takes no avatars in.
 - The ledger forgets what can no longer matter (`split_entries`): an import whose packet expired more than
   `PRUNE_GRACE` ago (that packet is refused as expired anyway), and a home or departure record a newer one of the same
   avatar superseded. What it forgets of the snapshots (superseded seals, restores and releases) goes to its archive,
@@ -188,8 +193,11 @@ def check_partners(value: Any, world_id: str, where: str) -> list[str]:
 
 class Ledger(Protocol):
     """Where a deployment remembers what it imported (packet ids, nonces, restored home snapshots), the home snapshots
-    it sealed and the visitors it sent on. `seen`, `latest_home`, `latest_presence`, `prune` and `record` are used
-    inside `transaction()`, which makes them one atomic step against every other import or export of the same ledger.
+    it sealed and the visitors it sent on. `seen`, `seen_from`, `latest_home`, `latest_presence`, `prune` and `record`
+    are used inside `transaction()`, which makes them one atomic step against every other import or export of the same
+    ledger. `seen_from(kind, origin_world, origin_deployment, value)` looks a packet id or a nonce up among the imports
+    of packets from that origin only: a replay comes from the origin that signed it, and another origin cannot use an
+    id up before the packet that carries it arrives.
     `transaction(create=False)` (a query: `away_status`, `release_avatar`) never makes the ledger: one that is not
     there is an error, not an empty ledger, so a mistyped path is never taken for "not away"."""
 
@@ -310,7 +318,8 @@ def prune_entries(entries: list[dict], moment: datetime) -> list[dict]:
 class LedgerIndex:
     """The entries of a ledger, indexed: `seen` looks a packet id, a nonce or a v1 digest up in a set,
     `latest_home` gives an avatar's latest home event (`home_sealed`, `home_released`, or an import that restored a
-    snapshot), and `latest_presence` its latest import or `visitor_departed`."""
+    snapshot), `latest_presence` its latest visitor import, `visitor_departed` or `visitor_released`, and `seen_from`
+    looks a packet id or a nonce up among the imports from one origin."""
 
     def __init__(self, entries: list[dict]):
         self.entries: list[dict] = []
@@ -491,12 +500,18 @@ def export_avatar(character: Any, world: World, key: DeploymentKey | None, *, ta
     world, is carried unread; so is one of this deployment (a copy imported `as_visitor`, marked
     `imported_as_visitor`, or a snapshot restored or released since): that character leaves as a visitor and never
     seals a new snapshot over the avatar this deployment keeps. A signed export of a character carrying this
-    deployment's block needs the ledger as well, unless it is marked a copy.
+    deployment's block needs the ledger as well, marked a copy or not: only the ledger tells whether the snapshot it
+    carries is still out, and records that the copy left.
 
     With `ledger`, the export is refused (`ExportRefused`) while the avatar is away from this deployment (`away`,
-    whatever home block the character carries), and while a visitor this deployment already sent on has not been
-    imported here again (`departed`); a signed export of a visitor records its departure. Without a ledger a visitor's
-    export is not limited: the save layer must then take the visitor out of play itself.
+    whatever home block the character carries), and while a visitor already sent on from this ledger has not been
+    imported here again (`departed`); a signed export of a visitor records its departure (`visitor_departed`, with
+    this deployment's id). Without a ledger a visitor's export is not limited: the save layer must then take the
+    visitor out of play itself.
+
+    A character whose packet could not be made (its skills standing for more domains than a packet carries, or more
+    suspended domains than that besides: an avatar restored at home after its profile mapped more of its skills, say)
+    is refused (`ExportRefused`, reason `unexportable`), nothing recorded.
 
     The packet's `origin.partners` is the world's partner declaration (`World.partners`), signed with the packet.
 
@@ -1003,10 +1018,11 @@ def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Le
                   deployment_id: str | None = None, allow_unsigned: bool = False, as_visitor: bool = False,
                   now: datetime | None = None,
                   deliver: Callable[[ImportResult], None] | None = None) -> ImportResult:
-    """The avatar of `packet` as `world` takes it (see the module docstring), recorded in `ledger`. `deployment_id` is
-    this deployment's id, needed for a packet that names the deployment it is for, and the surest way to tell an
-    avatar of this deployment from one of another deployment of the same world. ImportRefused (with a reason) when it
-    is refused; nothing is recorded then.
+    """The avatar of `packet` as `world` takes it (see the module docstring), recorded in `ledger`. `deployment_id`
+    (required: NexusError without it) is this deployment's id, the one its key was made for: a packet that names the
+    deployment it is for is compared with it, and a home block is this deployment's only when it names it (a ledger
+    several deployments share holds the others' snapshots too, so it is never guessed from the ledger).
+    ImportRefused (with a reason) when it is refused; nothing is recorded then.
 
     An avatar whose home is this deployment and whose snapshot cannot be restored (an older one, one already restored
     or released, an unsigned packet, a seal that does not verify...) is refused (`home_not_restorable`): the save layer
@@ -1014,13 +1030,15 @@ def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Le
     `as_visitor` (the operator's explicit choice) it is imported like any visitor instead: its domains converted,
     `report["imported_as_visitor"]` true, and the character marked `imported_as_visitor` (its next export leaves as a
     visitor and never seals a snapshot over the avatar this world keeps). Only a result with
-    `report["returned_home"]` true may overwrite the avatar this world keeps. `report["still_away"]` says whether the avatar is still away from this deployment after the
-    import (a visitor import of an away avatar leaves it away). `report["deployment_checked"]` is false when the
-    packet's home block names this world and `deployment_id` was not given: whether its home is this deployment was
-    then taken from the ledger, which a ledger several deployments share cannot tell.
+    `report["returned_home"]` true may overwrite the avatar this world keeps. `report["still_away"]` says whether the
+    avatar is still away (from whichever deployment sealed its latest snapshot in this ledger) after the import (a
+    visitor import of an away avatar leaves it away).
 
-    A character the next export would refuse (more suspended domains than a packet carries...) is refused
-    (`unexportable`) before anything is delivered or recorded.
+    A visitor the next export would refuse (more suspended domains than a packet carries...) is refused
+    (`unexportable`) before anything is delivered or recorded. An avatar restored at home never is: it is home, and
+    the restore stands; when its next export would be refused (its home's profile maps more of its skills now than
+    when it left, say), `report["warnings"]` says so, and that export is refused (`unexportable`) until it can be
+    made. `report["warnings"]` is a list, empty when there is nothing to warn of.
 
     `deliver`, when given, is called with the result inside the ledger's transaction, before the import is recorded:
     the caller hands the character over there (writes it out, stores it). If `deliver` raises, nothing is recorded, so

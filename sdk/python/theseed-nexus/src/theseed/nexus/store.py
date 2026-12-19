@@ -18,7 +18,8 @@
   packet or the same snapshot. What `exchange.split_entries` no longer needs is dropped by rewriting the file atomically
   under the same lock; the records of snapshots and departures among it are first appended to `nexus-archive.jsonl`
   (0600, never read by Nexus: evidence for the operator), so the ledger grows with the avatars that ever left, not with
-  their trips. A query (`transaction(create=False)`) never makes the directory: one that is not there is an error.
+  their trips. A query (`transaction(create=False)`) never makes anything: a directory that is not there, or that
+  holds no ledger file, is an error, and no lock file is left in it.
 """
 
 from __future__ import annotations
@@ -283,8 +284,11 @@ class FileLedger:
     def archived(self) -> list[dict]:
         """The records the ledger archived (`nexus-archive.jsonl`), for an operator or a test; Nexus never reads them,
         so the operator may move the file away (rotate it) at any time. A line a cut-off write left unfinished is
-        given as `{"unreadable_line": <its number>}`; the lines after it read as usual. NexusError when the archive
-        cannot be read (not private, larger than the ledger's limit: rotate it, or unreadable)."""
+        given as `{"unreadable_line": <its number>}`; the lines after it read as usual. A batch that was retried (the
+        archive written, then the ledger not: a full disk, a crash) is in the file twice, in part or whole: every
+        record is given once (the first time it is there; each holds its own times and ids, so two equal lines are
+        one record written twice). NexusError when the archive cannot be read (not private, larger than the ledger's
+        limit: rotate it, or unreadable)."""
         with self.transaction(create=False):
             try:
                 raw = self._root.read_private(ARCHIVE_FILE, limit=MAX_LEDGER_BYTES)  # type: ignore[union-attr]

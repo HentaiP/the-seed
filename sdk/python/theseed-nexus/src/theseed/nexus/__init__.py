@@ -2,7 +2,7 @@
 
     world = read_world("path/to/pack")                         # world-pack.yaml and its conversion profile
     packet = export_avatar(character, world, read_key("keys/k1.key"))   # a signed the-seed/nexus-avatar/v2 packet
-    result = import_avatar(packet, target, read_trust("trust.yaml"), FileLedger("state/"))
+    result = import_avatar(packet, target, read_trust("trust.yaml"), FileLedger("state/"), deployment_id="mw-main")
 
 Conversion is data: `seed/profiles/domains.yaml` lists the canonical skill domains and `seed/profiles/<id>.yaml` how a
 world maps, scales and suspends them (`theseed.nexus.profiles`). A v2 packet (`theseed.nexus.packet`) is signed with the
