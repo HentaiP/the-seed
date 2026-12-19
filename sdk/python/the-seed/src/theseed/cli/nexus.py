@@ -23,7 +23,8 @@ with `--ledger` leaves that deployment once per visit (refused: `departed`); a c
 is refused (`unexportable`). `status` prints whether an avatar is away and whether the packet it left with is still
 valid; `release` is the operator's explicit release, of what this deployment (`--deployment`) recorded only (`--packet`
 names which export, when a snapshot and a departure are both pending; it says when that packet is still valid).
-Neither makes anything in the ledger directory: one that is not there, or holds no ledger, is an error. Every
+Neither changes the ledger or its archive: a directory that is not there, or holds no ledger, is an error, and
+nothing is made in it; on a ledger that is there they take its lock (making the lock file when it is missing). Every
 command that reads a ledger refuses it whole (exit status 2, one line naming the line) when a line is not a record
 this version writes, exactly: a field missing, of the wrong type or unknown, or an `event` this version does not know
 (the message says what to do: a newer version may have written it; an unreleased development version of v2 did;
@@ -261,7 +262,7 @@ def add_subcommands(parser: argparse.ArgumentParser) -> None:
                                    "left with a home snapshot that has not come back): its home then exports it no "
                                    "more until the snapshot is restored or released. Also which deployment sealed it "
                                    "and when the packet it left with expires. DIR must hold a ledger (nothing is made "
-                                   "here). " + EXIT_HELP)
+                                   "there; on a ledger, only its lock file when it is missing). " + EXIT_HELP)
     p.add_argument("avatar_id", metavar="AVATAR_ID")
     p.add_argument("--ledger", type=Path, required=True, metavar="DIR", help="this deployment's ledger directory")
     p.set_defaults(nexus_handler=_status, nexus_parser=p)
@@ -275,7 +276,8 @@ def add_subcommands(parser: argparse.ArgumentParser) -> None:
                                    "pending, --packet names the export to undo. While the packet it left with is "
                                    "still valid, a world may still import it: the avatar is then there as well as "
                                    "here (a note says so). Exit 2 when this deployment recorded nothing to release, "
-                                   "or DIR holds no ledger (nothing is made here). " + EXIT_HELP)
+                                   "or DIR holds no ledger (nothing is made there; on a ledger, only its lock file when it "
+                                   "is missing). " + EXIT_HELP)
     p.add_argument("avatar_id", metavar="AVATAR_ID")
     p.add_argument("--ledger", type=Path, required=True, metavar="DIR", help="this deployment's ledger directory")
     p.add_argument("--deployment", type=_id, required=True, metavar="ID",

@@ -18,9 +18,9 @@
   packet or the same snapshot. What `exchange.split_entries` no longer needs is dropped by rewriting the file atomically
   under the same lock; the records of snapshots and departures among it are first appended to `nexus-archive.jsonl`
   (0600, never read by Nexus: evidence for the operator), so the ledger grows with the avatars that ever left, not with
-  their trips. A query (`transaction(create=False)`) never makes anything: a directory that is not there, or that
-  holds no ledger file, is an error, and no lock file is left in it (a query of a ledger file that is there takes the
-  lock, and makes the lock file when it is missing: the ledger and its archive are never changed by a query). The
+  their trips. A query (`transaction(create=False)`) never makes a ledger: a directory that is not there, or that
+  holds no ledger file, is an error, and no lock file is left in it. A query of a ledger file that is there takes the
+  lock, and makes the lock file when it is missing; it never changes the ledger or its archive. The
   format starts with the first release of v2: a ledger holding a line that is not a record this version writes,
   exactly (`exchange.check_record`: every field of its kind there and of its type, no other, an `event` this
   version knows), is refused whole, the line named.
