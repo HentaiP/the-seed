@@ -2,13 +2,14 @@
 
 A world pack names its profile in `nexus_compatibility.conversion_profile`; `load_profile(id)` reads it, checked whole
 against the format below, with the canonical skill domains of `domains.yaml` (`load_domains`). Nothing about a world is
-written in code: the three demonstration worlds of the v1 converter are profiles like any other (`legacy_v1: true`).
+written in code. The three demonstration worlds of the v1 converter have v2 profiles like any other (`legacy_v1: true`);
+the v1 converter itself keeps main's frozen table (`theseed.nexus.convert`), which these profiles agree with.
 
     nexus_profile: 1                    # the format version
     profile_id: standard_melee_v1       # the file's own name, [a-z0-9_]{1,64}
     display_name: ...
     status: stable | provisional | demo
-    legacy_v1: false                    # true: also a target of the v1 converter (`seed nexus --convert`, MCP)
+    legacy_v1: false                    # true: the v2 profile of a v1 converter target (same id, same mapped skills)
     skills:
       cap: 1000                         # no converted proficiency exceeds it
       default_ratio: 0.85               # a domain the map does not list keeps its name at this ratio; null: suspended

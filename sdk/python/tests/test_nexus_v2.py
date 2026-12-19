@@ -1092,7 +1092,7 @@ class FormatTests(unittest.TestCase):
 
 
 class LazyProfileTests(unittest.TestCase):
-    """MINOR 11: importing the package reads no profile; a damaged one fails only what uses it."""
+    """MINOR 11: importing the package reads no profile; a damaged one fails only what uses it (and v1 uses none)."""
 
     def test_a_broken_profiles_directory_does_not_break_the_import(self):
         import importlib
@@ -1102,28 +1102,27 @@ class LazyProfileTests(unittest.TestCase):
             try:
                 with mock.patch.object(profiles, "default_dir", lambda: Path(tmp)):
                     importlib.reload(legacy)                       # what importing the package runs: nothing read
+                    self.assertIn("winged_fantasy_realm", legacy.WORLD_PROFILES)     # v1 reads no profile at all
+                    from theseed.nexus.rules import check_target
+                    self.assertEqual(check_target("winged_fantasy_realm"), "winged_fantasy_realm")
                     with self.assertRaises(ProfileError):
-                        legacy.WORLD_PROFILES
-                    import theseed.nexus as package
-                    with self.assertRaises(ProfileError):
-                        package.WORLD_PROFILES
-                    from theseed.nexus.rules import AvatarError, check_target
-                    with self.assertRaises((ProfileError, AvatarError)):
-                        check_target("winged_fantasy_realm")
+                        load_profile("standard_melee_v1")         # what needs a profile says why it cannot have it
             finally:
                 importlib.reload(legacy)
         self.assertIn("winged_fantasy_realm", legacy.WORLD_PROFILES)
 
-    def test_importing_the_package_in_a_fresh_interpreter_builds_no_v1_target(self):
+    def test_importing_the_package_in_a_fresh_interpreter_reads_no_profile(self):
         code = ("import sys; sys.path[:0] = %r\n"
+                "from pathlib import Path\n"
+                "import theseed.nexus.profiles as p\n"
+                "p.default_dir = lambda: Path('/nonexistent/profiles')\n"
                 "import theseed.nexus, theseed.nexus.convert as c, theseed.pack.auditing\n"
-                "print(c._built is None)\n"
-                "theseed.nexus.WORLD_PROFILES\n"
-                "print(c._built is None)\n") % [str(p) for p in sorted(HERE.parent.glob("*/src"), reverse=True)]
+                "print(sorted(theseed.nexus.WORLD_PROFILES) == sorted(c.WORLD_PROFILES))\n") % [
+                    str(p) for p in sorted(HERE.parent.glob("*/src"), reverse=True)]
         import subprocess
         out = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=120)
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertEqual(out.stdout.split(), ["True", "False"])
+        self.assertEqual(out.stdout.split(), ["True"])
 
 
 @NEEDS_SIGNING
