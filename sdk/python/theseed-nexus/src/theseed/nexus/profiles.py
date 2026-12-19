@@ -44,6 +44,7 @@ from typing import Any
 
 import yaml
 
+from theseed.core.errors import BudgetSpent
 from theseed.core.limits import ValidationLimits
 from theseed.core.text import bounded_repr
 from theseed.fs import PackRoot
@@ -179,6 +180,11 @@ def _number(value: Any) -> bool:
         and value not in (float("inf"), float("-inf"))
 
 
+def _is_format(value: Any) -> bool:
+    """`value` is the format number itself: an int, not `true` (which Python counts as 1) nor `1.0`."""
+    return type(value) is int and value == FORMAT_VERSION
+
+
 def _range(value: Any, where: str, limits: tuple[float, float]) -> tuple[float, float]:
     low, high = limits
     if not isinstance(value, dict) or set(value) != {"min", "max"} or not all(_number(v) for v in value.values()):
@@ -200,13 +206,14 @@ def load_domains_at(root: PackRoot) -> Domains:
 
 
 def _no_type_error(where: str, check, *args):
-    """`check(*args)`, a TypeError, AttributeError or KeyError it meets on a value of the wrong kind made a ProfileError:
+    """`check(*args)`, a TypeError, AttributeError, KeyError, ValueError or OverflowError (a number too large for a
+    float, such as 10**400 given as an already parsed int) it meets on a value of the wrong kind made a ProfileError:
     whatever a document holds, it is refused with a ProfileError, never with another exception."""
     try:
         return check(*args)
     except ProfileError:
         raise
-    except (TypeError, AttributeError, KeyError, ValueError) as exc:
+    except (TypeError, AttributeError, KeyError, ValueError, OverflowError) as exc:
         raise ProfileError(f"{where}: does not follow the format ({type(exc).__name__})") from None
 
 
@@ -216,8 +223,7 @@ def parse_domains(data: Any) -> Domains:
 
 
 def _parse_domains(data: Any) -> Domains:
-    if not isinstance(data, dict) or data.get("nexus_domains") != FORMAT_VERSION \
-            or isinstance(data.get("nexus_domains"), bool):
+    if not isinstance(data, dict) or not _is_format(data.get("nexus_domains")):
         raise ProfileError(f"domains.yaml: must be a mapping with nexus_domains: {FORMAT_VERSION}")
     if set(data) - {"nexus_domains", "categories", "domains"}:
         raise ProfileError("domains.yaml: only nexus_domains, categories and domains are allowed")
@@ -262,7 +268,7 @@ def _parse_profile(data: Any, profile_id: str, domains: Domains) -> Profile:
     for key in REQUIRED_KEYS:
         if key not in data:
             raise ProfileError(f"{where}: {key} is required")
-    if data["nexus_profile"] != FORMAT_VERSION or isinstance(data["nexus_profile"], bool):
+    if not _is_format(data["nexus_profile"]):
         raise ProfileError(f"{where}: nexus_profile must be {FORMAT_VERSION}")
     if data["profile_id"] != profile_id:
         raise ProfileError(f"{where}: profile_id must be the file's name ({profile_id})")
@@ -361,7 +367,16 @@ def load_profile(profile_id: Any, directory: Path | None = None, domains: Domain
 
 
 def _list_at(root: PackRoot) -> list[str]:
-    names = [entry.name for entry in root.listdir(".", limit=MAX_PROFILES + 16)]
+    """The profile ids of the open directory `root`; ProfileError when it cannot be listed (no permission, more
+    entries than the listing's budget, any other OSError), never another exception."""
+    try:
+        names = [entry.name for entry in root.listdir(".", limit=MAX_PROFILES + 16)]
+    except BudgetSpent:
+        raise ProfileError(f"the profiles directory holds more than {MAX_PROFILES + 16} entries, so it is not "
+                           "listed") from None
+    except OSError as exc:
+        raise ProfileError(f"the profiles directory cannot be listed ({exc.strerror or type(exc).__name__})") \
+            from None
     return sorted(n[:-5] for n in names
                   if n.endswith(".yaml") and n != "domains.yaml" and PROFILE_ID_RE.match(n[:-5]))
 
@@ -388,8 +403,9 @@ class ProfileCatalog:
 
     @classmethod
     def load(cls, directory: Path | None = None) -> "ProfileCatalog":
-        """Read the directory once; never raises: a directory or domain list that cannot be read makes every `get`
-        raise that error."""
+        """Read the directory once; never raises: a directory that cannot be opened or listed, or a domain list that
+        cannot be read, makes every `get` raise that error (a ProfileError), so a server built on the catalog still
+        starts and serves what needs no profile."""
         profiles: dict[str, Profile] = {}
         errors: dict[str, ProfileError] = {}
         try:
@@ -401,7 +417,11 @@ class ProfileCatalog:
                 domains = load_domains_at(root)
             except ProfileError as exc:
                 return cls({}, {}, None, exc)
-            for profile_id in _list_at(root)[:MAX_PROFILES]:
+            try:
+                listed = _list_at(root)[:MAX_PROFILES]
+            except ProfileError as exc:
+                return cls({}, {}, None, exc)
+            for profile_id in listed:
                 try:
                     profiles[profile_id] = parse_profile(
                         _read_at(root, f"{profile_id}.yaml", f"conversion profile {profile_id}"), profile_id, domains)
