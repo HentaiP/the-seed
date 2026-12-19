@@ -16,13 +16,12 @@ The v1 converter stays for the commands and tools that print v1 packets (legacy,
     packet = convert_checked(avatar, "winged_fantasy_realm")    # avatar and target checked, then converted, then the packet
     packet = convert_avatar(avatar, "winged_fantasy_realm")     # the conversion alone, for an avatar already checked
 
-`WORLD_PROFILES` (its targets) is built from the profiles marked `legacy_v1`; `check_avatar`, `check_packet` and
-`check_target` are its input and output rules (nexus/character-conversion.schema.json), each refusal an `AvatarError`.
+`WORLD_PROFILES` (its three targets) is main's table, frozen: v1 prints what main printed and reads no profile.
+`check_avatar`, `check_packet` and `check_target` are its input and output rules (nexus/character-conversion.schema.json),
+each refusal an `AvatarError`.
 """
 
-from typing import Any
-
-from .convert import compute_integrity_hash, convert_avatar, main, run_self_tests, world_profiles
+from .convert import WORLD_PROFILES, compute_integrity_hash, convert_avatar, main, run_self_tests, world_profiles
 from .exchange import (DEFAULT_LIFETIME, ImportRefused, ImportResult, MemoryLedger, NexusError, Verified, World,
                        check_character, export_avatar, import_avatar, verify_packet, world_from_manifest)
 from .packet import MAX_LIFETIME, SCHEMA_V1, SCHEMA_V2, PacketError, check_packet_v2, integrity_of
@@ -31,15 +30,6 @@ from .rules import AvatarError, check_avatar, check_packet, check_target, conver
 from .store import FileLedger, read_key, read_packet, read_trust, read_world, write_key
 from .trust import (DeploymentKey, SigningUnavailable, TrustList, TrustRefused, generate_key, parse_trust_list,
                     signing_available)
-
-
-
-def __getattr__(name: str) -> Any:
-    """`WORLD_PROFILES`, built on first use (`convert.world_profiles`): importing the package reads no profile."""
-    if name == "WORLD_PROFILES":
-        return world_profiles()
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
 
 __all__ = ["AvatarError", "DEFAULT_LIFETIME", "DeploymentKey", "FileLedger", "ImportRefused",
            "ImportResult", "MAX_LIFETIME", "MemoryLedger", "NexusError", "PacketError", "Profile",

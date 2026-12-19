@@ -5,13 +5,13 @@ Kept as it was for the commands and tools that print v1 packets (`scripts/nexus_
 `seed nexus --convert`, the MCP `nexus_convert` tool); a v1 packet is unsigned and its `integrity_hash` is a digest that
 anyone can recompute, so it proves nothing about where it came from. New exchanges use v2 (`theseed.nexus.exchange`).
 
-The v1 targets are no longer written here: `WORLD_PROFILES` is built from the conversion profiles marked
-`legacy_v1: true` (`seed/profiles/*.yaml`, shipped with this package): every canonical domain a profile maps is
-`(local skill, ratio)`, every one it suspends is `(None, 0.0)`, every other one keeps its name at the profile's
-`default_ratio`, and a profile that suspends the magic category is not `magic_enabled`. It is built the first time it is
-used (`world_profiles()`, or the module attribute `WORLD_PROFILES`), not when the package is imported: a damaged profile
-then fails the v1 converter that needs it (ProfileError), not every import of `theseed.nexus`, the audit and the MCP
-server included.
+v1 is frozen: what it prints for any avatar and any of its three targets is what main printed, byte for byte
+(sdk/python/tests/test_nexus_v1_main.py runs main's converter beside this one). So its table, `WORLD_PROFILES`, is
+written here as main wrote it, not built from the conversion profiles: a v2 profile suspends a whole category (every magic
+domain), where v1 suspends only the skills its table names and keeps every other one under its own name at 0.80. The v2
+profiles of the same three worlds (`seed/profiles/<id>.yaml`, `legacy_v1: true`) are the v2 view of them; a test holds
+their names and mapped skills equal to this table. The converter reads no file, so a damaged or missing profile never
+stops it (nor the MCP server, whose `nexus_convert` options are this table's keys).
 
 `main()` is the `nexus_convert.py` command (`--test`, `--demo`); `seed nexus` runs the same.
 """
@@ -21,48 +21,48 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import threading
 from typing import Any
 
-from .profiles import list_profiles, load_domains, load_profile
-
-
-def _legacy_profiles() -> dict[str, dict[str, Any]]:
-    domains = load_domains()
-    out: dict[str, dict[str, Any]] = {}
-    for profile_id in list_profiles():
-        profile = load_profile(profile_id, domains=domains)
-        if not profile.legacy_v1:
-            continue
-        skill_map: dict[str, tuple[str | None, float]] = {}
-        for domain in domains.domains:
-            if profile.suspends(domain):
-                skill_map[domain] = (None, 0.0)
-            elif profile.local_for(domain) is not None:
-                skill_map[domain] = profile.local_for(domain)
-        out[profile_id] = {"display_name": profile.display_name,
-                           "magic_enabled": "magic" not in profile.suspend_categories,
-                           "skill_map": skill_map}
-    return out
-
-
-_built: dict[str, dict[str, Any]] | None = None
-_building = threading.Lock()
+WORLD_PROFILES: dict[str, dict[str, Any]] = {
+    "floating_tower_melee": {
+        "display_name": "Zero-Magic Floating Steel Tower",
+        "magic_enabled": False,
+        "skill_map": {
+            "one_handed_sword": ("one_handed_sword", 1.0),
+            "parry_deflection": ("parry_deflection", 1.0),
+            "blacksmithing": ("blacksmithing", 1.0),
+            "tracking_scouting": ("tracking_scouting", 1.0),
+            "elemental_magic": (None, 0.0),  # Suspended in zero-magic worlds!
+        },
+    },
+    "winged_fantasy_realm": {
+        "display_name": "Winged High-Fantasy Continent",
+        "magic_enabled": True,
+        "skill_map": {
+            "one_handed_sword": ("melee_blade", 0.95),
+            "parry_deflection": ("aerial_parry", 0.90),
+            "blacksmithing": ("rune_forging", 0.90),
+            "tracking_scouting": ("wind_navigation", 1.0),
+            "elemental_magic": ("elemental_magic", 1.0),
+        },
+    },
+    "ballistic_frontier": {
+        "display_name": "Post-Apocalyptic Ballistic Frontier",
+        "magic_enabled": False,
+        "skill_map": {
+            "one_handed_sword": ("photon_melee_blade", 0.85),
+            "parry_deflection": ("bullet_line_evasion", 0.90),
+            "blacksmithing": ("weapon_engineering", 0.85),
+            "tracking_scouting": ("tactical_recon", 1.0),
+            "elemental_magic": (None, 0.0),
+        },
+    },
+}
 
 
 def world_profiles() -> dict[str, dict[str, Any]]:
-    """The v1 targets, built from the profiles on first use (ProfileError when they cannot be) and kept."""
-    global _built
-    with _building:
-        if _built is None:
-            _built = _legacy_profiles()
-        return _built
-
-
-def __getattr__(name: str) -> Any:
-    if name == "WORLD_PROFILES":
-        return world_profiles()
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    """The v1 targets (`WORLD_PROFILES`)."""
+    return WORLD_PROFILES
 
 
 def compute_integrity_hash(packet: dict[str, Any]) -> str:
@@ -72,11 +72,10 @@ def compute_integrity_hash(packet: dict[str, Any]) -> str:
 
 
 def convert_avatar(source: dict[str, Any], target_profile_key: str) -> dict[str, Any]:
-    profiles = world_profiles()
-    if target_profile_key not in profiles:
+    if target_profile_key not in WORLD_PROFILES:
         raise ValueError(f"Unknown target world profile: {target_profile_key}")
 
-    profile = profiles[target_profile_key]
+    profile = WORLD_PROFILES[target_profile_key]
     skill_map = profile["skill_map"]
     converted_skills: dict[str, int] = {}
     suspended_skills: dict[str, int] = dict(source.get("suspended_skills", {}))
