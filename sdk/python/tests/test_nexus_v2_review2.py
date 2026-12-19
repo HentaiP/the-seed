@@ -226,5 +226,75 @@ class ExchangeNeedsAProfileTests(unittest.TestCase):
         self.assertEqual(EXCHANGE_ID_RE.pattern, ID_RE.pattern)
 
 
+# --------------------------------------------------------------------------------------------------- A: MAJOR 5, MINOR
+
+@NEEDS_SIGNING
+class KeygenOutputTests(unittest.TestCase):
+    """MAJOR 5: the trust-list entry keygen prints is written by a serializer: every id reads back as written."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_ids_yaml_would_read_as_other_types_read_back_as_text(self):
+        from theseed.nexus import read_trust
+        worlds = ["yes", "no", "on", "off", "null", "true", "123", "0x1f", "1e3", "1.0", "0o17", "1_000",
+                  "2026-12-19", "mistweir-example"]
+        argv = ["nexus", "keygen", "--keys", str(self.tmp / "keys"), "--deployment", "123", "--key-id", "yes"]
+        for world in worlds:
+            argv += ["--world", world]
+        code, out, err = seed(*argv)
+        self.assertEqual(code, 0, err)
+        trust_file = self.tmp / "trust.yaml"
+        trust_file.write_text(out, encoding="utf-8")
+        trust = read_trust(trust_file)
+        entry = trust.find("123", "yes")
+        self.assertIsNotNone(entry, out)
+        self.assertEqual(entry.world_ids, frozenset(worlds))
+        character = self.tmp / "character.json"
+        character.write_text(json.dumps(MAGE), encoding="utf-8")
+        code, packet, err = seed("nexus", "export", str(character), "--pack", str(EXAMPLE), "--key",
+                                 str(self.tmp / "keys" / "yes.key"), "--ledger", str(self.tmp / "ledger"),
+                                 "--target-world", "mistweir-example")
+        self.assertEqual(code, 0, err)
+        (self.tmp / "packet.json").write_text(packet, encoding="utf-8")
+        code, out, err = seed("nexus", "verify", str(self.tmp / "packet.json"), "--trust", str(trust_file))
+        self.assertEqual(code, 0, err)                                   # the printed entry is usable as it is
+
+    def test_a_key_that_cannot_be_written_is_a_system_error(self):
+        from theseed.fs import SaveRoot
+        with mock.patch.object(SaveRoot, "publish", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+            code, out, err = seed("nexus", "keygen", "--keys", str(self.tmp / "keys"), "--deployment", "d1",
+                                  "--world", "w1")
+        self.assertEqual((code, out), (3, ""))
+        self.assertIn("system error", err)
+        self.assertIn("No space left on device", err)
+        self.assertEqual(len(err.strip().splitlines()), 1)
+
+
+class HelpTests(unittest.TestCase):
+    """MINOR: what the help says is what the commands do."""
+
+    def help(self, *argv) -> str:
+        code, out, err = seed("nexus", *argv, "--help")
+        self.assertEqual(code, 0, err)
+        return " ".join(out.split())
+
+    def test_every_subcommand_lists_the_four_exit_statuses(self):
+        for action in ("keygen", "export", "verify", "import"):
+            with self.subTest(action):
+                text = self.help(action)
+                for status in ("0 done", "1 refused", "2 a bad request", "3 a system error"):
+                    self.assertIn(status, text)
+
+    def test_export_says_which_options_it_needs(self):
+        text = self.help("export")
+        self.assertIn("exactly one of --key (signed) and --unsigned", text)
+        self.assertIn("also needs --ledger", text)
+
+    def test_verify_says_the_target_is_compared_only_with_world(self):
+        self.assertIn("Without --world the target is not compared", self.help("verify"))
+
+
 if __name__ == "__main__":
     unittest.main()
