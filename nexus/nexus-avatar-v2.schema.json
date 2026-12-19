@@ -65,9 +65,20 @@
         "key_id": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$"
+        },
+        "partners": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$"
+          },
+          "description": "The worlds the exporting world declares partners (its world pack's nexus_compatibility.partners), sorted, never itself. Inside what the signature covers: a home world adds a skill learned away only when it declares this world a partner too."
         }
       },
-      "description": "The world and deployment that exported (and signed) the packet."
+      "description": "The world and deployment that exported (and signed) the packet, and the worlds it declares partners."
     },
     "target": {
       "type": "object",

@@ -192,7 +192,7 @@ class CapOrderTests(unittest.TestCase):
             for carried in range(0, 1001, 25):
                 home = {"native_skills": {"melee_blade": sealed}, "native_suspended": {}}
                 view = {"skills": {"one_handed_sword": carried}, "origin": {"world_id": "mistweir-example"}}
-                skills, _, report = exchange._restore_home(home, view, world)
+                skills, _, report = exchange._restore_home(home, view, world, True)
                 back = int(decimal.Decimal(carried * 95).scaleb(-2).quantize(decimal.Decimal(1),
                                                                             rounding=decimal.ROUND_HALF_UP))
                 with self.subTest(sealed=sealed, carried=carried):

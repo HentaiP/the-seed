@@ -51,6 +51,7 @@ MAX_DOMAINS = 256
 MAX_NATIVE = 512
 MAX_PROPORTIONS = 32
 MAX_REF_CHARS = 256
+MAX_PARTNERS = 64                                                    # worlds one world may declare partners
 MAX_HOME_BYTES = 65_536
 MAX_LIFETIME = timedelta(days=30)                                   # expires_at - exported_at, at most
 SEAL_SKEW = timedelta(minutes=5)                                     # home.sealed_at may be this much after exported_at
@@ -64,7 +65,8 @@ PACKET_KEYS = {"schema", "packet_id", "exported_at", "expires_at", "nonce", "ori
                "display_name", "titles", "appearance", "skills", "suspended_skills", "origin_vault_ref", "home",
                "integrity", "signature"}
 PACKET_REQUIRED = PACKET_KEYS - {"home", "signature"}
-ORIGIN_KEYS = {"world_id", "deployment_id", "key_id"}
+ORIGIN_KEYS = {"world_id", "deployment_id", "key_id", "partners"}
+ORIGIN_REQUIRED = ORIGIN_KEYS - {"partners"}
 TARGET_KEYS = {"world_id", "deployment_id"}
 APPEARANCE_KEYS = {"height_cm", "proportions", "appearance_ref"}
 HOME_KEYS = {"world_id", "deployment_id", "key_id", "avatar_id", "snapshot_id", "sealed_at", "origin_vault_ref",
@@ -197,6 +199,20 @@ def check_appearance(value: Any, where: str = "appearance") -> dict:
     return value
 
 
+def check_partner_list(value: Any, world_id: str, where: str) -> list:
+    """The worlds the exporting world declares partners (its `nexus_compatibility.partners`): a non-empty list of at
+    most `MAX_PARTNERS` world ids, sorted, none twice, not the world itself."""
+    if not isinstance(value, list) or not 1 <= len(value) <= MAX_PARTNERS:
+        raise PacketError(f"{where} must be a list of 1 to {MAX_PARTNERS} world ids")
+    for i, item in enumerate(value):
+        _id(item, f"{where}[{i}]")
+    if value != sorted(set(value)):
+        raise PacketError(f"{where} must be sorted, each world once")
+    if world_id in value:
+        raise PacketError(f"{where} must not name the exporting world itself")
+    return value
+
+
 def check_target(value: Any, where: str = "target") -> dict:
     """The world (and, when named, the deployment) a packet is for."""
     _exact_keys(value, where, TARGET_KEYS, {"world_id"})
@@ -251,9 +267,11 @@ def check_packet_v2(packet: Any, *, require_signature: bool = False) -> dict:
         raise PacketError(f"expires_at must be at most {MAX_LIFETIME.days} days after exported_at")
     if not isinstance(packet["nonce"], str) or not NONCE_RE.match(packet["nonce"]):
         raise PacketError("nonce must be 16 to 64 random bytes in base64url (no padding)")
-    origin = _exact_keys(packet["origin"], "origin", ORIGIN_KEYS, ORIGIN_KEYS)
-    for key in sorted(ORIGIN_KEYS):
+    origin = _exact_keys(packet["origin"], "origin", ORIGIN_KEYS, ORIGIN_REQUIRED)
+    for key in sorted(ORIGIN_REQUIRED):
         _id(origin[key], f"origin.{key}")
+    if "partners" in origin:
+        check_partner_list(origin["partners"], origin["world_id"], "origin.partners")
     check_target(packet["target"])
     if not isinstance(packet["avatar_id"], str) or not AVATAR_ID_RE.match(packet["avatar_id"]):
         raise PacketError("avatar_id must match [a-z0-9_-]{3,40}")

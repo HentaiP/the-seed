@@ -329,7 +329,8 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual(result.character["suspended_skills"], {"elemental_magic": 640})
         self.assertEqual(result.report["returned"]["suspended"]["elemental_magic"],
                          {"snapshot": 640, "adopted": 640, "note": "suspended at home: restored as sealed"})
-        self.assertEqual(result.report["returned"]["not_taken"], {"elemental_magic": 900})
+        self.assertEqual(result.report["returned"]["not_taken"]["elemental_magic"]["carried"], 900)
+        self.assertIn("not partners", result.report["returned"]["not_taken"]["elemental_magic"]["note"])
         self.assertEqual(result.character["skills"], {"one_handed_sword": 900})        # 855 back: less, not taken
 
     def test_nothing_comes_back_unless_the_snapshot_is_restored(self):

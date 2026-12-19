@@ -141,6 +141,23 @@ ProfileCheck = Callable[[object], "str | None"]
 EXCHANGE_FLAGS = ("accepts_inbound_avatars", "exports_outbound_avatars")
 #: The form a world id takes in an avatar exchange (Nexus `packet.ID_RE`; a test holds the two equal).
 EXCHANGE_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9_.-]{0,63}\Z")
+#: The most worlds `nexus_compatibility.partners` may name (Nexus `packet.MAX_PARTNERS`; a test holds the two equal).
+MAX_PARTNERS = 64
+
+
+def partner_problem(partners: object, world_id: object) -> str | None:
+    """Why `nexus_compatibility.partners` (the worlds whose avatars bring new skills home, when they declare this world
+    too) is not what Nexus reads, or None: a list of at most MAX_PARTNERS world ids, none twice, not the world itself."""
+    if not isinstance(partners, list) or len(partners) > MAX_PARTNERS:
+        return f"must be a list of at most {MAX_PARTNERS} world ids"
+    bad = [p for p in partners if not isinstance(p, str) or not EXCHANGE_ID_RE.match(p)]
+    if bad:
+        return f"{safe_line(repr(bad[0]))[:80]} is not a world id ([a-z0-9][a-z0-9_.-]{{0,63}})"
+    if len(set(partners)) != len(partners):
+        return "names a world twice"
+    if world_id in partners:
+        return "names the world itself"
+    return None
 
 
 def run_audit_report(root, strict: bool = False, max_zones: int | None = None,
@@ -189,6 +206,11 @@ def _profile_problems(session: ValidationSession, root: Path, profile_check: Pro
             if not isinstance(world_id, str) or not EXCHANGE_ID_RE.match(world_id):
                 problems.append(f"{label}: world_id must match [a-z0-9][a-z0-9_.-]{{0,63}} to exchange avatars "
                                 "(nexus_compatibility turns exchange on)")
+        if "partners" in nexus:
+            problem = partner_problem(nexus["partners"], data.get("world_id"))
+            if problem:
+                problems.append(f"{label}: nexus_compatibility.partners {problem}, so Nexus cannot read this world "
+                                "pack")
         if "conversion_profile" not in nexus:
             continue
         problem = profile_check(nexus["conversion_profile"])
