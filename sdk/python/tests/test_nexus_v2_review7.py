@@ -224,7 +224,7 @@ class DevelopmentLedgerFileTests(unittest.TestCase):
         path, rows = file_rows(world.ledger)
         for row in rows:
             as_1ea6a26(row)
-        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        path.write_bytes("".join(json.dumps(row) + "\n" for row in rows).encode("utf-8"))   # \n on every platform
         before = path.read_bytes()
         commands = {
             "release": ("nexus", "release", "sylph_07", "--ledger", str(world.ledger), "--deployment", "mw-second",
@@ -249,12 +249,18 @@ class DevelopmentLedgerFileTests(unittest.TestCase):
 
 # ======================================================================================== commands printed to paste
 
+# NTFS takes no tab in a name: on Windows the directories cannot be made (the printed commands are tested without
+# them, `WindowsQuoteInThePathTests` and review 8's `ShownPathTests`)
+NO_TAB_IN_NAMES = unittest.skipIf(os.name == "nt", "a file name cannot hold a tab on Windows")
+
+
 @NEEDS_SIGNING
 class TabInThePathTests(unittest.TestCase):
     """F-minor 1: a ledger directory and a key directory whose names hold a tab. The command printed never holds the
     tab escaped (`\\t`, pasted, is another path): the path stands as DIR or FILE, the message names it, and the
     command with it typed in runs."""
 
+    @NO_TAB_IN_NAMES
     def test_the_release(self):
         world = CommandLineWorld(self)
         world.ledger = world.tmp / "led\tger"
@@ -270,6 +276,7 @@ class TabInThePathTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(json.loads(out)["what"], "home_released")
 
+    @NO_TAB_IN_NAMES
     def test_the_trust_entry(self):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, True)
