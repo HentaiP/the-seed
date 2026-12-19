@@ -5,7 +5,8 @@
     seed play <zone> [--pack-root DIR] [--script FILE] [--base-url URL --model NAME] [--save DIR | --memory DIR] [...]
     seed preview <zone> [--pack-root DIR] [--no-plan] [--save DIR | --memory DIR] [...]
     seed probe <zone> [--pack-root DIR] [--npc ID] [--base-url URL --model NAME] [--dry-run] [...]
-    seed nexus [--test | --demo | --convert AVATAR.json --target PROFILE]
+    seed nexus keygen | export | verify | import ...        (signed v2 packets: theseed.cli.nexus)
+    seed nexus [--test | --demo | --convert AVATAR.json --target PROFILE]   (legacy v1 packets)
     seed-mcp [--root DIR] [--checkout DIR]
 
 Each subcommand runs the same code as the entry point it replaces (`seed_runtime.py`, `boundary_probe.py`,
@@ -37,6 +38,11 @@ def _probe(args, parser) -> int:
 
 
 def _nexus(args, parser) -> int:
+    if getattr(args, "nexus_action", None):
+        if args.test or args.demo or args.convert is not None or args.target is not None:
+            parser.error(f"{args.nexus_action} cannot be combined with --test, --demo, --convert or --target")
+        from . import nexus
+        return nexus.run(args, parser)
     from theseed.nexus import convert
     if args.convert is not None or args.target is not None:
         if args.convert is None or args.target is None:
@@ -151,13 +157,17 @@ def build_parser() -> argparse.ArgumentParser:
     add_probe_arguments(p, zone_option=False)
     p.set_defaults(handler=_probe, parser=p)
 
-    p = commands.add_parser("nexus", help="the Seed Nexus cross-world avatar converter",
-                            description="The Seed Nexus Cross-World Character Converter")
-    p.add_argument("--demo", action="store_true", help="Run a live cross-world conversion demo")
-    p.add_argument("--test", action="store_true", help="Run built-in unit self-tests")
+    p = commands.add_parser("nexus", help="the Seed Nexus: signed avatar exchange (and the legacy v1 converter)",
+                            description="The Seed Nexus. keygen, export, verify and import exchange signed v2 packets; "
+                                        "the options below are the legacy v1 converter (unsigned v1 packets).")
+    p.add_argument("--demo", action="store_true", help="legacy v1: run a live cross-world conversion demo")
+    p.add_argument("--test", action="store_true", help="legacy v1: run built-in unit self-tests")
     p.add_argument("--convert", type=Path, metavar="AVATAR_JSON",
-                   help="convert the avatar in this JSON file (checked like the MCP nexus_convert tool's input)")
-    p.add_argument("--target", metavar="PROFILE", help="the target world profile of --convert")
+                   help="legacy v1: convert the avatar in this JSON file (checked like the MCP nexus_convert tool's "
+                        "input)")
+    p.add_argument("--target", metavar="PROFILE", help="legacy v1: the target world profile of --convert")
+    from . import nexus as nexus_cli
+    nexus_cli.add_subcommands(p)
     p.set_defaults(handler=_nexus, parser=p)
     return ap
 
