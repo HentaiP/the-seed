@@ -614,6 +614,15 @@ def is_away(ledger: Ledger, avatar_id: str) -> bool:
     return away_status(ledger, avatar_id) is not None
 
 
+def _deployment_id(value: Any, what: str) -> str:
+    """This deployment's id, which `what` needs (NexusError when it is missing or malformed, saying which value)."""
+    if value is None:
+        raise NexusError(f"{what} needs this deployment's id (deployment_id; on the command line --deployment): the "
+                         "id its key was made for (seed nexus keygen --deployment, the key's deployment_id), the same "
+                         "for every import, export and release of this deployment")
+    return _target_id(value, "deployment_id")
+
+
 def release_avatar(ledger: Ledger, avatar_id: str, *, now: datetime | None = None) -> dict:
     """Give up the snapshot an away avatar left with (the home world's operator, explicitly): recorded as
     `home_released`, after which that snapshot is never restored and the avatar may leave again (a new snapshot). For
@@ -875,13 +884,13 @@ def _restore_home(home: dict, view: dict, world: World, signed: bool) -> tuple[d
 
 
 def _home_restorable(packet: dict, world: World, trust: TrustList | None, ledger: Ledger,
-                     level: str, deployment_id: str | None) -> tuple[bool, str]:
+                     level: str, deployment_id: str) -> tuple[bool, str]:
     home = packet.get("home")
     if home is None:
         return False, "no home block"
     if home["world_id"] != world.world_id:
         return False, f"home is {home['world_id']}"
-    if deployment_id is not None and home["deployment_id"] != deployment_id:
+    if home["deployment_id"] != deployment_id:
         return False, (f"home is deployment {home['deployment_id']} of this world, not this deployment "
                        f"({deployment_id}): only the deployment that sealed the snapshot restores it")
     if level != "signed":
@@ -907,19 +916,10 @@ def _home_restorable(packet: dict, world: World, trust: TrustList | None, ledger
     return True, "restored from the home snapshot"
 
 
-def _home_is_here(home: dict | None, world: World, ledger: Ledger, deployment_id: str | None) -> bool:
-    """Whether the avatar's home is this deployment: a home block of this world, and of this deployment (`deployment_id`
-    when the caller gave it; else the deployment this ledger recorded the avatar's latest home event for, which only
-    this deployment writes). An avatar whose home is another deployment of the same world is a visitor here."""
-    if home is None or home["world_id"] != world.world_id:
-        return False
-    if deployment_id is not None:
-        return home["deployment_id"] == deployment_id
-    latest = ledger.latest_home(home["avatar_id"])
-    if latest is None:
-        return False
-    recorded = latest.get("deployment_id", latest.get("home_deployment_id"))    # a seal or release; a restore
-    return recorded is None or recorded == home["deployment_id"]
+def _home_is_here(home: dict | None, world: World, deployment_id: str) -> bool:
+    """Whether the avatar's home is this deployment: a home block of this world and of this deployment. An avatar whose
+    home is another deployment of the same world is a visitor here."""
+    return home is not None and home["world_id"] == world.world_id and home["deployment_id"] == deployment_id
 
 
 def _leaves_again(character: dict, world: World) -> None:
@@ -962,6 +962,7 @@ def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Le
     the same packet can be imported again once what failed is fixed; the import is recorded only after a delivery that
     worked. (If the record itself then fails, the error is raised after the delivery: the caller must undo it.)"""
     moment = _now(now)
+    deployment_id = _deployment_id(deployment_id, "an import")
     verified = verify_packet(packet, trust, allow_unsigned=allow_unsigned, world_id=world.world_id,
                              deployment_id=deployment_id, now=moment)
     if verified.packet.get("schema") == SCHEMA_V1 and packet["target_world"] not in (world.world_id,
@@ -983,13 +984,8 @@ def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Le
             raise ImportRefused("replay", "this v1 packet was already imported")
 
         at_home, home_note = _home_restorable(view, world, trust, ledger, level, deployment_id)
-        home_of_world = "home" in view and view["home"]["world_id"] == world.world_id
-        deployment_checked = deployment_id is not None or not home_of_world
-        if not deployment_checked:
-            home_note += ("; this deployment's id was not given (deployment_id, --deployment): whether the avatar's "
-                          "home is this deployment was taken from the ledger")
         visitor_at_home = False
-        if not at_home and _home_is_here(view.get("home"), world, ledger, deployment_id):
+        if not at_home and _home_is_here(view.get("home"), world, deployment_id):
             if not as_visitor:
                 raise ImportRefused("home_not_restorable",
                                     f"avatar {view['avatar_id']} is at home in this deployment, but {home_note}: "
@@ -1073,7 +1069,7 @@ def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Le
         still_away = not at_home and _away(ledger.latest_home(view["avatar_id"])) is not None
         report = {**verified.report, "target_world": world.world_id, "profile": profile.profile_id,
                   "returned_home": at_home, "home": home_note, "imported_as_visitor": visitor_at_home,
-                  "deployment_checked": deployment_checked, "still_away": still_away, "converted": converted,
+                  "still_away": still_away, "converted": converted,
                   **({"returned": returned} if returned is not None else {}),
                   "suspended": newly_suspended, "appearance_clamped": clamped, "vault": vault,
                   "not_transferred": list(NOT_TRANSFERRED), "imported_at": utc_text(moment)}

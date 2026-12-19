@@ -65,7 +65,8 @@ def main(argv: list[str]) -> int:
             verified = json.loads(run(seed, "verify", str(here / "packet.json"), "--trust", str(here / "trust.yaml"),
                                       "--world", "mistweir-example", cwd=here))
             imported = json.loads(run(seed, "import", str(here / "packet.json"), "--pack", pack, "--trust",
-                                      str(here / "trust.yaml"), "--ledger", str(here / "ledger"), cwd=here))
+                                      str(here / "trust.yaml"), "--ledger", str(here / "ledger"), "--deployment",
+                                      "install-check", cwd=here))
         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
             return fail(str(exc))
         if verified.get("trust") != "signed" or imported["report"].get("returned_home") is not True:

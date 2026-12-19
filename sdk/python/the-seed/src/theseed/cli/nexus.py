@@ -136,9 +136,10 @@ def add_subcommands(parser: argparse.ArgumentParser) -> None:
     p.add_argument("--trust", type=Path, metavar="TRUST_YAML", help="the trust list (public keys and their worlds)")
     p.add_argument("--ledger", type=Path, required=True, metavar="DIR",
                    help="private directory of this deployment's ledger (made 0700)")
-    p.add_argument("--deployment", type=_id, metavar="ID",
-                   help="this deployment's id: needed for a packet that names the deployment it is for, and to tell "
-                        "an avatar whose home is this deployment from one of another deployment sharing the ledger")
+    p.add_argument("--deployment", type=_id, required=True, metavar="ID",
+                   help="this deployment's id, the one its key was made for (keygen --deployment): a packet that "
+                        "names its deployment is compared with it, and only a home snapshot sealed by this deployment "
+                        "is restored here")
     p.add_argument("--allow-unsigned", action="store_true", help="development only: accept unsigned and v1 packets")
     p.add_argument("--as-visitor", action="store_true",
                    help="an avatar at home here whose snapshot cannot be restored (an older one, one already restored "
@@ -367,10 +368,6 @@ def _import(args, parser) -> int:
             raise AfterTheFact(exc, "the character printed above was NOT recorded: do not use it, and import the "
                                     "packet again once this is fixed") from None
         raise
-    if not result.report.get("deployment_checked", True):
-        _say("seed nexus import: note: the avatar's home is this world, and --deployment was not given: whether its "
-             "home is this deployment was taken from the ledger (a ledger several deployments share cannot tell: "
-             "give --deployment)")
     return 0
 
 

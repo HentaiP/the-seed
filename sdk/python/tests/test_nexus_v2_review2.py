@@ -352,7 +352,7 @@ class CommandLineSetup(unittest.TestCase):
 
     def import_argv(self) -> list[str]:
         return ["nexus", "import", str(self.packet), "--pack", str(EXAMPLE), "--trust", str(self.trust), "--ledger",
-                str(self.ledger)]
+                str(self.ledger), "--deployment", "mw-main"]
 
     def assert_one_line_exit_3(self, code: int, err: str) -> None:
         self.assertEqual(code, 3, err)
@@ -377,7 +377,7 @@ class ExtremeTimeTests(unittest.TestCase):
             verify_packet(packet, keys.trust, now=NOW)
         self.assertEqual(refused.exception.reason, "invalid")
         with self.assertRaises(ImportRefused):
-            import_avatar(packet, MIST, keys.trust, MemoryLedger(), now=NOW)
+            import_avatar(packet, MIST, keys.trust, MemoryLedger(), deployment_id="mw-main", now=NOW)
 
     @NEEDS_SIGNING
     def test_on_the_command_line_it_is_one_line_and_exit_1(self):
@@ -455,10 +455,10 @@ class OutputThenRecordTests(CommandLineSetup):
             raise OSError(errno.EPIPE, "gone")
 
         with self.assertRaises(OSError):
-            import_avatar(packet, MIST, keys.trust, ledger, now=NOW, deliver=refuse)
+            import_avatar(packet, MIST, keys.trust, ledger, deployment_id="mw-main", now=NOW, deliver=refuse)
         self.assertEqual(ledger.entries, [])
         got = []
-        import_avatar(packet, MIST, keys.trust, ledger, now=NOW, deliver=got.append)
+        import_avatar(packet, MIST, keys.trust, ledger, deployment_id="mw-main", now=NOW, deliver=got.append)
         self.assertEqual(len(got), 1)
         self.assertEqual(len(ledger.entries), 1)
 
@@ -494,9 +494,9 @@ class RestoreEvidenceTests(unittest.TestCase):
         keys = Keys()
         home = MemoryLedger()
         out = export(MAGE, FANTASY, keys.fantasy, MIST, ledger=home)
-        visiting = import_avatar(out, MIST, keys.trust, MemoryLedger(), now=NOW)
+        visiting = import_avatar(out, MIST, keys.trust, MemoryLedger(), deployment_id="mw-main", now=NOW)
         back = export(visiting.character, MIST, keys.mist, FANTASY)
-        import_avatar(back, FANTASY, keys.trust, home, now=NOW)
+        import_avatar(back, FANTASY, keys.trust, home, deployment_id="wr-main", now=NOW)
         restored = [e for e in home.entries if "home_snapshot_id" in e]
         self.assertEqual(len(restored), 1)
         self.assertEqual((restored[0]["origin_world"], restored[0]["origin_deployment"], restored[0]["origin_key_id"]),

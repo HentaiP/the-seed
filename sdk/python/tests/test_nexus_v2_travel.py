@@ -68,7 +68,7 @@ class AwayTests(unittest.TestCase):
         return export(character, FANTASY, self.keys.fantasy, MIST, ledger=self.home, now=at)
 
     def come_back(self, out, at=NOW, **options):
-        visiting = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), now=at)
+        visiting = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), deployment_id="mw-main", now=at)
         back = export(visiting.character, MIST, self.keys.mist, FANTASY, now=at, **options)
         return back
 
@@ -90,7 +90,8 @@ class AwayTests(unittest.TestCase):
 
     def test_the_restore_at_home_ends_it(self):
         out = self.leave()
-        result = import_avatar(self.come_back(out), FANTASY, self.keys.trust, self.home, now=NOW)
+        result = import_avatar(self.come_back(out), FANTASY, self.keys.trust, self.home,
+                               deployment_id="wr-main", now=NOW)
         self.assertTrue(result.report["returned_home"])
         self.assertFalse(is_away(self.home, "sylph_07"))
         self.leave(at=NOW + timedelta(minutes=1))                             # it may leave again
@@ -98,12 +99,14 @@ class AwayTests(unittest.TestCase):
 
     def test_a_return_that_restores_nothing_does_not_end_it(self):
         out = self.leave()
-        visiting = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), now=NOW)
+        visiting = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), deployment_id="mw-main", now=NOW)
         unsigned = export_avatar(visiting.character, MIST, None, target_world="winged-realm", now=NOW, unsigned=True)
         with self.assertRaises(ImportRefused) as caught:                    # never over the avatar kept at home
-            import_avatar(unsigned, FANTASY, self.keys.trust, self.home, allow_unsigned=True, now=NOW)
+            import_avatar(unsigned, FANTASY, self.keys.trust, self.home,
+                          deployment_id="wr-main", allow_unsigned=True, now=NOW)
         self.assertEqual(caught.exception.reason, "home_not_restorable")
-        result = import_avatar(unsigned, FANTASY, self.keys.trust, self.home, allow_unsigned=True, now=NOW,
+        result = import_avatar(unsigned, FANTASY, self.keys.trust, self.home,
+                               deployment_id="wr-main", allow_unsigned=True, now=NOW,
                                as_visitor=True)
         self.assertFalse(result.report["returned_home"])
         self.assertTrue(result.report["still_away"])                          # the report says so (third review R4)
@@ -116,10 +119,12 @@ class AwayTests(unittest.TestCase):
         self.assertFalse(is_away(self.home, "sylph_07"))
         late = self.come_back(out)
         with self.assertRaises(ImportRefused) as caught:                    # a late return never overwrites
-            import_avatar(late, FANTASY, self.keys.trust, self.home, now=NOW + timedelta(minutes=2))
+            import_avatar(late, FANTASY, self.keys.trust, self.home,
+                          deployment_id="wr-main", now=NOW + timedelta(minutes=2))
         self.assertEqual(caught.exception.reason, "home_not_restorable")
         self.assertIn("released by this world's operator", str(caught.exception))
-        result = import_avatar(late, FANTASY, self.keys.trust, self.home, now=NOW + timedelta(minutes=2),
+        result = import_avatar(late, FANTASY, self.keys.trust, self.home,
+                               deployment_id="wr-main", now=NOW + timedelta(minutes=2),
                                as_visitor=True)
         self.assertFalse(result.report["returned_home"])
         self.assertFalse(result.report["still_away"])
@@ -159,7 +164,7 @@ class AwayTests(unittest.TestCase):
         again only after it was imported there again."""
         out = self.leave()
         mist_ledger = MemoryLedger()
-        visiting = import_avatar(out, MIST, self.keys.trust, mist_ledger, now=NOW)
+        visiting = import_avatar(out, MIST, self.keys.trust, mist_ledger, deployment_id="mw-main", now=NOW)
         self.assertFalse(is_away(mist_ledger, "sylph_07"))
         gone = export(visiting.character, MIST, self.keys.mist, FANTASY, ledger=mist_ledger)   # not its home: no seal
         with self.assertRaises(ExportRefused) as caught:                                        # but once per visit
@@ -169,7 +174,8 @@ class AwayTests(unittest.TestCase):
         self.assertEqual(mist_ledger.entries[-1]["exported_packet_id"], gone["packet_id"])
         export(visiting.character, MIST, self.keys.mist, FANTASY)                  # without the ledger: not limited
         again = export(MAGE, FANTASY, self.keys.fantasy, MIST, now=NOW + timedelta(minutes=1))
-        import_avatar(again, MIST, self.keys.trust, mist_ledger, now=NOW + timedelta(minutes=1))   # here again
+        import_avatar(again, MIST, self.keys.trust, mist_ledger,
+                      deployment_id="mw-main", now=NOW + timedelta(minutes=1))   # here again
         export(visiting.character, MIST, self.keys.mist, FANTASY, ledger=mist_ledger, now=NOW + timedelta(minutes=2))
 
 
@@ -262,12 +268,12 @@ class ProgressTests(unittest.TestCase):
         (`train` changes its skills there), and comes back: the import at home."""
         home = MemoryLedger()
         out = export(MAGE, home_world, self.keys.fantasy, MIST, ledger=home)
-        visiting = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), now=NOW)
+        visiting = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), deployment_id="mw-main", now=NOW)
         trained = copy.deepcopy(visiting.character)
         if train:
             trained["skills"].update(train)
         back = export(trained, MIST, self.keys.mist, home_world)
-        result = import_avatar(back, home_world, self.keys.trust, home, now=NOW)
+        result = import_avatar(back, home_world, self.keys.trust, home, deployment_id="wr-main", now=NOW)
         self.assertTrue(result.report["returned_home"])
         return result
 
@@ -307,10 +313,10 @@ class ProgressTests(unittest.TestCase):
         strong = {**MAGE, "skills": {**MAGE["skills"], "melee_blade": 950}}
         home = MemoryLedger()
         out = export(strong, world, self.keys.fantasy, MIST, ledger=home)
-        visiting = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), now=NOW)
+        visiting = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), deployment_id="mw-main", now=NOW)
         back = export({**visiting.character, "skills": {**visiting.character["skills"], "one_handed_sword": 1000}},
                       MIST, self.keys.mist, world)
-        result = import_avatar(back, world, self.keys.trust, home, now=NOW)
+        result = import_avatar(back, world, self.keys.trust, home, deployment_id="wr-main", now=NOW)
         self.assertEqual(result.character["skills"]["melee_blade"], 950)              # above the cap, kept
 
     def test_a_domain_suspended_at_home_does_not_grow_away(self):
@@ -320,11 +326,12 @@ class ProgressTests(unittest.TestCase):
         knight = {**MAGE, "skills": {"one_handed_sword": 900}, "suspended_skills": {"elemental_magic": 640}}
         home = MemoryLedger()
         out = export(knight, TOWER, key, FANTASY, ledger=home)
-        visiting = import_avatar(out, FANTASY, trust, MemoryLedger(), now=NOW)
+        visiting = import_avatar(out, FANTASY, trust, MemoryLedger(), deployment_id="wr-main", now=NOW)
         self.assertEqual(visiting.character["skills"]["elemental_magic"], 640)        # wakes in a world of magic
         trained = copy.deepcopy(visiting.character)
         trained["skills"]["elemental_magic"] = 900
-        result = import_avatar(export(trained, FANTASY, self.keys.fantasy, TOWER), TOWER, trust, home, now=NOW)
+        result = import_avatar(export(trained, FANTASY, self.keys.fantasy, TOWER), TOWER, trust, home,
+                               deployment_id="st-main", now=NOW)
         self.assertTrue(result.report["returned_home"])
         self.assertEqual(result.character["suspended_skills"], {"elemental_magic": 640})
         self.assertEqual(result.report["returned"]["suspended"]["elemental_magic"],
@@ -336,10 +343,11 @@ class ProgressTests(unittest.TestCase):
     def test_nothing_comes_back_unless_the_snapshot_is_restored(self):
         home = MemoryLedger()
         out = export(MAGE, FANTASY, self.keys.fantasy, MIST, ledger=home)
-        visiting = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), now=NOW)
+        visiting = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), deployment_id="mw-main", now=NOW)
         back = export({**visiting.character, "skills": {**visiting.character["skills"], "one_handed_sword": 990}},
                       MIST, self.keys.mist, FANTASY)
-        elsewhere = import_avatar(back, FANTASY, self.keys.trust, MemoryLedger(), now=NOW)  # not this ledger's seal
+        elsewhere = import_avatar(back, FANTASY, self.keys.trust, MemoryLedger(), deployment_id="wr-second",
+                                  now=NOW)                                       # another deployment's
         self.assertFalse(elsewhere.report["returned_home"])
         self.assertNotIn("returned", elsewhere.report)
         self.assertEqual(elsewhere.character["skills"]["melee_blade"], 941)            # converted, as anywhere
