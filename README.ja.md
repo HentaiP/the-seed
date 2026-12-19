@@ -87,6 +87,9 @@
 git clone https://github.com/waterdolphinkiller/the-seed.git
 cd the-seed
 
+# 0. PyYAML をインストール（Seed Nexus の変換プロファイルと SDK が YAML の読み込みに使用）
+python -m pip install pyyaml
+
 # 1. コア構成・システム仕様・全11種テンプレートを検証
 python scripts/validate_world.py
 

@@ -334,9 +334,12 @@ identity, and `write_report` refuses (`UnsafeReportPath`) when the path the root
 it. A boundary that cannot be looked up is always a refusal, never "no fence". `theseed.nexus` (nexus/NEXUS_PROTOCOL.md): conversion profiles are data (`load_profile`, `load_domains`,
 `ProfileCatalog`, `audit_problem`: `seed/profiles/`, shipped with the package); signed v2 packets with
 `export_avatar(character, world, key, target_world=..., ledger=...)` (a packet for one world, expiring within 30 days;
-the home snapshot recorded in this deployment's ledger), `verify_packet(packet, trust)`,
-`import_avatar(packet, world, trust, ledger, deployment_id=...)` (`ImportRefused.reason`, `wrong_target` included; only
-the latest home snapshot the ledger recorded is restored), the files through `read_world`, `read_key`, `read_trust`, `read_packet`, `write_key`,
+the home snapshot recorded in this deployment's ledger, the avatar away from then on: `ExportRefused` with reason `away`
+until it comes back, `is_away`, `away_status`, `release_avatar`), `verify_packet(packet, trust)`,
+`import_avatar(packet, world, trust, ledger, deployment_id=..., deliver=...)` (`ImportRefused.reason`, `wrong_target`
+included; only the latest home snapshot the ledger recorded is restored, each native skill at max(sealed, carried back
+times the home ratio, rounded half up, capped): `returned_value`, `report["returned"]`; `deliver` hands the result over
+before the import is recorded), the files through `read_world`, `read_key`, `read_trust`, `read_packet`, `write_key`,
 `FileLedger`; signing needs the `sign` extra (`cryptography`) and raises `SigningUnavailable` without it. The legacy
 v1 converter: `convert_checked(avatar, target)` (the rules the MCP tool and `seed nexus --convert` share),
-`check_avatar`, `check_packet`, `AvatarError`.
+`check_avatar`, `check_packet`, `AvatarError`; its table `WORLD_PROFILES` is main's, frozen (it reads no profile).
