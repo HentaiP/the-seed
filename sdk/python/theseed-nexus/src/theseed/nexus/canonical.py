@@ -30,6 +30,11 @@ class CanonicalError(ValueError):
     """A value that has no canonical JSON form (the message says where and why)."""
 
 
+class NotJSON(CanonicalError):
+    """`parse_json`: text that does not parse as one JSON document (cut off, or not JSON at all). Its other
+    CanonicalErrors refuse what does parse, or what is not text: a repeated key, NaN, nesting too deep, not UTF-8."""
+
+
 def normalise(value: Any, where: str = "$", depth: int = 0) -> Any:
     """`value` with every number in its canonical form, or CanonicalError."""
     if depth > MAX_DEPTH:
@@ -127,6 +132,8 @@ def parse_json(data: bytes | str, *, limit: int = MAX_PACKET_BYTES) -> Any:
         value = json.loads(text, object_pairs_hook=_unique_keys, parse_constant=_no_constant)
     except CanonicalError:
         raise
-    except (ValueError, RecursionError):
+    except json.JSONDecodeError:
+        raise NotJSON("not one valid JSON document") from None
+    except (ValueError, RecursionError):            # an integer too long to read, say: it parses, and is refused
         raise CanonicalError("not one valid JSON document") from None
     return normalise(value)
