@@ -225,7 +225,7 @@ class PreciseReleaseTests(unittest.TestCase):
         self.assertIn("recorded as gone from this deployment (a visitor)", err)
         argv = shlex.split(err.split("`")[1])
         self.assertEqual(argv[:4], ["seed", "nexus", "release", "sylph_07"])
-        self.assertEqual(argv[argv.index("--ledger") + 1], str(world.ledger))     # the path, quoted
+        self.assertIn(f"--ledger={world.ledger}", argv)                           # the path, quoted
         self.assertEqual(argv[argv.index("--deployment") + 1], "mw-second")
         code, out, err = seed(*argv[1:])
         self.assertEqual(code, 0, err)
@@ -400,7 +400,7 @@ class WindowsCommandTests(unittest.TestCase):
             code, err = seed_with(FailingOutput(BROKEN_PIPE), "nexus", "keygen", "--keys", str(keys),
                                   "--deployment", "mw-main", "--key-id", "k1", "--world", "mistweir-example")
         self.assertEqual(code, 3, err)
-        self.assertIn(f'--key "{keys / "k1.key"}"', err)
+        self.assertIn(f'"--key={keys / "k1.key"}"', err)
         self.assertNotIn("'", err.split("`")[1])                                   # no POSIX quotes for cmd.exe
 
 

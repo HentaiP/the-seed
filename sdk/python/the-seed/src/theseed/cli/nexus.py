@@ -22,7 +22,8 @@ imports use), which only then can restore it, and the avatar is away from then o
 with `--ledger` leaves that deployment once per visit (refused: `departed`); a character whose packet could not be made
 is refused (`unexportable`). `status` prints whether an avatar is away and whether the packet it left with is still
 valid; `release` is the operator's explicit release, of what this deployment (`--deployment`) recorded only (`--packet`
-names which export, when a snapshot and a departure are both pending; it says when that packet is still valid).
+names which export, when a snapshot and a departure are both pending, or a departure an earlier version recorded
+without its deployment; it says when that packet is still valid).
 Neither makes anything in the ledger directory: one that is not there, or holds no ledger, is an error. `verify`
 prints what was checked; `import` prints the converted character and the report, then records the import in the
 ledger directory; `--deployment` (this deployment's id, the one its key was made for) is required. An avatar at home
@@ -32,9 +33,10 @@ here whose snapshot cannot be restored is refused (`home_not_restorable`) unless
 1 refused (the packet: not trusted, damaged, for another world, expired, replayed...; or the export: away, departed,
 unexportable), 2 anything else that is wrong with the request (bad arguments or files, no `cryptography` to sign or
 verify with), 3 a system error (a file that cannot be written, a ledger lock not obtained in time...): one line, no
-traceback; try again once it is fixed. A command printed for the operator to run (after a failure) is quoted for this
-platform's shell: POSIX sh, or on Windows the command prompt. `--unsigned` and `--allow-unsigned` are for development
-only.
+traceback; try again once it is fixed. A command printed for the operator to run (after a failure) runs as printed: a
+path as `--ledger=DIR` (`--key=FILE`), an avatar id that begins with `-` after `--`, quoted for this platform's shell
+(POSIX sh, or on Windows the command prompt: double quotes around a space, a quote or `&|<>^()`). `--unsigned` and
+`--allow-unsigned` are for development only.
 
 The older `seed nexus --test | --demo | --convert` print legacy v1 packets (see `theseed.nexus.convert`).
 """
@@ -66,13 +68,51 @@ EXIT_HELP = ("Exit status: 0 done, 1 refused (the packet or the request: see the
              "obtained in time...): one line, no traceback.")
 
 
+# Characters the command prompt reads itself outside double quotes (it runs `a&b` as two commands): an argument
+# holding one is quoted, though the Windows argument rules alone would not need it.
+CMD_SPECIAL = frozenset('&|<>^()')
+
+
+def _windows_argument(part: str) -> str:
+    """`part` as one argument by the Windows rules (`subprocess.list2cmdline`), in double quotes also when it holds a
+    character the command prompt would read (`CMD_SPECIAL`): backslashes before a quote, or before the closing one,
+    doubled, a quote escaped."""
+    if part and not CMD_SPECIAL.intersection(part):
+        return subprocess.list2cmdline([part])
+    out, slashes = ['"'], 0
+    for ch in part:
+        if ch == "\\":
+            slashes += 1
+            continue
+        out.append("\\" * (slashes * 2 + 1) + '"' if ch == '"' else "\\" * slashes + ch)
+        slashes = 0
+    out.append("\\" * (slashes * 2) + '"')
+    return "".join(out)
+
+
 def command_line(parts, *, windows: bool | None = None) -> str:
     """`parts` as one command the operator can paste into this platform's shell: quoted for POSIX sh (`shlex.join`),
     or, on Windows (`windows` None: `os.name == "nt"`), with the double quotes the command prompt and the Windows
-    argument rules take (`subprocess.list2cmdline`), which a POSIX shell's single quotes are not."""
+    argument rules take, around every argument with a space, a quote or a character the command prompt reads itself
+    (`&|<>^()`), which a POSIX shell's single quotes are not. The command prompt still expands `%NAME%` inside double
+    quotes: a path holding `%` is checked before it is pasted."""
     if windows is None:
         windows = os.name == "nt"
-    return subprocess.list2cmdline(list(parts)) if windows else shlex.join(parts)
+    return " ".join(_windows_argument(part) for part in parts) if windows else shlex.join(parts)
+
+
+def _path_option(option: str, path) -> str:
+    """`--option=PATH`, one argument: a path that begins with `-` is never taken for an option when pasted."""
+    return f"{option}={path}"
+
+
+def _release_command(avatar: str, ledger_dir, deployment: str, packet_id: str) -> str:
+    """The release of one export, to paste: an avatar id that begins with `-` (one may) after `--`, so it is never
+    taken for an option."""
+    head = ["seed", "nexus", "release"]
+    tail = [_path_option("--ledger", ledger_dir), "--deployment", deployment, "--packet", packet_id]
+    parts = [*head, *tail, "--", avatar] if avatar.startswith("-") else [*head, avatar, *tail]
+    return command_line(parts)
 
 
 def _hours(value: str) -> float:
@@ -180,7 +220,9 @@ def add_subcommands(parser: argparse.ArgumentParser) -> None:
                                    "this, and the avatar may be exported again with a new snapshot), or the departure "
                                    "of a visitor it recorded (an export whose packet was never delivered). A record "
                                    "another deployment sharing the ledger wrote is never touched. When both are "
-                                   "pending, --packet names the export to undo. While the packet it left with is "
+                                   "pending, --packet names the export to undo; a departure an earlier version "
+                                   "recorded without its deployment, any deployment undoes by naming its packet. "
+                                   "While the packet it left with is "
                                    "still valid, a world may still import it: the avatar is then there as well as "
                                    "here (a note says so). Exit 2 when this deployment recorded nothing to release, "
                                    "or DIR holds no ledger (nothing is made here). " + EXIT_HELP)
@@ -189,7 +231,8 @@ def add_subcommands(parser: argparse.ArgumentParser) -> None:
     p.add_argument("--deployment", type=_id, required=True, metavar="ID",
                    help="this deployment's id: only what it recorded is released")
     p.add_argument("--packet", metavar="PACKET_ID",
-                   help="the packet_id of the export to undo (needed when a snapshot and a departure are both pending)")
+                   help="the packet_id of the export to undo (needed when a snapshot and a departure are both "
+                        "pending, and for a departure an earlier version recorded without its deployment)")
     p.set_defaults(nexus_handler=_release, nexus_parser=p)
 
 
@@ -314,7 +357,7 @@ def _keygen(args, parser) -> int:
     try:
         _write_out(f"# trust-list entry for {key.deployment_id}/{key.key_id} (public key only)\n" + text)
     except Exception as exc:            # noqa: BLE001 - the key is written: say how to get its entry
-        command = command_line(["seed", "nexus", "trust-entry", "--key", str(path),
+        command = command_line(["seed", "nexus", "trust-entry", _path_option("--key", path),
                                 *(part for w in args.world for part in ("--world", w))])
         raise AfterTheFact(exc, f"the private key was written to {safe_line(path)}, but its trust-list entry was not "
                                 f"printed: print it with `{safe_line(command)}`") from None
@@ -368,8 +411,7 @@ def _undo_export(packet: dict, ledger, ledger_dir) -> str:
         what = (f"its home snapshot is recorded and avatar {avatar} is now away: give that snapshot up"
                 if record.get("event") == "home_sealed"
                 else f"avatar {avatar} is recorded as gone from this deployment (a visitor): undo that")
-    command = command_line(["seed", "nexus", "release", avatar, "--ledger", str(ledger_dir), "--deployment",
-                            deployment, "--packet", packet_id])
+    command = _release_command(avatar, ledger_dir, deployment, packet_id)
     return f"the packet was not delivered, but {what} with `{safe_line(command)}`, then export again"
 
 
@@ -410,7 +452,8 @@ def _import(args, parser) -> int:
     report, home = result.report, result.character.get("home")
     for warning in report.get("warnings", []):
         _say(f"seed nexus import: warning: {warning}")
-    if home is not None and home["world_id"] == world.world_id and report.get("still_away"):
+    if (home is not None and home["world_id"] == world.world_id and home["deployment_id"] != args.deployment
+            and report.get("still_away")):
         _say(f"seed nexus import: note: avatar {result.character['avatar_id']}'s home is deployment "
              f"{home['deployment_id']} of this world, not {args.deployment}, and it is still away from there: it was "
              f"taken as a visitor. If this deployment is {home['deployment_id']}, --deployment was mistyped: this "
@@ -444,7 +487,8 @@ def _release(args, parser) -> int:
     entry = release_avatar(FileLedger(args.ledger), _avatar_id(args.avatar_id, parser), deployment_id=args.deployment,
                            packet_id=args.packet)
     shown = {"avatar_id": entry["avatar_id"], "released": True, "what": entry["event"],
-             "released_at": entry["released_at"], "deployment_id": entry.get("deployment_id"),
+             "released_at": entry["released_at"],
+             "deployment_id": entry.get("deployment_id", entry.get("released_by")),
              "exported_packet_id": entry.get("exported_packet_id")}
     shown.update({k: entry.get(k) for k in ("snapshot_id", "sealed_at", "departed_at") if k in entry})
     shown.update(target_world=entry["target_world"], packet_expires_at=entry["expires_at"],
