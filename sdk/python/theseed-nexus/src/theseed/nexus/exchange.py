@@ -53,8 +53,11 @@ The rules:
   home refuses to export it again (`ExportRefused`, reason `away`), so it never has two snapshots out at once. An
   export given a ledger checks this whatever home block the character carries. A visiting avatar a deployment exported
   with its ledger is recorded as gone (`visitor_departed`): that deployment refuses to export it again (`departed`)
-  until it is imported there again, so one visit does not send out several copies. Another deployment sharing the
-  ledger may still send on a visitor that carries the very snapshot the avatar is away with (a signed export only).
+  until it is imported there again, so one visit does not send out several copies. A visit is one deployment's: every
+  import records the deployment that took the avatar in, and another deployment's import (the next stop of the same
+  trip, on a ledger they share) never ends this one's departure; the next stop may send it on. Another deployment
+  sharing the ledger may still send on a visitor that carries the very snapshot the avatar is away with (a signed
+  export only).
   A release (`release_avatar`, which names the deployment) undoes only a record that deployment wrote: the snapshot
   it sealed, or the departure it recorded; when both are pending, the packet id says which.
 - A visitor an import returns can always leave again: one the next export would refuse (more suspended domains than
@@ -193,11 +196,14 @@ def check_partners(value: Any, world_id: str, where: str) -> list[str]:
 
 class Ledger(Protocol):
     """Where a deployment remembers what it imported (packet ids, nonces, restored home snapshots), the home snapshots
-    it sealed and the visitors it sent on. `seen`, `seen_from`, `latest_home`, `latest_presence`, `prune` and `record`
+    it sealed and the visitors it sent on. `seen`, `seen_from`, `latest_home`, `presence`, `prune` and `record`
     are used inside `transaction()`, which makes them one atomic step against every other import or export of the same
     ledger. `seen_from(kind, origin_world, origin_deployment, value)` looks a packet id or a nonce up among the imports
     of packets from that origin only: a replay comes from the origin that signed it, and another origin cannot use an
-    id up before the packet that carries it arrives.
+    id up before the packet that carries it arrives. `presence(avatar_id)` gives, for every deployment that recorded
+    a visitor's arrival (an import) or departure of the avatar, the latest such record, by the id of the deployment
+    that wrote it (`deployment_id`; None for the records of an earlier version, which wrote none): a visit is one
+    deployment's, and another deployment's import of the visitor never ends a departure this one recorded.
     `transaction(create=False)` (a query: `away_status`, `release_avatar`) never makes the ledger: one that is not
     there is an error, not an empty ledger, so a mistyped path is never taken for "not away"."""
 
@@ -205,7 +211,7 @@ class Ledger(Protocol):
     def seen(self, kind: str, value: str) -> bool: ...
     def seen_from(self, kind: str, origin_world: str, origin_deployment: str, value: str) -> bool: ...
     def latest_home(self, avatar_id: str) -> dict | None: ...
-    def latest_presence(self, avatar_id: str) -> dict | None: ...
+    def presence(self, avatar_id: str) -> dict[str | None, dict]: ...
     def prune(self, moment: datetime) -> None: ...
     def record(self, entry: dict) -> None: ...
 
@@ -221,6 +227,14 @@ def _home_event(entry: dict) -> bool:
     """An entry that says what became of an avatar's home snapshot: sealed here, restored here, or released here."""
     return isinstance(entry.get("avatar_id"), str) and (entry.get("event") in HOME_EVENTS
                                                          or isinstance(entry.get("home_snapshot_id"), str))
+
+
+def _lane(entry: dict) -> str | None:
+    """The deployment whose visit a presence record belongs to: the one that wrote it (`deployment_id`: the deployment
+    that imported the visitor, recorded its departure or undid that), None for a record of an earlier version of this
+    branch, which named none."""
+    value = entry.get("deployment_id")
+    return value if isinstance(value, str) else None
 
 
 def _presence_event(entry: dict) -> bool:
@@ -250,8 +264,19 @@ def _carries_away_snapshot(away: dict, home: dict | None, world_id: str, deploym
 
 
 def _departed(latest: dict | None) -> dict | None:
-    """The `visitor_departed` record that keeps a visitor from being exported again (its latest presence event)."""
+    """`latest` (a deployment's latest presence record of an avatar) when it is a `visitor_departed` record: that
+    visitor left that deployment and was not imported there again."""
     return latest if latest is not None and latest.get("event") == DEPARTED else None
+
+
+def _departures(presence: dict[str | None, dict], deployment: str | None) -> list[dict]:
+    """The departures that keep `deployment` from exporting a visitor (`presence`: `Ledger.presence`): the one it
+    recorded itself, unless the visitor was imported there since, and a departure an earlier version recorded without
+    naming its deployment (it may be this one's: it counts at every deployment until one releases it). With
+    `deployment` None (an unsigned export, which names no deployment), every deployment's."""
+    lanes = list(presence) if deployment is None else [deployment, None]
+    return [record for record in (_departed(presence.get(lane)) for lane in dict.fromkeys(lanes))
+            if record is not None]
 
 
 def _expired_long_ago(entry: dict, moment: datetime) -> bool:
@@ -275,19 +300,20 @@ def split_entries(entries: list[dict], moment: datetime) -> tuple[list[dict], li
     - A home event a newer one of the same avatar superseded no longer decides anything (only the latest is ever
       compared): a seal or a release goes to the archive at once; a restore once its packet expired long ago (until
       then its packet id and nonce still refuse a replay).
-    - The latest presence event of every avatar is kept when it is a departure; a superseded departure, and every
-      release of one (which says no more than no record would), is archived.
+    - The latest presence event of every avatar at every deployment (the one that wrote it) is kept when it is a
+      departure; a departure superseded at its deployment, and every release of one (which says no more than no
+      record would), is archived.
     - An entry with an `event` this version does not know is kept: a newer version wrote it, and decides when it
       goes.
 
     So the ledger holds one record per avatar that ever left or passed through, plus the imports of the last month."""
     latest_home: dict[str, int] = {}
-    latest_presence: dict[str, int] = {}
+    latest_presence: dict[tuple[str, str | None], int] = {}
     for number, entry in enumerate(entries):
         if _home_event(entry):
             latest_home[entry["avatar_id"]] = number
         if _presence_event(entry):
-            latest_presence[entry["avatar_id"]] = number
+            latest_presence[(entry["avatar_id"], _lane(entry))] = number
     keep_home, keep_presence = set(latest_home.values()), set(latest_presence.values())
     kept: list[dict] = []
     archived: list[dict] = []
@@ -318,15 +344,16 @@ def prune_entries(entries: list[dict], moment: datetime) -> list[dict]:
 class LedgerIndex:
     """The entries of a ledger, indexed: `seen` looks a packet id, a nonce or a v1 digest up in a set,
     `latest_home` gives an avatar's latest home event (`home_sealed`, `home_released`, or an import that restored a
-    snapshot), `latest_presence` its latest visitor import, `visitor_departed` or `visitor_released`, and `seen_from`
-    looks a packet id or a nonce up among the imports from one origin."""
+    snapshot), `presence` its latest visitor import, `visitor_departed` or `visitor_released` at each deployment (by
+    the `deployment_id` of the record), and `seen_from` looks a packet id or a nonce up among the imports from one
+    origin."""
 
     def __init__(self, entries: list[dict]):
         self.entries: list[dict] = []
         self._seen: dict[str, set[str]] = {kind: set() for kind in SEEN_KEYS}
         self._seen_from: dict[str, set[tuple[Any, Any, str]]] = {kind: set() for kind in SEEN_FROM_KEYS}
         self._home: dict[str, dict] = {}
-        self._presence: dict[str, dict] = {}
+        self._presence: dict[str, dict[str | None, dict]] = {}
         for entry in entries:
             self.add(entry)
 
@@ -341,7 +368,7 @@ class LedgerIndex:
         if _home_event(entry):
             self._home[entry["avatar_id"]] = entry
         if _presence_event(entry):
-            self._presence[entry["avatar_id"]] = entry
+            self._presence.setdefault(entry["avatar_id"], {})[_lane(entry)] = entry
 
     def seen(self, kind: str, value: str) -> bool:
         if kind in self._seen:
@@ -354,8 +381,8 @@ class LedgerIndex:
     def latest_home(self, avatar_id: str) -> dict | None:
         return self._home.get(avatar_id)
 
-    def latest_presence(self, avatar_id: str) -> dict | None:
-        return self._presence.get(avatar_id)
+    def presence(self, avatar_id: str) -> dict[str | None, dict]:
+        return dict(self._presence.get(avatar_id, {}))
 
 
 class MemoryLedger:
@@ -391,8 +418,8 @@ class MemoryLedger:
     def latest_home(self, avatar_id: str) -> dict | None:
         return self._live().latest_home(avatar_id)
 
-    def latest_presence(self, avatar_id: str) -> dict | None:
-        return self._live().latest_presence(avatar_id)
+    def presence(self, avatar_id: str) -> dict[str | None, dict]:
+        return self._live().presence(avatar_id)
 
     def prune(self, moment: datetime) -> None:
         self._live()
@@ -504,10 +531,11 @@ def export_avatar(character: Any, world: World, key: DeploymentKey | None, *, ta
     carries is still out, and records that the copy left.
 
     With `ledger`, the export is refused (`ExportRefused`) while the avatar is away from this deployment (`away`,
-    whatever home block the character carries), and while a visitor already sent on from this ledger has not been
-    imported here again (`departed`); a signed export of a visitor records its departure (`visitor_departed`, with
-    this deployment's id). Without a ledger a visitor's export is not limited: the save layer must then take the
-    visitor out of play itself.
+    whatever home block the character carries), and while a visitor this deployment already sent on has not been
+    imported here again (`departed`: another deployment sharing the ledger taking it in does not count; an unsigned
+    export, which names no deployment, is refused for any deployment's departure); a signed export of a visitor
+    records its departure (`visitor_departed`, with this deployment's id). Without a ledger a visitor's export is not
+    limited: the save layer must then take the visitor out of play itself.
 
     A character whose packet could not be made (its skills standing for more domains than a packet carries, or more
     suspended domains than that besides: an avatar restored at home after its profile mapped more of its skills, say)
@@ -615,13 +643,14 @@ def export_avatar(character: Any, world: World, key: DeploymentKey | None, *, ta
                                             f"{away.get('target_world')} and has not come back; it leaves again once "
                                             "it is home (its snapshot restored), or once this world's operator "
                                             "releases it (seed nexus release), which gives that snapshot up")
-            gone = None if sealed_here else _departed(ledger.latest_presence(avatar_id))
-            if gone is not None:
-                raise ExportRefused("departed", f"avatar {avatar_id} already left at {gone.get('departed_at')} for "
-                                                f"{gone.get('target_world')} (packet "
-                                                f"{gone.get('exported_packet_id')}, recorded by deployment "
-                                                f"{gone.get('deployment_id')}): a visitor leaves once per visit, "
-                                                "and may leave again after it is imported here again")
+            gone = [] if sealed_here else _departures(ledger.presence(avatar_id),
+                                                       deployment if key is not None else None)
+            if gone:
+                raise ExportRefused("departed", f"avatar {avatar_id} already left at {gone[0].get('departed_at')} "
+                                                f"for {gone[0].get('target_world')} (packet "
+                                                f"{gone[0].get('exported_packet_id')}, {_recorder(gone[0])}): a "
+                                                "visitor leaves a deployment once per visit, and may leave it again "
+                                                "after it is imported there again")
             if key is not None:        # an unsigned packet carries no seal: nothing to restore, nothing to record
                 common = {"avatar_id": avatar_id, "exported_packet_id": packet["packet_id"],
                           "target_world": target["world_id"], "expires_at": packet["expires_at"]}
@@ -654,6 +683,15 @@ def is_away(ledger: Ledger, avatar_id: str) -> bool:
     return away_status(ledger, avatar_id) is not None
 
 
+def _recorder(record: dict) -> str:
+    """Who recorded `record`, for a message: its deployment, or, for a departure an earlier version wrote without
+    one, what that means."""
+    if _lane(record) is not None:
+        return f"recorded by deployment {record['deployment_id']}"
+    return ("recorded by an earlier version, which did not note the deployment: it counts at every deployment of "
+            "this ledger, and any of them releases it by naming the packet (--packet)")
+
+
 def _deployment_id(value: Any, what: str) -> str:
     """This deployment's id, which `what` needs (NexusError when it is missing or malformed, saying which value)."""
     if value is None:
@@ -664,9 +702,9 @@ def _deployment_id(value: Any, what: str) -> str:
 
 
 def _pending(ledger: Ledger, avatar_id: str) -> list[dict]:
-    """The records a release could undo for `avatar_id`: its `home_sealed` record when it is away, and its
-    `visitor_departed` record when that is its latest presence event (inside a transaction)."""
-    found = [_away(ledger.latest_home(avatar_id)), _departed(ledger.latest_presence(avatar_id))]
+    """The records a release could undo for `avatar_id`: its `home_sealed` record when it is away, and, at every
+    deployment, the `visitor_departed` record that is its latest presence record there (inside a transaction)."""
+    found = [_away(ledger.latest_home(avatar_id))] + _departures(ledger.presence(avatar_id), None)
     return [record for record in found if record is not None]
 
 
@@ -692,11 +730,13 @@ def release_avatar(ledger: Ledger, avatar_id: str, *, deployment_id: str | None 
       say): the departure is undone (`visitor_released`), and the visitor may leave again.
 
     When both are pending (a copy imported as a visitor left, then the avatar the home keeps left too), `packet_id`
-    (the packet the export printed) says which; given, it must name one of them. NexusError when there is nothing of
-    this deployment's to release (the message says what other deployments recorded), when `packet_id` names none, or
-    when the ledger is not there (it is never made here). Returns the record; `packet_still_valid` is true when the
-    packet it left with has not expired yet: a world may still import it, and the avatar is then there as well as
-    here (the operator released it knowing that)."""
+    (the packet the export printed) says which; given, it must name one of them. A departure an earlier version of
+    this branch recorded without naming its deployment counts at every deployment of the ledger; any of them releases
+    it, but only by naming its packet (`packet_id`), which says the operator knows which export it was. NexusError
+    when there is nothing of this deployment's to release (the message says what other deployments recorded), when
+    `packet_id` names none, or when the ledger is not there (it is never made here). Returns the record;
+    `packet_still_valid` is true when the packet it left with has not expired yet: a world may still import it, and the
+    avatar is then there as well as here (the operator released it knowing that)."""
     moment = _now(now)
     if not isinstance(avatar_id, str) or not AVATAR_ID_RE.match(avatar_id):
         raise NexusError("avatar_id must match [a-z0-9_-]{3,40}")
@@ -707,12 +747,12 @@ def release_avatar(ledger: Ledger, avatar_id: str, *, deployment_id: str | None 
         ledger.prune(moment)
         pending = _pending(ledger, avatar_id)
         mine = [r for r in pending if r.get("deployment_id") == deployment]
+        unnamed = [r for r in pending if r.get("event") == DEPARTED and _lane(r) is None]
         if packet_id is not None:
-            mine = [r for r in mine if r.get("exported_packet_id") == packet_id]
+            mine = [r for r in mine + unnamed if r.get("exported_packet_id") == packet_id]
         if not mine:
             others = "; ".join(f"{'away with a snapshot' if r.get('event') == 'home_sealed' else 'a departed visitor'}"
-                               f" recorded by deployment {r.get('deployment_id')} (packet "
-                               f"{r.get('exported_packet_id')})" for r in pending)
+                               f" (packet {r.get('exported_packet_id')}), {_recorder(r)}" for r in pending)
             asked = f" for packet {packet_id}" if packet_id is not None else ""
             raise NexusError(f"avatar {avatar_id} has nothing deployment {deployment} recorded to release{asked}"
                              + (f" (in this ledger: {others}; only the deployment that recorded it releases it)"
@@ -725,8 +765,12 @@ def release_avatar(ledger: Ledger, avatar_id: str, *, deployment_id: str | None 
         record = mine[0]
         if record.get("event") == DEPARTED:
             entry = {"event": VISITOR_RELEASED, "released_at": utc_text(moment), "avatar_id": avatar_id,
-                     **{k: record.get(k) for k in ("deployment_id", "departed_at", "exported_packet_id",
-                                                   "target_world", "expires_at")}}
+                     **{k: record.get(k) for k in ("departed_at", "exported_packet_id", "target_world",
+                                                   "expires_at")}}
+            if _lane(record) is not None:
+                entry["deployment_id"] = record["deployment_id"]
+            else:                          # undoes the unnamed departure (its lane); says who undid it
+                entry["released_by"] = deployment
         else:
             entry = {"event": "home_released", "released_at": utc_text(moment), "avatar_id": avatar_id,
                      **{k: record.get(k) for k in ("snapshot_id", "sealed_at", "deployment_id", "key_id",
@@ -1040,6 +1084,9 @@ def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Le
     when it left, say), `report["warnings"]` says so, and that export is refused (`unexportable`) until it can be
     made. `report["warnings"]` is a list, empty when there is nothing to warn of.
 
+    The record of the import names this deployment (`deployment_id`): a visitor's arrival is this deployment's, and
+    ends only a departure this deployment recorded.
+
     `deliver`, when given, is called with the result inside the ledger's transaction, before the import is recorded:
     the caller hands the character over there (writes it out, stores it). If `deliver` raises, nothing is recorded, so
     the same packet can be imported again once what failed is fixed; the import is recorded only after a delivery that
@@ -1168,7 +1215,8 @@ def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Le
                   "not_transferred": list(NOT_TRANSFERRED), "imported_at": utc_text(moment)}
 
         entry = {"imported_at": utc_text(moment), "avatar_id": view["avatar_id"],
-                 "origin_world": view["origin"]["world_id"], "trust": level}
+                 "origin_world": view["origin"]["world_id"], "trust": level,
+                 "deployment_id": deployment_id}     # the deployment it arrived at: its visit, its departure next
         if "packet_id" in view:
             entry.update(packet_id=view["packet_id"], nonce=view["nonce"],
                          origin_deployment=view["origin"]["deployment_id"], expires_at=view["expires_at"])
