@@ -74,13 +74,13 @@ class PartnerTests(unittest.TestCase):
         """MAGE leaves `home_world` for `away_world`, learns `learn` there (local skills of that world), comes back."""
         home = MemoryLedger()
         out = export(MAGE, home_world, self.keys.fantasy, away_world, ledger=home)
-        visiting = import_avatar(out, away_world, self.keys.trust, MemoryLedger(), now=NOW)
+        visiting = import_avatar(out, away_world, self.keys.trust, MemoryLedger(), deployment_id="mw-main", now=NOW)
         trained = copy.deepcopy(visiting.character)
         trained["skills"].update(learn)
         back = export(trained, away_world, self.keys.mist, home_world)
         if edit is not None:
             back = edit(back)
-        return import_avatar(back, home_world, self.keys.trust, home, now=NOW)
+        return import_avatar(back, home_world, self.keys.trust, home, deployment_id="wr-main", now=NOW)
 
     LEARN = {"parry_deflection": 800, "two_handed_weapon": 500}
 

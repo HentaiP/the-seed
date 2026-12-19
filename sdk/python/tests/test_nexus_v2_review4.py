@@ -10,7 +10,8 @@ Security review 4 (M1, m1-m7) and function review 3 (MAJOR 1-2 and MINOR):
   keeps the home block, and the avatar stays away from the first.
 - F-M2 an import whose character could not leave again is refused (`unexportable`); a partner's new skill is not
   added past what a packet carries.
-- S-m1 an import that could not tell this deployment's id says so (`deployment_checked`).
+- S-m1 an import that could not tell this deployment's id said so; since review 5 the id is required
+  (test_nexus_v2_review5.py).
 - S-m2 the protocol says to keep an old key on the trust list until its snapshots are back.
 - S-m3 the size message names the departures an operator may move.
 - S-m4 a query on a directory that holds no ledger is an error.
@@ -97,13 +98,14 @@ class VisitorCopyTests(unittest.TestCase):
         self.keys, self.home = Keys(), MemoryLedger()
         out = export(MAGE, FANTASY, self.keys.fantasy, MIST, ledger=self.home)
         self.s1 = out["home"]
-        visiting = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), now=NOW)
+        visiting = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), deployment_id="mw-main", now=NOW)
         self.late = export(visiting.character, MIST, self.keys.mist, FANTASY)
         release_avatar(self.home, "sylph_07", now=NOW)
         self.save = {"sylph_07": {**MAGE, "skills": {**MAGE["skills"], "melee_blade": 950}}}   # trained since
 
     def visitor_copy(self):
-        result = import_avatar(self.late, FANTASY, self.keys.trust, self.home, now=NOW, as_visitor=True,
+        result = import_avatar(self.late, FANTASY, self.keys.trust, self.home,
+                               deployment_id="wr-main", now=NOW, as_visitor=True,
                                deliver=save_layer(self.save))
         self.assertTrue(result.report["imported_as_visitor"])
         self.assertIs(result.character["imported_as_visitor"], True)       # the mark
@@ -114,7 +116,7 @@ class VisitorCopyTests(unittest.TestCase):
         """`character` exported from home to the example world, imported there, and its packet back home."""
         out = export(character, FANTASY, self.keys.fantasy, MIST, ledger=self.home, now=at)
         self.assertEqual(out["home"], self.s1)                               # carried, never sealed again
-        there = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), now=at)
+        there = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), deployment_id="mw-main", now=at)
         return export(there.character, MIST, self.keys.mist, FANTASY, now=at)
 
     def test_release_late_as_visitor_out_and_back(self):
@@ -124,9 +126,11 @@ class VisitorCopyTests(unittest.TestCase):
         self.assertEqual(len(seals(self.home)), 1)                           # S1 only: no S2 from the copy
         self.assertFalse(is_away(self.home, "sylph_07"))                     # the kept avatar is not away
         with self.assertRaises(ImportRefused) as caught:
-            import_avatar(back, FANTASY, self.keys.trust, self.home, now=NOW, deliver=save_layer(self.save))
+            import_avatar(back, FANTASY, self.keys.trust, self.home,
+                          deployment_id="wr-main", now=NOW, deliver=save_layer(self.save))
         self.assertEqual(caught.exception.reason, "home_not_restorable")
-        again = import_avatar(back, FANTASY, self.keys.trust, self.home, now=NOW, as_visitor=True,
+        again = import_avatar(back, FANTASY, self.keys.trust, self.home,
+                              deployment_id="wr-main", now=NOW, as_visitor=True,
                               deliver=save_layer(self.save))
         self.assertFalse(again.report["returned_home"])
         self.assertEqual(self.save["sylph_07"]["skills"]["melee_blade"], 950)
@@ -146,9 +150,10 @@ class VisitorCopyTests(unittest.TestCase):
     def test_a_block_restored_since_is_not_sealed_over_either(self):
         keys, home = Keys(), MemoryLedger()
         out = export(MAGE, FANTASY, keys.fantasy, MIST, ledger=home)
-        visiting = import_avatar(out, MIST, keys.trust, MemoryLedger(), now=NOW)
+        visiting = import_avatar(out, MIST, keys.trust, MemoryLedger(), deployment_id="mw-main", now=NOW)
         back = export(visiting.character, MIST, keys.mist, FANTASY)
-        self.assertTrue(import_avatar(back, FANTASY, keys.trust, home, now=NOW).report["returned_home"])
+        self.assertTrue(import_avatar(back, FANTASY, keys.trust, home,
+                                      deployment_id="wr-main", now=NOW).report["returned_home"])
         stale = {**MAGE, "home": out["home"]}                                # a character still carrying S1
         again = export(stale, FANTASY, keys.fantasy, MIST, ledger=home)
         self.assertEqual(again["home"], out["home"])
@@ -200,50 +205,6 @@ class VisitorCopyTests(unittest.TestCase):
         self.assertEqual(json.loads(packet)["home"], json.loads(first.read_text(encoding="utf-8"))["home"])
         code, out, err = seed("nexus", "status", "sylph_07", "--ledger", str(ledger))
         self.assertEqual((code, json.loads(out)["away"]), (0, False))
-
-
-@NEEDS_SIGNING
-class DeploymentNotGivenTests(unittest.TestCase):
-    """S-m1: an import of an avatar whose home names this world, without this deployment's id, says so."""
-
-    def test_the_report_and_the_note(self):
-        keys, home = Keys(), MemoryLedger()
-        out = export(MAGE, FANTASY, keys.fantasy, MIST, ledger=home)
-        visiting = import_avatar(out, MIST, keys.trust, MemoryLedger(), now=NOW)
-        self.assertTrue(visiting.report["deployment_checked"])              # its home is another world
-        back = export(visiting.character, MIST, keys.mist, FANTASY)
-        result = import_avatar(back, FANTASY, keys.trust, home, now=NOW)
-        self.assertTrue(result.report["returned_home"])
-        self.assertFalse(result.report["deployment_checked"])
-        self.assertIn("was not given", result.report["home"])
-        stranger = MemoryLedger()                                            # a ledger with no record of it
-        other = export(visiting.character, MIST, keys.mist, FANTASY)
-        quiet = import_avatar(other, FANTASY, keys.trust, stranger, now=NOW)
-        self.assertEqual((quiet.report["returned_home"], quiet.report["deployment_checked"]), (False, False))
-        named = import_avatar(export(visiting.character, MIST, keys.mist, FANTASY), FANTASY, keys.trust,
-                              MemoryLedger(), deployment_id="wr-main", as_visitor=True, now=NOW)
-        self.assertTrue(named.report["deployment_checked"])
-
-    def test_the_command_line_prints_a_note(self):
-        tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, tmp, True)
-        keys = Keys()
-        trust = tmp / "trust.yaml"
-        trust.write_text(yaml.safe_dump({"nexus_trust": 1, "keys": [keys.mist.trust_entry(["mistweir-example"]),
-                                                                    keys.fantasy.trust_entry(["winged-realm"])]}),
-                         encoding="utf-8")
-        os.chmod(trust, 0o600)
-        out = export(MAGE, MIST, keys.mist, FANTASY, ledger=MemoryLedger(),
-                     now=exchange._now(None))                                 # its home: the example world
-        visiting = import_avatar(out, FANTASY, keys.trust, MemoryLedger(), now=exchange._now(None))
-        back = export(visiting.character, FANTASY, keys.fantasy, MIST, now=exchange._now(None))
-        packet = tmp / "back.json"
-        packet.write_text(json.dumps(back), encoding="utf-8")
-        code, printed, err = seed("nexus", "import", str(packet), "--pack", str(EXAMPLE), "--trust", str(trust),
-                                  "--ledger", str(tmp / "ledger"))
-        self.assertEqual(code, 0, err)
-        self.assertFalse(json.loads(printed)["report"]["deployment_checked"])
-        self.assertIn("--deployment was not given", err)
 
 
 class OldKeyDocumentTests(unittest.TestCase):
@@ -305,9 +266,10 @@ class ArchiveTests(unittest.TestCase):
 
     def trip(self, at):
         out = export(MAGE, FANTASY, self.keys.fantasy, MIST, ledger=self.home, now=at)
-        visiting = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), now=at)
+        visiting = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), deployment_id="mw-main", now=at)
         back = export(visiting.character, MIST, self.keys.mist, FANTASY, now=at)
-        self.assertTrue(import_avatar(back, FANTASY, self.keys.trust, self.home, now=at).report["returned_home"])
+        self.assertTrue(import_avatar(back, FANTASY, self.keys.trust, self.home,
+                                      deployment_id="wr-main", now=at).report["returned_home"])
 
     def test_a_cut_off_batch_then_a_retry(self):
         from theseed.fs import SaveRoot
@@ -465,7 +427,7 @@ class LeavesAgainTests(unittest.TestCase):
         self.assertEqual(len(packet["suspended_skills"]), MAX_DOMAINS)       # a valid packet
         target, delivered = MemoryLedger(), []
         with self.assertRaises(ImportRefused) as caught:
-            import_avatar(packet, MIST, keys.trust, target, now=NOW, deliver=delivered.append)
+            import_avatar(packet, MIST, keys.trust, target, deployment_id="mw-main", now=NOW, deliver=delivered.append)
         self.assertEqual(caught.exception.reason, "unexportable")
         self.assertIn("could never leave again", str(caught.exception))
         self.assertEqual((delivered, target.entries), ([], []))
@@ -473,10 +435,11 @@ class LeavesAgainTests(unittest.TestCase):
     def test_up_to_256_goes_through_and_leaves_again(self):
         keys = Keys()
         probe = export(self.character(0), FANTASY, keys.fantasy, MIST, ledger=MemoryLedger())
-        moved = len(import_avatar(probe, MIST, keys.trust, MemoryLedger(), now=NOW).character["suspended_skills"])
+        moved = len(import_avatar(probe, MIST, keys.trust, MemoryLedger(),
+                                  deployment_id="mw-main", now=NOW).character["suspended_skills"])
         self.assertGreaterEqual(moved, 1)                                    # the magic skill at least
         packet = export(self.character(MAX_DOMAINS - moved), FANTASY, keys.fantasy, MIST, ledger=MemoryLedger())
-        there = import_avatar(packet, MIST, keys.trust, MemoryLedger(), now=NOW)
+        there = import_avatar(packet, MIST, keys.trust, MemoryLedger(), deployment_id="mw-main", now=NOW)
         self.assertEqual(len(there.character["suspended_skills"]), MAX_DOMAINS)
         onward = export(there.character, MIST, keys.mist, FANTASY, ledger=MemoryLedger())
         self.assertEqual(len(onward["suspended_skills"]), MAX_DOMAINS)
@@ -505,12 +468,13 @@ class SuspendedOnTheWayTests(unittest.TestCase):
         keys, home = Keys(), MemoryLedger()
         world = fantasy({"mistweir-example"})
         out = export(MAGE, world, keys.fantasy, MIST, ledger=home)
-        visiting = import_avatar(out, mist({"winged-realm"}), keys.trust, MemoryLedger(), now=NOW)
+        visiting = import_avatar(out, mist({"winged-realm"}), keys.trust, MemoryLedger(),
+                                 deployment_id="mw-main", now=NOW)
         trained = copy.deepcopy(visiting.character)
         trained["suspended_skills"]["healing_magic"] = 500                  # learnt at B, carried through C
         back = export(trained, mist({"winged-realm"}), keys.mist, world)
         self.assertEqual(back["suspended_skills"]["healing_magic"], 500)
-        result = import_avatar(back, world, keys.trust, home, now=NOW)
+        result = import_avatar(back, world, keys.trust, home, deployment_id="wr-main", now=NOW)
         returned = result.report["returned"]
         self.assertTrue(returned["partners"]["mutual"])
         self.assertNotIn("healing_magic", returned["added"])
@@ -539,7 +503,7 @@ class DocumentTests(unittest.TestCase):
 
     def test_the_protocol_names_the_copy_and_the_shared_ledger(self):
         text = (REPO / "nexus" / "NEXUS_PROTOCOL.md").read_text(encoding="utf-8")
-        for word in ("imported_as_visitor", "deployment_checked", "unexportable", "共用"):
+        for word in ("imported_as_visitor", "--deployment", "unexportable", "共用"):
             self.assertIn(word, text)
         invariants = (REPO / "sdk" / "python" / "INVARIANTS.md").read_text(encoding="utf-8")
         self.assertIn("test_nexus_v2_review4.py", invariants)
