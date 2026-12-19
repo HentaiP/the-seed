@@ -36,8 +36,9 @@ unexportable), 2 anything else that is wrong with the request (bad arguments or 
 verify with), 3 a system error (a file that cannot be written, a ledger lock not obtained in time...): one line, no
 traceback; try again once it is fixed. A command printed for the operator to run (after a failure) runs as printed: a
 path as `--ledger=DIR` (`--key=FILE`), an avatar id that begins with `-` after `--`, quoted for this platform's shell
-(POSIX sh, or on Windows the command prompt: double quotes around a space, a quote or `&|<>^()`). `--unsigned` and
-`--allow-unsigned` are for development only.
+(POSIX sh, or on Windows the command prompt: double quotes around a space, a quote or `&|<>^()`); a path a printed
+line cannot keep as typed (a control character, a tab say; on Windows a double quote) stands as `DIR` (`FILE`), and
+the message gives the path, escaped, to type in. `--unsigned` and `--allow-unsigned` are for development only.
 
 The older `seed nexus --test | --demo | --convert` print legacy v1 packets (see `theseed.nexus.convert`).
 """
@@ -102,18 +103,61 @@ def command_line(parts, *, windows: bool | None = None) -> str:
     return " ".join(_windows_argument(part) for part in parts) if windows else shlex.join(parts)
 
 
+# What a path option stands for in a printed command whose path cannot be printed as typed (`paste_command`).
+PLACEHOLDERS = {"--ledger": "DIR", "--key": "FILE"}
+
+
+def _as_typed(part: str, windows: bool) -> bool:
+    """Whether `part` goes through a printed command as typed: every character of it printable (a tab or another
+    control character is printed escaped, `safe_line`: pasted, that would be another path), and, on Windows, no
+    double quote (the command prompt takes it for the end of the quoted argument, whatever backslash is before it,
+    and reads what follows it unquoted: `&` would start a second command)."""
+    from theseed.core.text import safe_line
+    return safe_line(part) == part and not (windows and '"' in part)
+
+
+def paste_command(parts, *, windows: bool | None = None) -> str:
+    """`parts` as the command a message gives the operator to paste, in backquotes: `command_line(parts)` when every
+    part goes through a printed line as typed (`_as_typed`). Otherwise the parts that do not (only a path can: every
+    other part is an id of a checked form) are printed as their placeholder (`--ledger=DIR`, `--key=FILE`), and the
+    words after the command say which path that is (shown escaped) and that it is typed in: a printed command never
+    names another path, nor runs part of one as a second command."""
+    from theseed.core.text import safe_line
+    if windows is None:
+        windows = os.name == "nt"
+    shown, held = [], []
+    for part in parts:
+        if _as_typed(part, windows):
+            shown.append(part)
+            continue
+        option, _, value = part.partition("=")
+        word = PLACEHOLDERS.get(option, "VALUE")
+        shown.append(f"{option}={word}" if option in PLACEHOLDERS else word)
+        held.append(f"{word}: {safe_line(value if option in PLACEHOLDERS else part)}")
+    command = f"`{command_line(shown, windows=windows)}`"
+    if not held:
+        return command
+    why = "a double quote or a control character" if windows else "a control character (a tab, say)"
+    return (f"{command} ({'; '.join(held)}: type that path in yourself; it holds {why}, which a pasted command "
+            "would not keep as it is, and a control character is shown escaped)")
+
+
 def _path_option(option: str, path) -> str:
     """`--option=PATH`, one argument: a path that begins with `-` is never taken for an option when pasted."""
     return f"{option}={path}"
 
 
-def _release_command(avatar: str, ledger_dir, deployment: str, packet_id: str) -> str:
-    """The release of one export, to paste: an avatar id that begins with `-` (one may) after `--`, so it is never
+def _release_parts(avatar: str, ledger_dir, deployment: str, packet_id: str) -> list[str]:
+    """The release of one export, as arguments: an avatar id that begins with `-` (one may) after `--`, so it is never
     taken for an option."""
     head = ["seed", "nexus", "release"]
     tail = [_path_option("--ledger", ledger_dir), "--deployment", deployment, "--packet", packet_id]
-    parts = [*head, *tail, "--", avatar] if avatar.startswith("-") else [*head, avatar, *tail]
-    return command_line(parts)
+    return [*head, *tail, "--", avatar] if avatar.startswith("-") else [*head, avatar, *tail]
+
+
+def _release_command(avatar: str, ledger_dir, deployment: str, packet_id: str) -> str:
+    """The release of one export as one command line (`command_line`)."""
+    return command_line(_release_parts(avatar, ledger_dir, deployment, packet_id))
 
 
 def _hours(value: str) -> float:
@@ -356,10 +400,10 @@ def _keygen(args, parser) -> int:
     try:
         _write_out(f"# trust-list entry for {key.deployment_id}/{key.key_id} (public key only)\n" + text)
     except Exception as exc:            # noqa: BLE001 - the key is written: say how to get its entry
-        command = command_line(["seed", "nexus", "trust-entry", _path_option("--key", path),
-                                *(part for w in args.world for part in ("--world", w))])
+        command = paste_command(["seed", "nexus", "trust-entry", _path_option("--key", path),
+                                 *(part for w in args.world for part in ("--world", w))])
         raise AfterTheFact(exc, f"the private key was written to {safe_line(path)}, but its trust-list entry was not "
-                                f"printed: print it with `{safe_line(command)}`") from None
+                                f"printed: print it with {command}") from None
     print(f"seed nexus keygen: private key written to {safe_line(path)} (0600); keep it secret", file=sys.stderr)
     return 0
 
@@ -396,7 +440,6 @@ def _export(args, parser) -> int:
 def _undo_export(packet: dict, ledger, ledger_dir) -> str:
     """What the operator must do about a signed export whose packet was not delivered: what its ledger recorded (read
     back: the snapshot it sealed, or the visitor's departure), and the release that undoes exactly that."""
-    from theseed.core.text import safe_line
     from theseed.nexus import pending_export
     avatar, packet_id, deployment = packet["avatar_id"], packet["packet_id"], packet["origin"]["deployment_id"]
     try:
@@ -410,8 +453,8 @@ def _undo_export(packet: dict, ledger, ledger_dir) -> str:
         what = (f"its home snapshot is recorded and avatar {avatar} is now away: give that snapshot up"
                 if record.get("event") == "home_sealed"
                 else f"avatar {avatar} is recorded as gone from this deployment (a visitor): undo that")
-    command = _release_command(avatar, ledger_dir, deployment, packet_id)
-    return f"the packet was not delivered, but {what} with `{safe_line(command)}`, then export again"
+    command = paste_command(_release_parts(avatar, ledger_dir, deployment, packet_id))
+    return f"the packet was not delivered, but {what} with {command}, then export again"
 
 
 def _verify(args, parser) -> int:
