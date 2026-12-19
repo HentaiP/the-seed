@@ -156,7 +156,7 @@ def read_world(pack_dir, profiles_dir=None) -> World:
 
 class FileLedger:
     """A deployment's ledger in a private directory (see the module docstring). Use `seen`, `latest_home`,
-    `latest_presence`, `prune` and `record` inside `transaction()`, which holds the lock and reads and indexes the
+    `presence`, `prune` and `record` inside `transaction()`, which holds the lock and reads and indexes the
     entries once."""
 
     def __init__(self, directory):
@@ -245,8 +245,8 @@ class FileLedger:
     def latest_home(self, avatar_id: str) -> dict | None:
         return self._live().latest_home(avatar_id)
 
-    def latest_presence(self, avatar_id: str) -> dict | None:
-        return self._live().latest_presence(avatar_id)
+    def presence(self, avatar_id: str) -> dict[str | None, dict]:
+        return self._live().presence(avatar_id)
 
     def prune(self, moment: datetime) -> None:
         """Drop what `exchange.split_entries` no longer needs; the next `record` appends what it archives to
