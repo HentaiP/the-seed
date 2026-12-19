@@ -66,7 +66,7 @@ Only `ruleset.magic_system` is required. Every key below is optional otherwise, 
 | `ruleset.magic_system` | **required**: one of `none`, `elemental`, `tactical_tech`, `custom` |
 | `ruleset.skill_proficiency_cap` | integer >= 1 |
 | `nexus_compatibility.accepts_inbound_avatars`, `.exports_outbound_avatars`, `.strip_world_exclusive_items` | boolean |
-| `nexus_compatibility.conversion_profile` | text |
+| `nexus_compatibility.conversion_profile` | text; `seed audit` also loads `seed/profiles/<id>.yaml` (`[a-z0-9_]{1,64}`), and one that is missing or malformed fails `--strict` |
 | `nexus_compatibility.preserve_skill_proficiency_ratio` | number |
 
 What the engine uses: `display_name` (else `world_id`, else `Seed World`) is the world's name in every request;

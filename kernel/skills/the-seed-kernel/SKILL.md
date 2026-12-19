@@ -206,13 +206,14 @@ or persona, run again: [personas-and-probe.md](references/personas-and-probe.md)
 ## 6. Rules for changing code
 
 - **Keep the dependency graph one-way** (`core ◄ fs ◄ pack ◄ world ◄ session ◄ probe`; `llm` uses `core` alone;
-  `memory` uses `core` and `fs`; `mcp` uses `core`, `pack`, `nexus`; `cli` everything). `core` does no IO;
+  `memory` uses `core` and `fs`; `nexus` uses `core`, `fs`, `pack`; `mcp` uses `core`, `pack`, `nexus`; `cli` everything). `core` does no IO;
   `theseed.fs` is the only place that opens files; signals live in `theseed.cli.signals` and `theseed.mcp.stdio`.
   `sdk/python/tests/test_import_direction.py` enforces it.
 - **One HTTP client.** Model traffic goes through `theseed.llm.client.Endpoint` only: configured endpoint, no
   redirects, no environment proxies, keys from `SEED_*` variables, `User-Agent: the-seed/<version>`, reserved headers
   refused, failures reported as category and status. Never log a header value, a key or a URL with credentials.
-- **Standard library and PyYAML only** for the SDK; the server adds nothing either. One version for every package.
+- **Standard library and PyYAML only** for the SDK (the one optional extra is `theseed-nexus[sign]`, `cryptography`,
+  for Seed Nexus signatures; without it signing fails closed); the server adds nothing either. One version for every package.
 - **Golden turns:** `python tests/golden/run_golden.py` must report `10 of 10 scenarios identical`. Update fixtures
   (`--update`) only for an intended change of behaviour, in the same commit, saying why; the memory-off scenarios are
   what every existing pack sends.

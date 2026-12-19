@@ -82,8 +82,8 @@ stdout 只輸出協定訊息，其餘一律走 stderr；伺服器不寫 `.pyc`�
 | `get_spec {name}` | 取得規格全文；白名單：`KERNEL_SPEC`、`CORE_MECHANICS_SPEC`、`NEXUS_PROTOCOL`、`RUNTIME_README`、`WORLD_PACK_SCHEMA`、`SENSORY_BUS_SCHEMA`、`COMBAT_PHYSICS_SCHEMA`、`AI_COLLABORATION` | 否 |
 | `validate_zone {path}` | 用 runtime 的嚴格載入器驗證 `--root/<path>` 這個區域目錄 | 否 |
 | `validate_zone_files {files, world_pack?}` | 還沒寫檔就能驗證：`{relpath: 內容}` 加選填的 `world-pack.yaml` 內容，寫進暫存目錄後用同一套載入器驗證 | 只寫私有暫存目錄 |
-| `audit_pack {path}` | 對 `--root/<path>` 跑 `--audit --strict`，回傳報告與結束碼 | 否 |
-| `nexus_convert {avatar, target_profile}` | 用 Seed Nexus 的規則（`theseed.nexus`；`scripts/nexus_convert.py` 是它的命令列）轉換角色，回傳含 `integrity_hash` 的 packet | 否 |
+| `audit_pack {path}` | 對 `--root/<path>` 跑 `--audit --strict`（含世界包 `conversion_profile` 的檢查），回傳報告與結束碼 | 否 |
+| `nexus_convert {avatar, target_profile}` | 舊版 v1 轉換器（`theseed.nexus`；`scripts/nexus_convert.py` 是它的命令列）轉換角色，回傳含 `integrity_hash` 的 v1 packet（未簽章；簽章的 v2 交換用 `seed nexus export／import`，見 `nexus/NEXUS_PROTOCOL.md`） | 否 |
 | `scaffold_zone {zone_id, name, en_name?}` | 依 `templates/` 產生最小合規區域（回傳內容、不寫檔），本身可以通過 `validate_zone_files` | 否 |
 
 每個工具都有 `inputSchema`（JSON Schema，`additionalProperties: false`；沒有必填欄位時就不帶 `required`）與 `outputSchema`。每個輸入欄位都附 `description`，伺服器實際檢查的規則也寫在 schema 裡（例如 `validate_zone_files.files` 的 `propertyNames` 是允許的 relpath 樣式、值有 `maxLength`），代理不必靠試錯。

@@ -17,6 +17,7 @@ Each rule below is stated once, enforced at one place in the code (its choke poi
 - [The knowledge-boundary probe](#the-knowledge-boundary-probe-theseedprobe)
 - [Golden turns](#golden-turns-testsgolden)
 - [Validation diagnostics](#validation-diagnostics-theseedpack)
+- [Seed Nexus](#seed-nexus-theseednexus-seed-nexus)
 
 ## Model credentials and destinations (`seed play`)
 
@@ -413,3 +414,31 @@ Each rule below is stated once, enforced at one place in the code (its choke poi
   - Every NPC identity (id, name, aliases) is walked once, in the order its card declares it, so which identities collide is said in that order whatever the hash seed of the process, and a cap on the cross-file diagnostics keeps the same ones every time.
   - **Enforced at:** `theseed.pack.analysis._cross_validate` (the identity walk).
   - **Held by:** `sdk/python/tests/test_pack.py` `IdentityOrderTests.test_identity_diagnostics_come_in_the_order_declared_whatever_the_hash_seed` (six shared identities; 8 hash seeds x no limits and a cap of 3).
+
+## Seed Nexus (`theseed.nexus`, `seed nexus`)
+
+- **Conversion rules are data, and a profile id cannot leave its directory.**
+  - A world's conversion is the profile its world-pack.yaml names (`seed/profiles/<id>.yaml`, `nexus_profile: 1`, the canonical domains in `domains.yaml`); no world is written in code, the three demonstration worlds of the v1 converter included (`legacy_v1: true`, whose v1 output is unchanged).
+  - An id is checked against `[a-z0-9_]{1,64}` before a path is made from it; the directory is opened once and read without following a link; the YAML is the Seed loader (safe, no aliases, no repeated key); a ratio above 1 and a `transfer` other than `stays_in_origin` are refused.
+  - The package ships a copy of `seed/profiles/*.yaml`, byte for byte.
+  - **Enforced at:** `theseed.nexus.profiles` (`check_profile_id`, `parse_profile`, `_open_dir`), `theseed.nexus.convert._legacy_profiles`.
+  - **Held by:** `sdk/python/tests/test_nexus_v2.py` `ProfileTests` (13 ids, a link, 11 malformed profiles, the shipped copy, the legacy maps as they were); `tests/compat/run_compat.py` `nexus_test`, `nexus_demo`.
+- **A strict audit fails on a profile that cannot be used.**
+  - `seed audit`, `seed_runtime.py --audit` and the MCP `audit_pack` load the profile every world-pack.yaml of the audit names; a missing, malformed or invalid one is a failed block, so `--strict` exits 1. `theseed.pack` takes the check as a callback and imports no Nexus code; the MCP server reads the profiles once at startup.
+  - **Enforced at:** `theseed.pack.auditing._profile_problems`, `theseed.cli.runtime.run`, `theseed.mcp.tools.SeedTools.tool_audit_pack`.
+  - **Held by:** `sdk/python/tests/test_nexus_v2.py` `AuditTests`; `scripts/test_seed_mcp.py` `TestRootAndDescriptors`.
+- **A packet is accepted only from a trusted key, once, before it expires.**
+  - A v2 packet is checked against its schema (no unknown key at any level, every value in range, a canonical form: no NaN or Infinity, no integer beyond 2**53 - 1), its SHA-256 `integrity` (damage only: it proves no origin), and its ed25519 signature by `origin.deployment_id`/`key_id`, which the trust list must hold for `origin.world_id`; then its expiry, its export time (at most 5 minutes ahead), and the import ledger (its `packet_id` and its `nonce` never seen before). A refusal records nothing.
+  - An unsigned packet, and a v1 packet (legacy), are accepted only in development mode; a signature that does not match is refused in every mode.
+  - **Enforced at:** `theseed.nexus.exchange.verify_packet` and `import_avatar`, `theseed.nexus.packet.check_packet_v2`, `theseed.nexus.trust`, `theseed.nexus.store.FileLedger` (under its lock).
+  - **Held by:** `sdk/python/tests/test_nexus_v2.py` `SigningTests`, `BoundedInputTests` (18 values out of range), `CanonicalTests`, `LegacyPacketTests`, `CommandLineTests`.
+- **Signing fails closed.**
+  - Without `cryptography` (the `sign` extra) every path that signs or verifies raises `SigningUnavailable` and the command exits 2: a signed packet is never taken unverified, development mode included.
+  - **Enforced at:** `theseed.nexus.trust._ed25519`, called first by every sign and verify.
+  - **Held by:** `sdk/python/tests/test_nexus_v2.py` `FailClosedTests` (the package made unimportable).
+- **Currency and world-exclusive items never travel; a home snapshot is restored only at home, by its seal, once.**
+  - Of a player-layer character only the Nexus fields are read; a packet names the vault that keeps the rest. A domain the target suspends or cannot take is kept whole in `suspended_skills`. Only the world named by `home.world_id`, with a signed packet and a seal its trust list accepts for that world, restores the snapshot, and the ledger lets it do so once; elsewhere the home block is carried unread. An appearance value out of the target's range is clamped and its original kept for the next world.
+  - Private keys are written 0600 in a 0700 directory, never overwritten, never printed, and read only while private.
+  - **Enforced at:** `theseed.nexus.exchange` (`check_character`, `export_avatar`, `_home_restorable`), `theseed.nexus.store` (`write_key`, `read_key`).
+  - **Held by:** `sdk/python/tests/test_nexus_v2.py` `RoundTripTests`, `CommandLineTests`.
+
