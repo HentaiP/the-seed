@@ -23,7 +23,9 @@ with `--ledger` leaves that deployment once per visit (refused: `departed`). `st
 and whether the packet it left with is still valid; `release` is the operator's explicit release (it says when that
 packet is still valid). Neither makes a ledger directory: one that is not there is an error. `verify` prints what was
 checked; `import` prints the converted character and the report, then records the import in the ledger directory. An
-avatar at home here whose snapshot cannot be restored is refused (`home_not_restorable`) unless `--as-visitor`. Exit status: 0 done,
+avatar at home here whose snapshot cannot be restored is refused (`home_not_restorable`) unless `--as-visitor`
+(the copy is marked `imported_as_visitor`: exported again, it leaves as a visitor); a character that could not be
+exported again is refused (`unexportable`); give `--deployment` on a ledger several deployments share. Exit status: 0 done,
 1 refused (the packet: not trusted, damaged, for another world, expired, replayed...; or the export: away), 2 anything else that is wrong with the request (bad
 arguments or files, no `cryptography` to sign or verify with), 3 a system error (a file that cannot be written, a ledger
 lock not obtained in time...): one line, no traceback; try again once it is fixed. `--unsigned` and `--allow-unsigned`
@@ -36,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -134,7 +137,8 @@ def add_subcommands(parser: argparse.ArgumentParser) -> None:
     p.add_argument("--ledger", type=Path, required=True, metavar="DIR",
                    help="private directory of this deployment's ledger (made 0700)")
     p.add_argument("--deployment", type=_id, metavar="ID",
-                   help="this deployment's id (needed for a packet that names the deployment it is for)")
+                   help="this deployment's id: needed for a packet that names the deployment it is for, and to tell "
+                        "an avatar whose home is this deployment from one of another deployment sharing the ledger")
     p.add_argument("--allow-unsigned", action="store_true", help="development only: accept unsigned and v1 packets")
     p.add_argument("--as-visitor", action="store_true",
                    help="an avatar at home here whose snapshot cannot be restored (an older one, one already restored "
@@ -255,12 +259,18 @@ def trust_entry_text(key, world_ids) -> str:
 
     from theseed.core.limits import ValidationLimits
     from theseed.nexus import NexusError, parse_trust_list
+    from theseed.nexus.trust import MAX_WORLD_IDS, NexusTrustError
     from theseed.pack.yaml_loader import load_yaml
+    if len(world_ids) > MAX_WORLD_IDS:              # a request the trust list could not hold: exit 2, not 3
+        raise NexusError(f"a key signs for at most {MAX_WORLD_IDS} worlds; --world was given {len(world_ids)} times")
     document = {"nexus_trust": 1, "keys": [key.trust_entry(list(world_ids))]}
     text = yaml.safe_dump(document, sort_keys=False, default_flow_style=None, allow_unicode=True, width=1000)
     if load_yaml(text, ValidationLimits()) != document:
         raise NexusError("the trust-list entry does not read back as written")      # never expected: checked anyway
-    parse_trust_list(load_yaml(text, ValidationLimits()))
+    try:
+        parse_trust_list(load_yaml(text, ValidationLimits()))
+    except NexusTrustError as exc:                  # what the request asked for is not a valid entry: exit 2
+        raise NexusError(f"the trust-list entry would not be valid: {exc}") from None
     return text
 
 
@@ -280,10 +290,10 @@ def _keygen(args, parser) -> int:
     try:
         _write_out(f"# trust-list entry for {key.deployment_id}/{key.key_id} (public key only)\n" + text)
     except Exception as exc:            # noqa: BLE001 - the key is written: say how to get its entry
-        worlds = " ".join(f"--world {w}" for w in args.world)
+        command = shlex.join(["seed", "nexus", "trust-entry", "--key", str(path),
+                              *(part for w in args.world for part in ("--world", w))])
         raise AfterTheFact(exc, f"the private key was written to {safe_line(path)}, but its trust-list entry was not "
-                                f"printed: print it with `seed nexus trust-entry --key {safe_line(path)} {worlds}`") \
-            from None
+                                f"printed: print it with `{safe_line(command)}`") from None
     print(f"seed nexus keygen: private key written to {safe_line(path)} (0600); keep it secret", file=sys.stderr)
     return 0
 
@@ -350,13 +360,17 @@ def _import(args, parser) -> int:
         delivered.append(True)
 
     try:
-        import_avatar(packet, world, trust, FileLedger(args.ledger), deployment_id=args.deployment,
-                      allow_unsigned=args.allow_unsigned, as_visitor=args.as_visitor, deliver=deliver)
+        result = import_avatar(packet, world, trust, FileLedger(args.ledger), deployment_id=args.deployment,
+                               allow_unsigned=args.allow_unsigned, as_visitor=args.as_visitor, deliver=deliver)
     except Exception as exc:            # noqa: BLE001
         if delivered:
             raise AfterTheFact(exc, "the character printed above was NOT recorded: do not use it, and import the "
                                     "packet again once this is fixed") from None
         raise
+    if not result.report.get("deployment_checked", True):
+        _say("seed nexus import: note: the avatar's home is this world, and --deployment was not given: whether its "
+             "home is this deployment was taken from the ledger (a ledger several deployments share cannot tell: "
+             "give --deployment)")
     return 0
 
 
