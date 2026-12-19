@@ -1040,11 +1040,11 @@ class LedgerTests(unittest.TestCase):
         entries = [
             {"event": "home_sealed", "avatar_id": "aaa", "snapshot_id": "s1"},               # superseded by s2
             {"event": "home_sealed", "avatar_id": "aaa", "snapshot_id": "s2"},               # superseded: restored
-            {"event": "import", "avatar_id": "aaa", "packet_id": "p1", "expires_at": old,
+            {"imported_at": old, "avatar_id": "aaa", "packet_id": "p1", "expires_at": old,
              "home_snapshot_id": "s2"},                                                       # latest: kept, expired
             {"event": "home_sealed", "avatar_id": "bbb", "snapshot_id": "s3"},               # latest: kept
-            {"event": "import", "avatar_id": "ccc", "packet_id": "p2", "expires_at": old},    # expired: dropped
-            {"event": "import", "avatar_id": "ccc", "packet_id": "p3", "expires_at": "2026-12-19T00:00:00Z"},  # grace
+            {"imported_at": old, "avatar_id": "ccc", "packet_id": "p2", "expires_at": old},    # expired: dropped
+            {"imported_at": old, "avatar_id": "ccc", "packet_id": "p3", "expires_at": "2026-12-19T00:00:00Z"},  # grace
             {"legacy_integrity": "sha256:x", "avatar_id": "ddd"},                             # no expiry: kept
         ]
         kept = prune_entries(entries, NOW)
