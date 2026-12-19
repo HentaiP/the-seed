@@ -1,0 +1,51 @@
+# The Seed Nexus — 標準技能域清單（the canonical skill domains）
+#
+# 跨世界封包（the-seed/nexus-avatar/v2）裡的熟練度只用這裡的名字（0–1000）。
+# 每個世界的 conversion profile（seed/profiles/<id>.yaml）把這些技能域對應到自己的技能。
+# category 給 profile 用來整類暫停（例如無魔法世界暫停 magic）。
+#
+# 只增不改：改名或刪除會讓舊封包的技能域變成「未知」（未知技能域不刪除，以暫停狀態保存）。
+nexus_domains: 1
+
+categories:
+  melee: 近戰武器
+  defense: 防禦與閃避
+  ranged: 遠程武器
+  magic: 魔法
+  crafting: 製作
+  gathering: 採集
+  recon: 偵查與追蹤
+  social: 社交與交易
+  movement: 移動
+
+domains:
+  one_handed_sword: {category: melee, label: 單手劍}
+  two_handed_weapon: {category: melee, label: 雙手武器}
+  spear_polearm: {category: melee, label: 長槍與長柄武器}
+  dagger: {category: melee, label: 短劍}
+  unarmed_combat: {category: melee, label: 徒手格鬥}
+  parry_deflection: {category: defense, label: 格擋與彈開}
+  shield_guard: {category: defense, label: 盾防}
+  evasion: {category: defense, label: 閃避}
+  archery: {category: ranged, label: 弓術}
+  firearms: {category: ranged, label: 槍械}
+  thrown_weapons: {category: ranged, label: 投擲武器}
+  elemental_magic: {category: magic, label: 元素魔法}
+  healing_magic: {category: magic, label: 治癒魔法}
+  enchantment: {category: magic, label: 附魔}
+  blacksmithing: {category: crafting, label: 鍛造}
+  tailoring: {category: crafting, label: 裁縫}
+  cooking: {category: crafting, label: 料理}
+  alchemy: {category: crafting, label: 調合}
+  carpentry: {category: crafting, label: 木工}
+  mining: {category: gathering, label: 採礦}
+  herbalism: {category: gathering, label: 採藥}
+  fishing: {category: gathering, label: 釣魚}
+  tracking_scouting: {category: recon, label: 追蹤與偵查}
+  stealth: {category: recon, label: 隱匿}
+  trading: {category: social, label: 交易}
+  performance: {category: social, label: 表演}
+  leadership: {category: social, label: 統率}
+  riding: {category: movement, label: 騎乘}
+  swimming: {category: movement, label: 游泳}
+  climbing: {category: movement, label: 攀爬}

@@ -1,12 +1,14 @@
 """
-The Seed Nexus — Cross-World Character Conversion (Zero Dependencies)
+The Seed Nexus — the legacy v1 converter (`the-seed/nexus-avatar/v1`)
 
-Implements the canonical Seed Nexus conversion laws:
-1. Preserves avatar identity, height, and honor titles.
-2. Translates skill proficiencies (0-1000) cleanly across combat rulesets.
-3. Suspends incompatible skills (e.g. magic -> zero-magic world) without deleting them.
-4. Strips & vaults world-exclusive artifacts and local currency to protect economies.
-5. Signs every exported packet with a deterministic SHA-256 integrity hash.
+Kept as it was for the commands and tools that print v1 packets (`scripts/nexus_convert.py --test` and `--demo`,
+`seed nexus --convert`, the MCP `nexus_convert` tool); a v1 packet is unsigned and its `integrity_hash` is a digest that
+anyone can recompute, so it proves nothing about where it came from. New exchanges use v2 (`theseed.nexus.exchange`).
+
+The v1 targets are no longer written here: `WORLD_PROFILES` is built from the conversion profiles marked
+`legacy_v1: true` (`seed/profiles/*.yaml`, shipped with this package): every canonical domain a profile maps is
+`(local skill, ratio)`, every one it suspends is `(None, 0.0)`, every other one keeps its name at the profile's
+`default_ratio`, and a profile that suspends the magic category is not `magic_enabled`.
 
 `main()` is the `nexus_convert.py` command (`--test`, `--demo`); `seed nexus` runs the same.
 """
@@ -18,41 +20,29 @@ import hashlib
 import json
 from typing import Any
 
-WORLD_PROFILES: dict[str, dict[str, Any]] = {
-    "floating_tower_melee": {
-        "display_name": "Zero-Magic Floating Steel Tower",
-        "magic_enabled": False,
-        "skill_map": {
-            "one_handed_sword": ("one_handed_sword", 1.0),
-            "parry_deflection": ("parry_deflection", 1.0),
-            "blacksmithing": ("blacksmithing", 1.0),
-            "tracking_scouting": ("tracking_scouting", 1.0),
-            "elemental_magic": (None, 0.0),  # Suspended in zero-magic worlds!
-        },
-    },
-    "winged_fantasy_realm": {
-        "display_name": "Winged High-Fantasy Continent",
-        "magic_enabled": True,
-        "skill_map": {
-            "one_handed_sword": ("melee_blade", 0.95),
-            "parry_deflection": ("aerial_parry", 0.90),
-            "blacksmithing": ("rune_forging", 0.90),
-            "tracking_scouting": ("wind_navigation", 1.0),
-            "elemental_magic": ("elemental_magic", 1.0),
-        },
-    },
-    "ballistic_frontier": {
-        "display_name": "Post-Apocalyptic Ballistic Frontier",
-        "magic_enabled": False,
-        "skill_map": {
-            "one_handed_sword": ("photon_melee_blade", 0.85),
-            "parry_deflection": ("bullet_line_evasion", 0.90),
-            "blacksmithing": ("weapon_engineering", 0.85),
-            "tracking_scouting": ("tactical_recon", 1.0),
-            "elemental_magic": (None, 0.0),
-        },
-    },
-}
+from .profiles import list_profiles, load_domains, load_profile
+
+
+def _legacy_profiles() -> dict[str, dict[str, Any]]:
+    domains = load_domains()
+    out: dict[str, dict[str, Any]] = {}
+    for profile_id in list_profiles():
+        profile = load_profile(profile_id, domains=domains)
+        if not profile.legacy_v1:
+            continue
+        skill_map: dict[str, tuple[str | None, float]] = {}
+        for domain in domains.domains:
+            if profile.suspends(domain):
+                skill_map[domain] = (None, 0.0)
+            elif profile.local_for(domain) is not None:
+                skill_map[domain] = profile.local_for(domain)
+        out[profile_id] = {"display_name": profile.display_name,
+                           "magic_enabled": "magic" not in profile.suspend_categories,
+                           "skill_map": skill_map}
+    return out
+
+
+WORLD_PROFILES: dict[str, dict[str, Any]] = _legacy_profiles()
 
 
 def compute_integrity_hash(packet: dict[str, Any]) -> str:

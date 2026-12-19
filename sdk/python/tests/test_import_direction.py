@@ -8,7 +8,7 @@ graph:
       ▲                 ▲                 ▲  ▲
       ├── llm ──────────┼─────────────────┘  │
       ├── memory ──(fs)─┼────────────────────┘
-      ├── nexus         │
+      ├── nexus ──(pack)┤
       └── mcp ──────────┴── (pack, nexus)
     cli (the-seed) → every package
 
@@ -46,7 +46,7 @@ GRAPH: dict[str, set[str]] = {
     "memory": {"core", "fs"},
     "session": {"world", "llm", "memory"},
     "probe": {"session"},
-    "nexus": {"core"},
+    "nexus": {"core", "pack"},
     "mcp": {"core", "pack", "nexus"},
 }
 GRAPH["cli"] = set(GRAPH)
@@ -353,7 +353,7 @@ class TheChecksCatchWhatTheyAreForTests(unittest.TestCase):
 
     def test_a_reverse_or_sideways_import_is_seen(self):
         for source, package in (("from theseed.fs import PackRoot\n", "core"), ("import theseed.session\n", "pack"),
-                                ("from theseed import world\n", "llm"), ("from theseed.pack import load_zone\n", "nexus")):
+                                ("from theseed import world\n", "llm"), ("from theseed.world import World\n", "nexus")):
             with self.subTest(source):
                 imported = theseed_imports(ast.parse(source), f"theseed.{package}.x")
                 self.assertTrue(imported - closure(package) - {package}, source)

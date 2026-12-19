@@ -1,0 +1,26 @@
+# standard_melee_v1 — 標準近戰、無魔法的世界（範例世界「霧堰」用這個）
+nexus_profile: 1
+profile_id: standard_melee_v1
+display_name: 標準近戰（無魔法）
+status: provisional
+
+skills:
+  cap: 1000
+  # map 沒列的標準技能域：用同一個名字保留，熟練度乘上這個倍率
+  default_ratio: 0.85
+  map:
+    one_handed_sword: {local: one_handed_sword, ratio: 0.85}
+    two_handed_weapon: {local: two_handed_weapon, ratio: 0.85}
+    parry_deflection: {local: parry_deflection, ratio: 0.85}
+    tracking_scouting: {local: tracking_scouting, ratio: 0.85}
+  suspend:
+    categories: [magic]
+    domains: [firearms]
+
+appearance:
+  height_cm: {min: 140, max: 210}
+  proportions: {min: 0.8, max: 1.25}
+
+transfer:
+  currency: stays_in_origin
+  world_exclusive_items: stays_in_origin

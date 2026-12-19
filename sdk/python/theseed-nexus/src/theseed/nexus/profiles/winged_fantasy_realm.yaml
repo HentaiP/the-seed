@@ -1,0 +1,27 @@
+# winged_fantasy_realm — 示範世界：有魔法的有翼奇幻大陸（舊版 v1 轉換器的示範目標之一）
+nexus_profile: 1
+profile_id: winged_fantasy_realm
+display_name: Winged High-Fantasy Continent
+status: demo
+legacy_v1: true
+
+skills:
+  cap: 1000
+  default_ratio: 0.8
+  map:
+    one_handed_sword: {local: melee_blade, ratio: 0.95}
+    parry_deflection: {local: aerial_parry, ratio: 0.9}
+    blacksmithing: {local: rune_forging, ratio: 0.9}
+    tracking_scouting: {local: wind_navigation, ratio: 1.0}
+    elemental_magic: {local: elemental_magic, ratio: 1.0}
+  suspend:
+    categories: []
+    domains: []
+
+appearance:
+  height_cm: {min: 100, max: 240}
+  proportions: {min: 0.7, max: 1.4}
+
+transfer:
+  currency: stays_in_origin
+  world_exclusive_items: stays_in_origin
