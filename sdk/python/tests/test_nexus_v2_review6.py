@@ -193,7 +193,8 @@ class PastedCommandTests(unittest.TestCase):
         self.assertEqual((json.loads(out)["avatar_id"], json.loads(out)["what"]), ("-wanderer", "home_released"))
 
     def test_an_ordinary_avatar_comes_first(self):
-        command = cli_nexus._release_command("sylph_07", "/srv/the ledger", "mw-main", "p-1")
+        command = cli_nexus.command_line(cli_nexus._release_parts("sylph_07", "/srv/the ledger", "mw-main", "p-1"),
+                                         windows=False)
         self.assertEqual(shlex.split(command), ["seed", "nexus", "release", "sylph_07", "--ledger=/srv/the ledger",
                                                 "--deployment", "mw-main", "--packet", "p-1"])
 

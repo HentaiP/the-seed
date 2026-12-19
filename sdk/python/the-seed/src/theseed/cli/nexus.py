@@ -40,7 +40,8 @@ traceback; try again once it is fixed. A command printed for the operator to run
 path as `--ledger=DIR` (`--key=FILE`), an avatar id that begins with `-` after `--`, quoted for this platform's shell
 (POSIX sh, or on Windows the command prompt: double quotes around a space, a quote or `&|<>^()`); a path a printed
 line cannot keep as typed (a control character, a tab say; on Windows a double quote) stands as `DIR` (`FILE`), and
-the message gives the path, escaped, to type in. `--unsigned` and `--allow-unsigned` are for development only.
+the message gives the path to type in, as a JSON string (`\\\\` a backslash, `\\t` a tab: no two paths read alike).
+`--unsigned` and `--allow-unsigned` are for development only.
 
 The older `seed nexus --test | --demo | --convert` print legacy v1 packets (see `theseed.nexus.convert`).
 """
@@ -122,9 +123,9 @@ def paste_command(parts, *, windows: bool | None = None) -> str:
     """`parts` as the command a message gives the operator to paste, in backquotes: `command_line(parts)` when every
     part goes through a printed line as typed (`_as_typed`). Otherwise the parts that do not (only a path can: every
     other part is an id of a checked form) are printed as their placeholder (`--ledger=DIR`, `--key=FILE`), and the
-    words after the command say which path that is (shown escaped) and that it is typed in: a printed command never
-    names another path, nor runs part of one as a second command."""
-    from theseed.core.text import safe_line
+    words after the command say which path that is and that it is typed in: a printed command never names another
+    path, nor runs part of one as a second command. The path is shown as a JSON string (`_shown_path`), so a tab
+    (`\\t`) and a backslash followed by `t` (`\\\\t`) never print alike."""
     if windows is None:
         windows = os.name == "nt"
     shown, held = [], []
@@ -135,13 +136,22 @@ def paste_command(parts, *, windows: bool | None = None) -> str:
         option, _, value = part.partition("=")
         word = PLACEHOLDERS.get(option, "VALUE")
         shown.append(f"{option}={word}" if option in PLACEHOLDERS else word)
-        held.append(f"{word}: {safe_line(value if option in PLACEHOLDERS else part)}")
+        held.append(f"{word}: {_shown_path(value if option in PLACEHOLDERS else part)}")
     command = f"`{command_line(shown, windows=windows)}`"
     if not held:
         return command
     why = "a double quote or a control character" if windows else "a control character (a tab, say)"
     return (f"{command} ({'; '.join(held)}: type that path in yourself; it holds {why}, which a pasted command "
-            "would not keep as it is, and a control character is shown escaped)")
+            "would not keep as it is. It is shown as a JSON string: \\t is a tab, \\\\ one backslash)")
+
+
+def _shown_path(path: str) -> str:
+    """`path` as a JSON string, on one line: every backslash doubled and every quote escaped, a tab `\\t`, and any
+    other character a line cannot show as it is (`safe_line`) as its JSON escape (`\\uXXXX`). Each path reads one
+    way only: what `safe_line` alone prints for a tab is also what it prints for a backslash and a `t`."""
+    from theseed.core.text import safe_line
+    return "".join(ch if safe_line(ch) == ch else json.dumps(ch)[1:-1]
+                   for ch in json.dumps(path, ensure_ascii=False))
 
 
 def _path_option(option: str, path) -> str:
@@ -155,11 +165,6 @@ def _release_parts(avatar: str, ledger_dir, deployment: str, packet_id: str) -> 
     head = ["seed", "nexus", "release"]
     tail = [_path_option("--ledger", ledger_dir), "--deployment", deployment, "--packet", packet_id]
     return [*head, *tail, "--", avatar] if avatar.startswith("-") else [*head, avatar, *tail]
-
-
-def _release_command(avatar: str, ledger_dir, deployment: str, packet_id: str) -> str:
-    """The release of one export as one command line (`command_line`)."""
-    return command_line(_release_parts(avatar, ledger_dir, deployment, packet_id))
 
 
 def _hours(value: str) -> float:
