@@ -189,14 +189,34 @@ def load_domains(directory: Path | None = None) -> Domains:
 
 
 def load_domains_at(root: PackRoot) -> Domains:
-    data = _read_at(root, "domains.yaml", "domains.yaml")
-    if not isinstance(data, dict) or data.get("nexus_domains") != FORMAT_VERSION:
+    return parse_domains(_read_at(root, "domains.yaml", "domains.yaml"))
+
+
+def _no_type_error(where: str, check, *args):
+    """`check(*args)`, a TypeError, AttributeError or KeyError it meets on a value of the wrong kind made a ProfileError:
+    whatever a document holds, it is refused with a ProfileError, never with another exception."""
+    try:
+        return check(*args)
+    except ProfileError:
+        raise
+    except (TypeError, AttributeError, KeyError, ValueError) as exc:
+        raise ProfileError(f"{where}: does not follow the format ({type(exc).__name__})") from None
+
+
+def parse_domains(data: Any) -> Domains:
+    """The domain list (`domains.yaml`, already parsed) checked against its format, or ProfileError."""
+    return _no_type_error("domains.yaml", _parse_domains, data)
+
+
+def _parse_domains(data: Any) -> Domains:
+    if not isinstance(data, dict) or data.get("nexus_domains") != FORMAT_VERSION \
+            or isinstance(data.get("nexus_domains"), bool):
         raise ProfileError(f"domains.yaml: must be a mapping with nexus_domains: {FORMAT_VERSION}")
     if set(data) - {"nexus_domains", "categories", "domains"}:
         raise ProfileError("domains.yaml: only nexus_domains, categories and domains are allowed")
     categories = data.get("categories")
     if not isinstance(categories, dict) or not categories or not all(
-            isinstance(c, str) and DOMAIN_RE.match(c) for c in categories):
+            isinstance(c, str) and DOMAIN_RE.match(c) and isinstance(label, str) for c, label in categories.items()):
         raise ProfileError("domains.yaml: categories must map [a-z0-9_] names to labels")
     domains = data.get("domains")
     if not isinstance(domains, dict) or not domains:
@@ -205,14 +225,27 @@ def load_domains_at(root: PackRoot) -> Domains:
     for name, entry in domains.items():
         if not isinstance(name, str) or not DOMAIN_RE.match(name):
             raise ProfileError(f"domains.yaml: domain {bounded_repr(name)} must match [a-z0-9_]{{1,64}}")
-        if not isinstance(entry, dict) or set(entry) - {"category", "label"} or entry.get("category") not in categories:
+        if not isinstance(entry, dict) or set(entry) - {"category", "label"} \
+                or not isinstance(entry.get("category"), str) or entry["category"] not in categories \
+                or not isinstance(entry.get("label", ""), str):
             raise ProfileError(f"domains.yaml: {name} must be {{category: one of categories, label: text}}")
         out[name] = entry["category"]
     return Domains(tuple(categories), out)
 
 
 def parse_profile(data: Any, profile_id: str, domains: Domains) -> Profile:
-    """A profile document (already parsed) checked against the format, or ProfileError naming the first problem."""
+    """A profile document (already parsed) checked against the format, or ProfileError naming the first problem: a value
+    of the wrong kind anywhere in it is a ProfileError too, never accepted as something else, never a TypeError."""
+    return _no_type_error(f"{profile_id}.yaml", _parse_profile, data, profile_id, domains)
+
+
+def _list_of(value: Any, where: str, known, what: str) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(v, str) and v in known for v in value):
+        raise ProfileError(f"{where} must list {what} of domains.yaml")
+    return value
+
+
+def _parse_profile(data: Any, profile_id: str, domains: Domains) -> Profile:
     where = f"{profile_id}.yaml"
     if not isinstance(data, dict):
         raise ProfileError(f"{where}: must be a mapping")
@@ -251,13 +284,13 @@ def parse_profile(data: Any, profile_id: str, domains: Domains) -> Profile:
     default_ratio = skills.get("default_ratio")
     if default_ratio is not None and (not _number(default_ratio) or not 0 < default_ratio <= 1):
         raise ProfileError(f"{where}: skills.default_ratio must be a number in (0, 1] or null")
-    mapping = skills.get("map") or {}
+    mapping = skills.get("map", {})               # absent: none; present: a mapping (null, false or a list is no map)
     if not isinstance(mapping, dict):
         raise ProfileError(f"{where}: skills.map must be a mapping")
     skill_map: dict[str, tuple[str, float]] = {}
     locals_seen: set[str] = set()
     for domain, entry in mapping.items():
-        if domain not in domains.domains:
+        if not isinstance(domain, str) or domain not in domains.domains:
             raise ProfileError(f"{where}: skills.map: {bounded_repr(domain)} is not a domain of domains.yaml")
         if not isinstance(entry, dict) or set(entry) != {"local", "ratio"}:
             raise ProfileError(f"{where}: skills.map.{domain} must be {{local: name, ratio: number}}")
@@ -270,18 +303,24 @@ def parse_profile(data: Any, profile_id: str, domains: Domains) -> Profile:
             raise ProfileError(f"{where}: skills.map: two domains become the local skill {local}")
         locals_seen.add(local)
         skill_map[domain] = (local, ratio)
-    suspend = skills.get("suspend") or {}
+    suspend = skills.get("suspend", {})
     if not isinstance(suspend, dict) or set(suspend) - {"categories", "domains"}:
         raise ProfileError(f"{where}: skills.suspend must be {{categories: [...], domains: [...]}}")
-    categories = suspend.get("categories") or []
-    suspended = suspend.get("domains") or []
-    if not isinstance(categories, list) or not all(c in domains.categories for c in categories):
-        raise ProfileError(f"{where}: skills.suspend.categories must list categories of domains.yaml")
-    if not isinstance(suspended, list) or not all(d in domains.domains for d in suspended):
-        raise ProfileError(f"{where}: skills.suspend.domains must list domains of domains.yaml")
+    categories = _list_of(suspend.get("categories", []), f"{where}: skills.suspend.categories", domains.categories,
+                          "categories")
+    suspended = _list_of(suspend.get("domains", []), f"{where}: skills.suspend.domains", domains.domains, "domains")
     for domain in skill_map:
         if domain in suspended or domains.category(domain) in categories:
             raise ProfileError(f"{where}: {domain} is both mapped and suspended")
+    if default_ratio is not None:
+        # A domain the map does not list keeps its own name (at default_ratio) unless suspended: a map entry may not
+        # take that name for another domain, or two domains would become one local skill (and leave as the wrong one).
+        for domain, (local, _) in skill_map.items():
+            if local in domains.domains and local not in skill_map and local not in suspended \
+                    and domains.category(local) not in categories:
+                raise ProfileError(f"{where}: skills.map.{domain}.local is {local}, the name the domain {local} keeps "
+                                   f"by default_ratio: two domains would become the local skill {local} (map or "
+                                   f"suspend {local} too, or give {domain} another name)")
 
     appearance = data["appearance"]
     if not isinstance(appearance, dict) or set(appearance) != {"height_cm", "proportions"}:

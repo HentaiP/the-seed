@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -136,6 +137,11 @@ class _ReportBuffer:
 #: The command line and the MCP server pass `theseed.nexus.audit_problem` (this package does not import Nexus).
 ProfileCheck = Callable[[object], "str | None"]
 
+#: The two switches of `nexus_compatibility` that take part in an avatar exchange; absent means on (as Nexus reads them).
+EXCHANGE_FLAGS = ("accepts_inbound_avatars", "exports_outbound_avatars")
+#: The form a world id takes in an avatar exchange (Nexus `packet.ID_RE`; a test holds the two equal).
+EXCHANGE_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9_.-]{0,63}\Z")
+
 
 def run_audit_report(root, strict: bool = False, max_zones: int | None = None,
                      limits: ValidationLimits | None = None, profile_check: ProfileCheck | None = None) -> AuditReport:
@@ -166,12 +172,25 @@ def _profile_problems(session: ValidationSession, root: Path, profile_check: Pro
     base = Path(root) if Path(root).is_absolute() else Path(os.getcwd()) / root
     for key, data in session.manifests():
         nexus = data.get("nexus_compatibility") if isinstance(data, dict) else None
-        if not isinstance(nexus, dict) or "conversion_profile" not in nexus:
+        if not isinstance(nexus, dict):
             continue
         try:
             label = Path(key).relative_to(base).as_posix()
         except ValueError:
             label = Path(key).name
+        exchanging = [flag for flag in EXCHANGE_FLAGS if nexus.get(flag) is not False]
+        if exchanging:
+            # what `seed nexus export` and `import` need of the manifest, so a pack the strict audit passes can be used
+            if "conversion_profile" not in nexus:
+                problems.append(f"{label}: nexus_compatibility turns avatar exchange on ({', '.join(exchanging)}) but "
+                                "names no conversion_profile, so no avatar can enter or leave this world: name one "
+                                "(seed/profiles/<id>.yaml), or set both switches to false")
+            world_id = data.get("world_id")
+            if not isinstance(world_id, str) or not EXCHANGE_ID_RE.match(world_id):
+                problems.append(f"{label}: world_id must match [a-z0-9][a-z0-9_.-]{{0,63}} to exchange avatars "
+                                "(nexus_compatibility turns exchange on)")
+        if "conversion_profile" not in nexus:
+            continue
         problem = profile_check(nexus["conversion_profile"])
         if problem:
             problems.append(f"{label}: {problem}")
