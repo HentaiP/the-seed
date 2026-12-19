@@ -92,6 +92,9 @@ A merged core PR or certified external World-Pack gets your name written into **
 git clone https://github.com/waterdolphinkiller/the-seed.git
 cd the-seed
 
+# 0. Install PyYAML (Seed Nexus conversion profiles and the SDK read YAML with it)
+python -m pip install pyyaml
+
 # 1. Validate core architecture, systems specs, and all 10 core templates
 python scripts/validate_world.py
 

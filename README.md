@@ -204,6 +204,9 @@ the-seed/
 git clone https://github.com/waterdolphinkiller/the-seed.git
 cd the-seed
 
+# 0. 安裝 PyYAML（Seed Nexus 的轉換設定與 SDK 都用它讀 YAML）
+python -m pip install pyyaml
+
 # 1. 驗證核心結構、系統規範與 10 個核心模板完整度
 python scripts/validate_world.py
 
