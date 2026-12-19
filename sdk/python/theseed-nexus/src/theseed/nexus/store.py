@@ -26,7 +26,9 @@
   character but JSON's white space) and every record ends with a line feed: a last line without one is refused, never
   mended on the next append. The format starts with the first release of v2: a ledger holding a line that is not a
   record this version writes, exactly (`exchange.check_record`: every field of its kind there and of its type, no
-  other, an `event` this version knows), is refused whole, the line named (`_ledger_records`).
+  other, an `event` this version knows), is refused whole, the line named (`_ledger_records`). No write makes the
+  ledger larger than it may be read (`MAX_LEDGER_BYTES`): one that would is refused before any file is changed
+  (`FileLedger.room_for`, `FileLedger.record`).
 """
 
 from __future__ import annotations
@@ -64,6 +66,11 @@ ARCHIVE_FILE = "nexus-archive.jsonl"
 LINE_BLANKS = b" \t\r"
 # The control characters JSON never holds as they are (in text they are escaped; between values only the blanks).
 _CONTROL = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+# What an operator does with a ledger that is too large, read or about to be written.
+_MAKE_ROOM = ("move to an archive only lines that carry neither \"event\" nor \"home_snapshot_id\" and whose "
+              "expires_at is more than a day past; never move a line that carries either (they decide which snapshot "
+              "may still be restored, once), except a \"visitor_departed\" line whose expires_at is more than a day "
+              "past (moved, it lets that visitor leave this deployment once more); then try again")
 
 
 def _why(exc: OSError) -> str:
@@ -236,25 +243,21 @@ class FileLedger:
         self._index: LedgerIndex | None = None
         self._rewrite = False
         self._archive: list[dict] = []
+        self._size = 0                    # the ledger file's size, as read or last written in this transaction
 
-    def _load(self, root: SaveRoot) -> list[dict] | None:
+    def _load(self, root: SaveRoot) -> tuple[list[dict] | None, int]:
         try:
             raw = root.read_private(LEDGER_FILE, limit=MAX_LEDGER_BYTES)
         except FileNotFoundError:
-            return None
+            return None, 0
         except NotPrivate as exc:
             raise NexusError(f"the import ledger is not private ({exc.strerror})") from None
         except OSError as exc:
             if exc.errno == errno.EFBIG:
                 raise NexusError(f"the import ledger is larger than {MAX_LEDGER_BYTES >> 20} MiB, so no import or "
-                                 "export is taken (it is not read in part): move to an archive only lines that "
-                                 "carry neither \"event\" nor \"home_snapshot_id\" and whose expires_at is more than "
-                                 "a day past; never move a line that carries either (they decide which snapshot may "
-                                 "still be restored, once), except a \"visitor_departed\" line whose expires_at is "
-                                 "more than a day past (moved, it lets that visitor leave this deployment once more); "
-                                 "then try again") from None
+                                 f"export is taken (it is not read in part): {_MAKE_ROOM}") from None
             raise NexusError(f"the import ledger cannot be read ({_why(exc)})") from None
-        return _ledger_records(raw)
+        return _ledger_records(raw), len(raw)
 
     @contextlib.contextmanager
     def transaction(self, *, create: bool = True) -> Iterator["FileLedger"]:
@@ -274,18 +277,18 @@ class FileLedger:
                                  f"({LEDGER_FILE}: nothing was ever recorded there): name the directory this "
                                  "deployment's imports and exports use")
             with root.lock(LEDGER_LOCK):
-                entries = self._load(root)
+                entries, size = self._load(root)
                 if entries is None and not create:
                     raise NexusError(f"{safe_line(self.directory)}: there is no ledger in that directory "
                                      f"({LEDGER_FILE}: nothing was ever recorded there): name the directory this "
                                      "deployment's imports and exports use")
                 # every entry was checked as it was read (`_ledger_records`, naming its line): not again
                 self._root, self._index, self._rewrite = root, LedgerIndex._of_checked(entries or []), False
-                self._archive = []
+                self._archive, self._size = [], size
                 try:
                     yield self
                 finally:
-                    self._root, self._index, self._rewrite, self._archive = None, None, False, []
+                    self._root, self._index, self._rewrite, self._archive, self._size = None, None, False, [], 0
 
     def _live(self) -> LedgerIndex:
         if self._root is None or self._index is None:
@@ -317,9 +320,35 @@ class FileLedger:
     def _line(entry: dict) -> bytes:
         return (json.dumps(entry, sort_keys=True, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
 
+    def _written(self, entry: dict) -> bytes:
+        """What `record(entry)` writes to the ledger file: the whole file when it rewrites it, else the line it
+        appends. NexusError, before anything is written, when the file would then be larger than it may be read
+        (`MAX_LEDGER_BYTES`): a write that succeeded would leave a ledger no operation reads, the cleaning included."""
+        index = self._live()
+        if self._rewrite:
+            data = b"".join(self._line(e) for e in [*index.entries, entry])
+            size = len(data)
+        else:
+            data = self._line(entry)
+            size = self._size + len(data)
+        if size > MAX_LEDGER_BYTES:
+            raise NexusError(f"the import ledger would be larger than {MAX_LEDGER_BYTES >> 20} MiB with this record "
+                             f"({size} bytes), and a ledger that large is not read: nothing is written, the ledger "
+                             f"and its archive are as they were. To make room, {_MAKE_ROOM}")
+        return data
+
+    def room_for(self, entry: dict) -> None:
+        """NexusError when `record(entry)` would be refused (see `record`); nothing is written either way. An import
+        asks before it delivers the character (`exchange.import_avatar`)."""
+        self._written(dict(_checked_for_writing(entry)))
+
     def record(self, entry: dict) -> None:
+        """Write `entry` (checked first: `_checked_for_writing`): appended, or, after `prune` dropped something, the
+        archive appended to and the ledger rewritten. Refused (NexusError), every file as it was, when the ledger
+        would then be larger than it may be read."""
         index, root = self._live(), self._root
         entry = dict(_checked_for_writing(entry))
+        data = self._written(entry)               # the size checked before any file is changed, the archive included
         if self._rewrite:
             if self._archive:          # archived first: a crash in between leaves a record in both, never in neither
                 # each batch starts on a line of its own: a batch a crash or a full disk cut off midway leaves one
@@ -327,10 +356,12 @@ class FileLedger:
                 batch = b"\n" + b"".join(self._line(e) for e in self._archive)
                 root.append(ARCHIVE_FILE, batch)  # type: ignore[union-attr]
                 self._archive = []
-            root.write_atomic(LEDGER_FILE, b"".join(self._line(e) for e in [*index.entries, entry]))  # type: ignore[union-attr]
+            root.write_atomic(LEDGER_FILE, data)  # type: ignore[union-attr]
+            self._size = len(data)
             self._rewrite = False
         else:
-            root.append(LEDGER_FILE, self._line(entry))  # type: ignore[union-attr]
+            root.append(LEDGER_FILE, data)  # type: ignore[union-attr]
+            self._size += len(data)
         index.add(entry)
 
     def entries(self) -> list[dict]:
@@ -348,7 +379,9 @@ class FileLedger:
         not: a full disk, a crash) is in the
         file twice, in part or whole: every record is given once (the first time it is there; each holds its own
         times and ids, so two equal lines are one record written twice). NexusError when the archive cannot be read
-        (not private, larger than the ledger's limit: rotate it, or unreadable)."""
+        (not private, larger than the ledger's limit: rotate it, or unreadable). The archive is not held to that limit
+        as it is written (Nexus never reads it, and refusing a write for it would stop imports for a file of evidence):
+        past it, `archived()` says to rotate it."""
         with self.transaction(create=False):
             try:
                 raw = self._root.read_private(ARCHIVE_FILE, limit=MAX_LEDGER_BYTES)  # type: ignore[union-attr]

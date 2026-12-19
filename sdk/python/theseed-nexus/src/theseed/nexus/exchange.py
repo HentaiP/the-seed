@@ -216,7 +216,10 @@ class Ledger(Protocol):
     exactly a record this version writes (an unreleased development version's departure without its
     `deployment_id`, a newer version's kind of record, say) refuses the whole ledger (NexusError).
     `transaction(create=False)` (a query: `away_status`, `release_avatar`) never makes the ledger: one that is not
-    there is an error, not an empty ledger, so a mistyped path is never taken for "not away"."""
+    there is an error, not an empty ledger, so a mistyped path is never taken for "not away". A ledger that can refuse
+    a write it has room for no more (`store.FileLedger`: a file past the size it may be read at) may also define
+    `room_for(entry)`, raising NexusError when `record(entry)` would be refused: an import asks it before it delivers
+    the character, so a character is never handed over for a record that is then refused. It is optional."""
 
     def transaction(self, *, create: bool = True) -> contextlib.AbstractContextManager[Any]: ...
     def seen(self, kind: str, value: str) -> bool: ...
@@ -1352,6 +1355,9 @@ def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Le
                          home_sealed_at=view["home"]["sealed_at"],
                          home_deployment_id=view["home"]["deployment_id"])
         _checked_for_writing(entry)                   # before anything is delivered: a record it could not write
+        room_for = getattr(ledger, "room_for", None)
+        if room_for is not None:
+            room_for(entry)                           # and a ledger with no room for it: nothing delivered either
         result = ImportResult(character, suspended, report)
         if deliver is not None:
             deliver(result)                           # raises: nothing recorded, the packet can come again
