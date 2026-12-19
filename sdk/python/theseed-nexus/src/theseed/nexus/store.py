@@ -19,9 +19,11 @@
   under the same lock; the records of snapshots and departures among it are first appended to `nexus-archive.jsonl`
   (0600, never read by Nexus: evidence for the operator), so the ledger grows with the avatars that ever left, not with
   their trips. A query (`transaction(create=False)`) never makes anything: a directory that is not there, or that
-  holds no ledger file, is an error, and no lock file is left in it. The format starts with the first release of v2:
-  a ledger holding a record an unreleased development version wrote (`exchange.check_record`: a departure, an
-  arrival or a home event without its `deployment_id`, say) is refused whole, the line named.
+  holds no ledger file, is an error, and no lock file is left in it (a query of a ledger file that is there takes the
+  lock, and makes the lock file when it is missing: the ledger and its archive are never changed by a query). The
+  format starts with the first release of v2: a ledger holding a line that is not a record this version writes,
+  exactly (`exchange.check_record`: every field of its kind there and of its type, no other, an `event` this
+  version knows), is refused whole, the line named.
 """
 
 from __future__ import annotations
@@ -42,7 +44,8 @@ from theseed.pack.loader import ValidationSession, parse_manifest
 from theseed.pack.yaml_loader import load_yaml
 
 from .canonical import MAX_PACKET_BYTES, CanonicalError, parse_json
-from .exchange import LedgerIndex, NexusError, World, check_record, split_entries, world_from_manifest
+from .exchange import (LedgerIndex, NexusError, World, _checked_for_writing, check_record, split_entries,
+                       world_from_manifest)
 from .profiles import ProfileError
 from .trust import DeploymentKey, NexusTrustError, TrustList, key_from_file_bytes, parse_trust_list
 
@@ -186,7 +189,9 @@ class FileLedger:
                                  "then try again") from None
             raise NexusError(f"the import ledger cannot be read ({_why(exc)})") from None
         entries = []
-        lines = raw.decode("utf-8", "replace").splitlines()
+        # lines end at a line feed only: the other breaks `str.splitlines` knows (U+2028, U+0085...) may stand in a
+        # record's text, and a line split there would read as a damaged ledger
+        lines = raw.decode("utf-8", "replace").split("\n")
         for number, line in enumerate(lines, 1):
             if not line.strip():
                 continue
@@ -199,9 +204,8 @@ class FileLedger:
                                      "it is looked at: complete the line, or remove it knowing that its packet could "
                                      "then be taken once more before it expires") from None
                 raise NexusError(f"the import ledger is damaged at line {number}") from None
-            check_record(entry, f"line {number}")         # one an unreleased version wrote: not read
-            if isinstance(entry, dict):
-                entries.append(entry)
+            check_record(entry, f"line {number}")         # not one this version writes, exactly: none is read
+            entries.append(entry)
         return entries
 
     @contextlib.contextmanager
@@ -266,7 +270,7 @@ class FileLedger:
 
     def record(self, entry: dict) -> None:
         index, root = self._live(), self._root
-        entry = dict(entry)
+        entry = dict(_checked_for_writing(entry))
         if self._rewrite:
             if self._archive:          # archived first: a crash in between leaves a record in both, never in neither
                 # each batch starts on a line of its own: a batch a crash or a full disk cut off midway leaves one

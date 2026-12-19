@@ -48,7 +48,7 @@ from test_nexus_v2_review6 import bare_specials, three_deployments, windows_spli
 from theseed.cli import nexus as cli_nexus  # noqa: E402
 from theseed.nexus import (FileLedger, MemoryLedger, NexusError, away_status, import_avatar,  # noqa: E402
                            pending_export, release_avatar)
-from theseed.nexus.exchange import LedgerIndex, check_record, split_entries  # noqa: E402
+from theseed.nexus.exchange import check_record, split_entries  # noqa: E402
 
 BROKEN_PIPE = BrokenPipeError(errno.EPIPE, "Broken pipe")
 SAID = ("unreleased development version", "first release of v2", "delete it")
@@ -154,11 +154,6 @@ class DevelopmentRecordTests(unittest.TestCase):
             check_record(entry, "here")
         self.assertIsNotNone(away_status(self.shared, "sylph_07"))
         self.assertEqual(pending_export(self.shared, "sylph_07", self.lost["packet_id"])["event"], "visitor_departed")
-
-    def test_a_record_a_newer_version_wrote_is_not_checked(self):
-        LedgerIndex([{"event": "a_later_kind", "avatar_id": "aaa"}, {}])
-        kept, archived = split_entries([{"event": "a_later_kind", "avatar_id": "aaa"}], NOW)
-        self.assertEqual((len(kept), archived), (1, []))
 
     def test_split_entries_refuses_them_too(self):
         where = self.strip(is_import)

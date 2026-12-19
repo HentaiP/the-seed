@@ -64,6 +64,13 @@ MAGE = {"avatar_id": "sylph_07", "display_name": "Aeria", "titles": ["Wind Rider
         "quests": {"q1": "done"}}
 
 
+def ledger_import(avatar: str = "aaa", **more) -> dict:
+    """An import record as this version writes it (a v2 packet's), `more` replacing or adding fields."""
+    return {"imported_at": "2026-12-18T00:00:00Z", "avatar_id": avatar, "deployment_id": "mw-main",
+            "origin_world": "fw", "trust": "signed", "packet_id": f"p-{avatar}", "nonce": f"n-{avatar}",
+            "origin_deployment": "fw-main", "expires_at": "2026-12-25T00:00:00Z", **more}
+
+
 def export(character, world, key, to, ledger=None, **options):
     """`export_avatar` for the world `to` (a World or a world id) at NOW, the home snapshot (if one is sealed) recorded in
     `ledger` (a fresh one when None: then it can never be restored)."""
@@ -1054,22 +1061,27 @@ class LedgerTests(unittest.TestCase):
         old = "2026-01-01T00:00:00Z"
 
         def sealed(avatar, snapshot):                 # a home_sealed record as this version writes it
-            return {"event": "home_sealed", "avatar_id": avatar, "snapshot_id": snapshot, "deployment_id": "mw-main",
-                    "sealed_at": old, "key_id": "k1", "exported_packet_id": f"x-{snapshot}", "target_world": "fw",
-                    "expires_at": old}
+            return {"event": "home_sealed", "recorded_at": old, "avatar_id": avatar, "snapshot_id": snapshot,
+                    "deployment_id": "mw-main", "sealed_at": old, "key_id": "k1", "exported_packet_id": f"x-{snapshot}",
+                    "target_world": "fw", "expires_at": old}
 
-        def imported(avatar, **more):                 # an import as this version writes it
-            return {"imported_at": old, "avatar_id": avatar, "deployment_id": "mw-main", "origin_world": "fw",
-                    "trust": "signed", **more}
+        def imported(avatar, packet_id, **more):     # an import as this version writes it
+            return ledger_import(avatar, imported_at=old, packet_id=packet_id, nonce=f"n-{packet_id}", **more)
 
+        def restored(avatar, packet_id, snapshot):    # an import that restored the home snapshot
+            return imported(avatar, packet_id, expires_at=old, home_snapshot_id=snapshot, origin_key_id="k1",
+                            home_sealed_at=old, home_deployment_id="mw-main")
+
+        v1 = {"imported_at": old, "avatar_id": "ddd", "deployment_id": "mw-main", "origin_world": "fw",
+              "trust": "legacy v1 (development mode)", "legacy_integrity": "sha256:x"}
         entries = [
             sealed("aaa", "s1"),                                                                  # superseded by s2
             sealed("aaa", "s2"),                                                                  # superseded: restored
-            imported("aaa", packet_id="p1", expires_at=old, home_snapshot_id="s2"),              # latest: kept, expired
+            restored("aaa", "p1", "s2"),                                                          # latest: kept
             sealed("bbb", "s3"),                                                                  # latest: kept
-            imported("ccc", packet_id="p2", expires_at=old),                                      # expired: dropped
-            imported("ccc", packet_id="p3", expires_at="2026-12-19T00:00:00Z"),                   # grace
-            imported("ddd", legacy_integrity="sha256:x", trust="legacy v1 (development mode)"),   # no expiry: kept
+            imported("ccc", "p2", expires_at=old),                                                # expired: dropped
+            imported("ccc", "p3", expires_at="2026-12-19T00:00:00Z"),                             # grace
+            v1,                                                                                   # no expiry: kept
         ]
         kept = prune_entries(entries, NOW)
         self.assertEqual(kept, [entries[2], entries[3], entries[5], entries[6]])
