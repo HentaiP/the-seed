@@ -37,6 +37,15 @@ The rules:
   yet restored; restoring records it, so it is used once. An older snapshot, one this ledger never sealed, or one
   already restored is not used (the domains are converted, and the report says why): playing an older packet cannot
   roll the avatar back.
+- Away: from a signed export from its home until that snapshot is restored there, or the home's operator releases it
+  (`release_avatar`: the snapshot is given up, never restored), the avatar is away (`is_away`, `away_status`) and its
+  home refuses to export it again (`ExportRefused`, reason `away`), so it never has two snapshots out at once.
+- Progress comes home: restored, each native skill takes max(its sealed value, `returned_value` of its domain as the
+  packet carries it back: times the home profile's ratio, rounded half up, at most the cap). The home profile may close
+  a domain to it (`returns: false`); a domain suspended at home, or carried back suspended, keeps its sealed value. The
+  world that signed the packet coming home computed that progress: a home that trusts a key takes what the key's
+  world says the avatar learned, within its own profile's ratios and cap. The report lists, for every skill, the
+  snapshot, the converted and the adopted value (`report["returned"]`).
 - Refused: a packet outside the schema, damaged (integrity), unsigned (unless `allow_unsigned`: development only), signed
   by a key not on the trust list or not for its world id, with a signature that does not match, for another world or
   deployment, expired, exported in the future, already imported (its packet_id or its nonce in the ledger), or into a
@@ -572,6 +581,55 @@ def _clamp(value, low: float, high: float):
     return normalise(clamped)
 
 
+def returned_value(carried: int, ratio: float, cap: int) -> int:
+    """What a domain carried home at `carried` (canonical, 0-1000) is worth as the home world's native skill: the same
+    conversion every import makes, in the same direction: `carried` times the home profile's ratio for the domain,
+    rounded half up to an integer, at most the profile's cap. Never divided by the ratio: that would inflate."""
+    return _ratio(carried, ratio, cap)
+
+
+def _restore_home(home: dict, view: dict, world: World) -> tuple[dict, dict, dict]:
+    """The native skills and suspended domains an avatar is restored with at home, and the report of each.
+
+    Each native skill takes max(its sealed value, `returned_value` of its domain as the packet carries it back
+    active), when the home profile lets that domain return (`returns`, default true) and still maps it to that skill;
+    the cap bounds only what comes back, never the sealed value. A native skill with no domain, a domain the packet
+    carries suspended or not at all, and every domain suspended at home keep their sealed value: a suspended skill
+    did not grow while away. A domain the avatar took up away but has no native skill for is not added; the report
+    lists it (`not_taken`)."""
+    profile = world.profile
+    extra = world.extra_suspended_categories()
+    carried = view["skills"]
+    skills: dict[str, int] = {}
+    rows: dict[str, dict] = {}
+    used: set[str] = set()
+    for local, sealed in sorted(home["native_skills"].items()):
+        domain = profile.domain_of(local)
+        row: dict[str, Any] = {"domain": domain, "snapshot": sealed, "converted": None, "adopted": sealed}
+        if domain is None:
+            row["note"] = "no canonical domain: restored as sealed"
+        elif domain not in carried:
+            row["note"] = "not carried back active (suspended or absent): restored as sealed"
+        elif profile.suspends(domain, extra):
+            row["note"] = "suspended in this world: restored as sealed"
+        elif profile.local_for(domain) is None or profile.local_for(domain)[0] != local:
+            row["note"] = "this world's profile no longer maps the domain to this skill: restored as sealed"
+        elif not profile.returns(domain):
+            used.add(domain)
+            row["note"] = "this world's profile takes no progress back in this domain (returns: false)"
+        else:
+            used.add(domain)
+            row["converted"] = returned_value(carried[domain], profile.local_for(domain)[1], profile.cap)
+            row["adopted"] = max(sealed, row["converted"])
+        skills[local] = row["adopted"]
+        rows[local] = row
+    suspended = {d: {"snapshot": v, "adopted": v, "note": "suspended at home: restored as sealed"}
+                 for d, v in sorted(home["native_suspended"].items())}
+    not_taken = {d: v for d, v in sorted(carried.items()) if d not in used}
+    report = {"skills": rows, "suspended": suspended, "not_taken": not_taken}
+    return skills, dict(home["native_suspended"]), report
+
+
 def _home_restorable(packet: dict, world: World, trust: TrustList | None, ledger: Ledger,
                      level: str) -> tuple[bool, str]:
     home = packet.get("home")
@@ -637,10 +695,9 @@ def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Le
         at_home, home_note = _home_restorable(view, world, trust, ledger, level)
         converted: dict[str, dict] = {}
         newly_suspended: dict[str, str] = {}
+        returned: dict | None = None
         if at_home:
-            home = view["home"]
-            skills = dict(home["native_skills"])
-            suspended = dict(home["native_suspended"])
+            skills, suspended, returned = _restore_home(view["home"], view, world)
         else:
             skills, suspended = {}, {}
             extra = world.extra_suspended_categories()
@@ -701,6 +758,7 @@ def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Le
             vault["home_vault_ref"] = view["home"]["origin_vault_ref"]
         report = {**verified.report, "target_world": world.world_id, "profile": profile.profile_id,
                   "returned_home": at_home, "home": home_note, "converted": converted,
+                  **({"returned": returned} if returned is not None else {}),
                   "suspended": newly_suspended, "appearance_clamped": clamped, "vault": vault,
                   "not_transferred": list(NOT_TRANSFERRED), "imported_at": utc_text(moment)}
 
