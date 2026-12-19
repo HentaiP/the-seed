@@ -324,7 +324,8 @@ class UnknownEventTests(unittest.TestCase):
     def test_kept(self):
         old = "2026-01-01T00:00:00Z"
         entries = [{"event": "a_later_kind", "avatar_id": "aaa", "expires_at": old},
-                   {"imported_at": old, "avatar_id": "bbb", "packet_id": "p1", "expires_at": old}]
+                   {"imported_at": old, "avatar_id": "bbb", "packet_id": "p1", "expires_at": old,
+                    "deployment_id": "mw-main", "origin_world": "fw", "trust": "signed"}]
         kept, archived = exchange.split_entries(entries, NOW)
         self.assertEqual((kept, archived), ([entries[0]], []))
 

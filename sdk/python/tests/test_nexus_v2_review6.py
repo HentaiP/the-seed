@@ -10,8 +10,8 @@ Function review 5 (MAJOR and MINOR) and security review 6 (m1-m6):
 - F-minor 1 the release printed after a failed export runs as printed when the ledger path or the avatar id begins
   with `-`; S-m2, F-minor 1 on Windows an argument the command prompt would read (`&`, `|`, ...) is quoted.
 - F-minor 2 the deployment the avatar's home names is this one: no "mistyped --deployment" note.
-- F-minor 3, S-m5 a departure an earlier version recorded without its deployment says so, and is released by
-  naming its packet.
+- (F-minor 3, S-m5, a departure an unreleased version recorded without its deployment: such a ledger is refused
+  since; see test_nexus_v2_review7.py.)
 - F-minor 4 more suspended domains than a packet carries: the export is refused (`unexportable`, exit status 1).
 - S-m6 a restore that would not be a valid character says so, not "could never leave again".
 
@@ -47,8 +47,7 @@ from test_nexus_v2_review2 import FailingOutput, seed_with  # noqa: E402
 from test_nexus_v2_review5 import CommandLineWorld  # noqa: E402
 from theseed.cli import nexus as cli_nexus  # noqa: E402
 from theseed.nexus import (ExportRefused, FileLedger, ImportRefused, MemoryLedger, NexusError,  # noqa: E402
-                           export_avatar, generate_key, import_avatar, is_away, parse_trust_list, pending_export,
-                           release_avatar)
+                           export_avatar, generate_key, import_avatar, is_away, parse_trust_list)
 from theseed.nexus.exchange import split_entries  # noqa: E402
 from theseed.nexus.packet import MAX_DOMAINS  # noqa: E402
 
@@ -283,67 +282,6 @@ class RightDeploymentNoNoteTests(unittest.TestCase):
 
 
 @NEEDS_SIGNING
-class UnnamedDepartureTests(unittest.TestCase):
-    """F-minor 3, S-m5: a ledger an earlier version of this branch wrote: its visitor imports and departures name no
-    deployment. The refusal says so; any deployment releases it by naming its packet."""
-
-    def setUp(self):
-        self.keys, self.deployment_keys, self.trust = three_deployments()
-        self.shared = MemoryLedger()
-        out = export(MAGE, FANTASY, self.keys.fantasy, FANTASY, ledger=self.shared)
-        self.visitor = import_avatar(out, FANTASY, self.trust, self.shared, deployment_id="wr-second",
-                                     now=NOW).character
-        self.lost = self.send("wr-second")
-        for entry in self.shared.entries:                                              # as the earlier version wrote
-            if entry.get("event") == "visitor_departed" or "imported_at" in entry:
-                entry.pop("deployment_id", None)
-
-    def send(self, at):
-        return export(self.visitor, FANTASY, self.deployment_keys[at], FANTASY, ledger=self.shared)
-
-    def test_said_and_released_by_its_packet(self):
-        for at in ("wr-second", "wr-third"):                                            # it counts everywhere
-            with self.subTest(at=at), self.assertRaises(ExportRefused) as caught:
-                self.send(at)
-            self.assertEqual(caught.exception.reason, "departed")
-            self.assertIn("recorded by an earlier version", str(caught.exception))
-            self.assertIn("--packet", str(caught.exception))
-            self.assertNotIn("deployment None", str(caught.exception))
-        with self.assertRaises(NexusError) as caught:                                   # not without its packet
-            release_avatar(self.shared, "sylph_07", deployment_id="wr-second", now=NOW)
-        self.assertIn("recorded by an earlier version", str(caught.exception))
-        self.assertIn(self.lost["packet_id"], str(caught.exception))
-        self.assertNotIn("deployment None", str(caught.exception))
-        self.assertEqual(pending_export(self.shared, "sylph_07", self.lost["packet_id"])["event"], "visitor_departed")
-        record = release_avatar(self.shared, "sylph_07", deployment_id="wr-third", packet_id=self.lost["packet_id"],
-                                now=NOW)
-        self.assertEqual((record["event"], record["released_by"]), ("visitor_released", "wr-third"))
-        self.assertNotIn("deployment_id", record)
-        self.assertTrue(is_away(self.shared, "sylph_07"))                               # wr-main's snapshot stands
-        self.send("wr-second")                                                          # it may leave again
-
-    def test_the_command_line_shows_who_released_it(self):
-        world = CommandLineWorld(self)
-        code, packet, err = seed(*world.export_argv(MAGE, world.main_file))
-        self.assertEqual(code, 0, err)
-        code, out, err = seed(*world.import_argv(packet, "mw-second"))
-        self.assertEqual(code, 0, err)
-        code, lost, err = seed(*world.export_argv(json.loads(out)["character"], world.second_file))
-        self.assertEqual(code, 0, err)
-        path = world.ledger / "nexus-imports.jsonl"
-        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-        for row in rows:
-            if row.get("event") == "visitor_departed" or "imported_at" in row:
-                row.pop("deployment_id", None)
-        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
-        code, out, err = seed("nexus", "release", "sylph_07", "--ledger", str(world.ledger), "--deployment",
-                              "mw-second", "--packet", json.loads(lost)["packet_id"])
-        self.assertEqual(code, 0, err)
-        self.assertEqual((json.loads(out)["what"], json.loads(out)["deployment_id"]),
-                         ("visitor_released", "mw-second"))
-
-
-@NEEDS_SIGNING
 class TooManySuspendedTests(unittest.TestCase):
     """F-minor 4: a character holding 257 suspended domains is refused `unexportable` (exit status 1), nothing
     recorded; 256 leave."""
@@ -396,7 +334,7 @@ class DocumentTests(unittest.TestCase):
 
     def test_the_documents(self):
         protocol = (REPO / "nexus" / "NEXUS_PROTOCOL.md").read_text(encoding="utf-8")
-        for words in ("wr-third", "presence", "released_by", "&", "自稱"):
+        for words in ("wr-third", "presence", "&", "自稱"):
             self.assertIn(words, protocol)
         self.assertNotIn("latest_presence", protocol)
         invariants = (REPO / "sdk" / "python" / "INVARIANTS.md").read_text(encoding="utf-8")

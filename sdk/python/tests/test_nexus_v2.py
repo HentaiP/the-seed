@@ -1052,15 +1052,24 @@ class LedgerTests(unittest.TestCase):
     def test_pruning_keeps_the_latest_home_event_of_every_avatar(self):
         from theseed.nexus.exchange import prune_entries
         old = "2026-01-01T00:00:00Z"
+
+        def sealed(avatar, snapshot):                 # a home_sealed record as this version writes it
+            return {"event": "home_sealed", "avatar_id": avatar, "snapshot_id": snapshot, "deployment_id": "mw-main",
+                    "sealed_at": old, "key_id": "k1", "exported_packet_id": f"x-{snapshot}", "target_world": "fw",
+                    "expires_at": old}
+
+        def imported(avatar, **more):                 # an import as this version writes it
+            return {"imported_at": old, "avatar_id": avatar, "deployment_id": "mw-main", "origin_world": "fw",
+                    "trust": "signed", **more}
+
         entries = [
-            {"event": "home_sealed", "avatar_id": "aaa", "snapshot_id": "s1"},               # superseded by s2
-            {"event": "home_sealed", "avatar_id": "aaa", "snapshot_id": "s2"},               # superseded: restored
-            {"imported_at": old, "avatar_id": "aaa", "packet_id": "p1", "expires_at": old,
-             "home_snapshot_id": "s2"},                                                       # latest: kept, expired
-            {"event": "home_sealed", "avatar_id": "bbb", "snapshot_id": "s3"},               # latest: kept
-            {"imported_at": old, "avatar_id": "ccc", "packet_id": "p2", "expires_at": old},    # expired: dropped
-            {"imported_at": old, "avatar_id": "ccc", "packet_id": "p3", "expires_at": "2026-12-19T00:00:00Z"},  # grace
-            {"legacy_integrity": "sha256:x", "avatar_id": "ddd"},                             # no expiry: kept
+            sealed("aaa", "s1"),                                                                  # superseded by s2
+            sealed("aaa", "s2"),                                                                  # superseded: restored
+            imported("aaa", packet_id="p1", expires_at=old, home_snapshot_id="s2"),              # latest: kept, expired
+            sealed("bbb", "s3"),                                                                  # latest: kept
+            imported("ccc", packet_id="p2", expires_at=old),                                      # expired: dropped
+            imported("ccc", packet_id="p3", expires_at="2026-12-19T00:00:00Z"),                   # grace
+            imported("ddd", legacy_integrity="sha256:x", trust="legacy v1 (development mode)"),   # no expiry: kept
         ]
         kept = prune_entries(entries, NOW)
         self.assertEqual(kept, [entries[2], entries[3], entries[5], entries[6]])
