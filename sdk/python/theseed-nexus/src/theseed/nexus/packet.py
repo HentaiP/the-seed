@@ -4,10 +4,13 @@ legacy.
 `check_packet_v2(packet)` refuses anything the schema would refuse, and more the schema cannot say: keys are exactly the
 schema's (`additionalProperties: false` at every level), every value is in its range, the active and the suspended
 skills share no domain, the whole has a canonical form (`canonical.normalise`), and the home block stays under
-`MAX_HOME_BYTES`. `integrity_of(packet)` is the SHA-256 of the canonical packet without `integrity` and `signature`: a
-check that the bytes were not damaged, never a proof of where they came from (anyone can recompute it); the proof is the
-signature (`theseed.nexus.trust`). `signing_bytes(packet)` is what the signature covers: the canonical packet without
-`signature`. `home_signing_bytes(home)` is what the home seal covers: the canonical home block without `seal`.
+`MAX_HOME_BYTES`, and a text field holds nothing a reader cannot see (`_clean_text`).
+`integrity_of(packet)` is the SHA-256 of the canonical packet without `integrity` and `signature`: a check that the bytes
+were not damaged, never a proof of where they came from (anyone can recompute it); the proof is the signature
+(`theseed.nexus.trust`). `signing_bytes(packet)` is what the signature covers: `PACKET_SIGNING_PREFIX` and the canonical
+packet without `signature`. `home_signing_bytes(home)` is what the home seal covers: `HOME_SIGNING_PREFIX` and the
+canonical home block without `seal`. The two prefixes differ, so a signature made for one can never verify as the other
+(domain separation), whatever keys the two documents come to share.
 
 `legacy_view(packet)` reads a v1 packet (`the-seed/nexus-avatar/v1`, checked by `rules.check_packet`, its
 `integrity_hash` recomputed) into the fields of a v2 one; it carries no signature, so it is unsigned by nature.
@@ -17,10 +20,11 @@ from __future__ import annotations
 
 import hashlib
 import re
+import unicodedata
 from datetime import datetime, timezone
 from typing import Any
 
-from theseed.core.text import bounded_repr
+from theseed.core.text import ALLOWED_FORMAT, bounded_repr, has_visible_text, visible_form
 
 from .canonical import CanonicalError, canonical_bytes, normalise
 from .rules import AVATAR_ID_RE, DISPLAY_NAME_MAX, MAX_TITLE_CHARS, MAX_TITLES, AvatarError, check_packet
@@ -30,12 +34,14 @@ SCHEMA_V1 = "the-seed/nexus-avatar/v1"
 ID_RE = re.compile(r"\A[a-z0-9][a-z0-9_.-]{0,63}\Z")              # world, deployment and key ids
 UUID4_RE = re.compile(r"\A[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\Z")
 NONCE_RE = re.compile(r"\A[A-Za-z0-9_-]{22,86}\Z")                  # base64url, 16 to 64 bytes
-TIME_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
+TIME_RE = re.compile(r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z")   # ASCII digits only
 DOMAIN_RE = re.compile(r"\A[a-z0-9_]{1,64}\Z")
 LOCAL_SKILL_RE = re.compile(r"\A[A-Za-z0-9_.:-]{1,64}\Z")
 PROPORTION_RE = re.compile(r"\A[a-z][a-z0-9_]{0,31}\Z")
 INTEGRITY_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
-SIG_VALUE_RE = re.compile(r"\A[A-Za-z0-9+/]{86}==\Z")              # 64 bytes, standard base64
+# 64 bytes in standard base64, written the one canonical way: the last character before "==" carries 2 bits of the
+# signature and 4 bits that must be zero, so it is one of A, Q, g, w.
+SIG_VALUE_RE = re.compile(r"\A[A-Za-z0-9+/]{85}[AQgw]==\Z")
 SKILL_RANGE = (0, 1000)
 NATIVE_RANGE = (0, 1_000_000)
 HEIGHT_CM = (50, 300)
@@ -45,6 +51,8 @@ MAX_NATIVE = 512
 MAX_PROPORTIONS = 32
 MAX_REF_CHARS = 256
 MAX_HOME_BYTES = 65_536
+PACKET_SIGNING_PREFIX = b"the-seed/nexus-avatar/v2 packet\x00"
+HOME_SIGNING_PREFIX = b"the-seed/nexus-avatar/v2 home-seal\x00"
 
 PACKET_KEYS = {"schema", "packet_id", "exported_at", "expires_at", "nonce", "origin", "avatar_id", "display_name",
                "titles", "appearance", "skills", "suspended_skills", "origin_vault_ref", "home", "integrity",
@@ -74,13 +82,27 @@ def parse_time(value: Any, where: str) -> datetime:
         raise PacketError(f"{where} is not a valid time") from None
 
 
+def _hidden(ch: str) -> bool:
+    """A code point a packet's text may not hold: a control character (C0, DEL, C1), a line or paragraph separator
+    (U+2028, U+2029), a format character (bidi overrides and isolates, zero-width spaces, the BOM, soft hyphen...: category
+    Cf) or another code point that renders as nothing (`theseed.core.text.visible_form`). The two joiners (ZWNJ, ZWJ),
+    which emoji sequences and several scripts need, are the exception the whole SDK makes (`ALLOWED_FORMAT`)."""
+    if ch.isascii():
+        return ord(ch) < 0x20 or ch == "\x7f"
+    if ch in ALLOWED_FORMAT:
+        return False
+    return unicodedata.category(ch) in ("Cc", "Zl", "Zp") or not visible_form(ch)
+
+
 def _clean_text(value: Any, where: str, limit: int, *, allow_empty: bool = False) -> str:
-    if not isinstance(value, str) or (not allow_empty and not value.strip()):
+    if not isinstance(value, str) or (not allow_empty and not has_visible_text(value)):
         raise PacketError(f"{where} must be a non-empty text")
     if len(value) > limit:
         raise PacketError(f"{where} must be at most {limit} characters")
-    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in value):
-        raise PacketError(f"{where} must hold no control characters")
+    bad = sorted({f"U+{ord(ch):04X}" for ch in value if _hidden(ch)})
+    if bad:
+        raise PacketError(f"{where} must hold no control, bidi, zero-width or other invisible characters "
+                          f"({', '.join(bad[:4])})")
     return value
 
 
@@ -224,13 +246,14 @@ def integrity_of(packet: dict) -> str:
 
 
 def signing_bytes(packet: dict) -> bytes:
-    """What the packet signature covers: the canonical packet without `signature` (`integrity` included)."""
-    return canonical_bytes({k: v for k, v in packet.items() if k != "signature"})
+    """What the packet signature covers: its prefix, then the canonical packet without `signature` (`integrity`
+    included)."""
+    return PACKET_SIGNING_PREFIX + canonical_bytes({k: v for k, v in packet.items() if k != "signature"})
 
 
 def home_signing_bytes(home: dict) -> bytes:
-    """What the home seal covers: the canonical home block without `seal`."""
-    return canonical_bytes({k: v for k, v in home.items() if k != "seal"})
+    """What the home seal covers: its prefix (not the packet's), then the canonical home block without `seal`."""
+    return HOME_SIGNING_PREFIX + canonical_bytes({k: v for k, v in home.items() if k != "seal"})
 
 
 def legacy_view(packet: Any) -> dict:
