@@ -853,7 +853,8 @@ def release_avatar(ledger: Ledger, avatar_id: str, *, deployment_id: str | None 
     When both are pending (a copy imported as a visitor left, then the avatar the home keeps left too), `packet_id`
     (the packet the export printed) says which; given, it must name one of them. NexusError when there is nothing of
     this deployment's to release (the message says what other deployments recorded), when `packet_id` names none, or
-    when the ledger is not there (it is never made here). Returns the record; `packet_still_valid` is true when the
+    when the ledger is not there (it is never made here). Only a release that succeeds changes the ledger: it records
+    the release (and prunes, as every write does). Returns the record; `packet_still_valid` is true when the
     packet it left with has not expired yet: a world may still import it, and the avatar is then there as well as here
     (the operator released it knowing that)."""
     moment = _now(now)
