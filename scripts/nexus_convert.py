@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
 """
-The Seed Nexus — Cross-World Character Conversion CLI (Zero Dependencies)
+The Seed Nexus — Cross-World Character Conversion CLI (legacy v1 packets)
 
 The converter is `theseed.nexus` (sdk/python/theseed-nexus). This file is its command, kept where it always was so that
-`python scripts/nexus_convert.py --test` and `--demo` work from a checkout as they are, with nothing installed; once the
-SDK is installed, `seed nexus` is the same command.
+`python scripts/nexus_convert.py --test` and `--demo` work from a checkout as they are, with only PyYAML installed (the
+v1 targets are read from the conversion profiles, seed/profiles/*.yaml); once the SDK is installed, `seed nexus` is the
+same command. Signed v2 exchange is `seed nexus keygen | export | verify | import` (nexus/NEXUS_PROTOCOL.md).
 """
 
 from __future__ import annotations
 
 import sys
 from pathlib import Path
+
+try:
+    import yaml  # noqa: F401
+except ImportError:  # pragma: no cover
+    sys.exit("nexus_convert needs PyYAML: pip install pyyaml")
 
 # The SDK packages live in sdk/python/*/src: they are put on the path so this file runs from a checkout as it is.
 _SDK = Path(__file__).resolve().parents[1] / "sdk" / "python"

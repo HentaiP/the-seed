@@ -79,7 +79,7 @@ macOS, `sdk\python\dev-install.ps1` under Windows PowerShell on Windows. From ou
 `seed-mcp --checkout <the checkout>` (`sdk/python/tests/seed_mcp_session.py`: it passes only when the templates of
 that checkout are listed). On Ubuntu it also runs the install check (`sdk/python/check_install.sh python`).
 
-The CI `specs` job runs `python scripts/generate_nexus_card.py`, `python scripts/validate_world.py`,
+The CI `specs` job installs PyYAML (the Nexus converter reads its profiles) and runs `python scripts/generate_nexus_card.py`, `python scripts/validate_world.py`,
 `python scripts/nexus_convert.py --test` and `node --check` on the four `engine/web3d/*.js` files; the `docker` job is
 described in [server-and-docker.md](server-and-docker.md). Run a single test with `python <file> <Class>.<test_name>`.
 
