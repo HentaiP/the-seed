@@ -22,11 +22,11 @@
   holds no ledger file, is an error, and no lock file is left in it. A query of a ledger file that is there takes the
   lock, and makes the lock file when it is missing; reading never changes the ledger or its archive (a
   `release_avatar` that succeeds then records its release, as every write does). Every line is read as strictly as a
-  packet (`canonical.parse_json`: no repeated key, UTF-8 only, bounded nesting, no NaN or Infinity) and every record
-  ends with a line feed: a last line without one is refused, never mended on the next append. The format starts
-  with the first release of v2: a ledger holding a line that is not a record this version writes, exactly
-  (`exchange.check_record`: every field of its kind there and of its type, no other, an `event` this version
-  knows), is refused whole, the line named (`_ledger_records`).
+  packet (`canonical.parse_json`: no repeated key, UTF-8 only, bounded nesting, no NaN or Infinity, no control
+  character but JSON's white space) and every record ends with a line feed: a last line without one is refused, never
+  mended on the next append. The format starts with the first release of v2: a ledger holding a line that is not a
+  record this version writes, exactly (`exchange.check_record`: every field of its kind there and of its type, no
+  other, an `event` this version knows), is refused whole, the line named (`_ledger_records`).
 """
 
 from __future__ import annotations
@@ -34,6 +34,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Iterator
@@ -46,7 +47,7 @@ from theseed.fs import NotPrivate, PackRoot, SaveRoot, SharedWrite, read_named
 from theseed.pack.loader import ValidationSession, parse_manifest
 from theseed.pack.yaml_loader import load_yaml
 
-from .canonical import MAX_PACKET_BYTES, CanonicalError, parse_json
+from .canonical import MAX_PACKET_BYTES, CanonicalError, NotJSON, parse_json
 from .exchange import (LedgerIndex, NexusError, World, _checked_for_writing, _split_checked, check_record,
                        world_from_manifest)
 from .profiles import ProfileError
@@ -58,6 +59,11 @@ MAX_LEDGER_BYTES = 67_108_864
 LEDGER_FILE = "nexus-imports.jsonl"
 LEDGER_LOCK = "nexus-imports.lock"
 ARCHIVE_FILE = "nexus-archive.jsonl"
+# JSON's white space less the line feed, which ends a line: a line of these only is no line. Python's bytes.strip()
+# would take a vertical tab or a form feed for white space too; JSON does not.
+LINE_BLANKS = b" \t\r"
+# The control characters JSON never holds as they are (in text they are escaped; between values only the blanks).
+_CONTROL = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 
 def _why(exc: OSError) -> str:
@@ -164,7 +170,12 @@ def read_world(pack_dir, profiles_dir=None) -> World:
 
 def _ledger_line(line: bytes) -> object:
     """One line of a ledger file, read as `canonical.parse_json` reads a packet: UTF-8 (strict), one JSON document,
-    no repeated key, no NaN or Infinity, nested no deeper than `MAX_DEPTH`; CanonicalError otherwise."""
+    no repeated key, no NaN or Infinity, nested no deeper than `MAX_DEPTH`; CanonicalError otherwise. A control
+    character JSON never holds as it is (a vertical tab, a form feed...) is named: no byte of a UTF-8 sequence of more
+    than one byte is below 0x80, so the bytes are looked at as they are."""
+    control = _CONTROL.search(line)
+    if control is not None:
+        raise CanonicalError(f"a control character, 0x{control.group()[0]:02X}, that JSON does not allow there")
     return parse_json(line, limit=MAX_LEDGER_BYTES)
 
 
@@ -173,10 +184,15 @@ def _ledger_records(raw: bytes) -> list[dict]:
     line is not one: the whole ledger is refused, never read in part.
 
     - Lines end at a line feed (LF) only: the other breaks `str.splitlines` knows (U+2028, U+0085...) may stand in a
-      record's text. A line holding only blanks is passed over.
+      record's text. A line holding only JSON's white space (`LINE_BLANKS`: space, tab, carriage return) is passed
+      over; one holding any other control character (a vertical tab, a form feed...) is a damaged line, wherever it
+      is: the next record appended after it would not read.
     - Every record a ledger file holds ends with a line feed (`FileLedger._line`). A last line without one is refused,
       whole or not: whole, the next record appended would be written onto it (two records on one line, a damaged
-      ledger after a write that was said to succeed); not whole, a write was cut off. It is never mended quietly.
+      ledger after a write that was said to succeed); not whole, a write was cut off. It is never mended quietly. A
+      last line that is not JSON (`canonical.NotJSON`) is called unfinished; one that is, but is refused (a repeated
+      key, bytes that are not UTF-8, nesting too deep...), is called damaged, with the reason: a line feed would not
+      mend it.
     - Each line is read strictly (`_ledger_line`): a repeated key, bytes that are not UTF-8, nesting deeper than
       `canonical.MAX_DEPTH`, NaN or Infinity, or anything else that is not one JSON document is a damaged line.
     - Then each must be a record this version writes, exactly (`exchange.check_record`)."""
@@ -184,20 +200,21 @@ def _ledger_records(raw: bytes) -> list[dict]:
     lines = raw.split(b"\n")
     last = len(lines)                     # what follows the last line feed: nothing, in a ledger this version wrote
     for number, line in enumerate(lines, 1):
-        if not line.strip():
+        if not line.strip(LINE_BLANKS):
             continue
         try:
             entry = _ledger_line(line)
         except CanonicalError as exc:
-            if number == last:
+            if number == last and isinstance(exc, NotJSON):
                 raise NexusError(f"the import ledger's last line ({number}) is unfinished: a write was cut off "
                                  "(a crash, a full disk) after what it records went out. Nothing is taken until it "
                                  "is looked at: complete the line (ending it with a line feed), or remove it knowing "
                                  "that its packet could then be taken once more before it expires") from None
-            raise NexusError(f"the import ledger is damaged at line {number} ({safe_line(str(exc))[:160]}): put "
-                             "that line back as it was (do not delete it: a packet it took could then be taken once "
-                             "more, and an avatar away would no longer be). Nothing is taken from this ledger until "
-                             "then") from None
+            unended = ", and it does not end with a line feed" if number == last else ""
+            raise NexusError(f"the import ledger is damaged at line {number} ({safe_line(str(exc))[:160]}{unended}): "
+                             "put that line back as it was (do not delete it: a packet it took could then be taken "
+                             "once more, and an avatar away would no longer be). Nothing is taken from this ledger "
+                             "until then") from None
         if number == last:
             raise NexusError(f"the import ledger's last line ({number}) does not end with a line feed, so nothing is "
                              "taken from it (the next record would be written onto that line): if the line is "
@@ -323,10 +340,12 @@ class FileLedger:
     def archived(self) -> list[dict]:
         """The records the ledger archived (`nexus-archive.jsonl`), for an operator or a test; Nexus never reads
         them, so the operator may move the file away (rotate it) at any time. Lines end at a line feed only, as the
-        ledger's do, and each is read as strictly (`_ledger_line`); one that does not read (a cut-off write left it
-        unfinished; a repeated key, bytes that are not UTF-8...) is given as `{"unreadable_line": <its number>}`,
-        and the lines after it read as usual. Its records are not checked (`check_record`): Nexus never acts on
-        them. A batch that was retried (the archive written, then the ledger not: a full disk, a crash) is in the
+        ledger's do, a line of JSON's white space only (`LINE_BLANKS`) is passed over as there, and each other line is
+        read as strictly (`_ledger_line`); one that does not read (a cut-off write left it unfinished; a repeated key,
+        bytes that are not UTF-8, a vertical tab...), or that is not a JSON object, is given as
+        `{"unreadable_line": <its number>}`, and the lines after it read as usual. Its records are not checked
+        (`check_record`): Nexus never acts on them. A batch that was retried (the archive written, then the ledger
+        not: a full disk, a crash) is in the
         file twice, in part or whole: every record is given once (the first time it is there; each holds its own
         times and ids, so two equal lines are one record written twice). NexusError when the archive cannot be read
         (not private, larger than the ledger's limit: rotate it, or unreadable)."""
@@ -346,11 +365,14 @@ class FileLedger:
         records: list[dict] = []
         given: set[str] = set()
         for number, line in enumerate(raw.split(b"\n"), 1):
-            if not line.strip():
+            if not line.strip(LINE_BLANKS):
                 continue
             try:
                 record = _ledger_line(line)
             except CanonicalError:
+                records.append({"unreadable_line": number})
+                continue
+            if not isinstance(record, dict):                  # a JSON value, but no record
                 records.append({"unreadable_line": number})
                 continue
             same = json.dumps(record, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
