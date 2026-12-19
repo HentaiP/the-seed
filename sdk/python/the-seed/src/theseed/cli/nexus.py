@@ -2,14 +2,15 @@
 
     seed nexus keygen --keys DIR --deployment ID --world WORLD_ID [--world ...] [--key-id ID]
     seed nexus export CHARACTER.json --pack PACK_DIR --target-world WORLD_ID [--target-deployment ID]
-                      (--key KEY_FILE | --unsigned) [--vault-ref REF] [--expires-in HOURS]
+                      (--key KEY_FILE --ledger DIR | --unsigned) [--vault-ref REF] [--expires-in HOURS]
     seed nexus verify PACKET.json [--trust TRUST.yaml] [--world WORLD_ID [--deployment ID]] [--allow-unsigned]
     seed nexus import PACKET.json --pack PACK_DIR --ledger DIR [--deployment ID] [--trust TRUST.yaml] [--allow-unsigned]
 
 `keygen` writes the private key to `DIR/<key_id>.key` (0600, the directory 0700; an existing key is never overwritten)
 and prints, on standard output, the trust-list entry a target world adds (the public key only; the private key is never
 printed). `export` prints the signed packet, for the one world (and, when named, the one deployment) that may import
-it, valid for `--expires-in` hours (default 168, at most 720); `verify` prints what was checked; `import` prints the converted character
+it, valid for `--expires-in` hours (default 168, at most 720); when this world is the avatar's home, the snapshot it seals is
+recorded in `--ledger` (this deployment's ledger, the one its imports use), which only then can restore it. `verify` prints what was checked; `import` prints the converted character
 and the report, and records the import in the ledger directory. Exit status: 0 done, 1 the packet was refused (not
 trusted, damaged, for another world, expired, replayed...), 2 anything else (bad arguments or files, no `cryptography` to sign or verify
 with). `--unsigned` and `--allow-unsigned` are for development only.
@@ -70,6 +71,8 @@ def add_subcommands(parser: argparse.ArgumentParser) -> None:
     p.add_argument("--target-deployment", type=_id, metavar="ID",
                    help="the one deployment of that world that may import it (default: any of its deployments)")
     p.add_argument("--key", type=Path, metavar="KEY_FILE", help="this deployment's key (from keygen)")
+    p.add_argument("--ledger", type=Path, metavar="DIR",
+                   help="this deployment's ledger directory (the one import uses): where a home snapshot is recorded")
     p.add_argument("--unsigned", action="store_true", help="development only: no signature")
     p.add_argument("--vault-ref", metavar="REF", help="where this world keeps the avatar's currency and items")
     p.add_argument("--expires-in", type=_hours, default=DEFAULT_HOURS, metavar="HOURS",
@@ -95,7 +98,7 @@ def add_subcommands(parser: argparse.ArgumentParser) -> None:
     p.add_argument("--pack", type=Path, required=True, metavar="DIR", help="the world pack it enters")
     p.add_argument("--trust", type=Path, metavar="TRUST_YAML", help="the trust list (public keys and their worlds)")
     p.add_argument("--ledger", type=Path, required=True, metavar="DIR",
-                   help="private directory of this world's import ledger (made 0700)")
+                   help="private directory of this deployment's ledger (made 0700)")
     p.add_argument("--deployment", type=_id, metavar="ID",
                    help="this deployment's id (needed for a packet that names the deployment it is for)")
     p.add_argument("--allow-unsigned", action="store_true", help="development only: accept unsigned and v1 packets")
@@ -153,15 +156,16 @@ def _keygen(args, parser) -> int:
 
 
 def _export(args, parser) -> int:
-    from theseed.nexus import export_avatar, read_key, read_world
+    from theseed.nexus import FileLedger, export_avatar, read_key, read_world
     from theseed.nexus.store import read_json_object
     if (args.key is None) == (not args.unsigned):
         parser.error("export needs exactly one of --key and --unsigned")
     world = read_world(args.pack, args.profiles)
     character = read_json_object(args.character, "the character")
     key = read_key(args.key) if args.key is not None else None
+    ledger = FileLedger(args.ledger) if args.ledger is not None else None
     packet = export_avatar(character, world, key, target_world=args.target_world,
-                           target_deployment=args.target_deployment, vault_ref=args.vault_ref,
+                           target_deployment=args.target_deployment, ledger=ledger, vault_ref=args.vault_ref,
                            expires_in=timedelta(hours=args.expires_in), unsigned=args.unsigned)
     _print_json(packet)
     return 0

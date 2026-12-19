@@ -1,7 +1,7 @@
 """Export and import: an avatar leaves one world as a signed packet and enters another through its profile.
 
     world = world_from_manifest(manifest)                              # a world pack's world-pack.yaml, parsed
-    packet = export_avatar(character, world, key, target_world="mistweir-example")                 # signed v2 packet
+    packet = export_avatar(character, world, key, target_world="mistweir-example", ledger=ledger)   # signed v2 packet
     report = verify_packet(packet, trust)                              # who signed it, and that it is intact
     result = import_avatar(packet, target_world, trust, ledger)        # result.character, result.suspended, result.report
 
@@ -24,18 +24,25 @@ The rules:
   maps to nothing, or does not know is kept whole in `suspended_skills`, never dropped.
 - Appearance crosses as it is; a value outside the target's range is clamped into it and the original kept
   (`appearance_original`, and in the report), and the next export sends the original.
-- The home block: when an avatar leaves the world that is its home, that world seals (signs) a snapshot of its native
-  skills and suspended domains with its vault reference. Other worlds carry it unread. Back home, when the home world's
-  trust list accepts the seal for that world id, the snapshot is restored (skills and suspended domains as they were
-  when it left) instead of converting the domains; a snapshot is restored once (the import ledger records it).
 - A packet is for one world: `target.world_id` (and, when the exporter names it, `target.deployment_id`), inside what
   the signature covers. Another world, or another deployment than the one named, refuses it (`wrong_target`), so one
   packet cannot put the avatar into several worlds whose ledgers do not know of each other. It expires: `expires_at` is
   required, `DEFAULT_LIFETIME` after the export unless asked otherwise, `MAX_LIFETIME` at most.
+- The home block: when an avatar leaves the world that is its home, that world seals (signs) a snapshot of its native
+  skills and suspended domains with its vault reference, and records it in its own ledger (`home_sealed`): a later
+  export of the same avatar records a newer snapshot, which supersedes every older one. Other worlds carry the block
+  unread. Back home, the snapshot is restored (skills and suspended domains as they were when it left) instead of
+  converting the domains only when the home world's trust list accepts the seal for that world id and the ledger's
+  latest record for the avatar is that very snapshot, sealed by the same deployment and key at the same time, and not
+  yet restored; restoring records it, so it is used once. An older snapshot, one this ledger never sealed, or one
+  already restored is not used (the domains are converted, and the report says why): playing an older packet cannot
+  roll the avatar back.
 - Refused: a packet outside the schema, damaged (integrity), unsigned (unless `allow_unsigned`: development only), signed
   by a key not on the trust list or not for its world id, with a signature that does not match, for another world or
   deployment, expired, exported in the future, already imported (its packet_id or its nonce in the ledger), or into a
   world that takes no avatars in.
+- The ledger forgets what can no longer matter (`prune_entries`): an import whose packet expired more than
+  `PRUNE_GRACE` ago (that packet is refused as expired anyway), and a home snapshot a newer one superseded.
 """
 
 from __future__ import annotations
@@ -43,6 +50,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import os
+import threading
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -61,6 +69,7 @@ from .trust import (DeploymentKey, TrustList, TrustRefused, seal_home, sign_pack
 
 FUTURE_SKEW = timedelta(minutes=5)
 DEFAULT_LIFETIME = timedelta(days=7)          # a packet's expires_at, unless the exporter asks for another
+PRUNE_GRACE = timedelta(days=1)               # how long after its packet expired an import is still remembered
 CHARACTER_KEYS = {"avatar_id", "display_name", "titles", "appearance", "appearance_original", "skills",
                   "suspended_skills", "home"}
 NOT_TRANSFERRED = ["currency", "world_exclusive_items"]
@@ -112,28 +121,123 @@ def world_from_manifest(manifest: Any, profiles_dir: Path | None = None) -> Worl
 # ------------------------------------------------------------------------------------------------ the import ledger
 
 class Ledger(Protocol):
-    """Where a target world remembers what it imported: packet ids, nonces and restored home snapshots."""
+    """Where a deployment remembers what it imported (packet ids, nonces, restored home snapshots) and the home snapshots
+    it sealed. `seen`, `latest_home`, `prune` and `record` are used inside `transaction()`, which makes them one atomic
+    step against every other import or export of the same ledger."""
 
     def transaction(self) -> contextlib.AbstractContextManager[Any]: ...
     def seen(self, kind: str, value: str) -> bool: ...
+    def latest_home(self, avatar_id: str) -> dict | None: ...
+    def prune(self, moment: datetime) -> None: ...
     def record(self, entry: dict) -> None: ...
 
 
+SEEN_KEYS = ("packet_id", "nonce", "legacy_integrity")
+
+
+def _home_event(entry: dict) -> bool:
+    """An entry that says what became of an avatar's home snapshot: sealed here, or restored here."""
+    return isinstance(entry.get("avatar_id"), str) and (entry.get("event") == "home_sealed"
+                                                         or isinstance(entry.get("home_snapshot_id"), str))
+
+
+def _expired_long_ago(entry: dict, moment: datetime) -> bool:
+    value = entry.get("expires_at")
+    if not isinstance(value, str):
+        return False                          # a legacy v1 import (development mode) carries no expiry: kept
+    try:
+        return parse_time(value, "expires_at") + PRUNE_GRACE < moment
+    except PacketError:
+        return False
+
+
+def prune_entries(entries: list[dict], moment: datetime) -> list[dict]:
+    """`entries` without what can no longer change a decision at `moment`: an import whose packet expired more than
+    `PRUNE_GRACE` ago (verify refuses that packet as expired before the ledger is looked at), and a sealed snapshot a
+    newer home event of the same avatar superseded. The latest home event of every avatar is always kept, so a
+    restored snapshot stays restored and the newest sealed one stays the only one restorable."""
+    latest: dict[str, int] = {}
+    for number, entry in enumerate(entries):
+        if _home_event(entry):
+            latest[entry["avatar_id"]] = number
+    keep = set(latest.values())
+    out = []
+    for number, entry in enumerate(entries):
+        if number in keep:
+            out.append(entry)
+        elif entry.get("event") == "home_sealed" or _expired_long_ago(entry, moment):
+            continue
+        else:
+            out.append(entry)
+    return out
+
+
+class LedgerIndex:
+    """The entries of a ledger, indexed: `seen` looks a packet id, a nonce or a v1 digest up in a set, and
+    `latest_home` gives an avatar's latest home event (a `home_sealed` entry, or an import that restored a snapshot)."""
+
+    def __init__(self, entries: list[dict]):
+        self.entries: list[dict] = []
+        self._seen: dict[str, set[str]] = {kind: set() for kind in SEEN_KEYS}
+        self._home: dict[str, dict] = {}
+        for entry in entries:
+            self.add(entry)
+
+    def add(self, entry: dict) -> None:
+        self.entries.append(entry)
+        for kind in SEEN_KEYS:
+            if isinstance(entry.get(kind), str):
+                self._seen[kind].add(entry[kind])
+        if _home_event(entry):
+            self._home[entry["avatar_id"]] = entry
+
+    def seen(self, kind: str, value: str) -> bool:
+        if kind in self._seen:
+            return value in self._seen[kind]
+        return any(e.get(kind) == value for e in self.entries)
+
+    def latest_home(self, avatar_id: str) -> dict | None:
+        return self._home.get(avatar_id)
+
+
 class MemoryLedger:
-    """A ledger held in memory (tests, one process). `entries` are what `record` was given."""
+    """A ledger held in memory (tests, one process). `entries` are what `record` was given, less what `prune` dropped.
+    `transaction()` holds a lock, so threads sharing it check and record as one step."""
 
     def __init__(self, entries: list[dict] | None = None):
         self.entries: list[dict] = list(entries or [])
+        self._lock = threading.Lock()
+        self._index: LedgerIndex | None = None
 
     @contextlib.contextmanager
     def transaction(self) -> Iterator["MemoryLedger"]:
-        yield self
+        with self._lock:
+            self._index = LedgerIndex(self.entries)
+            try:
+                yield self
+            finally:
+                self._index = None
+
+    def _live(self) -> LedgerIndex:
+        if self._index is None:
+            raise RuntimeError("MemoryLedger used outside a transaction")
+        return self._index
 
     def seen(self, kind: str, value: str) -> bool:
-        return any(e.get(kind) == value for e in self.entries)
+        return self._live().seen(kind, value)
+
+    def latest_home(self, avatar_id: str) -> dict | None:
+        return self._live().latest_home(avatar_id)
+
+    def prune(self, moment: datetime) -> None:
+        self._live()
+        self.entries[:] = prune_entries(self.entries, moment)
+        self._index = LedgerIndex(self.entries)
 
     def record(self, entry: dict) -> None:
+        index = self._live()
         self.entries.append(dict(entry))
+        index.add(self.entries[-1])
 
 
 # ------------------------------------------------------------------------------------------------ the character
@@ -200,13 +304,17 @@ def _appearance_out(character: dict) -> dict:
 # ------------------------------------------------------------------------------------------------ export
 
 def export_avatar(character: Any, world: World, key: DeploymentKey | None, *, target_world: str,
-                  target_deployment: str | None = None, vault_ref: str | None = None,
+                  target_deployment: str | None = None, ledger: Ledger | None = None, vault_ref: str | None = None,
                   expires_in: timedelta | None = None, now: datetime | None = None,
                   unsigned: bool = False) -> dict:
     """The v2 packet of `character` leaving `world` for the world `target_world` (and, when given, its deployment
     `target_deployment`: then no other deployment of that world takes it), signed by `key` (the deployment's).
     `unsigned=True` (development only) makes a packet without signature or seal, which a target accepts only in
-    development mode. The packet expires `expires_in` after now (`DEFAULT_LIFETIME` when None; at most `MAX_LIFETIME`).
+    development mode.
+
+    The packet expires `expires_in` after now (`DEFAULT_LIFETIME` when None; at most `MAX_LIFETIME`). When `world` is
+    the avatar's home, the new snapshot it seals is recorded in `ledger`, this deployment's ledger (the one its imports
+    use), which a signed export of that kind needs: only the latest snapshot recorded there is ever restored.
 
     `vault_ref` is this world's reference to where the avatar's currency and world-exclusive items stay (opaque, at
     most 256 characters; default `<world_id>:<avatar_id>`)."""
@@ -239,7 +347,11 @@ def export_avatar(character: Any, world: World, key: DeploymentKey | None, *, ta
     suspended = {d: v for d, v in character.get("suspended_skills", {}).items() if d not in skills}
 
     home = character.get("home")
-    if home is None or home["world_id"] == world.world_id:      # this world is the avatar's home: a new snapshot
+    sealed_here = home is None or home["world_id"] == world.world_id
+    if sealed_here and key is not None and ledger is None:
+        raise NexusError(f"world {world.world_id} is this avatar's home: the snapshot it seals must be recorded in this "
+                         "deployment's ledger (the one its imports use), or it could never be restored")
+    if sealed_here:                                             # this world is the avatar's home: a new snapshot
         home = {"world_id": world.world_id, "deployment_id": deployment, "key_id": key_id, "avatar_id": avatar_id,
                 "snapshot_id": str(uuid.uuid4()), "sealed_at": utc_text(moment), "origin_vault_ref": vault,
                 "native_skills": dict(character.get("skills", {})),
@@ -275,9 +387,17 @@ def export_avatar(character: Any, world: World, key: DeploymentKey | None, *, ta
     if key is not None:
         packet = sign_packet(packet, key)
     try:
-        return check_packet_v2(packet, require_signature=key is not None)
+        packet = check_packet_v2(packet, require_signature=key is not None)
     except PacketError as exc:
         raise NexusError(f"the packet would be invalid: {exc}") from None
+    if sealed_here and key is not None:
+        with ledger.transaction():  # type: ignore[union-attr]                 # recorded before the packet is handed out: none leaves unrecorded
+            ledger.prune(moment)
+            ledger.record({"event": "home_sealed", "recorded_at": utc_text(moment), "avatar_id": avatar_id,
+                           "snapshot_id": home["snapshot_id"], "sealed_at": home["sealed_at"],
+                           "deployment_id": home["deployment_id"], "key_id": home["key_id"],
+                           "exported_packet_id": packet["packet_id"], "target_world": target["world_id"]})
+    return packet
 
 
 # ------------------------------------------------------------------------------------------------ verify
@@ -336,6 +456,9 @@ def verify_packet(packet: Any, trust: TrustList | None, *, allow_unsigned: bool 
         raise ImportRefused("expired", f"the packet expired at {packet['expires_at']}")
     if parse_time(packet["exported_at"], "exported_at") > moment + FUTURE_SKEW:
         raise ImportRefused("future", f"the packet says it was exported at {packet['exported_at']}, in the future")
+    if "home" in packet and parse_time(packet["home"]["sealed_at"], "home.sealed_at") > moment + FUTURE_SKEW:
+        raise ImportRefused("future", f"the home block says it was sealed at {packet['home']['sealed_at']}, in the "
+                                      "future")
     return Verified(packet, level, {"schema": SCHEMA_V2, "trust": level, "packet_id": packet["packet_id"],
                                     "origin": dict(packet["origin"]), "target": dict(target),
                                     "integrity": packet["integrity"], "exported_at": packet["exported_at"],
@@ -374,8 +497,17 @@ def _home_restorable(packet: dict, world: World, trust: TrustList | None, ledger
         verify_home_seal(home, trust)
     except TrustRefused as exc:
         return False, f"the home snapshot is not used: {exc}"
-    if ledger.seen("home_snapshot_id", home["snapshot_id"]):
+    latest = ledger.latest_home(home["avatar_id"])
+    if latest is None:
+        return False, ("the home snapshot is not used: this ledger has no record of sealing a snapshot for this avatar "
+                       "(another deployment sealed it, or its record is gone)")
+    if latest.get("snapshot_id", latest.get("home_snapshot_id")) != home["snapshot_id"]:
+        return False, ("the home snapshot is not used: it is not the latest one this world sealed for the avatar (an "
+                       "older snapshot is never restored)")
+    if latest.get("event") != "home_sealed":
         return False, "the home snapshot was already restored once; it is not used again"
+    if any(latest.get(k) != home[k] for k in ("sealed_at", "deployment_id", "key_id")):
+        return False, "the home snapshot is not used: it does not match this world's record of it"
     return True, "restored from the home snapshot"
 
 
@@ -394,6 +526,7 @@ def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Le
     view, level = verified.packet, verified.trust
     profile = world.profile
     with ledger.transaction():
+        ledger.prune(moment)
         if "packet_id" in view and ledger.seen("packet_id", view["packet_id"]):
             raise ImportRefused("replay", f"packet {view['packet_id']} was already imported")
         if "nonce" in view and ledger.seen("nonce", view["nonce"]):
@@ -464,7 +597,7 @@ def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Le
             character["home"] = view["home"]          # carried unread to the next world
 
         vault = {"origin_vault_ref": view["origin_vault_ref"]}
-        if "home" in view:
+        if at_home:                                   # elsewhere the home block is carried, not read
             vault["home_vault_ref"] = view["home"]["origin_vault_ref"]
         report = {**verified.report, "target_world": world.world_id, "profile": profile.profile_id,
                   "returned_home": at_home, "home": home_note, "converted": converted,
@@ -475,7 +608,7 @@ def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Le
                  "origin_world": view["origin"]["world_id"], "trust": level}
         if "packet_id" in view:
             entry.update(packet_id=view["packet_id"], nonce=view["nonce"],
-                         origin_deployment=view["origin"]["deployment_id"])
+                         origin_deployment=view["origin"]["deployment_id"], expires_at=view["expires_at"])
         else:
             entry["legacy_integrity"] = packet["integrity_hash"]
         if at_home:
@@ -484,5 +617,6 @@ def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Le
     return ImportResult(character, suspended, report)
 
 
-__all__ = ["DEFAULT_LIFETIME", "ImportRefused", "ImportResult", "Ledger", "MemoryLedger", "NexusError", "Verified", "World",
-           "check_character", "export_avatar", "import_avatar", "verify_packet", "world_from_manifest"]
+__all__ = ["DEFAULT_LIFETIME", "ImportRefused", "ImportResult", "Ledger", "LedgerIndex", "MemoryLedger", "NexusError",
+           "Verified", "World", "check_character", "export_avatar", "import_avatar", "prune_entries", "verify_packet",
+           "world_from_manifest"]
