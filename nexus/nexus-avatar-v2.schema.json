@@ -2,15 +2,17 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/waterdolphinkiller/the-seed/blob/main/nexus/nexus-avatar-v2.schema.json",
   "title": "The Seed Nexus avatar packet v2",
-  "description": "A signed cross-world avatar packet. Canonical JSON (sorted keys, no whitespace, UTF-8, no NaN/Infinity, integral numbers as integers) of the packet without `signature` is what the ed25519 signature covers; `integrity` is SHA-256 of the canonical packet without `integrity` and `signature`, a damage check and not a proof of origin. See NEXUS_PROTOCOL.md.",
+  "description": "A signed cross-world avatar packet. Canonical JSON (sorted keys, no whitespace, UTF-8, no NaN/Infinity, integral numbers as integers) of the packet without `signature`, after a fixed prefix, is what the ed25519 signature covers; `integrity` is SHA-256 of the canonical packet without `integrity` and `signature`, a damage check and not a proof of origin. See NEXUS_PROTOCOL.md.",
   "type": "object",
   "additionalProperties": false,
   "required": [
     "schema",
     "packet_id",
     "exported_at",
+    "expires_at",
     "nonce",
     "origin",
+    "target",
     "avatar_id",
     "display_name",
     "titles",
@@ -36,7 +38,7 @@
     "expires_at": {
       "type": "string",
       "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
-      "description": "Optional; after it the packet is refused. UTC, whole seconds."
+      "description": "Required; after it the packet is refused. At most 30 days after exported_at (checked by the code: a schema cannot compare two fields). UTC, whole seconds."
     },
     "nonce": {
       "type": "string",
@@ -67,6 +69,24 @@
       },
       "description": "The world and deployment that exported (and signed) the packet."
     },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "world_id"
+      ],
+      "properties": {
+        "world_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$"
+        },
+        "deployment_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$"
+        }
+      },
+      "description": "The one world (and, when named, the one deployment of it) that may import the packet; inside what the signature covers. Any other refuses it (wrong_target)."
+    },
     "avatar_id": {
       "type": "string",
       "pattern": "^[a-z0-9_-]{3,40}$"
@@ -75,7 +95,7 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 48,
-      "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$"
+      "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\\u00ad\\u061c\\u180e\\u200b\\u200e\\u200f\\u2028-\\u202e\\u2060-\\u206f\\ufeff\\ufff9-\\ufffb]*$"
     },
     "titles": {
       "type": "array",
@@ -84,7 +104,7 @@
         "type": "string",
         "minLength": 1,
         "maxLength": 200,
-        "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$"
+        "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\\u00ad\\u061c\\u180e\\u200b\\u200e\\u200f\\u2028-\\u202e\\u2060-\\u206f\\ufeff\\ufff9-\\ufffb]*$"
       }
     },
     "appearance": {
@@ -118,7 +138,7 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 256,
-          "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$",
+          "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\\u00ad\\u061c\\u180e\\u200b\\u200e\\u200f\\u2028-\\u202e\\u2060-\\u206f\\ufeff\\ufff9-\\ufffb]*$",
           "description": "Opaque reference to the full appearance data (not read by Nexus)."
         }
       }
@@ -153,13 +173,13 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 256,
-      "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$",
+      "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\\u00ad\\u061c\\u180e\\u200b\\u200e\\u200f\\u2028-\\u202e\\u2060-\\u206f\\ufeff\\ufff9-\\ufffb]*$",
       "description": "Where the exporting world keeps this avatar's currency and world-exclusive items, which never travel."
     },
     "home": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Sealed by the avatar's home world when it left; carried unread by other worlds; restored only by the home world.",
+      "description": "Sealed by the avatar's home world when it left, and recorded in that deployment's ledger; carried unread by other worlds; restored only by the home world, only while it is the latest snapshot that ledger recorded for the avatar, and once.",
       "required": [
         "world_id",
         "deployment_id",
@@ -195,13 +215,13 @@
         "sealed_at": {
           "type": "string",
           "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
-          "description": "UTC, whole seconds."
+          "description": "UTC, whole seconds; not after the packet's exported_at (5 minutes' skew allowed)."
         },
         "origin_vault_ref": {
           "type": "string",
           "minLength": 1,
           "maxLength": 256,
-          "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$"
+          "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f\\u00ad\\u061c\\u180e\\u200b\\u200e\\u200f\\u2028-\\u202e\\u2060-\\u206f\\ufeff\\ufff9-\\ufffb]*$"
         },
         "native_skills": {
           "type": "object",
@@ -242,11 +262,11 @@
             },
             "value": {
               "type": "string",
-              "pattern": "^[A-Za-z0-9+/]{86}==$",
-              "description": "64-byte ed25519 signature, base64."
+              "pattern": "^[A-Za-z0-9+/]{85}[AQgw]==$",
+              "description": "64-byte ed25519 signature, base64 in its one canonical form (the 4 unused bits zero)."
             }
           },
-          "description": "ed25519 by the home deployment over the canonical home block without `seal`."
+          "description": "ed25519 by the home deployment over the bytes \"the-seed/nexus-avatar/v2 home-seal\" + NUL + the canonical home block without `seal`."
         }
       }
     },
@@ -267,11 +287,11 @@
         },
         "value": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9+/]{86}==$",
-          "description": "64-byte ed25519 signature, base64."
+          "pattern": "^[A-Za-z0-9+/]{85}[AQgw]==$",
+          "description": "64-byte ed25519 signature, base64 in its one canonical form (the 4 unused bits zero)."
         }
       },
-      "description": "ed25519 by origin.deployment_id/key_id over the canonical packet without `signature`. Absent only in development (unsigned) packets."
+      "description": "ed25519 by origin.deployment_id/key_id over the bytes \"the-seed/nexus-avatar/v2 packet\" + NUL + the canonical packet without `signature`. Absent only in development (unsigned) packets."
     }
   }
 }

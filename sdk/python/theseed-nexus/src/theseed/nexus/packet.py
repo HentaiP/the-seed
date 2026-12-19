@@ -4,7 +4,8 @@ legacy.
 `check_packet_v2(packet)` refuses anything the schema would refuse, and more the schema cannot say: keys are exactly the
 schema's (`additionalProperties: false` at every level), every value is in its range, the active and the suspended
 skills share no domain, the whole has a canonical form (`canonical.normalise`), and the home block stays under
-`MAX_HOME_BYTES`, and a text field holds nothing a reader cannot see (`_clean_text`).
+`MAX_HOME_BYTES`, `expires_at` comes after `exported_at` and at most `MAX_LIFETIME` later, and a text field holds
+nothing a reader cannot see (`_clean_text`).
 `integrity_of(packet)` is the SHA-256 of the canonical packet without `integrity` and `signature`: a check that the bytes
 were not damaged, never a proof of where they came from (anyone can recompute it); the proof is the signature
 (`theseed.nexus.trust`). `signing_bytes(packet)` is what the signature covers: `PACKET_SIGNING_PREFIX` and the canonical
@@ -21,7 +22,7 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from theseed.core.text import ALLOWED_FORMAT, bounded_repr, has_visible_text, visible_form
@@ -51,14 +52,16 @@ MAX_NATIVE = 512
 MAX_PROPORTIONS = 32
 MAX_REF_CHARS = 256
 MAX_HOME_BYTES = 65_536
+MAX_LIFETIME = timedelta(days=30)                                   # expires_at - exported_at, at most
 PACKET_SIGNING_PREFIX = b"the-seed/nexus-avatar/v2 packet\x00"
 HOME_SIGNING_PREFIX = b"the-seed/nexus-avatar/v2 home-seal\x00"
 
-PACKET_KEYS = {"schema", "packet_id", "exported_at", "expires_at", "nonce", "origin", "avatar_id", "display_name",
-               "titles", "appearance", "skills", "suspended_skills", "origin_vault_ref", "home", "integrity",
-               "signature"}
-PACKET_REQUIRED = PACKET_KEYS - {"expires_at", "home", "signature"}
+PACKET_KEYS = {"schema", "packet_id", "exported_at", "expires_at", "nonce", "origin", "target", "avatar_id",
+               "display_name", "titles", "appearance", "skills", "suspended_skills", "origin_vault_ref", "home",
+               "integrity", "signature"}
+PACKET_REQUIRED = PACKET_KEYS - {"home", "signature"}
 ORIGIN_KEYS = {"world_id", "deployment_id", "key_id"}
+TARGET_KEYS = {"world_id", "deployment_id"}
 APPEARANCE_KEYS = {"height_cm", "proportions", "appearance_ref"}
 HOME_KEYS = {"world_id", "deployment_id", "key_id", "avatar_id", "snapshot_id", "sealed_at", "origin_vault_ref",
              "native_skills", "native_suspended", "seal"}
@@ -168,6 +171,15 @@ def check_appearance(value: Any, where: str = "appearance") -> dict:
     return value
 
 
+def check_target(value: Any, where: str = "target") -> dict:
+    """The world (and, when named, the deployment) a packet is for."""
+    _exact_keys(value, where, TARGET_KEYS, {"world_id"})
+    _id(value["world_id"], f"{where}.world_id")
+    if "deployment_id" in value:
+        _id(value["deployment_id"], f"{where}.deployment_id")
+    return value
+
+
 def check_home(value: Any, *, require_seal: bool = False) -> dict:
     """A home block: its keys, values and size (what the seal covers is checked by `theseed.nexus.trust`)."""
     required = HOME_KEYS - {"seal"} | ({"seal"} if require_seal else set())
@@ -206,13 +218,17 @@ def check_packet_v2(packet: Any, *, require_signature: bool = False) -> dict:
     if not isinstance(packet["packet_id"], str) or not UUID4_RE.match(packet["packet_id"]):
         raise PacketError("packet_id must be a lowercase UUID4")
     exported = parse_time(packet["exported_at"], "exported_at")
-    if "expires_at" in packet and parse_time(packet["expires_at"], "expires_at") <= exported:
+    expires = parse_time(packet["expires_at"], "expires_at")
+    if expires <= exported:
         raise PacketError("expires_at must come after exported_at")
+    if expires - exported > MAX_LIFETIME:
+        raise PacketError(f"expires_at must be at most {MAX_LIFETIME.days} days after exported_at")
     if not isinstance(packet["nonce"], str) or not NONCE_RE.match(packet["nonce"]):
         raise PacketError("nonce must be 16 to 64 random bytes in base64url (no padding)")
     origin = _exact_keys(packet["origin"], "origin", ORIGIN_KEYS, ORIGIN_KEYS)
     for key in sorted(ORIGIN_KEYS):
         _id(origin[key], f"origin.{key}")
+    check_target(packet["target"])
     if not isinstance(packet["avatar_id"], str) or not AVATAR_ID_RE.match(packet["avatar_id"]):
         raise PacketError("avatar_id must match [a-z0-9_-]{3,40}")
     _clean_text(packet["display_name"], "display_name", DISPLAY_NAME_MAX)

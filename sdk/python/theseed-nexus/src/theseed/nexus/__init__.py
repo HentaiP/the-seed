@@ -21,16 +21,16 @@ The v1 converter stays for the commands and tools that print v1 packets (legacy,
 """
 
 from .convert import WORLD_PROFILES, compute_integrity_hash, convert_avatar, main, run_self_tests
-from .exchange import (ImportRefused, ImportResult, MemoryLedger, NexusError, Verified, World, check_character,
-                       export_avatar, import_avatar, verify_packet, world_from_manifest)
-from .packet import SCHEMA_V1, SCHEMA_V2, PacketError, check_packet_v2, integrity_of
+from .exchange import (DEFAULT_LIFETIME, ImportRefused, ImportResult, MemoryLedger, NexusError, Verified, World,
+                       check_character, export_avatar, import_avatar, verify_packet, world_from_manifest)
+from .packet import MAX_LIFETIME, SCHEMA_V1, SCHEMA_V2, PacketError, check_packet_v2, integrity_of
 from .profiles import Profile, ProfileError, audit_problem, list_profiles, load_domains, load_profile
 from .rules import AvatarError, check_avatar, check_packet, check_target, convert_checked
 from .store import FileLedger, read_key, read_packet, read_trust, read_world, write_key
 from .trust import (DeploymentKey, SigningUnavailable, TrustList, TrustRefused, generate_key, parse_trust_list,
                     signing_available)
 
-__all__ = ["AvatarError", "DeploymentKey", "FileLedger", "ImportRefused", "ImportResult", "MemoryLedger", "NexusError",
+__all__ = ["AvatarError", "DEFAULT_LIFETIME", "MAX_LIFETIME", "DeploymentKey", "FileLedger", "ImportRefused", "ImportResult", "MemoryLedger", "NexusError",
            "PacketError", "Profile", "ProfileError", "SCHEMA_V1", "SCHEMA_V2", "SigningUnavailable", "TrustList",
            "TrustRefused", "Verified", "WORLD_PROFILES", "World", "audit_problem", "check_avatar", "check_character",
            "check_packet", "check_packet_v2", "check_target", "compute_integrity_hash", "convert_avatar",

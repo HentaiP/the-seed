@@ -1,7 +1,7 @@
 """Export and import: an avatar leaves one world as a signed packet and enters another through its profile.
 
     world = world_from_manifest(manifest)                              # a world pack's world-pack.yaml, parsed
-    packet = export_avatar(character, world, key)                      # signed v2 packet
+    packet = export_avatar(character, world, key, target_world="mistweir-example")                 # signed v2 packet
     report = verify_packet(packet, trust)                              # who signed it, and that it is intact
     result = import_avatar(packet, target_world, trust, ledger)        # result.character, result.suspended, result.report
 
@@ -28,9 +28,14 @@ The rules:
   skills and suspended domains with its vault reference. Other worlds carry it unread. Back home, when the home world's
   trust list accepts the seal for that world id, the snapshot is restored (skills and suspended domains as they were
   when it left) instead of converting the domains; a snapshot is restored once (the import ledger records it).
+- A packet is for one world: `target.world_id` (and, when the exporter names it, `target.deployment_id`), inside what
+  the signature covers. Another world, or another deployment than the one named, refuses it (`wrong_target`), so one
+  packet cannot put the avatar into several worlds whose ledgers do not know of each other. It expires: `expires_at` is
+  required, `DEFAULT_LIFETIME` after the export unless asked otherwise, `MAX_LIFETIME` at most.
 - Refused: a packet outside the schema, damaged (integrity), unsigned (unless `allow_unsigned`: development only), signed
-  by a key not on the trust list or not for its world id, with a signature that does not match, expired, exported in the
-  future, already imported (its packet_id or its nonce in the ledger), or into a world that takes no avatars in.
+  by a key not on the trust list or not for its world id, with a signature that does not match, for another world or
+  deployment, expired, exported in the future, already imported (its packet_id or its nonce in the ledger), or into a
+  world that takes no avatars in.
 """
 
 from __future__ import annotations
@@ -46,7 +51,7 @@ from pathlib import Path
 from typing import Any, Iterator, Protocol
 
 from .canonical import CanonicalError, normalise
-from .packet import (AVATAR_ID_RE, DISPLAY_NAME_MAX, LOCAL_SKILL_RE, MAX_DOMAINS, MAX_NATIVE,
+from .packet import (AVATAR_ID_RE, DISPLAY_NAME_MAX, ID_RE, LOCAL_SKILL_RE, MAX_DOMAINS, MAX_LIFETIME, MAX_NATIVE,
                      MAX_REF_CHARS, MAX_TITLE_CHARS, MAX_TITLES, NATIVE_RANGE, SCHEMA_V1, SCHEMA_V2,
                      SKILL_RANGE, DOMAIN_RE, PacketError, _clean_text, _int_map, check_appearance, check_home,
                      check_packet_v2, integrity_of, legacy_view, parse_time, utc_text)
@@ -55,6 +60,7 @@ from .trust import (DeploymentKey, TrustList, TrustRefused, seal_home, sign_pack
                     verify_packet_signature)
 
 FUTURE_SKEW = timedelta(minutes=5)
+DEFAULT_LIFETIME = timedelta(days=7)          # a packet's expires_at, unless the exporter asks for another
 CHARACTER_KEYS = {"avatar_id", "display_name", "titles", "appearance", "appearance_original", "skills",
                   "suspended_skills", "home"}
 NOT_TRANSFERRED = ["currency", "world_exclusive_items"]
@@ -89,7 +95,6 @@ class World:
 def world_from_manifest(manifest: Any, profiles_dir: Path | None = None) -> World:
     """The World of a parsed world-pack.yaml: its `nexus_compatibility.conversion_profile` loaded (ProfileError when it
     cannot be), or NexusError for a manifest without what Nexus needs."""
-    from .packet import ID_RE
     if not isinstance(manifest, dict):
         raise NexusError("world-pack.yaml must be a mapping")
     world_id = manifest.get("world_id")
@@ -136,6 +141,12 @@ class MemoryLedger:
 def _now(now: datetime | None) -> datetime:
     moment = now if now is not None else datetime.now(timezone.utc)
     return moment.astimezone(timezone.utc).replace(microsecond=0)
+
+
+def _target_id(value: Any, where: str) -> str:
+    if not isinstance(value, str) or not ID_RE.match(value):
+        raise NexusError(f"{where} must match [a-z0-9][a-z0-9_.-]{{0,63}}")
+    return value
 
 
 def check_character(character: Any) -> dict:
@@ -188,11 +199,14 @@ def _appearance_out(character: dict) -> dict:
 
 # ------------------------------------------------------------------------------------------------ export
 
-def export_avatar(character: Any, world: World, key: DeploymentKey | None, *, vault_ref: str | None = None,
+def export_avatar(character: Any, world: World, key: DeploymentKey | None, *, target_world: str,
+                  target_deployment: str | None = None, vault_ref: str | None = None,
                   expires_in: timedelta | None = None, now: datetime | None = None,
                   unsigned: bool = False) -> dict:
-    """The v2 packet of `character` leaving `world`, signed by `key` (the deployment's). `unsigned=True` (development
-    only) makes a packet without signature or seal, which a target accepts only in development mode.
+    """The v2 packet of `character` leaving `world` for the world `target_world` (and, when given, its deployment
+    `target_deployment`: then no other deployment of that world takes it), signed by `key` (the deployment's).
+    `unsigned=True` (development only) makes a packet without signature or seal, which a target accepts only in
+    development mode. The packet expires `expires_in` after now (`DEFAULT_LIFETIME` when None; at most `MAX_LIFETIME`).
 
     `vault_ref` is this world's reference to where the avatar's currency and world-exclusive items stay (opaque, at
     most 256 characters; default `<world_id>:<avatar_id>`)."""
@@ -201,6 +215,12 @@ def export_avatar(character: Any, world: World, key: DeploymentKey | None, *, va
         raise NexusError(f"world {world.world_id} does not export avatars (nexus_compatibility.exports_outbound_avatars)")
     if key is None and not unsigned:
         raise NexusError("a deployment key is needed to sign the packet (unsigned packets are for development only)")
+    target: dict[str, str] = {"world_id": _target_id(target_world, "target_world")}
+    if target_deployment is not None:
+        target["deployment_id"] = _target_id(target_deployment, "target_deployment")
+    lifetime = DEFAULT_LIFETIME if expires_in is None else expires_in
+    if not isinstance(lifetime, timedelta) or lifetime <= timedelta(0) or lifetime > MAX_LIFETIME:
+        raise NexusError(f"expires_in must be more than 0 and at most {MAX_LIFETIME.days} days")
     moment = _now(now)
     avatar_id = character["avatar_id"]
     vault = vault_ref if vault_ref is not None else f"{world.world_id}:{avatar_id}"
@@ -238,7 +258,9 @@ def export_avatar(character: Any, world: World, key: DeploymentKey | None, *, va
         "packet_id": str(uuid.uuid4()),
         "exported_at": utc_text(moment),
         "nonce": base64.urlsafe_b64encode(os.urandom(18)).decode("ascii"),
+        "expires_at": utc_text(moment + lifetime),
         "origin": {"world_id": world.world_id, "deployment_id": deployment, "key_id": key_id},
+        "target": target,
         "avatar_id": avatar_id,
         "display_name": character["display_name"],
         "titles": list(character.get("titles", [])),
@@ -248,10 +270,6 @@ def export_avatar(character: Any, world: World, key: DeploymentKey | None, *, va
         "origin_vault_ref": vault,
         "home": home,
     }
-    if expires_in is not None:
-        if expires_in <= timedelta(0):
-            raise NexusError("expires_in must be positive")
-        packet["expires_at"] = utc_text(moment + expires_in)
     packet = normalise(packet)
     packet["integrity"] = integrity_of(packet)
     if key is not None:
@@ -272,9 +290,11 @@ class Verified:
 
 
 def verify_packet(packet: Any, trust: TrustList | None, *, allow_unsigned: bool = False,
+                  world_id: str | None = None, deployment_id: str | None = None,
                   now: datetime | None = None) -> Verified:
-    """Check a packet from outside: its format, its integrity, its signature against `trust`, its times. ImportRefused
-    when it cannot be trusted; SigningUnavailable when a signature needs checking and `cryptography` is missing."""
+    """Check a packet from outside: its format, its integrity, its signature against `trust`, that it is for
+    `world_id` (when given; and for `deployment_id` when the packet names a deployment), its times. ImportRefused when
+    it cannot be trusted; SigningUnavailable when a signature needs checking and `cryptography` is missing."""
     moment = _now(now)
     if isinstance(packet, dict) and packet.get("schema") == SCHEMA_V1:
         if not allow_unsigned:
@@ -303,14 +323,23 @@ def verify_packet(packet: Any, trust: TrustList | None, *, allow_unsigned: bool 
     else:
         raise ImportRefused("unsigned", "the packet is not signed; unsigned packets are accepted only in development "
                                         "mode (--allow-unsigned)")
-    if "expires_at" in packet and parse_time(packet["expires_at"], "expires_at") <= moment:
+    target = packet["target"]
+    if world_id is not None:
+        if target["world_id"] != world_id:
+            raise ImportRefused("wrong_target", f"the packet is for world {target['world_id']}, not {world_id}")
+        if "deployment_id" in target and target["deployment_id"] != deployment_id:
+            raise ImportRefused("wrong_target", f"the packet is for deployment {target['deployment_id']} of world "
+                                                f"{target['world_id']}, " + (f"not {deployment_id}" if deployment_id
+                                                                             else "and this deployment's id was not "
+                                                                                  "given"))
+    if parse_time(packet["expires_at"], "expires_at") <= moment:
         raise ImportRefused("expired", f"the packet expired at {packet['expires_at']}")
     if parse_time(packet["exported_at"], "exported_at") > moment + FUTURE_SKEW:
         raise ImportRefused("future", f"the packet says it was exported at {packet['exported_at']}, in the future")
     return Verified(packet, level, {"schema": SCHEMA_V2, "trust": level, "packet_id": packet["packet_id"],
-                                    "origin": dict(packet["origin"]), "integrity": packet["integrity"],
-                                    "exported_at": packet["exported_at"],
-                                    **({"expires_at": packet["expires_at"]} if "expires_at" in packet else {})})
+                                    "origin": dict(packet["origin"]), "target": dict(target),
+                                    "integrity": packet["integrity"], "exported_at": packet["exported_at"],
+                                    "expires_at": packet["expires_at"]})
 
 
 # ------------------------------------------------------------------------------------------------ import
@@ -351,11 +380,14 @@ def _home_restorable(packet: dict, world: World, trust: TrustList | None, ledger
 
 
 def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Ledger, *,
-                  allow_unsigned: bool = False, now: datetime | None = None) -> ImportResult:
-    """The avatar of `packet` as `world` takes it (see the module docstring), recorded in `ledger`. ImportRefused (with
-    a reason) when it is refused; nothing is recorded then."""
+                  deployment_id: str | None = None, allow_unsigned: bool = False,
+                  now: datetime | None = None) -> ImportResult:
+    """The avatar of `packet` as `world` takes it (see the module docstring), recorded in `ledger`. `deployment_id` is
+    this deployment's id, needed for a packet that names the deployment it is for. ImportRefused (with a reason) when it
+    is refused; nothing is recorded then."""
     moment = _now(now)
-    verified = verify_packet(packet, trust, allow_unsigned=allow_unsigned, now=moment)
+    verified = verify_packet(packet, trust, allow_unsigned=allow_unsigned, world_id=world.world_id,
+                             deployment_id=deployment_id, now=moment)
     if not world.accepts_inbound:
         raise ImportRefused("closed", f"world {world.world_id} takes no avatars in "
                                       "(nexus_compatibility.accepts_inbound_avatars)")
@@ -452,5 +484,5 @@ def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Le
     return ImportResult(character, suspended, report)
 
 
-__all__ = ["ImportRefused", "ImportResult", "Ledger", "MemoryLedger", "NexusError", "Verified", "World",
+__all__ = ["DEFAULT_LIFETIME", "ImportRefused", "ImportResult", "Ledger", "MemoryLedger", "NexusError", "Verified", "World",
            "check_character", "export_avatar", "import_avatar", "verify_packet", "world_from_manifest"]
