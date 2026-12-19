@@ -20,10 +20,13 @@
   (0600, never read by Nexus: evidence for the operator), so the ledger grows with the avatars that ever left, not with
   their trips. A query (`transaction(create=False)`) never makes a ledger: a directory that is not there, or that
   holds no ledger file, is an error, and no lock file is left in it. A query of a ledger file that is there takes the
-  lock, and makes the lock file when it is missing; it never changes the ledger or its archive. The
-  format starts with the first release of v2: a ledger holding a line that is not a record this version writes,
-  exactly (`exchange.check_record`: every field of its kind there and of its type, no other, an `event` this
-  version knows), is refused whole, the line named.
+  lock, and makes the lock file when it is missing; reading never changes the ledger or its archive (a
+  `release_avatar` that succeeds then records its release, as every write does). Every line is read as strictly as a
+  packet (`canonical.parse_json`: no repeated key, UTF-8 only, bounded nesting, no NaN or Infinity) and every record
+  ends with a line feed: a last line without one is refused, never mended on the next append. The format starts
+  with the first release of v2: a ledger holding a line that is not a record this version writes, exactly
+  (`exchange.check_record`: every field of its kind there and of its type, no other, an `event` this version
+  knows), is refused whole, the line named (`_ledger_records`).
 """
 
 from __future__ import annotations
@@ -159,6 +162,52 @@ def read_world(pack_dir, profiles_dir=None) -> World:
         raise NexusError(f"{safe_line(pack_dir)}: {exc}") from None
 
 
+def _ledger_line(line: bytes) -> object:
+    """One line of a ledger file, read as `canonical.parse_json` reads a packet: UTF-8 (strict), one JSON document,
+    no repeated key, no NaN or Infinity, nested no deeper than `MAX_DEPTH`; CanonicalError otherwise."""
+    return parse_json(line, limit=MAX_LEDGER_BYTES)
+
+
+def _ledger_records(raw: bytes) -> list[dict]:
+    """The records of a ledger file's bytes `raw`, every one checked; NexusError (one line, naming the line) when any
+    line is not one: the whole ledger is refused, never read in part.
+
+    - Lines end at a line feed (LF) only: the other breaks `str.splitlines` knows (U+2028, U+0085...) may stand in a
+      record's text. A line holding only blanks is passed over.
+    - Every record a ledger file holds ends with a line feed (`FileLedger._line`). A last line without one is refused,
+      whole or not: whole, the next record appended would be written onto it (two records on one line, a damaged
+      ledger after a write that was said to succeed); not whole, a write was cut off. It is never mended quietly.
+    - Each line is read strictly (`_ledger_line`): a repeated key, bytes that are not UTF-8, nesting deeper than
+      `canonical.MAX_DEPTH`, NaN or Infinity, or anything else that is not one JSON document is a damaged line.
+    - Then each must be a record this version writes, exactly (`exchange.check_record`)."""
+    entries = []
+    lines = raw.split(b"\n")
+    last = len(lines)                     # what follows the last line feed: nothing, in a ledger this version wrote
+    for number, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            entry = _ledger_line(line)
+        except CanonicalError as exc:
+            if number == last:
+                raise NexusError(f"the import ledger's last line ({number}) is unfinished: a write was cut off "
+                                 "(a crash, a full disk) after what it records went out. Nothing is taken until it "
+                                 "is looked at: complete the line (ending it with a line feed), or remove it knowing "
+                                 "that its packet could then be taken once more before it expires") from None
+            raise NexusError(f"the import ledger is damaged at line {number} ({safe_line(str(exc))[:160]}): put "
+                             "that line back as it was (do not delete it: a packet it took could then be taken once "
+                             "more, and an avatar away would no longer be). Nothing is taken from this ledger until "
+                             "then") from None
+        if number == last:
+            raise NexusError(f"the import ledger's last line ({number}) does not end with a line feed, so nothing is "
+                             "taken from it (the next record would be written onto that line): if the line is "
+                             "whole (an editor saved the file without a final line feed, or a write was cut off just "
+                             "before it), end the file with a line feed; if not, complete it")
+        check_record(entry, f"line {number}")             # not one this version writes, exactly: none is read
+        entries.append(entry)
+    return entries
+
+
 class FileLedger:
     """A deployment's ledger in a private directory (see the module docstring). Use `seen`, `latest_home`,
     `presence`, `prune` and `record` inside `transaction()`, which holds the lock and reads and indexes the
@@ -188,25 +237,7 @@ class FileLedger:
                                  "more than a day past (moved, it lets that visitor leave this deployment once more); "
                                  "then try again") from None
             raise NexusError(f"the import ledger cannot be read ({_why(exc)})") from None
-        entries = []
-        # lines end at a line feed only: the other breaks `str.splitlines` knows (U+2028, U+0085...) may stand in a
-        # record's text, and a line split there would read as a damaged ledger
-        lines = raw.decode("utf-8", "replace").split("\n")
-        for number, line in enumerate(lines, 1):
-            if not line.strip():
-                continue
-            try:
-                entry = json.loads(line)
-            except ValueError:
-                if number == len(lines) and not raw.endswith(b"\n"):
-                    raise NexusError(f"the import ledger's last line ({number}) is unfinished: a write was cut off "
-                                     "(a crash, a full disk) after what it records went out. Nothing is taken until "
-                                     "it is looked at: complete the line, or remove it knowing that its packet could "
-                                     "then be taken once more before it expires") from None
-                raise NexusError(f"the import ledger is damaged at line {number}") from None
-            check_record(entry, f"line {number}")         # not one this version writes, exactly: none is read
-            entries.append(entry)
-        return entries
+        return _ledger_records(raw)
 
     @contextlib.contextmanager
     def transaction(self, *, create: bool = True) -> Iterator["FileLedger"]:
@@ -289,13 +320,15 @@ class FileLedger:
             return list(self._live().entries)
 
     def archived(self) -> list[dict]:
-        """The records the ledger archived (`nexus-archive.jsonl`), for an operator or a test; Nexus never reads them,
-        so the operator may move the file away (rotate it) at any time. A line a cut-off write left unfinished is
-        given as `{"unreadable_line": <its number>}`; the lines after it read as usual. A batch that was retried (the
-        archive written, then the ledger not: a full disk, a crash) is in the file twice, in part or whole: every
-        record is given once (the first time it is there; each holds its own times and ids, so two equal lines are
-        one record written twice). NexusError when the archive cannot be read (not private, larger than the ledger's
-        limit: rotate it, or unreadable)."""
+        """The records the ledger archived (`nexus-archive.jsonl`), for an operator or a test; Nexus never reads
+        them, so the operator may move the file away (rotate it) at any time. Lines end at a line feed only, as the
+        ledger's do, and each is read as strictly (`_ledger_line`); one that does not read (a cut-off write left it
+        unfinished; a repeated key, bytes that are not UTF-8...) is given as `{"unreadable_line": <its number>}`,
+        and the lines after it read as usual. Its records are not checked (`check_record`): Nexus never acts on
+        them. A batch that was retried (the archive written, then the ledger not: a full disk, a crash) is in the
+        file twice, in part or whole: every record is given once (the first time it is there; each holds its own
+        times and ids, so two equal lines are one record written twice). NexusError when the archive cannot be read
+        (not private, larger than the ledger's limit: rotate it, or unreadable)."""
         with self.transaction(create=False):
             try:
                 raw = self._root.read_private(ARCHIVE_FILE, limit=MAX_LEDGER_BYTES)  # type: ignore[union-attr]
@@ -311,12 +344,12 @@ class FileLedger:
                 raise NexusError(f"the ledger's archive cannot be read ({_why(exc)})") from None
         records: list[dict] = []
         given: set[str] = set()
-        for number, line in enumerate(raw.decode("utf-8", "replace").splitlines(), 1):
+        for number, line in enumerate(raw.split(b"\n"), 1):
             if not line.strip():
                 continue
             try:
-                record = json.loads(line)
-            except ValueError:
+                record = _ledger_line(line)
+            except CanonicalError:
                 records.append({"unreadable_line": number})
                 continue
             same = json.dumps(record, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
