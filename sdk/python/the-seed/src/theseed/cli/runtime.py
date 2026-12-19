@@ -474,7 +474,8 @@ def _same_directory(a: Path, b: Path) -> bool:
 def run(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
     """The runtime command on parsed arguments (see `build_parser`); `ap.error` reports a usage error."""
     if args.audit:
-        report, code = run_audit(args.audit, args.strict, limits=ValidationLimits())
+        from theseed.nexus.profiles import audit_problem       # each world pack's conversion_profile, checked too
+        report, code = run_audit(args.audit, args.strict, limits=ValidationLimits(), profile_check=audit_problem)
         print(report, file=sys.stderr if code == 2 else sys.stdout)
         return code
     if not args.zone:

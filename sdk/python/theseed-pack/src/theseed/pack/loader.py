@@ -581,6 +581,10 @@ class ValidationSession:
         """`load_yaml` under this run's limits, charged to this run's meter."""
         return load_yaml(text, self.limits, self.meter, refuse_escaped_format)
 
+    def manifests(self) -> list[tuple[str, dict]]:
+        """(path, parsed data) of every manifest this run parsed, in the order they were first parsed."""
+        return [(key, data) for key, (data, _, _) in self._manifests.items()]
+
     def manifest(self, path: Path, errors: list[str], root: Path | None) -> dict:
         """The parsed manifest at `path`; its errors are added to `errors` exactly as parsing it would."""
         key = str(path)

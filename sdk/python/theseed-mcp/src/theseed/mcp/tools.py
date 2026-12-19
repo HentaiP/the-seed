@@ -45,6 +45,7 @@ from theseed.core.text import LISTED_NAMES, NAME_ECHO_CHARS, bounded_repr, descr
 from theseed.fs.access import PackRoot, is_dir_beneath, scan_beneath
 from theseed.fs.scratch import ScratchError, create_scratch, fs_support_problem
 from theseed.nexus import convert as nexus_convert
+from theseed.nexus import profiles as nexus_profiles
 from theseed.nexus import rules as nexus_rules
 from theseed.nexus.rules import (AVATAR_ID_RE, AVATAR_KEYS, AVATAR_REQUIRED, COMBAT_LEVEL_RANGE,  # noqa: F401
                                  DISPLAY_NAME_MAX, HEIGHT_RANGE, INTEGRITY_RE, MAX_SKILL_NAME, MAX_SKILLS,
@@ -740,6 +741,8 @@ class SeedTools:
             self.close()
             raise StartupError(str(exc)) from None
         self.nexus = nexus_convert
+        # every conversion profile read once, now: a request checks a world pack's profile without opening a file
+        self.profile_catalog = nexus_profiles.ProfileCatalog.load()
         self.tools: dict[str, Tool] = self._build_tools()
 
     def close(self) -> None:
@@ -1032,7 +1035,8 @@ class SeedTools:
         except OSError:
             raise ToolError(f"{rel}: not found or not a directory") from None
         with audited:
-            audit = run_audit_report(audited, strict=True, max_zones=MAX_AUDIT_ZONES, limits=LIMITS)
+            audit = run_audit_report(audited, strict=True, max_zones=MAX_AUDIT_ZONES, limits=LIMITS,
+                                     profile_check=self.profile_catalog.audit_problem)
         text = self.scrub(audit.text)
         structured = {"ok": audit.code == 0, "exit_status": audit.code, "report": text}
         # Whether the report will be cut is decided on what is finally serialized (the text appears
