@@ -291,6 +291,32 @@ class FormatNumberTests(unittest.TestCase):
             parse_profile(doc, "winged_fantasy_realm", domains)
 
 
+class DocumentTests(unittest.TestCase):
+    """MINOR: the documents say what v2 carries."""
+
+    def test_the_readmes_name_skills_and_titles(self):
+        for name, words in (("README.md", ("熟練度", "稱號")), ("README.en.md", ("proficienc", "title")),
+                            ("README.ja.md", ("熟練度", "称号"))):
+            text = (REPO / name).read_text(encoding="utf-8")
+            line = next(line for line in text.splitlines() if "Nexus" in line and ("|" in line or "-" in line))
+            with self.subTest(name):
+                for word in words:
+                    self.assertIn(word, text)
+                self.assertNotIn("reputation", line.lower())
+                self.assertNotIn("聲望", line)
+                self.assertNotIn("評判", line)
+
+    def test_the_legacy_script_says_where_v1_targets_come_from(self):
+        head = (REPO / "scripts" / "nexus_convert.py").read_text(encoding="utf-8").split('"""')[1]
+        self.assertNotIn("YAML", head.replace("PyYAML", ""))
+        self.assertIn("WORLD_PROFILES", head)
+
+    def test_the_protocol_ties_returned_to_returned_home(self):
+        text = (REPO / "nexus" / "NEXUS_PROTOCOL.md").read_text(encoding="utf-8")
+        self.assertIn("returned_home: true", text)
+        self.assertIn("home_not_restorable", text)
+
+
 # =============================================================================================== security review 3
 
 @NEEDS_SIGNING

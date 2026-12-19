@@ -335,11 +335,16 @@ it. A boundary that cannot be looked up is always a refusal, never "no fence". `
 `ProfileCatalog`, `audit_problem`: `seed/profiles/`, shipped with the package); signed v2 packets with
 `export_avatar(character, world, key, target_world=..., ledger=...)` (a packet for one world, expiring within 30 days;
 the home snapshot recorded in this deployment's ledger, the avatar away from then on: `ExportRefused` with reason `away`
-until it comes back, `is_away`, `away_status`, `release_avatar`), `verify_packet(packet, trust)`,
-`import_avatar(packet, world, trust, ledger, deployment_id=..., deliver=...)` (`ImportRefused.reason`, `wrong_target`
-included; only the latest home snapshot the ledger recorded is restored, each native skill at max(sealed, carried back
-times the home ratio, rounded half up, capped): `returned_value`, `report["returned"]`; `deliver` hands the result over
-before the import is recorded), the files through `read_world`, `read_key`, `read_trust`, `read_packet`, `write_key`,
+until it comes back, `is_away`, `away_status`, `release_avatar`; a visitor exported with the ledger leaves once per visit,
+reason `departed`; a home block belongs to one deployment, others carry it), `verify_packet(packet, trust)`,
+`import_avatar(packet, world, trust, ledger, deployment_id=..., as_visitor=..., deliver=...)` (`ImportRefused.reason`,
+`wrong_target` and `home_not_restorable` included: a return home that cannot be restored is refused unless
+`as_visitor`, and only `report["returned_home"]` true may overwrite the avatar the home keeps; only the latest home
+snapshot the ledger recorded is restored, each native skill at max(sealed, min(carried back times the home ratio,
+rounded half up, the cap)): `returned_value`, `report["returned"]`; a skill learned away is added only between partner
+worlds (`nexus_compatibility.partners`, `origin.partners` in the signed packet, `partnership`); `report["still_away"]`;
+`deliver` hands the result over before the import is recorded), queries never make a ledger (`transaction(create=False)`),
+the ledger archives what no longer decides anything (`split_entries`, `nexus-archive.jsonl`), the files through `read_world`, `read_key`, `read_trust`, `read_packet`, `write_key`,
 `FileLedger`; signing needs the `sign` extra (`cryptography`) and raises `SigningUnavailable` without it. The legacy
 v1 converter: `convert_checked(avatar, target)` (the rules the MCP tool and `seed nexus --convert` share),
 `check_avatar`, `check_packet`, `AvatarError`; its table `WORLD_PROFILES` is main's, frozen (it reads no profile).

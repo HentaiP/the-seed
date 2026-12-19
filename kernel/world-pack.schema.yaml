@@ -28,3 +28,4 @@ nexus_compatibility:
   conversion_profile: "standard_melee_v1"   # seed/profiles/<id>.yaml; `seed audit --strict` fails when it is missing
   strip_world_exclusive_items: true
   preserve_skill_proficiency_ratio: 0.85
+  # partners: [winged-realm]       # optional: worlds whose avatars bring new skills home when they declare this one too
