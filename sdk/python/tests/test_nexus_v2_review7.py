@@ -263,7 +263,7 @@ class TabInThePathTests(unittest.TestCase):
         command = err.split("`")[1]
         self.assertNotIn("\\t", command)
         self.assertIn("--ledger=DIR", shlex.split(command))
-        self.assertIn("DIR: " + str(world.ledger).replace("\t", "\\t") + ":", err)
+        self.assertIn("DIR: " + json.dumps(str(world.ledger), ensure_ascii=False) + ":", err)
         self.assertIn("type that path in yourself", err)
         argv = [f"--ledger={world.ledger}" if part == "--ledger=DIR" else part for part in shlex.split(command)]
         code, out, err = seed(*argv[1:])
