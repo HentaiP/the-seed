@@ -24,8 +24,8 @@ each refusal an `AvatarError`.
 
 from .convert import WORLD_PROFILES, compute_integrity_hash, convert_avatar, main, run_self_tests, world_profiles
 from .exchange import (DEFAULT_LIFETIME, ExportRefused, ImportRefused, ImportResult, MemoryLedger, NexusError, Verified,
-                       World, away_status, check_character, export_avatar, import_avatar, is_away, release_avatar,
-                       returned_value, verify_packet, world_from_manifest)
+                       World, away_status, check_character, export_avatar, import_avatar, is_away, packet_still_valid,
+                       release_avatar, returned_value, verify_packet, world_from_manifest)
 from .packet import MAX_LIFETIME, SCHEMA_V1, SCHEMA_V2, PacketError, check_packet_v2, integrity_of
 from .profiles import Profile, ProfileError, audit_problem, list_profiles, load_domains, load_profile
 from .rules import AvatarError, check_avatar, check_packet, check_target, convert_checked
@@ -39,7 +39,8 @@ __all__ = ["AvatarError", "DEFAULT_LIFETIME", "DeploymentKey", "ExportRefused", 
            "Verified", "WORLD_PROFILES", "World", "audit_problem", "away_status", "check_avatar", "check_character",
            "check_packet", "check_packet_v2", "check_target", "compute_integrity_hash", "convert_avatar",
            "convert_checked", "export_avatar", "generate_key", "import_avatar", "integrity_of", "is_away",
-           "list_profiles", "load_domains", "load_profile", "main", "parse_trust_list", "read_key",
+           "list_profiles", "load_domains", "load_profile", "main", "packet_still_valid", "parse_trust_list",
+           "read_key",
            "read_packet", "read_trust", "read_world", "release_avatar", "returned_value", "run_self_tests",
            "signing_available",
            "verify_packet", "world_from_manifest", "world_profiles", "write_key"]
