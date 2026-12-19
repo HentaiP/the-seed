@@ -1,6 +1,6 @@
 # The Seed SDK（Python）
 
-`kernel/runtime/` 與 `scripts/` 的參考實作，拆成十一個各自獨立的套件（distribution），共用 `theseed` 命名空間（PEP 420：`src/theseed/` 底下沒有 `__init__.py`）。只依賴標準函式庫與 PyYAML，需要 Python 3.11+。全部套件同一個版號（現在是 `0.1.0`）。
+`kernel/runtime/` 與 `scripts/` 的參考實作，拆成十一個各自獨立的套件（distribution），共用 `theseed` 命名空間（PEP 420：`src/theseed/` 底下沒有 `__init__.py`）。只依賴標準函式庫與 PyYAML，需要 Python 3.11+；唯一的選用依賴是 `theseed-nexus[sign]`（`cryptography`，Seed Nexus 的簽章與驗章，沒裝時這些路徑一律失敗並說明）。全部套件同一個版號（現在是 `0.1.0`）。
 
 給 AI 代理（與人）的完整操作說明在 [`kernel/skills/the-seed-kernel/SKILL.md`](../../kernel/skills/the-seed-kernel/SKILL.md)（世界包格式、驗證訊息、回合引擎、模型設定、記憶與存檔、MCP、伺服器、貢獻規則；`tests/test_skill_docs.py` 對照程式檢查它）。
 
@@ -27,7 +27,7 @@
 | `theseed-memory` | `theseed.memory` | NPC 記憶：事件（來源封閉集合：親眼所見〔只有引擎確認的事〕、敘事〔模型寫的場面，重要度最多 4，永不成為核心事實〕、有人說過、推論、作者設定）、召回（關鍵字 BM25 × 世界時間衰減 × 重要度；選填的向量與決策篩選）、日終整理（規則版；模型版只有介面）、Tier 政策；`InMemoryStore` 與 `SqliteStore`（存檔裡每位 NPC 一個目錄，VENDOR 的放在它的區域底下 `memory/zones/<zone_id>/<npc_id>/`，換個區域重開存檔也不會讀到別區的同名 NPC；每位 NPC 的事件編號來自它自己的計數檔 `next_id`，絕不從文字推算；`events.jsonl` 是唯一的依據；搜尋索引不在存檔裡，由帳本在記憶體中建出；每位 NPC 的變更都在它的鎖底下進行） |
 | `theseed-session` | `theseed.session` | 回合引擎：規劃者 → 守門 → 敘事者 → 守門 → 提交；`Session.act()` 回傳 `TurnResult`（含 `world_snapshot`），`Session.preview()` 回傳一回合請求的預覽（不呼叫模型，與實際送出的差在哪裡見下）；給了記憶庫就記錄、召回、日終整理（規劃者從不看記憶，記憶出錯不擋回合）；`theseed.session.save` 是存檔格式 v1（`world.json`） |
 | `theseed-probe` | `theseed.probe` | 知識邊界抽樣檢查 |
-| `theseed-nexus` | `theseed.nexus` | Seed Nexus 跨世界化身轉換；輸入規則（`check_avatar`、`check_packet`、`convert_checked`）MCP 工具與命令列共用 |
+| `theseed-nexus` | `theseed.nexus` | Seed Nexus 跨世界角色交換（[`nexus/NEXUS_PROTOCOL.md`](../../nexus/NEXUS_PROTOCOL.md)）：轉換設定是資料（`seed/profiles/`，套件內附複本；`ProfileCatalog`、`audit_problem` 供稽核用）、簽章的 v2 封包（`export_avatar`、`verify_packet`、`import_avatar`；ed25519 信任清單、匯入紀錄防重放、原世界快照）、舊版 v1 轉換器與它的輸入規則（`check_avatar`、`check_packet`、`convert_checked`，MCP 工具與命令列共用） |
 | `theseed-mcp` | `theseed.mcp` | MCP：`theseed.mcp.tools`（工具本身，不含傳輸層）與 `theseed.mcp.stdio`（JSON-RPC 與行程訊號） |
 | `the-seed` | `theseed.cli` | 總包：以 `==` 依賴以上全部，提供 `seed` 與 `seed-mcp` 指令 |
 
@@ -137,8 +137,12 @@ seed play <zone> ... --memory saves/one --decision-endpoint <完整 URL> --decis
 seed play <zone> ... --save saves/one --accept-pack-change    # 世界包在存檔後改過：列出改了哪些檔，確認後才接著玩
 seed preview <zone> ... --memory saves/one             # 這個存檔下一回合請求的預覽，含 NPC 的記憶區塊；只讀：不建目錄、不寫檔、不記錄、不整理
 seed probe <zone> --pack-root <pack> --dry-run
-seed nexus --test
-seed nexus --convert avatar.json --target ballistic_frontier  # 與 MCP 的 nexus_convert 同一套輸入規則
+seed nexus keygen --keys keys/ --deployment mw-main --world mistweir-example > trust.yaml   # 私鑰 0600，只印公鑰
+seed nexus export character.json --pack <pack> --key keys/<key_id>.key > packet.json      # 簽章的 v2 封包
+seed nexus verify packet.json --trust trust.yaml
+seed nexus import packet.json --pack <target pack> --trust trust.yaml --ledger state/      # 結束碼 1：封包被拒絕
+seed nexus --test                                     # 舊版 v1 轉換器
+seed nexus --convert avatar.json --target ballistic_frontier  # 舊版 v1；與 MCP 的 nexus_convert 同一套輸入規則
 seed-mcp --root kernel/runtime/examples/mistweir
 seed-mcp --root <pack> --checkout <the-seed 的 clone>          # 不是從 checkout 安裝時，指定範本與規格的來源
 ```

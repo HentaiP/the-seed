@@ -33,7 +33,7 @@ core ◄── fs ◄── pack ◄── world ◄── session ◄── pro
   ▲                 ▲                 ▲  ▲
   ├── llm ──────────┼─────────────────┘  │
   ├── memory ──(fs)─┼────────────────────┘
-  ├── nexus         │
+  ├── nexus ──(pack)┤
   └── mcp ──────────┴── (pack, nexus)
 cli (the-seed) → every package
 ```
@@ -331,5 +331,10 @@ calls). A report's `boundary` is a directory path, or a `theseed.fs.reports.Boun
 identity of the directory the open `PackRoot` holds: from its descriptor, its handle on Windows, or on the fallback
 what it was when it was opened, never what its path names later; a closed root refuses); the walk is fenced by that
 identity, and `write_report` refuses (`UnsafeReportPath`) when the path the root was opened from no longer names
-it. A boundary that cannot be looked up is always a refusal, never "no fence". `theseed.nexus`: `convert_checked(avatar, target)` (the rules the MCP tool and `seed nexus --convert` share),
+it. A boundary that cannot be looked up is always a refusal, never "no fence". `theseed.nexus` (nexus/NEXUS_PROTOCOL.md): conversion profiles are data (`load_profile`, `load_domains`,
+`ProfileCatalog`, `audit_problem`: `seed/profiles/`, shipped with the package); signed v2 packets with
+`export_avatar(character, world, key)`, `verify_packet(packet, trust)`, `import_avatar(packet, world, trust, ledger)`
+(`ImportRefused.reason`), the files through `read_world`, `read_key`, `read_trust`, `read_packet`, `write_key`,
+`FileLedger`; signing needs the `sign` extra (`cryptography`) and raises `SigningUnavailable` without it. The legacy
+v1 converter: `convert_checked(avatar, target)` (the rules the MCP tool and `seed nexus --convert` share),
 `check_avatar`, `check_packet`, `AvatarError`.

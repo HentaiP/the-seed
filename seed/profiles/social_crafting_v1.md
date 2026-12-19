@@ -5,6 +5,10 @@
 - Date: 2026-12-15
 - Scope: seed/profiles/
 
+> Since Seed Nexus v2 the YAML follows the conversion-profile format (`nexus_profile: 1`, see
+> `nexus/NEXUS_PROTOCOL.md`): the 0.85 ratio, the cap and "world-exclusive items stay" below are its
+> `skills.default_ratio`, `skills.cap` and `transfer`; magic is suspended; the currency block is kept as information.
+
 ## 1. Motivation
 Townplace (World-Pack #2) declares conversion_profile social_crafting_v1.
 The profile needs an upstream definition so cross-world conversion has

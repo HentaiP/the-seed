@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/waterdolphinkiller/the-seed/blob/main/nexus/character-conversion.schema.json",
-  "title": "The Seed Nexus Cross-World Character Packet v1.0",
+  "title": "The Seed Nexus Cross-World Character Packet v1.0 (legacy: unsigned; see nexus-avatar-v2.schema.json)",
   "type": "object",
   "required": [
     "schema",
