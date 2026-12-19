@@ -15,8 +15,10 @@
 - `FileLedger(directory)` is a deployment's ledger: what it imported and the home snapshots it sealed,
   `nexus-imports.jsonl` (one JSON object per line, 0600) in a private directory, read, indexed and appended under an
   exclusive lock (`nexus-imports.lock`), so two imports (or an import and an export) at once cannot both take the same
-  packet or the same snapshot. What `exchange.prune_entries` drops is dropped by rewriting the file atomically under the
-  same lock, so it does not grow until the size limit stops every import.
+  packet or the same snapshot. What `exchange.split_entries` no longer needs is dropped by rewriting the file atomically
+  under the same lock; the records of snapshots and departures among it are first appended to `nexus-archive.jsonl`
+  (0600, never read by Nexus: evidence for the operator), so the ledger grows with the avatars that ever left, not with
+  their trips. A query (`transaction(create=False)`) never makes the directory: one that is not there is an error.
 """
 
 from __future__ import annotations
@@ -37,7 +39,7 @@ from theseed.pack.loader import ValidationSession, parse_manifest
 from theseed.pack.yaml_loader import load_yaml
 
 from .canonical import MAX_PACKET_BYTES, CanonicalError, parse_json
-from .exchange import LedgerIndex, NexusError, World, prune_entries, world_from_manifest
+from .exchange import LedgerIndex, NexusError, World, split_entries, world_from_manifest
 from .profiles import ProfileError
 from .trust import DeploymentKey, NexusTrustError, TrustList, key_from_file_bytes, parse_trust_list
 
@@ -46,6 +48,7 @@ MAX_TRUST_BYTES = 1_048_576
 MAX_LEDGER_BYTES = 67_108_864
 LEDGER_FILE = "nexus-imports.jsonl"
 LEDGER_LOCK = "nexus-imports.lock"
+ARCHIVE_FILE = "nexus-archive.jsonl"
 
 
 def _why(exc: OSError) -> str:
@@ -151,14 +154,16 @@ def read_world(pack_dir, profiles_dir=None) -> World:
 
 
 class FileLedger:
-    """A deployment's ledger in a private directory (see the module docstring). Use `seen`, `latest_home`, `prune` and
-    `record` inside `transaction()`, which holds the lock and reads and indexes the entries once."""
+    """A deployment's ledger in a private directory (see the module docstring). Use `seen`, `latest_home`,
+    `latest_presence`, `prune` and `record` inside `transaction()`, which holds the lock and reads and indexes the
+    entries once."""
 
     def __init__(self, directory):
         self.directory = directory
         self._root: SaveRoot | None = None
         self._index: LedgerIndex | None = None
         self._rewrite = False
+        self._archive: list[dict] = []
 
     def _load(self, root: SaveRoot) -> list[dict]:
         try:
@@ -170,9 +175,10 @@ class FileLedger:
         except OSError as exc:
             if exc.errno == errno.EFBIG:
                 raise NexusError(f"the import ledger is larger than {MAX_LEDGER_BYTES >> 20} MiB, so no import or "
-                                 "home export is taken (it is not read in part): move the lines of imports whose "
-                                 "packets expired more than a day ago to an archive, keep every other line, and try "
-                                 "again") from None
+                                 "export is taken (it is not read in part): move to an archive only lines that "
+                                 "carry neither \"event\" nor \"home_snapshot_id\" and whose expires_at is more than "
+                                 "a day past; never move a line that carries either (they decide which snapshot may "
+                                 "still be restored, once), then try again") from None
             raise NexusError(f"the import ledger cannot be read ({_why(exc)})") from None
         entries = []
         lines = raw.decode("utf-8", "replace").splitlines()
@@ -193,19 +199,25 @@ class FileLedger:
         return entries
 
     @contextlib.contextmanager
-    def transaction(self) -> Iterator["FileLedger"]:
+    def transaction(self, *, create: bool = True) -> Iterator["FileLedger"]:
+        """The ledger locked, read and indexed. `create=False` (a query) never makes the directory: NexusError when it
+        is not there, so a mistyped path is never read as an empty ledger."""
         try:
-            root = SaveRoot.open(self.directory, create=True)
+            root = SaveRoot.open(self.directory, create=create)
+        except FileNotFoundError:
+            raise NexusError(f"{safe_line(self.directory)}: there is no ledger directory there (a query never makes "
+                             "one): name the directory this deployment's imports and exports use") from None
         except OSError as exc:
             raise NexusError(f"{safe_line(self.directory)}: the ledger directory cannot be opened ({_why(exc)})") \
                 from None
         with root:
             with root.lock(LEDGER_LOCK):
                 self._root, self._index, self._rewrite = root, LedgerIndex(self._load(root)), False
+                self._archive = []
                 try:
                     yield self
                 finally:
-                    self._root, self._index, self._rewrite = None, None, False
+                    self._root, self._index, self._rewrite, self._archive = None, None, False, []
 
     def _live(self) -> LedgerIndex:
         if self._root is None or self._index is None:
@@ -218,12 +230,17 @@ class FileLedger:
     def latest_home(self, avatar_id: str) -> dict | None:
         return self._live().latest_home(avatar_id)
 
+    def latest_presence(self, avatar_id: str) -> dict | None:
+        return self._live().latest_presence(avatar_id)
+
     def prune(self, moment: datetime) -> None:
-        """Drop what `exchange.prune_entries` drops; the file is rewritten (atomically) by the next `record`."""
+        """Drop what `exchange.split_entries` no longer needs; the next `record` appends what it archives to
+        `nexus-archive.jsonl` and then rewrites the ledger (atomically)."""
         index = self._live()
-        kept = prune_entries(index.entries, moment)
+        kept, archived = split_entries(index.entries, moment)
         if len(kept) != len(index.entries):
             self._index, self._rewrite = LedgerIndex(kept), True
+            self._archive.extend(archived)
 
     @staticmethod
     def _line(entry: dict) -> bytes:
@@ -233,6 +250,9 @@ class FileLedger:
         index, root = self._live(), self._root
         entry = dict(entry)
         if self._rewrite:
+            if self._archive:          # archived first: a crash in between leaves a record in both, never in neither
+                root.append(ARCHIVE_FILE, b"".join(self._line(e) for e in self._archive))  # type: ignore[union-attr]
+                self._archive = []
             root.write_atomic(LEDGER_FILE, b"".join(self._line(e) for e in [*index.entries, entry]))  # type: ignore[union-attr]
             self._rewrite = False
         else:
@@ -242,3 +262,12 @@ class FileLedger:
     def entries(self) -> list[dict]:
         with self.transaction():
             return list(self._live().entries)
+
+    def archived(self) -> list[dict]:
+        """The records the ledger archived (`nexus-archive.jsonl`), for an operator or a test; Nexus never reads them."""
+        with self.transaction(create=False):
+            try:
+                raw = self._root.read_private(ARCHIVE_FILE, limit=MAX_LEDGER_BYTES)  # type: ignore[union-attr]
+            except FileNotFoundError:
+                return []
+        return [json.loads(line) for line in raw.decode("utf-8").splitlines() if line.strip()]
