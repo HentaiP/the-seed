@@ -343,7 +343,7 @@ class KeygenQuotingTests(unittest.TestCase):
         self.assertEqual(code, 3, err)
         command = err.split("`")[1]
         argv = shlex.split(command)
-        self.assertEqual(argv, ["seed", "nexus", "trust-entry", "--key", str(keys / "k1.key"), "--world",
+        self.assertEqual(argv, ["seed", "nexus", "trust-entry", f"--key={keys / 'k1.key'}", "--world",
                                 "mistweir-example"])
         code, out, err = seed(*argv[1:])
         self.assertEqual(code, 0, err)
