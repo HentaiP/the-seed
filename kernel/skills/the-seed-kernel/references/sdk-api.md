@@ -336,8 +336,8 @@ it. A boundary that cannot be looked up is always a refusal, never "no fence". `
 `export_avatar(character, world, key, target_world=..., ledger=...)` (a packet for one world, expiring within 30 days;
 the home snapshot recorded in this deployment's ledger, the avatar away from then on: `ExportRefused` with reason `away`
 until it comes back, `is_away`, `away_status`, `release_avatar(ledger, avatar_id, deployment_id=..., packet_id=None)`
-(it undoes only what that deployment recorded), `pending_export`; a visitor exported with the ledger leaves once per
-visit, reason `departed`; a character no packet could carry, reason `unexportable`; a home block belongs to one deployment, others carry it, and a character carrying its own
+(it undoes only what that deployment recorded), `pending_export`; a visitor exported with the ledger leaves each
+deployment once per visit (another deployment taking it in does not end that deployment's visit), reason `departed`; a character no packet could carry, reason `unexportable`; a home block belongs to one deployment, others carry it, and a character carrying its own
 deployment's block (a copy imported `as_visitor`, marked `imported_as_visitor`) leaves as a visitor, never sealing
 a new snapshot), `verify_packet(packet, trust)`,
 `import_avatar(packet, world, trust, ledger, deployment_id=..., as_visitor=..., deliver=...)` (`ImportRefused.reason`,
