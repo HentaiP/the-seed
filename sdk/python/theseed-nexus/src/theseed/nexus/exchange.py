@@ -489,6 +489,12 @@ def export_avatar(character: Any, world: World, key: DeploymentKey | None, *, ta
     `vault_ref` is this world's reference to where the avatar's currency and world-exclusive items stay (opaque, at
     most 256 characters; default `<world_id>:<avatar_id>`)."""
     character = check_character(character)
+    try:
+        _leaves_again(character, world)
+    except NexusError as exc:
+        raise ExportRefused("unexportable", f"avatar {character['avatar_id']} cannot leave world {world.world_id}: "
+                                            f"{exc}; it leaves once fewer of its skills map to domains (this world's "
+                                            "profile, or the avatar's skills, changed)") from None
     if not world.exports_outbound:
         raise NexusError(f"world {world.world_id} does not export avatars (nexus_compatibility.exports_outbound_avatars)")
     if key is None and not unsigned:
@@ -1100,12 +1106,21 @@ def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Le
             character["home"] = view["home"]          # carried unread to the next world
         if visitor_at_home:
             character[VISITOR_COPY] = True            # never sealed over the avatar this world keeps
+        warnings: list[str] = []
         try:
             check_character(character)
-            _leaves_again(character, world)
+            if not at_home:                           # a restore is never refused for what a later export needs
+                _leaves_again(character, world)
         except NexusError as exc:
-            raise ImportRefused("unexportable", f"imported here, avatar {view['avatar_id']} could never leave again "
-                                                f"({exc}), so it is not taken") from None
+            raise ImportRefused("unexportable", f"imported here, avatar {view['avatar_id']} could never leave "
+                                                f"again ({exc}), so it is not taken") from None
+        if at_home:
+            try:
+                _leaves_again(character, world)
+            except NexusError as exc:
+                warnings.append(f"restored at home, but avatar {view['avatar_id']} cannot leave again as it is "
+                                f"({exc}): its next export is refused (unexportable) until fewer of its skills map "
+                                "to domains")
 
         vault = {"origin_vault_ref": view["origin_vault_ref"]}
         if at_home:                                   # elsewhere the home block is carried, not read
@@ -1113,7 +1128,7 @@ def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Le
         still_away = not at_home and _away(ledger.latest_home(view["avatar_id"])) is not None
         report = {**verified.report, "target_world": world.world_id, "profile": profile.profile_id,
                   "returned_home": at_home, "home": home_note, "imported_as_visitor": visitor_at_home,
-                  "still_away": still_away, "converted": converted,
+                  "still_away": still_away, "warnings": warnings, "converted": converted,
                   **({"returned": returned} if returned is not None else {}),
                   "suspended": newly_suspended, "appearance_clamped": clamped, "vault": vault,
                   "not_transferred": list(NOT_TRANSFERRED), "imported_at": utc_text(moment)}
