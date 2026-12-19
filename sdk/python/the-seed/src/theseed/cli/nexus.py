@@ -390,6 +390,8 @@ def _import(args, parser) -> int:
             raise AfterTheFact(exc, "the character printed above was NOT recorded: do not use it, and import the "
                                     "packet again once this is fixed") from None
         raise
+    for warning in result.report.get("warnings", []):
+        _say(f"seed nexus import: warning: {warning}")
     return 0
 
 
