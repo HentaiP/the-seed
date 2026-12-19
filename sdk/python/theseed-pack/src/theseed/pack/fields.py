@@ -62,7 +62,7 @@ MANIFEST_SPEC = {
                 "currency_name": _txt, "skill_proficiency_cap": lambda v: _is_int(v, 1)},
     "nexus_compatibility": {"accepts_inbound_avatars": _is_bool, "exports_outbound_avatars": _is_bool,
                             "conversion_profile": _txt, "strip_world_exclusive_items": _is_bool,
-                            "preserve_skill_proficiency_ratio": _is_num},
+                            "preserve_skill_proficiency_ratio": _is_num, "partners": _strs},
 }
 ZONE_README_SPEC = {
     "zone_id": _txt, "name": _txt, "en_name": _txt, "tier": lambda v: _is_int(v, 1),

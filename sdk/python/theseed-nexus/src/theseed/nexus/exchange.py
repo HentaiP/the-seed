@@ -52,6 +52,12 @@ The rules:
   world that signed the packet coming home computed that progress: a home that trusts a key takes what the key's
   world says the avatar learned, within its own profile's ratios and cap. The report lists, for every skill, the
   snapshot, the converted and the adopted value (`report["returned"]`).
+- New skills come home only between partners: a domain the avatar took up away and has no native skill for is added
+  (times the home ratio, rounded half up, at most the cap) only when the home world declares the world that signed the
+  packet a partner (`nexus_compatibility.partners`) and that world declares the home world a partner inside the
+  signed packet (`origin.partners`, which the exporter takes from its own world pack). Otherwise, and for a domain the
+  home profile suspends, does not know, does not map or closes (`returns: false`), it is listed in `not_taken` with
+  the reason.
 - Refused: a packet outside the schema, damaged (integrity), unsigned (unless `allow_unsigned`: development only), signed
   by a key not on the trust list or not for its world id, with a signature that does not match, for another world or
   deployment, expired, exported in the future, already imported (its packet_id or its nonce in the ledger), or into a
@@ -78,7 +84,7 @@ from typing import Any, Callable, Iterator, Protocol
 
 from .canonical import CanonicalError, normalise
 from .packet import (AVATAR_ID_RE, DISPLAY_NAME_MAX, EARLIEST, ID_RE, LATEST, LOCAL_SKILL_RE, MAX_DOMAINS,
-                     MAX_LIFETIME, MAX_NATIVE,
+                     MAX_LIFETIME, MAX_NATIVE, MAX_PARTNERS,
                      MAX_REF_CHARS, MAX_TITLE_CHARS, MAX_TITLES, NATIVE_RANGE, SCHEMA_V1, SCHEMA_V2,
                      SKILL_RANGE, DOMAIN_RE, PacketError, _clean_text, _int_map, check_appearance, check_home,
                      check_packet_v2, integrity_of, legacy_view, parse_time, utc_text)
@@ -127,6 +133,7 @@ class World:
     magic_none: bool = False
     accepts_inbound: bool = True
     exports_outbound: bool = True
+    partners: frozenset[str] = frozenset()    # the worlds it declares partners: new skills come home from them
 
     def extra_suspended_categories(self) -> frozenset[str]:
         return frozenset({"magic"}) if self.magic_none else frozenset()
@@ -143,10 +150,26 @@ def world_from_manifest(manifest: Any, profiles_dir: Path | None = None) -> Worl
     nexus = manifest.get("nexus_compatibility")
     if not isinstance(nexus, dict) or "conversion_profile" not in nexus:
         raise NexusError("world-pack.yaml: nexus_compatibility.conversion_profile is required to exchange avatars")
+    partners = check_partners(nexus.get("partners", []), world_id, "world-pack.yaml: nexus_compatibility.partners")
     profile = load_profile(nexus["conversion_profile"], profiles_dir)
     ruleset = manifest.get("ruleset") if isinstance(manifest.get("ruleset"), dict) else {}
     return World(world_id, profile, ruleset.get("magic_system") == "none",
-                 nexus.get("accepts_inbound_avatars") is not False, nexus.get("exports_outbound_avatars") is not False)
+                 nexus.get("accepts_inbound_avatars") is not False, nexus.get("exports_outbound_avatars") is not False,
+                 frozenset(partners))
+
+
+def check_partners(value: Any, world_id: str, where: str) -> list[str]:
+    """A world's partner declaration: a list of at most `MAX_PARTNERS` other world ids, none twice (NexusError)."""
+    if not isinstance(value, list) or len(value) > MAX_PARTNERS:
+        raise NexusError(f"{where} must be a list of at most {MAX_PARTNERS} world ids")
+    for item in value:
+        if not isinstance(item, str) or not ID_RE.match(item):
+            raise NexusError(f"{where}: every entry must match [a-z0-9][a-z0-9_.-]{{0,63}}")
+    if len(set(value)) != len(value):
+        raise NexusError(f"{where} names a world twice")
+    if world_id in value:
+        raise NexusError(f"{where} names the world itself ({world_id})")
+    return list(value)
 
 
 # ------------------------------------------------------------------------------------------------ the import ledger
@@ -424,6 +447,8 @@ def export_avatar(character: Any, world: World, key: DeploymentKey | None, *, ta
     imported here again (`departed`); a signed export of a visitor records its departure. Without a ledger a visitor's
     export is not limited: the save layer must then take the visitor out of play itself.
 
+    The packet's `origin.partners` is the world's partner declaration (`World.partners`), signed with the packet.
+
     `vault_ref` is this world's reference to where the avatar's currency and world-exclusive items stay (opaque, at
     most 256 characters; default `<world_id>:<avatar_id>`)."""
     character = check_character(character)
@@ -479,7 +504,8 @@ def export_avatar(character: Any, world: World, key: DeploymentKey | None, *, ta
         "exported_at": utc_text(moment),
         "nonce": base64.urlsafe_b64encode(os.urandom(18)).decode("ascii"),
         "expires_at": utc_text(moment + lifetime),
-        "origin": {"world_id": world.world_id, "deployment_id": deployment, "key_id": key_id},
+        "origin": {"world_id": world.world_id, "deployment_id": deployment, "key_id": key_id,
+                   **({"partners": sorted(world.partners)} if world.partners else {})},
         "target": target,
         "avatar_id": avatar_id,
         "display_name": character["display_name"],
@@ -694,15 +720,42 @@ def returned_value(carried: int, ratio: float, cap: int) -> int:
     return _ratio(carried, ratio, cap)
 
 
-def _restore_home(home: dict, view: dict, world: World) -> tuple[dict, dict, dict]:
+def partnership(world: World, origin: dict, signed: bool) -> dict:
+    """Whether `world` (an avatar's home) and the world that signed the packet bringing it home (`origin`, the packet's)
+    declare each other partners: the home in its world pack (`World.partners`), the other inside the signed packet
+    (`origin.partners`). New skills come home only when both do and the packet is signed by a trusted key."""
+    other = origin["world_id"]
+    home_declares = other in world.partners
+    origin_declares = world.world_id in origin.get("partners", [])
+    mutual = signed and home_declares and origin_declares
+    if mutual:
+        why = f"{world.world_id} and {other} declare each other partners: new skills come home"
+    elif not signed:
+        why = "the packet is not signed: no new skill comes home"
+    elif home_declares:
+        why = (f"this world declares {other} a partner, but the packet {other} signed does not declare this world "
+               "(origin.partners): no new skill comes home")
+    elif origin_declares:
+        why = (f"{other} declares this world a partner, but this world does not declare {other} "
+               "(nexus_compatibility.partners): no new skill comes home")
+    else:
+        why = f"{world.world_id} and {other} are not partners: no new skill comes home"
+    return {"origin_world": other, "home_declares": home_declares, "origin_declares": origin_declares,
+            "mutual": mutual, "note": why}
+
+
+def _restore_home(home: dict, view: dict, world: World, signed: bool) -> tuple[dict, dict, dict]:
     """The native skills and suspended domains an avatar is restored with at home, and the report of each.
 
     Each native skill takes max(its sealed value, `returned_value` of its domain as the packet carries it back
     active), when the home profile lets that domain return (`returns`, default true) and still maps it to that skill;
     the cap bounds only what comes back, never the sealed value. A native skill with no domain, a domain the packet
     carries suspended or not at all, and every domain suspended at home keep their sealed value: a suspended skill
-    did not grow while away. A domain the avatar took up away but has no native skill for is not added; the report
-    lists it (`not_taken`)."""
+    did not grow while away.
+
+    A domain the avatar took up away but has no native skill for is added only between partners (`partnership`):
+    at `returned_value`, when the home profile knows the domain, does not suspend it, maps it to a skill the snapshot
+    does not hold and lets it return. Every other one is listed in `not_taken` with the reason."""
     profile = world.profile
     extra = world.extra_suspended_categories()
     carried = view["skills"]
@@ -731,8 +784,36 @@ def _restore_home(home: dict, view: dict, world: World) -> tuple[dict, dict, dic
         rows[local] = row
     suspended = {d: {"snapshot": v, "adopted": v, "note": "suspended at home: restored as sealed"}
                  for d, v in sorted(home["native_suspended"].items())}
-    not_taken = {d: v for d, v in sorted(carried.items()) if d not in used}
-    report = {"skills": rows, "suspended": suspended, "not_taken": not_taken}
+    partners = partnership(world, view["origin"], signed)
+    added: dict[str, dict] = {}
+    not_taken: dict[str, dict] = {}
+    for domain, value in sorted(carried.items()):
+        if domain in used:
+            continue
+        target = profile.local_for(domain)
+        if not partners["mutual"]:
+            why = partners["note"]
+        elif domain in home["native_suspended"]:
+            why = "held suspended at home: a suspended skill does not grow away"
+        elif profile.domains is not None and domain not in profile.domains.domains:
+            why = "not a domain this world's profile knows"
+        elif profile.suspends(domain, extra):
+            why = "suspended in this world"
+        elif target is None:
+            why = "no skill of this world takes it"
+        elif not profile.returns(domain):
+            why = "this world's profile takes no progress back in this domain (returns: false)"
+        elif target[0] in skills:
+            why = f"this world's skill {target[0]} comes back from the snapshot (its own domain), not from this one"
+        elif len(skills) >= MAX_NATIVE:
+            why = f"the avatar already holds {MAX_NATIVE} skills, the most a character may hold"
+        else:
+            local, ratio = target
+            skills[local] = returned_value(value, ratio, profile.cap)
+            added[local] = {"domain": domain, "carried": value, "converted": skills[local], "adopted": skills[local]}
+            continue
+        not_taken[domain] = {"carried": value, "note": why}
+    report = {"skills": rows, "suspended": suspended, "added": added, "not_taken": not_taken, "partners": partners}
     return skills, dict(home["native_suspended"]), report
 
 
@@ -839,7 +920,7 @@ def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Le
         newly_suspended: dict[str, str] = {}
         returned: dict | None = None
         if at_home:
-            skills, suspended, returned = _restore_home(view["home"], view, world)
+            skills, suspended, returned = _restore_home(view["home"], view, world, level == "signed")
         else:
             skills, suspended = {}, {}
             extra = world.extra_suspended_categories()
@@ -926,4 +1007,5 @@ def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Le
 
 __all__ = ["DECIMAL_CONTEXT", "DEFAULT_LIFETIME", "ExportRefused", "ImportRefused", "ImportResult", "Ledger",
            "LedgerIndex", "MemoryLedger", "NexusError", "Verified", "World", "away_status", "check_character",
-           "export_avatar", "import_avatar", "is_away", "packet_still_valid", "prune_entries", "release_avatar", "split_entries", "verify_packet", "world_from_manifest"]
+           "check_partners", "export_avatar", "import_avatar", "is_away", "packet_still_valid", "partnership",
+           "prune_entries", "release_avatar", "split_entries", "verify_packet", "world_from_manifest"]
