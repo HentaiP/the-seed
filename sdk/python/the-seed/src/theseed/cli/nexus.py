@@ -29,9 +29,12 @@ refused leaves both as they were. For either, a directory that is not there, or 
 nothing is made in it; on a ledger that is there they take its lock (making the lock file when it is missing). Every
 command that reads a ledger refuses it whole (exit status 2, one line naming the line) when a line does not read
 strictly (one JSON object, ending with a line feed: a repeated key, bytes that are not UTF-8, nesting too deep, NaN
-or Infinity, a last line without its line feed) or is not a record this version writes, exactly: a field missing, of
-the wrong type or unknown, or an `event` this version does not know (the message says what to do: a newer version
-may have written it; an unreleased development version of v2 did; or the ledger was edited or damaged). `verify`
+or Infinity, a vertical tab or any other control character outside JSON's white space, a last line without its line
+feed) or is not a record this version writes, exactly: a field missing, of the wrong type or unknown, or an `event`
+this version does not know (the message says what to do: a newer version may have written it; an unreleased
+development version of v2 did; or the ledger was edited or damaged). A write that would make the ledger larger than it
+may be read (64 MiB) is refused (exit status 2, one line saying which lines may move), every file as it was; an import
+is refused so before it prints anything. `verify`
 prints what was checked; `import` prints the converted character and the report, then records the import in the
 ledger directory; `--deployment` (this deployment's id, the one its key was made for) is required. An avatar at home
 here whose snapshot cannot be restored is refused (`home_not_restorable`) unless `--as-visitor` (the copy is marked
@@ -281,7 +284,8 @@ def add_subcommands(parser: argparse.ArgumentParser) -> None:
                                    "still valid, a world may still import it: the avatar is then there as well as "
                                    "here (a note says so). Exit 2 when this deployment recorded nothing to release, "
                                    "or DIR holds no ledger (nothing is made there; on a ledger, only its lock file when it "
-                                   "is missing). A release that succeeds appends its record to the ledger (and may "
+                                   "is missing), or the ledger has no room for its record (it would be larger than it "
+                                   "may be read, 64 MiB). A release that succeeds appends its record to the ledger (and may "
                                    "archive what no longer decides anything); one that is refused changes nothing. "
                                    + EXIT_HELP)
     p.add_argument("avatar_id", metavar="AVATAR_ID")
