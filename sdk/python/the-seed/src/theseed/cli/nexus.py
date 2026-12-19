@@ -1,15 +1,17 @@
 """`seed nexus keygen | export | verify | import`: signed avatar exchange (the-seed/nexus-avatar/v2) on the command line.
 
     seed nexus keygen --keys DIR --deployment ID --world WORLD_ID [--world ...] [--key-id ID]
-    seed nexus export CHARACTER.json --pack PACK_DIR (--key KEY_FILE | --unsigned) [--vault-ref REF] [--expires-in HOURS]
-    seed nexus verify PACKET.json [--trust TRUST.yaml] [--allow-unsigned]
-    seed nexus import PACKET.json --pack PACK_DIR --ledger DIR [--trust TRUST.yaml] [--allow-unsigned]
+    seed nexus export CHARACTER.json --pack PACK_DIR --target-world WORLD_ID [--target-deployment ID]
+                      (--key KEY_FILE | --unsigned) [--vault-ref REF] [--expires-in HOURS]
+    seed nexus verify PACKET.json [--trust TRUST.yaml] [--world WORLD_ID [--deployment ID]] [--allow-unsigned]
+    seed nexus import PACKET.json --pack PACK_DIR --ledger DIR [--deployment ID] [--trust TRUST.yaml] [--allow-unsigned]
 
 `keygen` writes the private key to `DIR/<key_id>.key` (0600, the directory 0700; an existing key is never overwritten)
 and prints, on standard output, the trust-list entry a target world adds (the public key only; the private key is never
-printed). `export` prints the signed packet; `verify` prints what was checked; `import` prints the converted character
+printed). `export` prints the signed packet, for the one world (and, when named, the one deployment) that may import
+it, valid for `--expires-in` hours (default 168, at most 720); `verify` prints what was checked; `import` prints the converted character
 and the report, and records the import in the ledger directory. Exit status: 0 done, 1 the packet was refused (not
-trusted, damaged, expired, replayed...), 2 anything else (bad arguments or files, no `cryptography` to sign or verify
+trusted, damaged, for another world, expired, replayed...), 2 anything else (bad arguments or files, no `cryptography` to sign or verify
 with). `--unsigned` and `--allow-unsigned` are for development only.
 
 The older `seed nexus --test | --demo | --convert` print legacy v1 packets (see `theseed.nexus.convert`).
@@ -31,13 +33,17 @@ def _id(value: str) -> str:
     return value
 
 
+MAX_HOURS = 24 * 30
+DEFAULT_HOURS = 24 * 7
+
+
 def _hours(value: str) -> float:
     try:
         hours = float(value)
     except ValueError:
         raise argparse.ArgumentTypeError("must be a number of hours") from None
-    if not 0 < hours <= 24 * 366:
-        raise argparse.ArgumentTypeError("must be more than 0 and at most a year")
+    if not 0 < hours <= MAX_HOURS:                  # NaN fails this too
+        raise argparse.ArgumentTypeError(f"must be more than 0 and at most {MAX_HOURS} (30 days)")
     return hours
 
 
@@ -59,10 +65,15 @@ def add_subcommands(parser: argparse.ArgumentParser) -> None:
                                    "the-seed/nexus-avatar/v2 packet, printed on standard output.")
     p.add_argument("character", type=Path, metavar="CHARACTER_JSON")
     p.add_argument("--pack", type=Path, required=True, metavar="DIR", help="the world pack it leaves")
+    p.add_argument("--target-world", type=_id, required=True, metavar="WORLD_ID",
+                   help="the one world that may import the packet")
+    p.add_argument("--target-deployment", type=_id, metavar="ID",
+                   help="the one deployment of that world that may import it (default: any of its deployments)")
     p.add_argument("--key", type=Path, metavar="KEY_FILE", help="this deployment's key (from keygen)")
     p.add_argument("--unsigned", action="store_true", help="development only: no signature")
     p.add_argument("--vault-ref", metavar="REF", help="where this world keeps the avatar's currency and items")
-    p.add_argument("--expires-in", type=_hours, metavar="HOURS", help="the packet is refused after this many hours")
+    p.add_argument("--expires-in", type=_hours, default=DEFAULT_HOURS, metavar="HOURS",
+                   help=f"the packet is refused after this many hours (default {DEFAULT_HOURS}, at most {MAX_HOURS})")
     p.add_argument("--profiles", type=Path, metavar="DIR", help=argparse.SUPPRESS)
     p.set_defaults(nexus_handler=_export, nexus_parser=p)
 
@@ -71,6 +82,9 @@ def add_subcommands(parser: argparse.ArgumentParser) -> None:
                                    "trust list, expiry. Exit 0 trusted, 1 refused, 2 error.")
     p.add_argument("packet", type=Path, metavar="PACKET_JSON")
     p.add_argument("--trust", type=Path, metavar="TRUST_YAML", help="the trust list (public keys and their worlds)")
+    p.add_argument("--world", type=_id, metavar="WORLD_ID", help="refuse the packet unless it is for this world")
+    p.add_argument("--deployment", type=_id, metavar="ID",
+                   help="with --world: this deployment's id, for a packet that names its deployment")
     p.add_argument("--allow-unsigned", action="store_true", help="development only: accept unsigned and v1 packets")
     p.set_defaults(nexus_handler=_verify, nexus_parser=p)
 
@@ -82,6 +96,8 @@ def add_subcommands(parser: argparse.ArgumentParser) -> None:
     p.add_argument("--trust", type=Path, metavar="TRUST_YAML", help="the trust list (public keys and their worlds)")
     p.add_argument("--ledger", type=Path, required=True, metavar="DIR",
                    help="private directory of this world's import ledger (made 0700)")
+    p.add_argument("--deployment", type=_id, metavar="ID",
+                   help="this deployment's id (needed for a packet that names the deployment it is for)")
     p.add_argument("--allow-unsigned", action="store_true", help="development only: accept unsigned and v1 packets")
     p.add_argument("--profiles", type=Path, metavar="DIR", help=argparse.SUPPRESS)
     p.set_defaults(nexus_handler=_import, nexus_parser=p)
@@ -144,9 +160,10 @@ def _export(args, parser) -> int:
     world = read_world(args.pack, args.profiles)
     character = read_json_object(args.character, "the character")
     key = read_key(args.key) if args.key is not None else None
-    expires = timedelta(hours=args.expires_in) if args.expires_in is not None else None
-    _print_json(export_avatar(character, world, key, vault_ref=args.vault_ref, expires_in=expires,
-                              unsigned=args.unsigned))
+    packet = export_avatar(character, world, key, target_world=args.target_world,
+                           target_deployment=args.target_deployment, vault_ref=args.vault_ref,
+                           expires_in=timedelta(hours=args.expires_in), unsigned=args.unsigned)
+    _print_json(packet)
     return 0
 
 
@@ -154,7 +171,10 @@ def _verify(args, parser) -> int:
     from theseed.nexus import read_packet, read_trust, verify_packet
     packet = read_packet(args.packet)
     trust = read_trust(args.trust) if args.trust is not None else None
-    _print_json(verify_packet(packet, trust, allow_unsigned=args.allow_unsigned).report)
+    if args.deployment is not None and args.world is None:
+        parser.error("--deployment needs --world")
+    _print_json(verify_packet(packet, trust, allow_unsigned=args.allow_unsigned, world_id=args.world,
+                              deployment_id=args.deployment).report)
     return 0
 
 
@@ -163,6 +183,7 @@ def _import(args, parser) -> int:
     world = read_world(args.pack, args.profiles)
     packet = read_packet(args.packet)
     trust = read_trust(args.trust) if args.trust is not None else None
-    result = import_avatar(packet, world, trust, FileLedger(args.ledger), allow_unsigned=args.allow_unsigned)
+    result = import_avatar(packet, world, trust, FileLedger(args.ledger), deployment_id=args.deployment,
+                           allow_unsigned=args.allow_unsigned)
     _print_json({"character": result.character, "report": result.report})
     return 0
