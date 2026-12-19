@@ -105,6 +105,8 @@ from decimal import ROUND_HALF_UP, Context, Decimal, DivisionByZero, InvalidOper
 from pathlib import Path
 from typing import Any, Callable, Iterator, Protocol
 
+from theseed.core.text import bounded_repr, describe_names, safe_line
+
 from .canonical import CanonicalError, normalise
 from .packet import (AVATAR_ID_RE, DISPLAY_NAME_MAX, EARLIEST, ID_RE, LATEST, LOCAL_SKILL_RE, MAX_DOMAINS,
                      MAX_LIFETIME, MAX_NATIVE, MAX_PARTNERS,
@@ -283,7 +285,6 @@ def record_kind(entry: dict) -> str:
 def _record_problem(entry: Any) -> tuple[str, str] | None:
     """What makes `entry` a record this version does not read, and what the operator does about it; None when it is
     one of `RECORD_FIELDS` exactly."""
-    from theseed.core.text import bounded_repr, describe_names, safe_line
     if not isinstance(entry, dict):
         return "is not a record (a JSON object)", "the ledger is damaged there: put that line back as it was. " \
                                                   "Nothing is taken from this ledger until then"
@@ -411,10 +412,17 @@ def split_entries(entries: list[dict], moment: datetime) -> tuple[list[dict], li
     So the ledger holds one home record per avatar that ever left, one departure per avatar and deployment that sent
     it on (its latest), plus the imports of the last month. Every entry is checked first (`check_record`): one this
     version does not write, exactly, refuses them all, and nothing is split."""
+    for number, entry in enumerate(entries, 1):
+        check_record(entry, f"record {number}")
+    return _split_checked(entries, moment)
+
+
+def _split_checked(entries: list[dict], moment: datetime) -> tuple[list[dict], list[dict]]:
+    """`split_entries` of entries `check_record` passed already (a ledger's, checked as it was read): each record is
+    checked once a transaction, not once for every step that reads it."""
     latest_home: dict[str, int] = {}
     latest_presence: dict[tuple[str, str], int] = {}
     for number, entry in enumerate(entries):
-        check_record(entry, f"record {number + 1}")
         if _home_event(entry):
             latest_home[entry["avatar_id"]] = number
         if _presence_event(entry):
@@ -464,6 +472,15 @@ class LedgerIndex:
         for entry in entries:
             self.add(entry)
 
+    @classmethod
+    def _of_checked(cls, entries: list[dict]) -> "LedgerIndex":
+        """The index of entries `check_record` passed already (a ledger's, checked as it was read, or what
+        `_split_checked` kept of them): not checked again."""
+        index = cls([])
+        for entry in entries:
+            index.add(entry)
+        return index
+
     def add(self, entry: dict) -> None:
         """Index `entry`, a record `check_record` passed: every field read here is one its kind always holds."""
         self.entries.append(entry)
@@ -508,7 +525,7 @@ class MemoryLedger:
     @contextlib.contextmanager
     def transaction(self, *, create: bool = True) -> Iterator["MemoryLedger"]:
         with self._lock:
-            self._index = LedgerIndex(self.entries)
+            self._index = LedgerIndex(self.entries)        # checked: a test may have put anything in `entries`
             try:
                 yield self
             finally:
@@ -532,11 +549,11 @@ class MemoryLedger:
         return self._live().presence(avatar_id)
 
     def prune(self, moment: datetime) -> None:
-        self._live()
-        kept, archived = split_entries(self.entries, moment)
+        self._live()                                       # the transaction checked every entry
+        kept, archived = _split_checked(self.entries, moment)
         self.entries[:] = kept
         self.archived.extend(archived)
-        self._index = LedgerIndex(self.entries)
+        self._index = LedgerIndex._of_checked(self.entries)
 
     def record(self, entry: dict) -> None:
         index = self._live()
