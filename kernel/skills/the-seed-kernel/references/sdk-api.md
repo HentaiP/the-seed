@@ -336,10 +336,14 @@ it. A boundary that cannot be looked up is always a refusal, never "no fence". `
 `export_avatar(character, world, key, target_world=..., ledger=...)` (a packet for one world, expiring within 30 days;
 the home snapshot recorded in this deployment's ledger, the avatar away from then on: `ExportRefused` with reason `away`
 until it comes back, `is_away`, `away_status`, `release_avatar`; a visitor exported with the ledger leaves once per visit,
-reason `departed`; a home block belongs to one deployment, others carry it), `verify_packet(packet, trust)`,
+reason `departed`; a home block belongs to one deployment, others carry it, and a character carrying its own
+deployment's block (a copy imported `as_visitor`, marked `imported_as_visitor`) leaves as a visitor, never sealing
+a new snapshot), `verify_packet(packet, trust)`,
 `import_avatar(packet, world, trust, ledger, deployment_id=..., as_visitor=..., deliver=...)` (`ImportRefused.reason`,
-`wrong_target` and `home_not_restorable` included: a return home that cannot be restored is refused unless
-`as_visitor`, and only `report["returned_home"]` true may overwrite the avatar the home keeps; only the latest home
+`wrong_target`, `home_not_restorable` and `unexportable` included: a return home that cannot be restored is refused
+unless `as_visitor`; a snapshot is restored only by the deployment that sealed it (`deployment_id`; required on a
+ledger several deployments share, `report["deployment_checked"]` false without it); a character the next export would
+refuse is not imported; and only `report["returned_home"]` true may overwrite the avatar the home keeps; only the latest home
 snapshot the ledger recorded is restored, each native skill at max(sealed, min(carried back times the home ratio,
 rounded half up, the cap)): `returned_value`, `report["returned"]`; a skill learned away is added only between partner
 worlds (`nexus_compatibility.partners`, `origin.partners` in the signed packet, `partnership`); `report["still_away"]`;
