@@ -120,8 +120,26 @@ def add_subcommands(parser: argparse.ArgumentParser) -> None:
     p.set_defaults(nexus_handler=_import, nexus_parser=p)
 
 
+class AfterTheFact(Exception):
+    """A system error that came after something was already done or printed: `note` says what the operator must do."""
+
+    def __init__(self, cause: BaseException, note: str):
+        super().__init__(str(cause))
+        self.cause, self.note = cause, note
+
+
+def _system_line(exc: BaseException) -> str:
+    from theseed.core.text import safe_line
+    if isinstance(exc, OSError):
+        where = f"{safe_line(exc.filename)}: " if getattr(exc, "filename", None) else ""
+        return where + safe_line(exc.strerror or str(exc) or type(exc).__name__)
+    return safe_line(f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__)
+
+
 def run(args, parser) -> int:
-    """Run the chosen subcommand: its errors become one line on standard error and an exit status."""
+    """Run the chosen subcommand: its errors become one line on standard error and an exit status. Whatever else goes
+    wrong (a lock not obtained, a full disk, a closed output, an output that cannot hold the text, anything unforeseen)
+    is a system error: one line, exit 3, never a traceback."""
     from theseed.core.text import safe_line
     from theseed.nexus import ImportRefused, NexusError, ProfileError, SigningUnavailable
     name = f"seed nexus {args.nexus_action}"
@@ -136,18 +154,38 @@ def run(args, parser) -> int:
     except (NexusError, ProfileError) as exc:
         print(f"{name}: {safe_line(exc)}", file=sys.stderr)
         return 2
-    except OSError as exc:              # a lock not obtained, a disk full, a closed output...: a line, not a traceback
-        where = f"{safe_line(exc.filename)}: " if getattr(exc, "filename", None) else ""
-        why = exc.strerror or str(exc) or type(exc).__name__
-        try:
-            print(f"{name}: system error: {where}{safe_line(why)}", file=sys.stderr)
-        except OSError:
-            pass
+    except AfterTheFact as exc:
+        _say(f"{name}: system error: {_system_line(exc.cause)}; {exc.note}")
+        return EXIT_SYSTEM
+    except Exception as exc:            # noqa: BLE001 - a line, not a traceback (and never the "refused" status 1)
+        _say(f"{name}: system error: {_system_line(exc)}")
         return EXIT_SYSTEM
 
 
+def _say(line: str) -> None:
+    """One line on standard error, if it can still be written."""
+    try:
+        print(line, file=sys.stderr)
+    except Exception:                   # noqa: BLE001 - nowhere left to say it
+        pass
+
+
+def _json_text(value) -> str:
+    """`value` as the commands print it, already encoded-checked for standard output: an output that cannot hold a
+    character fails here, before anything is printed or recorded."""
+    text = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    text.encode(encoding)               # UnicodeEncodeError: a system error, nothing written
+    return text
+
+
+def _write_out(text: str) -> None:
+    sys.stdout.write(text)
+    sys.stdout.flush()
+
+
 def _print_json(value) -> None:
-    print(json.dumps(value, ensure_ascii=False, indent=2))
+    _write_out(_json_text(value))
 
 
 def trust_entry_text(key, world_ids) -> str:
@@ -197,7 +235,13 @@ def _export(args, parser) -> int:
     packet = export_avatar(character, world, key, target_world=args.target_world,
                            target_deployment=args.target_deployment, ledger=ledger, vault_ref=args.vault_ref,
                            expires_in=timedelta(hours=args.expires_in), unsigned=args.unsigned)
-    _print_json(packet)
+    try:
+        _write_out(_json_text(packet))
+    except Exception as exc:            # noqa: BLE001
+        if "home" in packet and packet["home"].get("world_id") == world.world_id and "signature" in packet:
+            raise AfterTheFact(exc, "the packet was not delivered, but the home snapshot it carries is recorded: "
+                                    "export again (the new snapshot supersedes it)") from None
+        raise
     return 0
 
 
@@ -207,8 +251,12 @@ def _verify(args, parser) -> int:
     trust = read_trust(args.trust) if args.trust is not None else None
     if args.deployment is not None and args.world is None:
         parser.error("--deployment needs --world")
-    _print_json(verify_packet(packet, trust, allow_unsigned=args.allow_unsigned, world_id=args.world,
-                              deployment_id=args.deployment).report)
+    report = verify_packet(packet, trust, allow_unsigned=args.allow_unsigned, world_id=args.world,
+                           deployment_id=args.deployment).report
+    _print_json(report)
+    if not report.get("target_checked", False):
+        print("seed nexus verify: note: the target was not compared with any world (give --world to compare it)",
+              file=sys.stderr)
     return 0
 
 
@@ -217,7 +265,18 @@ def _import(args, parser) -> int:
     world = read_world(args.pack, args.profiles)
     packet = read_packet(args.packet)
     trust = read_trust(args.trust) if args.trust is not None else None
-    result = import_avatar(packet, world, trust, FileLedger(args.ledger), deployment_id=args.deployment,
-                           allow_unsigned=args.allow_unsigned)
-    _print_json({"character": result.character, "report": result.report})
+    delivered = []
+
+    def deliver(result) -> None:        # printed first; recorded only once it was (exchange.import_avatar)
+        _write_out(_json_text({"character": result.character, "report": result.report}))
+        delivered.append(True)
+
+    try:
+        import_avatar(packet, world, trust, FileLedger(args.ledger), deployment_id=args.deployment,
+                      allow_unsigned=args.allow_unsigned, deliver=deliver)
+    except Exception as exc:            # noqa: BLE001
+        if delivered:
+            raise AfterTheFact(exc, "the character printed above was NOT recorded: do not use it, and import the "
+                                    "packet again once this is fixed") from None
+        raise
     return 0

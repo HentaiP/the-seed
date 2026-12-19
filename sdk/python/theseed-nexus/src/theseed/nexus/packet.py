@@ -54,6 +54,9 @@ MAX_REF_CHARS = 256
 MAX_HOME_BYTES = 65_536
 MAX_LIFETIME = timedelta(days=30)                                   # expires_at - exported_at, at most
 SEAL_SKEW = timedelta(minutes=5)                                     # home.sealed_at may be this much after exported_at
+EARLIEST = datetime(2000, 1, 1, tzinfo=timezone.utc)                # the times a packet may hold, both ends included
+LATEST = datetime(9000, 12, 31, 23, 59, 59, tzinfo=timezone.utc)    # (years away from datetime's 9999 limit)
+MAX_MARK_RUN = 8                                                     # combining marks one character may carry in a row
 PACKET_SIGNING_PREFIX = b"the-seed/nexus-avatar/v2 packet\x00"
 HOME_SIGNING_PREFIX = b"the-seed/nexus-avatar/v2 home-seal\x00"
 
@@ -78,35 +81,57 @@ def utc_text(moment: datetime) -> str:
 
 
 def parse_time(value: Any, where: str) -> datetime:
+    """A packet time, `YYYY-MM-DDTHH:MM:SSZ`, between `EARLIEST` and `LATEST` (PacketError otherwise): every sum a
+    check makes with it (a lifetime, a skew, the ledger's grace) then stays inside what a datetime can hold."""
     if not isinstance(value, str) or not TIME_RE.match(value):
         raise PacketError(f"{where} must be a UTC time YYYY-MM-DDTHH:MM:SSZ")
     try:
-        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        moment = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
     except ValueError:
         raise PacketError(f"{where} is not a valid time") from None
+    if not EARLIEST <= moment <= LATEST:
+        raise PacketError(f"{where} must lie between {utc_text(EARLIEST)} and {utc_text(LATEST)}")
+    return moment
 
 
 def _hidden(ch: str) -> bool:
     """A code point a packet's text may not hold: a control character (C0, DEL, C1), a line or paragraph separator
     (U+2028, U+2029), a format character (bidi overrides and isolates, zero-width spaces, the BOM, soft hyphen...: category
-    Cf) or another code point that renders as nothing (`theseed.core.text.visible_form`). The two joiners (ZWNJ, ZWJ),
-    which emoji sequences and several scripts need, are the exception the whole SDK makes (`ALLOWED_FORMAT`)."""
+    Cf), a private-use code point (Co: it looks like whatever a font makes of it), an unassigned code point or a
+    noncharacter such as U+FFFF (Cn, by the Unicode version of the running Python), or another code point that renders as
+    nothing (`theseed.core.text.visible_form`). The two joiners (ZWNJ, ZWJ), which emoji sequences and several scripts
+    need, are the exception the whole SDK makes (`ALLOWED_FORMAT`)."""
     if ch.isascii():
         return ord(ch) < 0x20 or ch == "\x7f"
     if ch in ALLOWED_FORMAT:
         return False
-    return unicodedata.category(ch) in ("Cc", "Zl", "Zp") or not visible_form(ch)
+    return unicodedata.category(ch) in ("Cc", "Zl", "Zp", "Co", "Cn") or not visible_form(ch)
+
+
+def _longest_mark_run(value: str) -> int:
+    longest = run = 0
+    for ch in value:
+        run = run + 1 if unicodedata.category(ch) in ("Mn", "Me") else 0
+        longest = max(longest, run)
+    return longest
 
 
 def _clean_text(value: Any, where: str, limit: int, *, allow_empty: bool = False) -> str:
+    """`value` when it is a text a reader sees as it is: no hidden code point (`_hidden`), no white space at either end
+    ("Alice" and "Alice " would look the same), and at most `MAX_MARK_RUN` combining marks in a row (marks stacked
+    without end draw over the text around them); else PacketError."""
     if not isinstance(value, str) or (not allow_empty and not has_visible_text(value)):
         raise PacketError(f"{where} must be a non-empty text")
     if len(value) > limit:
         raise PacketError(f"{where} must be at most {limit} characters")
     bad = sorted({f"U+{ord(ch):04X}" for ch in value if _hidden(ch)})
     if bad:
-        raise PacketError(f"{where} must hold no control, bidi, zero-width or other invisible characters "
-                          f"({', '.join(bad[:4])})")
+        raise PacketError(f"{where} must hold no control, bidi, zero-width, private-use, unassigned or other invisible "
+                          f"characters ({', '.join(bad[:4])})")
+    if value != value.strip():
+        raise PacketError(f"{where} must not begin or end with white space")
+    if _longest_mark_run(value) > MAX_MARK_RUN:
+        raise PacketError(f"{where} must not stack more than {MAX_MARK_RUN} combining marks on one character")
     return value
 
 
@@ -218,7 +243,7 @@ def check_packet_v2(packet: Any, *, require_signature: bool = False) -> dict:
         raise PacketError(f"schema must be {SCHEMA_V2}")
     if not isinstance(packet["packet_id"], str) or not UUID4_RE.match(packet["packet_id"]):
         raise PacketError("packet_id must be a lowercase UUID4")
-    exported = parse_time(packet["exported_at"], "exported_at")
+    exported = parse_time(packet["exported_at"], "exported_at")     # bounded: the sums below cannot overflow
     expires = parse_time(packet["expires_at"], "expires_at")
     if expires <= exported:
         raise PacketError("expires_at must come after exported_at")

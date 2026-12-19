@@ -56,10 +56,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
-from typing import Any, Iterator, Protocol
+from typing import Any, Callable, Iterator, Protocol
 
 from .canonical import CanonicalError, normalise
-from .packet import (AVATAR_ID_RE, DISPLAY_NAME_MAX, ID_RE, LOCAL_SKILL_RE, MAX_DOMAINS, MAX_LIFETIME, MAX_NATIVE,
+from .packet import (AVATAR_ID_RE, DISPLAY_NAME_MAX, EARLIEST, ID_RE, LATEST, LOCAL_SKILL_RE, MAX_DOMAINS,
+                     MAX_LIFETIME, MAX_NATIVE,
                      MAX_REF_CHARS, MAX_TITLE_CHARS, MAX_TITLES, NATIVE_RANGE, SCHEMA_V1, SCHEMA_V2,
                      SKILL_RANGE, DOMAIN_RE, PacketError, _clean_text, _int_map, check_appearance, check_home,
                      check_packet_v2, integrity_of, legacy_view, parse_time, utc_text)
@@ -141,6 +142,13 @@ def _home_event(entry: dict) -> bool:
                                                          or isinstance(entry.get("home_snapshot_id"), str))
 
 
+def _kept_for_good(entry: dict) -> bool:
+    """A record the ledger never forgets: an import that restored a home snapshot, or a release. They say who used
+    or gave up each snapshot (the evidence an operator needs if another trusted world used one up first), they are
+    as few as the avatars' trips, and no outside packet can add one."""
+    return isinstance(entry.get("home_snapshot_id"), str) or entry.get("event") == "home_released"
+
+
 def _expired_long_ago(entry: dict, moment: datetime) -> bool:
     value = entry.get("expires_at")
     if not isinstance(value, str):
@@ -155,7 +163,8 @@ def prune_entries(entries: list[dict], moment: datetime) -> list[dict]:
     """`entries` without what can no longer change a decision at `moment`: an import whose packet expired more than
     `PRUNE_GRACE` ago (verify refuses that packet as expired before the ledger is looked at), and a sealed snapshot a
     newer home event of the same avatar superseded. The latest home event of every avatar is always kept, so a
-    restored snapshot stays restored and the newest sealed one stays the only one restorable."""
+    restored snapshot stays restored and the newest sealed one stays the only one restorable; so is every restore and
+    every release (`_kept_for_good`), whatever came after it."""
     latest: dict[str, int] = {}
     for number, entry in enumerate(entries):
         if _home_event(entry):
@@ -163,7 +172,7 @@ def prune_entries(entries: list[dict], moment: datetime) -> list[dict]:
     keep = set(latest.values())
     out = []
     for number, entry in enumerate(entries):
-        if number in keep:
+        if number in keep or _kept_for_good(entry):
             out.append(entry)
         elif entry.get("event") == "home_sealed" or _expired_long_ago(entry, moment):
             continue
@@ -249,7 +258,10 @@ def _now(now: datetime | None) -> datetime:
         now = datetime.now(timezone.utc)
     elif not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
         raise NexusError("now must be a datetime with a time zone (for instance datetime.now(timezone.utc))")
-    return now.astimezone(timezone.utc).replace(microsecond=0)
+    moment = now.astimezone(timezone.utc).replace(microsecond=0)
+    if not EARLIEST <= moment <= LATEST:
+        raise NexusError(f"now must lie between {utc_text(EARLIEST)} and {utc_text(LATEST)}")
+    return moment
 
 
 def _target_id(value: Any, where: str) -> str:
@@ -418,8 +430,9 @@ def verify_packet(packet: Any, trust: TrustList | None, *, allow_unsigned: bool 
                   world_id: str | None = None, deployment_id: str | None = None,
                   now: datetime | None = None) -> Verified:
     """Check a packet from outside: its format, its integrity, its signature against `trust`, that it is for
-    `world_id` (when given; and for `deployment_id` when the packet names a deployment), its times. ImportRefused when
-    it cannot be trusted; SigningUnavailable when a signature needs checking and `cryptography` is missing."""
+    `world_id` (when given; and for `deployment_id` when the packet names a deployment), its times. Without `world_id`
+    the target is not compared, and the report says so (`target_checked: false`). ImportRefused when it cannot be
+    trusted; SigningUnavailable when a signature needs checking and `cryptography` is missing."""
     moment = _now(now)
     if isinstance(packet, dict) and packet.get("schema") == SCHEMA_V1:
         if not allow_unsigned:
@@ -429,8 +442,13 @@ def verify_packet(packet: Any, trust: TrustList | None, *, allow_unsigned: bool 
             view = legacy_view(packet)
         except PacketError as exc:
             raise ImportRefused("invalid", str(exc)) from None
-        return Verified(view, "legacy v1 (development mode)",
-                        {"schema": SCHEMA_V1, "trust": "legacy v1 (development mode)", "origin": view["origin"]})
+        report = {"schema": SCHEMA_V1, "trust": "legacy v1 (development mode)", "origin": view["origin"],
+                  "target": {"v1_target_profile": packet["target_world"]}, "target_checked": False,
+                  "expiry_checked": False,
+                  "limits": "a v1 packet names a v1 target profile, not a world, and carries no times: import takes "
+                            "it only into a world of that id or with that conversion profile, and never checks "
+                            "expiry"}
+        return Verified(view, "legacy v1 (development mode)", report)
     try:
         packet = check_packet_v2(packet)
     except PacketError as exc:
@@ -449,6 +467,12 @@ def verify_packet(packet: Any, trust: TrustList | None, *, allow_unsigned: bool 
         raise ImportRefused("unsigned", "the packet is not signed; unsigned packets are accepted only in development "
                                         "mode (--allow-unsigned)")
     target = packet["target"]
+    try:
+        expires = parse_time(packet["expires_at"], "expires_at")
+        exported = parse_time(packet["exported_at"], "exported_at")
+        sealed = parse_time(packet["home"]["sealed_at"], "home.sealed_at") if "home" in packet else None
+    except PacketError as exc:                    # check_packet_v2 refused these already; kept a refusal all the same
+        raise ImportRefused("invalid", str(exc)) from None
     if world_id is not None:
         if target["world_id"] != world_id:
             raise ImportRefused("wrong_target", f"the packet is for world {target['world_id']}, not {world_id}")
@@ -457,15 +481,16 @@ def verify_packet(packet: Any, trust: TrustList | None, *, allow_unsigned: bool 
                                                 f"{target['world_id']}, " + (f"not {deployment_id}" if deployment_id
                                                                              else "and this deployment's id was not "
                                                                                   "given"))
-    if parse_time(packet["expires_at"], "expires_at") <= moment:
+    if expires <= moment:
         raise ImportRefused("expired", f"the packet expired at {packet['expires_at']}")
-    if parse_time(packet["exported_at"], "exported_at") > moment + FUTURE_SKEW:
+    if exported > moment + FUTURE_SKEW:
         raise ImportRefused("future", f"the packet says it was exported at {packet['exported_at']}, in the future")
-    if "home" in packet and parse_time(packet["home"]["sealed_at"], "home.sealed_at") > moment + FUTURE_SKEW:
+    if sealed is not None and sealed > moment + FUTURE_SKEW:
         raise ImportRefused("future", f"the home block says it was sealed at {packet['home']['sealed_at']}, in the "
                                       "future")
     return Verified(packet, level, {"schema": SCHEMA_V2, "trust": level, "packet_id": packet["packet_id"],
                                     "origin": dict(packet["origin"]), "target": dict(target),
+                                    "target_checked": world_id is not None,
                                     "integrity": packet["integrity"], "exported_at": packet["exported_at"],
                                     "expires_at": packet["expires_at"]})
 
@@ -517,14 +542,23 @@ def _home_restorable(packet: dict, world: World, trust: TrustList | None, ledger
 
 
 def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Ledger, *,
-                  deployment_id: str | None = None, allow_unsigned: bool = False,
-                  now: datetime | None = None) -> ImportResult:
+                  deployment_id: str | None = None, allow_unsigned: bool = False, now: datetime | None = None,
+                  deliver: Callable[[ImportResult], None] | None = None) -> ImportResult:
     """The avatar of `packet` as `world` takes it (see the module docstring), recorded in `ledger`. `deployment_id` is
     this deployment's id, needed for a packet that names the deployment it is for. ImportRefused (with a reason) when it
-    is refused; nothing is recorded then."""
+    is refused; nothing is recorded then.
+
+    `deliver`, when given, is called with the result inside the ledger's transaction, before the import is recorded:
+    the caller hands the character over there (writes it out, stores it). If `deliver` raises, nothing is recorded, so
+    the same packet can be imported again once what failed is fixed; the import is recorded only after a delivery that
+    worked. (If the record itself then fails, the error is raised after the delivery: the caller must undo it.)"""
     moment = _now(now)
     verified = verify_packet(packet, trust, allow_unsigned=allow_unsigned, world_id=world.world_id,
                              deployment_id=deployment_id, now=moment)
+    if verified.packet.get("schema") == SCHEMA_V1 and packet["target_world"] not in (world.world_id,
+                                                                                    world.profile.profile_id):
+        raise ImportRefused("wrong_target", f"the v1 packet is for {packet['target_world']}, not world "
+                                            f"{world.world_id} (conversion profile {world.profile.profile_id})")
     if not world.accepts_inbound:
         raise ImportRefused("closed", f"world {world.world_id} takes no avatars in "
                                       "(nexus_compatibility.accepts_inbound_avatars)")
@@ -616,10 +650,14 @@ def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Le
                          origin_deployment=view["origin"]["deployment_id"], expires_at=view["expires_at"])
         else:
             entry["legacy_integrity"] = packet["integrity_hash"]
-        if at_home:
-            entry["home_snapshot_id"] = view["home"]["snapshot_id"]
+        if at_home:                                   # kept for good (`_kept_for_good`): who used the snapshot
+            entry.update(home_snapshot_id=view["home"]["snapshot_id"], origin_key_id=view["origin"]["key_id"],
+                         home_sealed_at=view["home"]["sealed_at"])
+        result = ImportResult(character, suspended, report)
+        if deliver is not None:
+            deliver(result)                           # raises: nothing recorded, the packet can come again
         ledger.record(entry)
-    return ImportResult(character, suspended, report)
+    return result
 
 
 __all__ = ["DEFAULT_LIFETIME", "ImportRefused", "ImportResult", "Ledger", "LedgerIndex", "MemoryLedger", "NexusError",

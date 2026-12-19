@@ -168,14 +168,25 @@ class FileLedger:
         except NotPrivate as exc:
             raise NexusError(f"the import ledger is not private ({exc.strerror})") from None
         except OSError as exc:
+            if exc.errno == errno.EFBIG:
+                raise NexusError(f"the import ledger is larger than {MAX_LEDGER_BYTES >> 20} MiB, so no import or "
+                                 "home export is taken (it is not read in part): move the lines of imports whose "
+                                 "packets expired more than a day ago to an archive, keep every other line, and try "
+                                 "again") from None
             raise NexusError(f"the import ledger cannot be read ({_why(exc)})") from None
         entries = []
-        for number, line in enumerate(raw.decode("utf-8", "replace").splitlines(), 1):
+        lines = raw.decode("utf-8", "replace").splitlines()
+        for number, line in enumerate(lines, 1):
             if not line.strip():
                 continue
             try:
                 entry = json.loads(line)
             except ValueError:
+                if number == len(lines) and not raw.endswith(b"\n"):
+                    raise NexusError(f"the import ledger's last line ({number}) is unfinished: a write was cut off "
+                                     "(a crash, a full disk) after what it records went out. Nothing is taken until "
+                                     "it is looked at: complete the line, or remove it knowing that its packet could "
+                                     "then be taken once more before it expires") from None
                 raise NexusError(f"the import ledger is damaged at line {number}") from None
             if isinstance(entry, dict):
                 entries.append(entry)

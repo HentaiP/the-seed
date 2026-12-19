@@ -189,7 +189,7 @@ class ExchangeNeedsAProfileTests(unittest.TestCase):
         self.manifest.write_text(self.text.replace('  conversion_profile: "standard_melee_v1"\n', ""), encoding="utf-8")
         code, out = self.audit()
         self.assertEqual(code, 1, out)
-        self.assertIn("## ✗ nexus conversion profile", out)
+        self.assertIn("## \u2717 nexus conversion profile", out)
         self.assertIn("names no conversion_profile", out)
         from theseed.nexus import read_world
         with self.assertRaises(NexusError):
@@ -294,6 +294,256 @@ class HelpTests(unittest.TestCase):
 
     def test_verify_says_the_target_is_compared_only_with_world(self):
         self.assertIn("Without --world the target is not compared", self.help("verify"))
+
+
+# --------------------------------------------------------------------------------------------------- B: security
+
+class FailingOutput(io.StringIO):
+    """Standard output that cannot be written (a closed pipe), or that cannot hold what is not `encoding`."""
+
+    def __init__(self, error: BaseException | None = None, encoding: str = "utf-8"):
+        super().__init__()
+        self.error, self._encoding = error, encoding
+
+    @property
+    def encoding(self):
+        return self._encoding
+
+    def write(self, text):
+        if self.error is not None:
+            raise self.error
+        text.encode(self._encoding)
+        return super().write(text)
+
+
+def seed_with(stdout, *argv: str) -> tuple[int, str]:
+    err = io.StringIO()
+    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(err):
+        from theseed.cli.commands import main as seed_main
+        try:
+            code = seed_main(list(argv))
+        except SystemExit as exc:
+            code = exc.code
+    return code, err.getvalue()
+
+
+@NEEDS_SIGNING
+class CommandLineSetup(unittest.TestCase):
+    """A key, its trust list, and a signed packet from the example world to itself (its home: a snapshot is sealed)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.keys = self.tmp / "keys"
+        code, trust_text, err = seed("nexus", "keygen", "--keys", str(self.keys), "--deployment", "mw-main",
+                                     "--key-id", "k1", "--world", "mistweir-example")
+        self.assertEqual(code, 0, err)
+        self.trust = self.tmp / "trust.yaml"
+        self.trust.write_text(trust_text, encoding="utf-8")
+        self.character = self.tmp / "character.json"
+        self.character.write_text(json.dumps({**MAGE, "display_name": "Aeria \u98a8"}), encoding="utf-8")
+        self.ledger = self.tmp / "ledger"
+        code, packet_text, err = seed("nexus", "export", str(self.character), "--pack", str(EXAMPLE), "--key",
+                                      str(self.keys / "k1.key"), "--ledger", str(self.ledger),
+                                      "--target-world", "mistweir-example")
+        self.assertEqual(code, 0, err)
+        self.packet = self.tmp / "packet.json"
+        self.packet.write_text(packet_text, encoding="utf-8")
+
+    def import_argv(self) -> list[str]:
+        return ["nexus", "import", str(self.packet), "--pack", str(EXAMPLE), "--trust", str(self.trust), "--ledger",
+                str(self.ledger)]
+
+    def assert_one_line_exit_3(self, code: int, err: str) -> None:
+        self.assertEqual(code, 3, err)
+        self.assertNotIn("Traceback", err)
+        self.assertEqual(len(err.strip().splitlines()), 1, err)
+        self.assertIn("system error", err)
+
+
+class ExtremeTimeTests(unittest.TestCase):
+    """N1: a time near the end of the calendar is refused as invalid before any sum is made with it."""
+
+    @NEEDS_SIGNING
+    def test_a_packet_from_the_year_9999_is_invalid_not_an_overflow(self):
+        keys = Keys()
+        packet = export(MAGE, FANTASY, keys.fantasy, MIST)
+        packet["exported_at"], packet["expires_at"] = "9999-12-31T23:56:00Z", "9999-12-31T23:59:59Z"
+        packet["home"]["sealed_at"] = "9999-12-31T23:56:00Z"
+        with self.assertRaises(Exception) as caught:
+            check_packet_v2(packet)
+        self.assertIs(type(caught.exception).__name__, "PacketError")
+        with self.assertRaises(ImportRefused) as refused:
+            verify_packet(packet, keys.trust, now=NOW)
+        self.assertEqual(refused.exception.reason, "invalid")
+        with self.assertRaises(ImportRefused):
+            import_avatar(packet, MIST, keys.trust, MemoryLedger(), now=NOW)
+
+    @NEEDS_SIGNING
+    def test_on_the_command_line_it_is_one_line_and_exit_1(self):
+        keys = Keys()
+        packet = export(MAGE, FANTASY, keys.fantasy, MIST)
+        packet["exported_at"], packet["expires_at"] = "9999-12-31T23:56:00Z", "9999-12-31T23:59:59Z"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "packet.json"
+            path.write_text(json.dumps(packet), encoding="utf-8")
+            code, out, err = seed("nexus", "verify", str(path))
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("refused (invalid)", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_the_bounds_and_a_now_outside_them(self):
+        from theseed.nexus.packet import EARLIEST, LATEST, MAX_LIFETIME, PacketError, parse_time
+        self.assertEqual(parse_time("9000-12-31T23:59:59Z", "t"), LATEST)
+        self.assertEqual(parse_time("2000-01-01T00:00:00Z", "t"), EARLIEST)
+        for text in ("9001-01-01T00:00:00Z", "9999-12-31T23:59:59Z", "1999-12-31T23:59:59Z", "0001-01-01T00:00:00Z"):
+            with self.subTest(text), self.assertRaises(PacketError):
+                parse_time(text, "t")
+        LATEST + MAX_LIFETIME + timedelta(days=2)                         # every sum made with a time still fits
+        with self.assertRaises(NexusError):
+            verify_packet({}, None, now=datetime(9999, 12, 31, tzinfo=timezone.utc))
+
+    def test_a_ledger_entry_with_an_extreme_expiry_is_kept_not_a_crash(self):
+        from theseed.nexus.exchange import prune_entries
+        entries = [{"packet_id": "p", "expires_at": "9999-12-31T23:59:59Z"}]
+        self.assertEqual(prune_entries(entries, NOW), entries)
+
+
+class OutputThenRecordTests(CommandLineSetup):
+    """N2: import prints the character first and records it only once printed; if printing fails, nothing is recorded
+    and the same packet imports later. N3: whatever fails is one line and exit 3."""
+
+    def test_a_closed_output_records_nothing_and_the_packet_imports_again(self):
+        code, err = seed_with(FailingOutput(BrokenPipeError(errno.EPIPE, "Broken pipe")), *self.import_argv())
+        self.assert_one_line_exit_3(code, err)
+        self.assertNotIn("NOT recorded", err)
+        code, out, err = seed(*self.import_argv())
+        self.assertEqual(code, 0, err)                                    # not a replay: nothing was recorded
+        self.assertTrue(json.loads(out)["report"]["returned_home"])
+
+    def test_an_output_that_cannot_hold_the_name_records_nothing(self):
+        output = FailingOutput(encoding="ascii")
+        code, err = seed_with(output, *self.import_argv())
+        self.assert_one_line_exit_3(code, err)
+        self.assertIn("UnicodeEncodeError", err)
+        self.assertEqual(output.getvalue(), "")                           # nothing half printed
+        self.assertEqual(seed(*self.import_argv())[0], 0)
+
+    def test_a_record_that_fails_after_printing_says_the_output_is_void(self):
+        from theseed.nexus import FileLedger
+        with mock.patch.object(FileLedger, "record", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+            code, out, err = seed(*self.import_argv())
+        self.assert_one_line_exit_3(code, err)
+        self.assertIn("NOT recorded: do not use it", err)
+        self.assertIn('"character"', out)
+        code, out, err = seed(*self.import_argv())
+        self.assertEqual(code, 0, err)                                    # imports again once fixed
+
+    def test_an_unforeseen_error_is_one_line_and_exit_3(self):
+        with mock.patch("theseed.nexus.read_world", side_effect=RuntimeError("unforeseen")):
+            code, out, err = seed(*self.import_argv())
+        self.assert_one_line_exit_3(code, err)
+        self.assertIn("RuntimeError: unforeseen", err)
+        self.assertEqual(out, "")
+
+    def test_the_library_delivery_hook(self):
+        keys = Keys()
+        ledger = MemoryLedger()
+        packet = export(MAGE, FANTASY, keys.fantasy, MIST)
+
+        def refuse(result):
+            raise OSError(errno.EPIPE, "gone")
+
+        with self.assertRaises(OSError):
+            import_avatar(packet, MIST, keys.trust, ledger, now=NOW, deliver=refuse)
+        self.assertEqual(ledger.entries, [])
+        got = []
+        import_avatar(packet, MIST, keys.trust, ledger, now=NOW, deliver=got.append)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(len(ledger.entries), 1)
+
+
+class LedgerDamageTests(unittest.TestCase):
+    """N4: a ledger whose last write was cut off says so, and what to do (it stays closed until someone looks)."""
+
+    def test_an_unfinished_last_line(self):
+        from theseed.nexus import FileLedger
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "ledger"
+            ledger = FileLedger(directory)
+            with ledger.transaction():
+                ledger.record({"packet_id": "a", "nonce": "n"})
+            with open(directory / "nexus-imports.jsonl", "ab") as handle:
+                handle.write(b'{"packet_id": "b", "no')
+            with self.assertRaises(NexusError) as caught:
+                ledger.entries()
+            self.assertIn("last line (2) is unfinished", str(caught.exception))
+            with open(directory / "nexus-imports.jsonl", "ab") as handle:
+                handle.write(b'\n{"packet_id": "c"}\n')
+            with self.assertRaises(NexusError) as caught:
+                ledger.entries()
+            self.assertIn("damaged at line 2", str(caught.exception))
+
+
+@NEEDS_SIGNING
+class RestoreEvidenceTests(unittest.TestCase):
+    """N5: the record of who used a home snapshot names the key too, and is never pruned."""
+
+    def test_the_restore_record_is_complete_and_outlives_pruning(self):
+        keys = Keys()
+        home = MemoryLedger()
+        out = export(MAGE, FANTASY, keys.fantasy, MIST, ledger=home)
+        visiting = import_avatar(out, MIST, keys.trust, MemoryLedger(), now=NOW)
+        back = export(visiting.character, MIST, keys.mist, FANTASY)
+        import_avatar(back, FANTASY, keys.trust, home, now=NOW)
+        restored = [e for e in home.entries if "home_snapshot_id" in e]
+        self.assertEqual(len(restored), 1)
+        self.assertEqual((restored[0]["origin_world"], restored[0]["origin_deployment"], restored[0]["origin_key_id"]),
+                         ("mistweir-example", "mw-main", "k1"))
+        self.assertEqual(restored[0]["home_sealed_at"], out["home"]["sealed_at"])
+        later = NOW + timedelta(days=90)
+        export(MAGE, FANTASY, keys.fantasy, MIST, ledger=home, now=later)        # a newer home event for the avatar
+        with home.transaction():
+            home.prune(later + timedelta(days=90))
+        self.assertIn(restored[0], home.entries)                              # still there
+
+
+class VisibleTextTests(unittest.TestCase):
+    """N6: no private-use, unassigned or noncharacter code point; no white space at either end; no tall mark stacks."""
+
+    def test_what_is_refused_and_what_is_not(self):
+        from theseed.nexus.packet import MAX_MARK_RUN, PacketError, _clean_text
+        refused = ["Ali\ue000ce", "Alice\U000f0000", "A\u0378B", "Alice\uffff", "Ali\ufdd0ce", "Alice ", " Alice",
+                   "Alice\u3000", "\u00a0Alice", "Alice\u2003", "Z" + "\u0301" * (MAX_MARK_RUN + 1)]
+        for text in refused:
+            with self.subTest(text=ascii(text)), self.assertRaises(PacketError):
+                _clean_text(text, "display_name", 200)
+        allowed = ["Alice", "A\u00a0B", "Nguy\u1ec5n", "Z" + "\u0301" * MAX_MARK_RUN, "\u98a8\u306e\u65c5\u4eba",
+                   "\U0001f469\u200d\U0001f680", "\u0645\u064e\u0631\u0652\u062d\u064e\u0628\u064b\u0627"]
+        for text in allowed:
+            with self.subTest(text=ascii(text)):
+                self.assertEqual(_clean_text(text, "display_name", 200), text)
+
+    @NEEDS_SIGNING
+    def test_a_character_with_a_trailing_space_is_not_exported(self):
+        keys = Keys()
+        with self.assertRaises(NexusError):
+            export({**MAGE, "display_name": "Aeria "}, FANTASY, keys.fantasy, MIST)
+
+
+class VerifyTargetNoteTests(CommandLineSetup):
+    """N8: verify without --world says, in the report and on standard error, that the target was not compared."""
+
+    def test_without_and_with_world(self):
+        code, out, err = seed("nexus", "verify", str(self.packet), "--trust", str(self.trust))
+        self.assertEqual(code, 0, err)
+        self.assertFalse(json.loads(out)["target_checked"])
+        self.assertIn("the target was not compared", err)
+        code, out, err = seed("nexus", "verify", str(self.packet), "--trust", str(self.trust), "--world",
+                              "mistweir-example")
+        self.assertEqual(code, 0, err)
+        self.assertTrue(json.loads(out)["target_checked"])
+        self.assertEqual(err, "")
 
 
 if __name__ == "__main__":

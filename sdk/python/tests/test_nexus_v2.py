@@ -418,24 +418,39 @@ class SigningTests(unittest.TestCase):
 class LegacyPacketTests(unittest.TestCase):
     def setUp(self):
         self.v1 = convert_avatar({"avatar_id": "pioneer_001", "display_name": "Vanguard",
-                                  "origin_world": "floating_tower_melee", "height_m": 1.74,
-                                  "skills": {"one_handed_sword": 940, "elemental_magic": 300},
-                                  "titles": ["Tower Architect"], "exclusive_items_count": 5}, "winged_fantasy_realm")
+                                  "origin_world": "winged_fantasy_realm", "height_m": 1.74,
+                                  "skills": {"one_handed_sword": 940, "elemental_magic": 300, "glide": 500},
+                                  "titles": ["Tower Architect"], "exclusive_items_count": 5}, "floating_tower_melee")
 
     def test_a_v1_packet_is_read_only_in_development_mode_as_legacy(self):
         with self.assertRaises(ImportRefused) as caught:
-            import_avatar(self.v1, MIST, None, MemoryLedger(), now=NOW)
+            import_avatar(self.v1, TOWER, None, MemoryLedger(), now=NOW)
         self.assertEqual(caught.exception.reason, "legacy_unsigned")
         ledger = MemoryLedger()
-        result = import_avatar(self.v1, MIST, None, ledger, allow_unsigned=True, now=NOW)
+        result = import_avatar(self.v1, TOWER, None, ledger, allow_unsigned=True, now=NOW)
         self.assertEqual(result.report["trust"], "legacy v1 (development mode)")
         self.assertEqual(result.character["appearance"]["height_cm"], 174)
-        # magic is suspended here; melee_blade (a v1 target's own name) is no canonical domain: kept, never dropped
-        self.assertEqual(result.character["suspended_skills"], {"elemental_magic": 300, "melee_blade": 893})
-        self.assertEqual(result.report["suspended"]["melee_blade"], "not a known domain")
+        self.assertEqual(result.character["skills"], {"one_handed_sword": 940})
+        # magic is suspended here; glide (kept by v1 under its own name) is no canonical domain: kept, never dropped
+        self.assertEqual(result.character["suspended_skills"], {"elemental_magic": 300, "glide": 400})
+        self.assertEqual(result.report["suspended"]["glide"], "not a known domain")
         with self.assertRaises(ImportRefused) as caught:
-            import_avatar(self.v1, MIST, None, ledger, allow_unsigned=True, now=NOW)
+            import_avatar(self.v1, TOWER, None, ledger, allow_unsigned=True, now=NOW)
         self.assertEqual(caught.exception.reason, "replay")
+
+    def test_a_v1_packet_goes_only_to_the_target_it_names(self):
+        """Review 2, N7: a v1 packet names a v1 target profile; development mode takes it only into a world with that
+        id or that conversion profile. It carries no times, so no expiry is checked (the report says both)."""
+        for world in (MIST, FANTASY):
+            with self.subTest(world.world_id):
+                with self.assertRaises(ImportRefused) as caught:
+                    import_avatar(self.v1, world, None, MemoryLedger(), allow_unsigned=True, now=NOW)
+                self.assertEqual(caught.exception.reason, "wrong_target")
+        named = World("floating_tower_melee", load_profile("standard_melee_v1"))        # by world id
+        import_avatar(self.v1, named, None, MemoryLedger(), allow_unsigned=True, now=NOW)
+        report = verify_packet(self.v1, None, allow_unsigned=True, now=NOW).report
+        self.assertEqual((report["target_checked"], report["expiry_checked"]), (False, False))
+        self.assertEqual(report["target"], {"v1_target_profile": "floating_tower_melee"})
 
     def test_an_edited_v1_packet_is_refused(self):
         edited = {**self.v1, "skills": {**self.v1["skills"], "melee_blade": 1000}}
