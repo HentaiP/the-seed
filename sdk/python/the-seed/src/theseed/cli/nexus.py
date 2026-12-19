@@ -38,7 +38,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shlex
+import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -57,6 +59,15 @@ EXIT_SYSTEM = 3
 EXIT_HELP = ("Exit status: 0 done, 1 refused (the packet or the request: see the reason code), 2 a bad request or file, "
              "or no cryptography to sign or verify with, 3 a system error (a file that cannot be written, a lock not "
              "obtained in time...): one line, no traceback.")
+
+
+def command_line(parts, *, windows: bool | None = None) -> str:
+    """`parts` as one command the operator can paste into this platform's shell: quoted for POSIX sh (`shlex.join`),
+    or, on Windows (`windows` None: `os.name == "nt"`), with the double quotes the command prompt and the Windows
+    argument rules take (`subprocess.list2cmdline`), which a POSIX shell's single quotes are not."""
+    if windows is None:
+        windows = os.name == "nt"
+    return subprocess.list2cmdline(list(parts)) if windows else shlex.join(parts)
 
 
 def _hours(value: str) -> float:
@@ -297,8 +308,8 @@ def _keygen(args, parser) -> int:
     try:
         _write_out(f"# trust-list entry for {key.deployment_id}/{key.key_id} (public key only)\n" + text)
     except Exception as exc:            # noqa: BLE001 - the key is written: say how to get its entry
-        command = shlex.join(["seed", "nexus", "trust-entry", "--key", str(path),
-                              *(part for w in args.world for part in ("--world", w))])
+        command = command_line(["seed", "nexus", "trust-entry", "--key", str(path),
+                                *(part for w in args.world for part in ("--world", w))])
         raise AfterTheFact(exc, f"the private key was written to {safe_line(path)}, but its trust-list entry was not "
                                 f"printed: print it with `{safe_line(command)}`") from None
     print(f"seed nexus keygen: private key written to {safe_line(path)} (0600); keep it secret", file=sys.stderr)
@@ -351,8 +362,8 @@ def _undo_export(packet: dict, ledger, ledger_dir) -> str:
         what = (f"its home snapshot is recorded and avatar {avatar} is now away: give that snapshot up"
                 if record.get("event") == "home_sealed"
                 else f"avatar {avatar} is recorded as gone from this deployment (a visitor): undo that")
-    command = shlex.join(["seed", "nexus", "release", avatar, "--ledger", str(ledger_dir), "--deployment",
-                          deployment, "--packet", packet_id])
+    command = command_line(["seed", "nexus", "release", avatar, "--ledger", str(ledger_dir), "--deployment",
+                            deployment, "--packet", packet_id])
     return f"the packet was not delivered, but {what} with `{safe_line(command)}`, then export again"
 
 
@@ -390,8 +401,14 @@ def _import(args, parser) -> int:
             raise AfterTheFact(exc, "the character printed above was NOT recorded: do not use it, and import the "
                                     "packet again once this is fixed") from None
         raise
-    for warning in result.report.get("warnings", []):
+    report, home = result.report, result.character.get("home")
+    for warning in report.get("warnings", []):
         _say(f"seed nexus import: warning: {warning}")
+    if home is not None and home["world_id"] == world.world_id and report.get("still_away"):
+        _say(f"seed nexus import: note: avatar {result.character['avatar_id']}'s home is deployment "
+             f"{home['deployment_id']} of this world, not {args.deployment}, and it is still away from there: it was "
+             f"taken as a visitor. If this deployment is {home['deployment_id']}, --deployment was mistyped: this "
+             "packet is now recorded and is not taken again")
     return 0
 
 
