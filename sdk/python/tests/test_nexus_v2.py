@@ -37,7 +37,7 @@ from theseed.cli.commands import main as seed_main  # noqa: E402
 from theseed.nexus import (FileLedger, ImportRefused, MemoryLedger, NexusError, ProfileError,  # noqa: E402
                            SigningUnavailable, World, audit_problem, check_character, check_packet_v2, convert_avatar,
                            export_avatar, generate_key, import_avatar, integrity_of, load_domains, load_profile,
-                           parse_trust_list, read_world, signing_available, verify_packet)
+                           parse_trust_list, read_world, release_avatar, signing_available, verify_packet)
 from theseed.nexus import convert as legacy  # noqa: E402
 from theseed.nexus.canonical import CanonicalError, canonical_bytes, parse_json  # noqa: E402
 from theseed.nexus.packet import HOME_KEYS, PACKET_KEYS, PACKET_REQUIRED, TARGET_KEYS, PacketError  # noqa: E402
@@ -845,6 +845,7 @@ class HomeSnapshotTests(unittest.TestCase):
         strong = {**MAGE, "skills": {**MAGE["skills"], "elemental_magic": 900}}
         weak = {**MAGE, "skills": {**MAGE["skills"], "elemental_magic": 100}}
         back_s1 = self.leave_and_come_back(strong, NOW)                         # S1: sealed at 900
+        release_avatar(self.home, "sylph_07", now=NOW)                          # away: only a release lets it leave
         back_s2 = self.leave_and_come_back(weak, NOW + timedelta(minutes=1))    # S2: sealed later at 100
         later = NOW + timedelta(minutes=2)
         second = import_avatar(back_s2, FANTASY, self.keys.trust, self.home, now=later)
@@ -857,6 +858,7 @@ class HomeSnapshotTests(unittest.TestCase):
 
     def test_the_older_snapshot_is_refused_in_either_order(self):
         back_s1 = self.leave_and_come_back(MAGE, NOW)
+        release_avatar(self.home, "sylph_07", now=NOW)
         back_s2 = self.leave_and_come_back(MAGE, NOW + timedelta(minutes=1))
         later = NOW + timedelta(minutes=2)
         first = import_avatar(back_s1, FANTASY, self.keys.trust, self.home, now=later)

@@ -5,7 +5,7 @@
     seed play <zone> [--pack-root DIR] [--script FILE] [--base-url URL --model NAME] [--save DIR | --memory DIR] [...]
     seed preview <zone> [--pack-root DIR] [--no-plan] [--save DIR | --memory DIR] [...]
     seed probe <zone> [--pack-root DIR] [--npc ID] [--base-url URL --model NAME] [--dry-run] [...]
-    seed nexus keygen | export | verify | import ...        (signed v2 packets: theseed.cli.nexus)
+    seed nexus keygen | export | verify | import | status | release ...   (signed v2 packets: theseed.cli.nexus)
     seed nexus [--test | --demo | --convert AVATAR.json --target PROFILE]   (legacy v1 packets)
     seed-mcp [--root DIR] [--checkout DIR]
 
