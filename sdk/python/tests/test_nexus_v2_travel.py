@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
-"""Seed Nexus v2: an avatar away from home is locked there.
+"""Seed Nexus v2: an avatar away from home is locked there, and what it learned away comes home with it.
 
     python sdk/python/tests/test_nexus_v2_travel.py
 
 - Away: a signed export from the avatar's home marks it away (`is_away`); the home refuses to export it again
   (`ExportRefused`, reason `away`) until its snapshot is restored there or the operator releases it (`release_avatar`,
   `seed nexus release`), which gives that snapshot up for good.
+- Progress: restored at home, each native skill takes max(its sealed value, the value its domain is carried back at,
+  times the home profile's ratio, rounded half up, at most the cap); a domain marked `returns: false`, a domain
+  suspended at home or carried back suspended keeps its sealed value; the report lists the snapshot, the converted and
+  the adopted value of each.
 
 The tests need `cryptography` (CI installs it); without it they are skipped.
 """
 
 from __future__ import annotations
 
+import copy
 import errno
 import json
 import shutil
@@ -31,10 +36,24 @@ if str(HERE) not in sys.path:
 
 sys.dont_write_bytecode = True
 
-from test_nexus_v2 import EXAMPLE, FANTASY, MAGE, MIST, NEEDS_SIGNING, NOW, Keys, export, seed  # noqa: E402
+import yaml  # noqa: E402
+
+from test_nexus_v2 import EXAMPLE, FANTASY, MAGE, MIST, NEEDS_SIGNING, NOW, PROFILES, TOWER, Keys, export, seed  # noqa: E402
 from test_nexus_v2_review2 import FailingOutput, seed_with  # noqa: E402
-from theseed.nexus import (ExportRefused, MemoryLedger, NexusError, away_status, export_avatar,  # noqa: E402
-                           import_avatar, is_away, release_avatar)
+from theseed.nexus import (ExportRefused, MemoryLedger, NexusError, World, away_status, export_avatar,  # noqa: E402
+                           generate_key, import_avatar, is_away, load_domains, parse_trust_list, release_avatar,
+                           returned_value)
+from theseed.nexus.profiles import parse_profile  # noqa: E402
+
+
+def winged(**change) -> World:
+    """The fantasy world with its profile changed: `returns_false` (domains), `cap`."""
+    doc = yaml.safe_load((PROFILES / "winged_fantasy_realm.yaml").read_text(encoding="utf-8"))
+    for domain in change.get("returns_false", ()):
+        doc["skills"]["map"][domain]["returns"] = False
+    if "cap" in change:
+        doc["skills"]["cap"] = change["cap"]
+    return World("winged-realm", parse_profile(doc, "winged_fantasy_realm", load_domains(PROFILES)))
 
 
 @NEEDS_SIGNING
@@ -174,6 +193,124 @@ class AwayCommandLineTests(unittest.TestCase):
         self.assertEqual(len(err.strip().splitlines()), 1)
         self.assertIn("seed nexus release sylph_07", err)
         self.assertTrue(self.status()["away"])
+
+
+class ReturnedValueTests(unittest.TestCase):
+    """Decision 8: the direction and the rounding of what comes back."""
+
+    def test_times_the_home_ratio_rounded_half_up_at_most_the_cap(self):
+        self.assertEqual(returned_value(990, 0.95, 1000), 941)          # 940.5 -> 941 (half up)
+        self.assertEqual(returned_value(1, 0.5, 1000), 1)                # 0.5 -> 1
+        self.assertEqual(returned_value(3, 0.5, 1000), 2)                # 1.5 -> 2
+        self.assertEqual(returned_value(999, 0.85, 1000), 849)           # 849.15 -> 849
+        self.assertEqual(returned_value(1000, 1.0, 900), 900)            # the cap
+        self.assertEqual(returned_value(0, 0.9, 1000), 0)
+        for carried in range(0, 1001, 7):                                 # never more than was carried: no inflation
+            self.assertLessEqual(returned_value(carried, 0.95, 1000), carried)
+
+    def test_returns_is_true_or_false(self):
+        from theseed.nexus import ProfileError
+        doc = yaml.safe_load((PROFILES / "winged_fantasy_realm.yaml").read_text(encoding="utf-8"))
+        for value in ("no", 0, None, [], "false"):
+            doc["skills"]["map"]["one_handed_sword"]["returns"] = value
+            with self.subTest(value=value), self.assertRaises(ProfileError):
+                parse_profile(doc, "winged_fantasy_realm", load_domains(PROFILES))
+        doc["skills"]["map"]["one_handed_sword"]["returns"] = True
+        self.assertTrue(parse_profile(doc, "winged_fantasy_realm", load_domains(PROFILES)).returns("one_handed_sword"))
+
+
+@NEEDS_SIGNING
+class ProgressTests(unittest.TestCase):
+    """Decision 8: what an avatar learned away is taken back where its home profile allows."""
+
+    def setUp(self):
+        self.keys = Keys()
+
+    def trip(self, home_world: World, train=None):
+        """MAGE leaves `home_world` (the fantasy world, maybe with another profile) for the example world, trains there
+        (`train` changes its skills there), and comes back: the import at home."""
+        home = MemoryLedger()
+        out = export(MAGE, home_world, self.keys.fantasy, MIST, ledger=home)
+        visiting = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), now=NOW)
+        trained = copy.deepcopy(visiting.character)
+        if train:
+            trained["skills"].update(train)
+        back = export(trained, MIST, self.keys.mist, home_world)
+        result = import_avatar(back, home_world, self.keys.trust, home, now=NOW)
+        self.assertTrue(result.report["returned_home"])
+        return result
+
+    def test_progress_comes_home_and_the_report_lists_every_skill(self):
+        result = self.trip(FANTASY, train={"one_handed_sword": 990})
+        self.assertEqual(result.character["skills"], {"elemental_magic": 810, "glide": 500, "melee_blade": 941,
+                                                      "wind_navigation": 640})
+        rows = result.report["returned"]["skills"]
+        self.assertEqual(rows["melee_blade"], {"domain": "one_handed_sword", "snapshot": 700, "converted": 941,
+                                               "adopted": 941})
+        self.assertEqual({k: rows["wind_navigation"][k] for k in ("snapshot", "converted", "adopted")},
+                         {"snapshot": 640, "converted": 544, "adopted": 640})          # less than it left with
+        self.assertEqual((rows["glide"]["converted"], rows["glide"]["adopted"]), (None, 500))
+        self.assertIn("no canonical domain", rows["glide"]["note"])
+        self.assertEqual((rows["elemental_magic"]["converted"], rows["elemental_magic"]["adopted"]), (None, 810))
+        self.assertIn("not carried back active", rows["elemental_magic"]["note"])     # suspended away: no growth
+        self.assertEqual(sorted(rows), sorted(MAGE["skills"]))
+
+    def test_no_progress_restores_the_snapshot_as_it_was(self):
+        self.assertEqual(self.trip(FANTASY).character["skills"], MAGE["skills"])
+
+    def test_a_domain_marked_returns_false_keeps_its_sealed_value(self):
+        world = winged(returns_false=["one_handed_sword"])
+        result = self.trip(world, train={"one_handed_sword": 1000})
+        self.assertEqual(result.character["skills"]["melee_blade"], 700)
+        row = result.report["returned"]["skills"]["melee_blade"]
+        self.assertEqual((row["converted"], row["adopted"]), (None, 700))
+        self.assertIn("returns: false", row["note"])
+        self.assertFalse(world.profile.returns("one_handed_sword"))
+        self.assertTrue(world.profile.returns("tracking_scouting"))                    # the default
+
+    def test_the_cap_bounds_what_comes_back_never_the_sealed_value(self):
+        world = winged(cap=900)
+        result = self.trip(world, train={"one_handed_sword": 1000})
+        self.assertEqual(result.report["returned"]["skills"]["melee_blade"]["converted"], 900)
+        self.assertEqual(result.character["skills"]["melee_blade"], 900)
+        strong = {**MAGE, "skills": {**MAGE["skills"], "melee_blade": 950}}
+        home = MemoryLedger()
+        out = export(strong, world, self.keys.fantasy, MIST, ledger=home)
+        visiting = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), now=NOW)
+        back = export({**visiting.character, "skills": {**visiting.character["skills"], "one_handed_sword": 1000}},
+                      MIST, self.keys.mist, world)
+        result = import_avatar(back, world, self.keys.trust, home, now=NOW)
+        self.assertEqual(result.character["skills"]["melee_blade"], 950)              # above the cap, kept
+
+    def test_a_domain_suspended_at_home_does_not_grow_away(self):
+        key = generate_key("st-main", "k1")
+        trust = parse_trust_list({"nexus_trust": 1, "keys": [key.trust_entry(["steel-tower"]),
+                                                            self.keys.fantasy.trust_entry(["winged-realm"])]})
+        knight = {**MAGE, "skills": {"one_handed_sword": 900}, "suspended_skills": {"elemental_magic": 640}}
+        home = MemoryLedger()
+        out = export(knight, TOWER, key, FANTASY, ledger=home)
+        visiting = import_avatar(out, FANTASY, trust, MemoryLedger(), now=NOW)
+        self.assertEqual(visiting.character["skills"]["elemental_magic"], 640)        # wakes in a world of magic
+        trained = copy.deepcopy(visiting.character)
+        trained["skills"]["elemental_magic"] = 900
+        result = import_avatar(export(trained, FANTASY, self.keys.fantasy, TOWER), TOWER, trust, home, now=NOW)
+        self.assertTrue(result.report["returned_home"])
+        self.assertEqual(result.character["suspended_skills"], {"elemental_magic": 640})
+        self.assertEqual(result.report["returned"]["suspended"]["elemental_magic"],
+                         {"snapshot": 640, "adopted": 640, "note": "suspended at home: restored as sealed"})
+        self.assertEqual(result.report["returned"]["not_taken"], {"elemental_magic": 900})
+        self.assertEqual(result.character["skills"], {"one_handed_sword": 900})        # 855 back: less, not taken
+
+    def test_nothing_comes_back_unless_the_snapshot_is_restored(self):
+        home = MemoryLedger()
+        out = export(MAGE, FANTASY, self.keys.fantasy, MIST, ledger=home)
+        visiting = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), now=NOW)
+        back = export({**visiting.character, "skills": {**visiting.character["skills"], "one_handed_sword": 990}},
+                      MIST, self.keys.mist, FANTASY)
+        elsewhere = import_avatar(back, FANTASY, self.keys.trust, MemoryLedger(), now=NOW)  # not this ledger's seal
+        self.assertFalse(elsewhere.report["returned_home"])
+        self.assertNotIn("returned", elsewhere.report)
+        self.assertEqual(elsewhere.character["skills"]["melee_blade"], 941)            # converted, as anywhere
 
 
 if __name__ == "__main__":

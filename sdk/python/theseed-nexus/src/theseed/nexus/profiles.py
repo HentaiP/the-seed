@@ -14,6 +14,8 @@ the v1 converter itself keeps main's frozen table (`theseed.nexus.convert`), whi
       cap: 1000                         # no converted proficiency exceeds it
       default_ratio: 0.85               # a domain the map does not list keeps its name at this ratio; null: suspended
       map: {one_handed_sword: {local: melee_blade, ratio: 0.95}, ...}     # ratios in (0, 1]: never inflation
+                                        # returns: false on an entry: progress made elsewhere in that domain is not
+                                        # taken back home (default true; see exchange.import_avatar)
       suspend: {categories: [magic], domains: []}                          # kept whole, never converted
     appearance:
       height_cm: {min: 140, max: 210}   # a height outside is clamped into it (the original is kept)
@@ -95,6 +97,11 @@ class Profile:
     height_cm: tuple[float, float]
     proportions: tuple[float, float]
     domains: Domains = field(repr=False, compare=False, default=None)  # type: ignore[assignment]
+    no_return: frozenset[str] = frozenset()             # mapped domains marked `returns: false`
+
+    def returns(self, domain: str) -> bool:
+        """Whether progress made elsewhere in `domain` is taken back when an avatar of this world comes home."""
+        return domain not in self.no_return
 
     def suspends(self, domain: str, extra_categories: frozenset[str] = frozenset()) -> bool:
         """Whether this profile (with `extra_categories`, what the world's ruleset adds) holds `domain` suspended."""
@@ -288,12 +295,18 @@ def _parse_profile(data: Any, profile_id: str, domains: Domains) -> Profile:
     if not isinstance(mapping, dict):
         raise ProfileError(f"{where}: skills.map must be a mapping")
     skill_map: dict[str, tuple[str, float]] = {}
+    no_return: set[str] = set()
     locals_seen: set[str] = set()
     for domain, entry in mapping.items():
         if not isinstance(domain, str) or domain not in domains.domains:
             raise ProfileError(f"{where}: skills.map: {bounded_repr(domain)} is not a domain of domains.yaml")
-        if not isinstance(entry, dict) or set(entry) != {"local", "ratio"}:
-            raise ProfileError(f"{where}: skills.map.{domain} must be {{local: name, ratio: number}}")
+        if not isinstance(entry, dict) or not {"local", "ratio"} <= set(entry) <= {"local", "ratio", "returns"}:
+            raise ProfileError(f"{where}: skills.map.{domain} must be {{local: name, ratio: number, "
+                               "returns: true|false (optional)}}")
+        if not isinstance(entry.get("returns", True), bool):
+            raise ProfileError(f"{where}: skills.map.{domain}.returns must be true or false")
+        if entry.get("returns", True) is False:
+            no_return.add(domain)
         local, ratio = entry["local"], entry["ratio"]
         if not isinstance(local, str) or not LOCAL_SKILL_RE.match(local):
             raise ProfileError(f"{where}: skills.map.{domain}.local must match [a-z][a-z0-9_]{{0,63}}")
@@ -333,7 +346,7 @@ def _parse_profile(data: Any, profile_id: str, domains: Domains) -> Profile:
         raise ProfileError(f"{where}: transfer must be {{currency: {STAYS}, world_exclusive_items: {STAYS}}}: "
                            "currency and world-exclusive items never leave their world")
     return Profile(profile_id, name, data["status"], legacy, cap, default_ratio, skill_map, frozenset(categories),
-                   frozenset(suspended), height, proportions, domains)
+                   frozenset(suspended), height, proportions, domains, frozenset(no_return))
 
 
 def load_profile(profile_id: Any, directory: Path | None = None, domains: Domains | None = None) -> Profile:
