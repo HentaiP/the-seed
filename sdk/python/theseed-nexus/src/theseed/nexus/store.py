@@ -165,11 +165,11 @@ class FileLedger:
         self._rewrite = False
         self._archive: list[dict] = []
 
-    def _load(self, root: SaveRoot) -> list[dict]:
+    def _load(self, root: SaveRoot) -> list[dict] | None:
         try:
             raw = root.read_private(LEDGER_FILE, limit=MAX_LEDGER_BYTES)
         except FileNotFoundError:
-            return []
+            return None
         except NotPrivate as exc:
             raise NexusError(f"the import ledger is not private ({exc.strerror})") from None
         except OSError as exc:
@@ -178,7 +178,9 @@ class FileLedger:
                                  "export is taken (it is not read in part): move to an archive only lines that "
                                  "carry neither \"event\" nor \"home_snapshot_id\" and whose expires_at is more than "
                                  "a day past; never move a line that carries either (they decide which snapshot may "
-                                 "still be restored, once), then try again") from None
+                                 "still be restored, once), except a \"visitor_departed\" line whose expires_at is "
+                                 "more than a day past (moved, it lets that visitor leave this deployment once more); "
+                                 "then try again") from None
             raise NexusError(f"the import ledger cannot be read ({_why(exc)})") from None
         entries = []
         lines = raw.decode("utf-8", "replace").splitlines()
@@ -201,7 +203,7 @@ class FileLedger:
     @contextlib.contextmanager
     def transaction(self, *, create: bool = True) -> Iterator["FileLedger"]:
         """The ledger locked, read and indexed. `create=False` (a query) never makes the directory: NexusError when it
-        is not there, so a mistyped path is never read as an empty ledger."""
+        is not there, or holds no ledger file, so a mistyped path is never read as an empty ledger."""
         try:
             root = SaveRoot.open(self.directory, create=create)
         except FileNotFoundError:
@@ -212,7 +214,12 @@ class FileLedger:
                 from None
         with root:
             with root.lock(LEDGER_LOCK):
-                self._root, self._index, self._rewrite = root, LedgerIndex(self._load(root)), False
+                entries = self._load(root)
+                if entries is None and not create:
+                    raise NexusError(f"{safe_line(self.directory)}: there is no ledger in that directory "
+                                     f"({LEDGER_FILE}: nothing was ever recorded there): name the directory this "
+                                     "deployment's imports and exports use")
+                self._root, self._index, self._rewrite = root, LedgerIndex(entries or []), False
                 self._archive = []
                 try:
                     yield self
@@ -251,7 +258,10 @@ class FileLedger:
         entry = dict(entry)
         if self._rewrite:
             if self._archive:          # archived first: a crash in between leaves a record in both, never in neither
-                root.append(ARCHIVE_FILE, b"".join(self._line(e) for e in self._archive))  # type: ignore[union-attr]
+                # each batch starts on a line of its own: a batch a crash or a full disk cut off midway leaves one
+                # unfinished line behind, which the next batch must not continue
+                batch = b"\n" + b"".join(self._line(e) for e in self._archive)
+                root.append(ARCHIVE_FILE, batch)  # type: ignore[union-attr]
                 self._archive = []
             root.write_atomic(LEDGER_FILE, b"".join(self._line(e) for e in [*index.entries, entry]))  # type: ignore[union-attr]
             self._rewrite = False
@@ -264,10 +274,29 @@ class FileLedger:
             return list(self._live().entries)
 
     def archived(self) -> list[dict]:
-        """The records the ledger archived (`nexus-archive.jsonl`), for an operator or a test; Nexus never reads them."""
+        """The records the ledger archived (`nexus-archive.jsonl`), for an operator or a test; Nexus never reads them,
+        so the operator may move the file away (rotate it) at any time. A line a cut-off write left unfinished is
+        given as `{"unreadable_line": <its number>}`; the lines after it read as usual. NexusError when the archive
+        cannot be read (not private, larger than the ledger's limit: rotate it, or unreadable)."""
         with self.transaction(create=False):
             try:
                 raw = self._root.read_private(ARCHIVE_FILE, limit=MAX_LEDGER_BYTES)  # type: ignore[union-attr]
             except FileNotFoundError:
                 return []
-        return [json.loads(line) for line in raw.decode("utf-8").splitlines() if line.strip()]
+            except NotPrivate as exc:
+                raise NexusError(f"the ledger's archive is not private ({exc.strerror})") from None
+            except OSError as exc:
+                if exc.errno == errno.EFBIG:
+                    raise NexusError(f"the ledger's archive is larger than {MAX_LEDGER_BYTES >> 20} MiB: Nexus never "
+                                     f"reads it, so move {ARCHIVE_FILE} away (a new one is started) and read it "
+                                     "there") from None
+                raise NexusError(f"the ledger's archive cannot be read ({_why(exc)})") from None
+        records: list[dict] = []
+        for number, line in enumerate(raw.decode("utf-8", "replace").splitlines(), 1):
+            if not line.strip():
+                continue
+            try:
+                records.append(json.loads(line))
+            except ValueError:
+                records.append({"unreadable_line": number})
+        return records
