@@ -14,7 +14,7 @@ from typing import Any
 
 from theseed.core.text import NAME_ECHO_CHARS, bounded_repr, describe_names
 
-from .convert import WORLD_PROFILES, convert_avatar
+from .convert import convert_avatar, world_profiles
 
 AVATAR_ID_RE = re.compile(r"\A[a-z0-9_-]{3,40}\Z")
 DISPLAY_NAME_MAX = 48
@@ -153,7 +153,7 @@ def check_packet(packet: Any) -> None:
 
 def check_target(target: Any) -> str:
     """The target profile name, or AvatarError naming the valid ones."""
-    profiles = sorted(WORLD_PROFILES)
+    profiles = sorted(world_profiles())
     if not isinstance(target, str) or target not in profiles:
         raise AvatarError(f"unknown target_profile {bounded_repr(target)}; valid profiles: " + ", ".join(profiles))
     return target

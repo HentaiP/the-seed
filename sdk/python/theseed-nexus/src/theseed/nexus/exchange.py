@@ -243,8 +243,13 @@ class MemoryLedger:
 # ------------------------------------------------------------------------------------------------ the character
 
 def _now(now: datetime | None) -> datetime:
-    moment = now if now is not None else datetime.now(timezone.utc)
-    return moment.astimezone(timezone.utc).replace(microsecond=0)
+    """`now` (the current time when None) in UTC, whole seconds. A naive datetime is refused: Python would take it as
+    local time, and a packet's times are UTC."""
+    if now is None:
+        now = datetime.now(timezone.utc)
+    elif not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
+        raise NexusError("now must be a datetime with a time zone (for instance datetime.now(timezone.utc))")
+    return now.astimezone(timezone.utc).replace(microsecond=0)
 
 
 def _target_id(value: Any, where: str) -> str:
