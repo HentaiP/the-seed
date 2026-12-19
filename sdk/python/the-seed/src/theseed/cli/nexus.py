@@ -1,23 +1,29 @@
-"""`seed nexus keygen | export | verify | import | status | release`: signed avatar exchange (the-seed/nexus-avatar/v2)
-on the command line.
+"""`seed nexus keygen | trust-entry | export | verify | import | status | release`: signed avatar exchange
+(the-seed/nexus-avatar/v2) on the command line.
 
     seed nexus keygen --keys DIR --deployment ID --world WORLD_ID [--world ...] [--key-id ID]
+    seed nexus trust-entry --key KEY_FILE --world WORLD_ID [--world ...]
     seed nexus export CHARACTER.json --pack PACK_DIR --target-world WORLD_ID [--target-deployment ID]
                       (--key KEY_FILE --ledger DIR | --unsigned) [--vault-ref REF] [--expires-in HOURS]
     seed nexus verify PACKET.json [--trust TRUST.yaml] [--world WORLD_ID [--deployment ID]] [--allow-unsigned]
     seed nexus import PACKET.json --pack PACK_DIR --ledger DIR [--deployment ID] [--trust TRUST.yaml] [--allow-unsigned]
+                      [--as-visitor]
     seed nexus status AVATAR_ID --ledger DIR
     seed nexus release AVATAR_ID --ledger DIR
 
 `keygen` writes the private key to `DIR/<key_id>.key` (0600, the directory 0700; an existing key is never overwritten,
 an existing directory others may use is refused) and prints, on standard output, the trust-list entry a target world
-adds (the public key only; the private key is never printed). `export` prints the signed packet, for the one world (and,
+adds (the public key only; the private key is never printed); `trust-entry` prints that entry again from the key
+file. `export` prints the signed packet, for the one world (and,
 when named, the one deployment) that may import it, valid for `--expires-in` hours (default 168, at most 720); when this
 world is the avatar's home, the snapshot it seals is recorded in `--ledger` (this deployment's ledger, the one its
 imports use), which only then can restore it, and the avatar is away from then on: its home will not export it again
-(refused: `away`) until its snapshot is restored there, or until `release` gives the snapshot up. `status` prints
-whether an avatar is away; `release` is the operator's explicit release. `verify` prints what was checked; `import`
-prints the converted character and the report, then records the import in the ledger directory. Exit status: 0 done,
+(refused: `away`) until its snapshot is restored there, or until `release` gives the snapshot up; a visitor exported
+with `--ledger` leaves that deployment once per visit (refused: `departed`). `status` prints whether an avatar is away
+and whether the packet it left with is still valid; `release` is the operator's explicit release (it says when that
+packet is still valid). Neither makes a ledger directory: one that is not there is an error. `verify` prints what was
+checked; `import` prints the converted character and the report, then records the import in the ledger directory. An
+avatar at home here whose snapshot cannot be restored is refused (`home_not_restorable`) unless `--as-visitor`. Exit status: 0 done,
 1 refused (the packet: not trusted, damaged, for another world, expired, replayed...; or the export: away), 2 anything else that is wrong with the request (bad
 arguments or files, no `cryptography` to sign or verify with), 3 a system error (a file that cannot be written, a ledger
 lock not obtained in time...): one line, no traceback; try again once it is fixed. `--unsigned` and `--allow-unsigned`
@@ -74,6 +80,15 @@ def add_subcommands(parser: argparse.ArgumentParser) -> None:
                    help="a world id this key signs for (repeat for more)")
     p.set_defaults(nexus_handler=_keygen, nexus_parser=p)
 
+    p = sub.add_parser("trust-entry", help="print the trust-list entry of a key again (public key only)",
+                       description="Print, on standard output, the trust-list entry target worlds add for the key in "
+                                   "KEY_FILE (written by keygen): the public key only, never the private one. For a "
+                                   "keygen whose printed entry was lost. " + EXIT_HELP)
+    p.add_argument("--key", type=Path, required=True, metavar="KEY_FILE", help="the key file keygen wrote")
+    p.add_argument("--world", type=_id, action="append", required=True, metavar="WORLD_ID",
+                   help="a world id this key signs for (repeat for more)")
+    p.set_defaults(nexus_handler=_trust_entry, nexus_parser=p)
+
     p = sub.add_parser("export", help="export a character as a signed v2 packet",
                        description="Export the character (a player-layer JSON object) leaving PACK as a signed "
                                    "the-seed/nexus-avatar/v2 packet, printed on standard output. Give exactly one of "
@@ -121,13 +136,18 @@ def add_subcommands(parser: argparse.ArgumentParser) -> None:
     p.add_argument("--deployment", type=_id, metavar="ID",
                    help="this deployment's id (needed for a packet that names the deployment it is for)")
     p.add_argument("--allow-unsigned", action="store_true", help="development only: accept unsigned and v1 packets")
+    p.add_argument("--as-visitor", action="store_true",
+                   help="an avatar at home here whose snapshot cannot be restored (an older one, one already restored "
+                        "or released...) is refused; import it as a visitor instead, converted (never write it over "
+                        "the avatar this world keeps)")
     p.add_argument("--profiles", type=Path, metavar="DIR", help=argparse.SUPPRESS)
     p.set_defaults(nexus_handler=_import, nexus_parser=p)
 
     p = sub.add_parser("status", help="whether an avatar is away from its home world",
                        description="Print whether AVATAR_ID, at home in the world whose ledger is DIR, is away (it "
                                    "left with a home snapshot that has not come back): its home then exports it no "
-                                   "more until the snapshot is restored or released. " + EXIT_HELP)
+                                   "more until the snapshot is restored or released. Also when the packet it left "
+                                   "with expires. DIR must exist (it is never made here). " + EXIT_HELP)
     p.add_argument("avatar_id", metavar="AVATAR_ID")
     p.add_argument("--ledger", type=Path, required=True, metavar="DIR", help="this deployment's ledger directory")
     p.set_defaults(nexus_handler=_status, nexus_parser=p)
@@ -135,7 +155,11 @@ def add_subcommands(parser: argparse.ArgumentParser) -> None:
     p = sub.add_parser("release", help="give up the snapshot an away avatar left with (operator only)",
                        description="The home world's operator gives up the snapshot AVATAR_ID left with: it is never "
                                    "restored after this, and the avatar may be exported again (with a new snapshot). "
-                                   "Exit 2 when the avatar is not away. " + EXIT_HELP)
+                                   "For a visitor this deployment recorded as gone (an export with --ledger whose "
+                                   "packet was never delivered), it undoes the departure instead. "
+                                   "While the packet it left with is still valid, a world may still import it: the "
+                                   "avatar is then there as well as here (a note says so). Exit 2 when the avatar is "
+                                   "neither away nor a departed visitor, or DIR does not exist (it is never made here). " + EXIT_HELP)
     p.add_argument("avatar_id", metavar="AVATAR_ID")
     p.add_argument("--ledger", type=Path, required=True, metavar="DIR", help="this deployment's ledger directory")
     p.set_defaults(nexus_handler=_release, nexus_parser=p)
@@ -177,10 +201,25 @@ def run(args, parser) -> int:
         return 2
     except AfterTheFact as exc:
         _say(f"{name}: system error: {_system_line(exc.cause)}; {exc.note}")
+        _quiet_stdout()
         return EXIT_SYSTEM
     except Exception as exc:            # noqa: BLE001 - a line, not a traceback (and never the "refused" status 1)
         _say(f"{name}: system error: {_system_line(exc)}")
+        _quiet_stdout()
         return EXIT_SYSTEM
+
+
+def _quiet_stdout() -> None:
+    """After a failed write, standard output may still hold what it could not write: the interpreter would try again
+    when it exits, fail again on a closed pipe, print "Exception ignored ..." and exit 120. Flushed here, or, when that
+    fails, pointed at the null device so the exit flush has nowhere to fail: the one line and status 3 stand."""
+    from theseed.fs import discard_output
+    try:
+        sys.stdout.flush()
+        return
+    except Exception:                   # noqa: BLE001 - the output is gone; whatever it holds is dropped below
+        pass
+    discard_output(sys.stdout)          # a test's stand-in has no descriptor: nothing to do then
 
 
 def _say(line: str) -> None:
@@ -238,9 +277,22 @@ def _keygen(args, parser) -> int:
               file=sys.stderr)
         return 2
     # any other OSError (a full disk, a directory that cannot be made) is a system error: run() prints it, exit 3
-    sys.stdout.write(f"# trust-list entry for {key.deployment_id}/{key.key_id} (public key only)\n" + text)
-    sys.stdout.flush()
+    try:
+        _write_out(f"# trust-list entry for {key.deployment_id}/{key.key_id} (public key only)\n" + text)
+    except Exception as exc:            # noqa: BLE001 - the key is written: say how to get its entry
+        worlds = " ".join(f"--world {w}" for w in args.world)
+        raise AfterTheFact(exc, f"the private key was written to {safe_line(path)}, but its trust-list entry was not "
+                                f"printed: print it with `seed nexus trust-entry --key {safe_line(path)} {worlds}`") \
+            from None
     print(f"seed nexus keygen: private key written to {safe_line(path)} (0600); keep it secret", file=sys.stderr)
+    return 0
+
+
+def _trust_entry(args, parser) -> int:
+    from theseed.nexus import read_key
+    key = read_key(args.key)
+    _write_out(f"# trust-list entry for {key.deployment_id}/{key.key_id} (public key only)\n"
+               + trust_entry_text(key, args.world))
     return 0
 
 
@@ -259,10 +311,14 @@ def _export(args, parser) -> int:
     try:
         _write_out(_json_text(packet))
     except Exception as exc:            # noqa: BLE001
-        if "home" in packet and packet["home"].get("world_id") == world.world_id and "signature" in packet:
-            raise AfterTheFact(exc, f"the packet was not delivered, but its home snapshot is recorded and avatar "
-                                    f"{packet['avatar_id']} is now away: give that snapshot up with `seed nexus "
-                                    f"release {packet['avatar_id']} --ledger DIR`, then export again") from None
+        if "signature" in packet and ledger is not None:
+            home, origin = packet["home"], packet["origin"]
+            what = ("its home snapshot is recorded and avatar {a} is now away: give that snapshot up"
+                    if (home["world_id"], home["deployment_id"]) == (origin["world_id"], origin["deployment_id"])
+                    else "avatar {a} is recorded as gone from this deployment: undo that")
+            raise AfterTheFact(exc, "the packet was not delivered, but " + what.format(a=packet["avatar_id"])
+                               + f" with `seed nexus release {packet['avatar_id']} --ledger DIR`, then export again") \
+                from None
         raise
     return 0
 
@@ -295,7 +351,7 @@ def _import(args, parser) -> int:
 
     try:
         import_avatar(packet, world, trust, FileLedger(args.ledger), deployment_id=args.deployment,
-                      allow_unsigned=args.allow_unsigned, deliver=deliver)
+                      allow_unsigned=args.allow_unsigned, as_visitor=args.as_visitor, deliver=deliver)
     except Exception as exc:            # noqa: BLE001
         if delivered:
             raise AfterTheFact(exc, "the character printed above was NOT recorded: do not use it, and import the "
@@ -312,12 +368,14 @@ def _avatar_id(value: str, parser) -> str:
 
 
 def _status(args, parser) -> int:
-    from theseed.nexus import FileLedger, away_status
+    from theseed.nexus import FileLedger, away_status, packet_still_valid
     avatar_id = _avatar_id(args.avatar_id, parser)
     away = away_status(FileLedger(args.ledger), avatar_id)
     shown = {"avatar_id": avatar_id, "away": away is not None}
     if away is not None:
         shown.update({k: away.get(k) for k in ("sealed_at", "target_world", "snapshot_id", "exported_packet_id")})
+        valid = packet_still_valid(away, datetime.now(timezone.utc))
+        shown.update(packet_expires_at=away.get("expires_at"), packet_expired=None if valid is None else not valid)
     _print_json(shown)
     return 0
 
@@ -325,7 +383,14 @@ def _status(args, parser) -> int:
 def _release(args, parser) -> int:
     from theseed.nexus import FileLedger, release_avatar
     entry = release_avatar(FileLedger(args.ledger), _avatar_id(args.avatar_id, parser))
-    _print_json({"avatar_id": entry["avatar_id"], "released": True, "released_at": entry["released_at"],
-                 "snapshot_id": entry["snapshot_id"], "sealed_at": entry["sealed_at"],
-                 "target_world": entry["target_world"]})
+    shown = {"avatar_id": entry["avatar_id"], "released": True, "what": entry["event"],
+             "released_at": entry["released_at"]}
+    shown.update({k: entry.get(k) for k in ("snapshot_id", "sealed_at", "departed_at") if k in entry})
+    shown.update(target_world=entry["target_world"], packet_expires_at=entry["expires_at"],
+                 packet_still_valid=entry["packet_still_valid"])
+    _print_json(shown)
+    if entry["packet_still_valid"]:
+        print(f"seed nexus release: note: the packet {entry['avatar_id']} left with is valid until "
+              f"{entry['expires_at']}: if {entry['target_world']} imports it before then, the avatar is there as well "
+              "as here", file=sys.stderr)
     return 0

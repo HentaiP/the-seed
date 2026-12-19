@@ -551,6 +551,28 @@ def _shared_write(info: os.stat_result) -> str | None:
     return None
 
 
+def discard_output(stream) -> bool:
+    """Point the descriptor under `stream` (standard output, say) at the null device, so that what the stream still
+    holds is written nowhere: for an output whose reader is gone (a closed pipe), whose pending bytes would otherwise
+    fail again when the interpreter flushes it on exit. True when done; False when `stream` has no descriptor (a
+    stand-in such as io.StringIO) or the null device cannot be opened, and nothing is changed then."""
+    try:
+        target = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        return False
+    try:
+        null = os.open(os.devnull, os.O_WRONLY | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return False
+    try:
+        os.dup2(null, target)
+    except OSError:
+        return False
+    finally:
+        os.close(null)
+    return True
+
+
 def read_named(path, *, limit: int, unshared_write: bool = False) -> bytes:
     """The bytes of the regular file at `path`, a file the user named (on the command line, like a pack root: its
     owner's word, so a link in the path is followed), at most `limit` of them: OSError EFBIG when it is larger, of which
