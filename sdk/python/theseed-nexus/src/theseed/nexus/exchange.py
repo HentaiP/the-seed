@@ -205,16 +205,18 @@ class Ledger(Protocol):
     of packets from that origin only: a replay comes from the origin that signed it, and another origin cannot use an
     id up before the packet that carries it arrives. `presence(avatar_id)` gives, for every deployment that recorded
     a visitor's arrival (an import) or departure of the avatar, the latest such record, by the id of the deployment
-    that wrote it (`deployment_id`; None for the records of an earlier version, which wrote none): a visit is one
-    deployment's, and another deployment's import of the visitor never ends a departure this one recorded.
-    `transaction(create=False)` (a query: `away_status`, `release_avatar`) never makes the ledger: one that is not
-    there is an error, not an empty ledger, so a mistyped path is never taken for "not away"."""
+    that wrote it (`deployment_id`): a visit is one deployment's, and another deployment's import of the visitor never
+    ends a departure this one recorded. Every record a ledger reads is checked (`check_record`): one an unreleased
+    development version wrote (a departure, an arrival or a home event without its `deployment_id`, say) refuses the
+    whole ledger (NexusError). `transaction(create=False)` (a query: `away_status`, `release_avatar`) never makes the
+    ledger: one that is not there is an error, not an empty ledger, so a mistyped path is never taken for "not
+    away"."""
 
     def transaction(self, *, create: bool = True) -> contextlib.AbstractContextManager[Any]: ...
     def seen(self, kind: str, value: str) -> bool: ...
     def seen_from(self, kind: str, origin_world: str, origin_deployment: str, value: str) -> bool: ...
     def latest_home(self, avatar_id: str) -> dict | None: ...
-    def presence(self, avatar_id: str) -> dict[str | None, dict]: ...
+    def presence(self, avatar_id: str) -> dict[str, dict]: ...
     def prune(self, moment: datetime) -> None: ...
     def record(self, entry: dict) -> None: ...
 
@@ -224,20 +226,48 @@ SEEN_FROM_KEYS = ("packet_id", "nonce")          # looked up per origin (world, 
 HOME_EVENTS = ("home_sealed", "home_released")
 DEPARTED = "visitor_departed"
 VISITOR_RELEASED = "visitor_released"
+# What a record of each kind this version reads holds (as text), besides `avatar_id`: what this version writes into
+# it. The ledger format starts with the first release of v2: a record an unreleased development version wrote without
+# one of these (a departure, an arrival or a home event without its `deployment_id`) is not read (`check_record`).
+RECORD_FIELDS = {
+    "home_sealed": ("deployment_id", "snapshot_id", "sealed_at", "key_id", "exported_packet_id", "target_world",
+                    "expires_at"),
+    "home_released": ("deployment_id", "snapshot_id", "sealed_at", "key_id", "exported_packet_id", "target_world",
+                      "expires_at", "released_at"),
+    DEPARTED: ("deployment_id", "exported_packet_id", "target_world", "expires_at", "departed_at"),
+    VISITOR_RELEASED: ("deployment_id", "exported_packet_id", "released_at"),
+}
+IMPORT_FIELDS = ("deployment_id", "imported_at", "origin_world", "trust")    # an import (it has `imported_at`)
+
+
+def check_record(entry: Any, where: str) -> None:
+    """NexusError when `entry`, the record of a ledger at `where` ("line 3", for the message), is of a kind this
+    version reads (a home event, a departure or its release, an import) but lacks what this version writes into it
+    (`RECORD_FIELDS`, `IMPORT_FIELDS`): an unreleased development version of v2 wrote it. Such a record is never
+    guessed at (which deployment wrote a departure that names none?): the whole ledger is refused, and the message
+    says to delete it and start a new one. A record of a kind this version does not know (a newer one wrote it) and
+    a line that is not an object are not checked."""
+    if not isinstance(entry, dict):
+        return
+    event = entry.get("event")
+    if isinstance(event, str) and event in RECORD_FIELDS:
+        fields, kind = RECORD_FIELDS[event], event
+    elif "event" not in entry and "imported_at" in entry:
+        fields, kind = IMPORT_FIELDS, "an import"
+    else:
+        return
+    missing = [k for k in ("avatar_id", *fields) if not isinstance(entry.get(k), str)]
+    if missing:
+        raise NexusError(f"the ledger's {where} ({kind}) has no {', '.join(missing)}: an unreleased development "
+                         "version of Nexus v2 wrote it, and this version does not read the records of those versions "
+                         "(the ledger format starts with the first release of v2). Nothing is taken from this "
+                         "ledger: delete it (and its archive) and start a new one")
 
 
 def _home_event(entry: dict) -> bool:
     """An entry that says what became of an avatar's home snapshot: sealed here, restored here, or released here."""
     return isinstance(entry.get("avatar_id"), str) and (entry.get("event") in HOME_EVENTS
                                                          or isinstance(entry.get("home_snapshot_id"), str))
-
-
-def _lane(entry: dict) -> str | None:
-    """The deployment whose visit a presence record belongs to: the one that wrote it (`deployment_id`: the deployment
-    that imported the visitor, recorded its departure or undid that), None for a record of an earlier version of this
-    branch, which named none."""
-    value = entry.get("deployment_id")
-    return value if isinstance(value, str) else None
 
 
 def _presence_event(entry: dict) -> bool:
@@ -272,14 +302,12 @@ def _departed(latest: dict | None) -> dict | None:
     return latest if latest is not None and latest.get("event") == DEPARTED else None
 
 
-def _departures(presence: dict[str | None, dict], deployment: str | None) -> list[dict]:
+def _departures(presence: dict[str, dict], deployment: str | None) -> list[dict]:
     """The departures that keep `deployment` from exporting a visitor (`presence`: `Ledger.presence`): the one it
-    recorded itself, unless the visitor was imported there since, and a departure an earlier version recorded without
-    naming its deployment (it may be this one's: it counts at every deployment until one releases it). With
-    `deployment` None (an unsigned export, which names no deployment), every deployment's."""
-    lanes = list(presence) if deployment is None else [deployment, None]
-    return [record for record in (_departed(presence.get(lane)) for lane in dict.fromkeys(lanes))
-            if record is not None]
+    recorded itself, unless the visitor was imported there since. With `deployment` None (an unsigned export, which
+    names no deployment), every deployment's."""
+    latest = list(presence.values()) if deployment is None else [presence.get(deployment)]
+    return [record for record in map(_departed, latest) if record is not None]
 
 
 def _expired_long_ago(entry: dict, moment: datetime) -> bool:
@@ -309,14 +337,16 @@ def split_entries(entries: list[dict], moment: datetime) -> tuple[list[dict], li
     - An entry with an `event` this version does not know is kept: a newer version wrote it, and decides when it
       goes.
 
-    So the ledger holds one record per avatar that ever left or passed through, plus the imports of the last month."""
+    So the ledger holds one home record per avatar that ever left, one departure per avatar and deployment that sent
+    it on (its latest), plus the imports of the last month. Every entry is checked first (`check_record`)."""
     latest_home: dict[str, int] = {}
-    latest_presence: dict[tuple[str, str | None], int] = {}
+    latest_presence: dict[tuple[str, str], int] = {}
     for number, entry in enumerate(entries):
+        check_record(entry, f"record {number + 1}")
         if _home_event(entry):
             latest_home[entry["avatar_id"]] = number
         if _presence_event(entry):
-            latest_presence[(entry["avatar_id"], _lane(entry))] = number
+            latest_presence[(entry["avatar_id"], entry["deployment_id"])] = number
     keep_home, keep_presence = set(latest_home.values()), set(latest_presence.values())
     kept: list[dict] = []
     archived: list[dict] = []
@@ -349,14 +379,16 @@ class LedgerIndex:
     `latest_home` gives an avatar's latest home event (`home_sealed`, `home_released`, or an import that restored a
     snapshot), `presence` its latest visitor import, `visitor_departed` or `visitor_released` at each deployment (by
     the `deployment_id` of the record), and `seen_from` looks a packet id or a nonce up among the imports from one
-    origin."""
+    origin. Every entry is checked (`check_record`): one an unreleased development version wrote refuses them all."""
 
     def __init__(self, entries: list[dict]):
         self.entries: list[dict] = []
         self._seen: dict[str, set[str]] = {kind: set() for kind in SEEN_KEYS}
         self._seen_from: dict[str, set[tuple[Any, Any, str]]] = {kind: set() for kind in SEEN_FROM_KEYS}
         self._home: dict[str, dict] = {}
-        self._presence: dict[str, dict[str | None, dict]] = {}
+        self._presence: dict[str, dict[str, dict]] = {}
+        for number, entry in enumerate(entries, 1):
+            check_record(entry, f"record {number}")
         for entry in entries:
             self.add(entry)
 
@@ -371,7 +403,7 @@ class LedgerIndex:
         if _home_event(entry):
             self._home[entry["avatar_id"]] = entry
         if _presence_event(entry):
-            self._presence.setdefault(entry["avatar_id"], {})[_lane(entry)] = entry
+            self._presence.setdefault(entry["avatar_id"], {})[entry["deployment_id"]] = entry
 
     def seen(self, kind: str, value: str) -> bool:
         if kind in self._seen:
@@ -384,7 +416,7 @@ class LedgerIndex:
     def latest_home(self, avatar_id: str) -> dict | None:
         return self._home.get(avatar_id)
 
-    def presence(self, avatar_id: str) -> dict[str | None, dict]:
+    def presence(self, avatar_id: str) -> dict[str, dict]:
         return dict(self._presence.get(avatar_id, {}))
 
 
@@ -421,7 +453,7 @@ class MemoryLedger:
     def latest_home(self, avatar_id: str) -> dict | None:
         return self._live().latest_home(avatar_id)
 
-    def presence(self, avatar_id: str) -> dict[str | None, dict]:
+    def presence(self, avatar_id: str) -> dict[str, dict]:
         return self._live().presence(avatar_id)
 
     def prune(self, moment: datetime) -> None:
@@ -653,7 +685,8 @@ def export_avatar(character: Any, world: World, key: DeploymentKey | None, *, ta
             if gone:
                 raise ExportRefused("departed", f"avatar {avatar_id} already left at {gone[0].get('departed_at')} "
                                                 f"for {gone[0].get('target_world')} (packet "
-                                                f"{gone[0].get('exported_packet_id')}, {_recorder(gone[0])}): a "
+                                                f"{gone[0].get('exported_packet_id')}, recorded by deployment "
+                                                f"{gone[0]['deployment_id']}): a "
                                                 "visitor leaves a deployment once per visit, and may leave it again "
                                                 "after it is imported there again")
             if key is not None:        # an unsigned packet carries no seal: nothing to restore, nothing to record
@@ -686,15 +719,6 @@ def away_status(ledger: Ledger, avatar_id: str) -> dict | None:
 def is_away(ledger: Ledger, avatar_id: str) -> bool:
     """`away_status(ledger, avatar_id) is not None`."""
     return away_status(ledger, avatar_id) is not None
-
-
-def _recorder(record: dict) -> str:
-    """Who recorded `record`, for a message: its deployment, or, for a departure an earlier version wrote without
-    one, what that means."""
-    if _lane(record) is not None:
-        return f"recorded by deployment {record['deployment_id']}"
-    return ("recorded by an earlier version, which did not note the deployment: it counts at every deployment of "
-            "this ledger, and any of them releases it by naming the packet (--packet)")
 
 
 def _deployment_id(value: Any, what: str) -> str:
@@ -735,13 +759,11 @@ def release_avatar(ledger: Ledger, avatar_id: str, *, deployment_id: str | None 
       say): the departure is undone (`visitor_released`), and the visitor may leave again.
 
     When both are pending (a copy imported as a visitor left, then the avatar the home keeps left too), `packet_id`
-    (the packet the export printed) says which; given, it must name one of them. A departure an earlier version of
-    this branch recorded without naming its deployment counts at every deployment of the ledger; any of them releases
-    it, but only by naming its packet (`packet_id`), which says the operator knows which export it was. NexusError
-    when there is nothing of this deployment's to release (the message says what other deployments recorded), when
-    `packet_id` names none, or when the ledger is not there (it is never made here). Returns the record;
-    `packet_still_valid` is true when the packet it left with has not expired yet: a world may still import it, and the
-    avatar is then there as well as here (the operator released it knowing that)."""
+    (the packet the export printed) says which; given, it must name one of them. NexusError when there is nothing of
+    this deployment's to release (the message says what other deployments recorded), when `packet_id` names none, or
+    when the ledger is not there (it is never made here). Returns the record; `packet_still_valid` is true when the
+    packet it left with has not expired yet: a world may still import it, and the avatar is then there as well as here
+    (the operator released it knowing that)."""
     moment = _now(now)
     if not isinstance(avatar_id, str) or not AVATAR_ID_RE.match(avatar_id):
         raise NexusError("avatar_id must match [a-z0-9_-]{3,40}")
@@ -751,13 +773,13 @@ def release_avatar(ledger: Ledger, avatar_id: str, *, deployment_id: str | None 
     with ledger.transaction(create=False):
         ledger.prune(moment)
         pending = _pending(ledger, avatar_id)
-        mine = [r for r in pending if r.get("deployment_id") == deployment]
-        unnamed = [r for r in pending if r.get("event") == DEPARTED and _lane(r) is None]
+        mine = [r for r in pending if r["deployment_id"] == deployment]
         if packet_id is not None:
-            mine = [r for r in mine + unnamed if r.get("exported_packet_id") == packet_id]
+            mine = [r for r in mine if r["exported_packet_id"] == packet_id]
         if not mine:
-            others = "; ".join(f"{'away with a snapshot' if r.get('event') == 'home_sealed' else 'a departed visitor'}"
-                               f" (packet {r.get('exported_packet_id')}), {_recorder(r)}" for r in pending)
+            others = "; ".join(f"{'away with a snapshot' if r['event'] == 'home_sealed' else 'a departed visitor'}"
+                               f" (packet {r['exported_packet_id']}), recorded by deployment {r['deployment_id']}"
+                               for r in pending)
             asked = f" for packet {packet_id}" if packet_id is not None else ""
             raise NexusError(f"avatar {avatar_id} has nothing deployment {deployment} recorded to release{asked}"
                              + (f" (in this ledger: {others}; only the deployment that recorded it releases it)"
@@ -768,25 +790,21 @@ def release_avatar(ledger: Ledger, avatar_id: str, *, deployment_id: str | None 
                              f"{mine[1].get('exported_packet_id')}: "
                              "name the packet to release (packet_id, --packet)")
         record = mine[0]
-        if record.get("event") == DEPARTED:
+        if record["event"] == DEPARTED:
             entry = {"event": VISITOR_RELEASED, "released_at": utc_text(moment), "avatar_id": avatar_id,
-                     **{k: record.get(k) for k in ("departed_at", "exported_packet_id", "target_world",
-                                                   "expires_at")}}
-            if _lane(record) is not None:
-                entry["deployment_id"] = record["deployment_id"]
-            else:                          # undoes the unnamed departure (its lane); says who undid it
-                entry["released_by"] = deployment
+                     **{k: record[k] for k in ("departed_at", "exported_packet_id", "target_world", "expires_at",
+                                               "deployment_id")}}
         else:
             entry = {"event": "home_released", "released_at": utc_text(moment), "avatar_id": avatar_id,
-                     **{k: record.get(k) for k in ("snapshot_id", "sealed_at", "deployment_id", "key_id",
+                     **{k: record[k] for k in ("snapshot_id", "sealed_at", "deployment_id", "key_id",
                                                    "exported_packet_id", "target_world", "expires_at")}}
         ledger.record(entry)
     return {**entry, "packet_still_valid": packet_still_valid(entry, moment)}
 
 
 def packet_still_valid(record: dict, moment: datetime) -> bool | None:
-    """Whether the packet a `home_sealed` (or `home_released`) record names is still accepted at `moment`: None when
-    the record does not say (written before records kept `expires_at`)."""
+    """Whether the packet a `home_sealed`, `home_released` or departure record names is still accepted at `moment`
+    (its `expires_at`, which every such record holds: `check_record`); None when `record` gives no time that parses."""
     try:
         return parse_time(record.get("expires_at"), "expires_at") > moment
     except PacketError:
@@ -1248,6 +1266,7 @@ def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Le
 
 __all__ = ["DECIMAL_CONTEXT", "DEFAULT_LIFETIME", "ExportRefused", "ImportRefused", "ImportResult", "Ledger",
            "LedgerIndex", "MemoryLedger", "NexusError", "Verified", "World", "away_status", "check_character",
+           "check_record",
            "check_partners", "export_avatar", "import_avatar", "is_away", "packet_still_valid", "partnership",
            "pending_export", "prune_entries", "release_avatar", "split_entries", "verify_packet",
            "world_from_manifest"]

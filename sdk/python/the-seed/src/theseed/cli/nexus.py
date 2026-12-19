@@ -22,9 +22,10 @@ imports use), which only then can restore it, and the avatar is away from then o
 with `--ledger` leaves that deployment once per visit (refused: `departed`); a character whose packet could not be made
 is refused (`unexportable`). `status` prints whether an avatar is away and whether the packet it left with is still
 valid; `release` is the operator's explicit release, of what this deployment (`--deployment`) recorded only (`--packet`
-names which export, when a snapshot and a departure are both pending, or a departure an earlier version recorded
-without its deployment; it says when that packet is still valid).
-Neither makes anything in the ledger directory: one that is not there, or holds no ledger, is an error. `verify`
+names which export, when a snapshot and a departure are both pending; it says when that packet is still valid).
+Neither makes anything in the ledger directory: one that is not there, or holds no ledger, is an error. A ledger
+holding a record an unreleased development version wrote (a departure, an arrival or a home event without its
+deployment) is refused whole (exit status 2): delete it and start a new one. `verify`
 prints what was checked; `import` prints the converted character and the report, then records the import in the
 ledger directory; `--deployment` (this deployment's id, the one its key was made for) is required. An avatar at home
 here whose snapshot cannot be restored is refused (`home_not_restorable`) unless `--as-visitor` (the copy is marked
@@ -220,9 +221,7 @@ def add_subcommands(parser: argparse.ArgumentParser) -> None:
                                    "this, and the avatar may be exported again with a new snapshot), or the departure "
                                    "of a visitor it recorded (an export whose packet was never delivered). A record "
                                    "another deployment sharing the ledger wrote is never touched. When both are "
-                                   "pending, --packet names the export to undo; a departure an earlier version "
-                                   "recorded without its deployment, any deployment undoes by naming its packet. "
-                                   "While the packet it left with is "
+                                   "pending, --packet names the export to undo. While the packet it left with is "
                                    "still valid, a world may still import it: the avatar is then there as well as "
                                    "here (a note says so). Exit 2 when this deployment recorded nothing to release, "
                                    "or DIR holds no ledger (nothing is made here). " + EXIT_HELP)
@@ -232,7 +231,7 @@ def add_subcommands(parser: argparse.ArgumentParser) -> None:
                    help="this deployment's id: only what it recorded is released")
     p.add_argument("--packet", metavar="PACKET_ID",
                    help="the packet_id of the export to undo (needed when a snapshot and a departure are both "
-                        "pending, and for a departure an earlier version recorded without its deployment)")
+                        "pending)")
     p.set_defaults(nexus_handler=_release, nexus_parser=p)
 
 
@@ -488,7 +487,7 @@ def _release(args, parser) -> int:
                            packet_id=args.packet)
     shown = {"avatar_id": entry["avatar_id"], "released": True, "what": entry["event"],
              "released_at": entry["released_at"],
-             "deployment_id": entry.get("deployment_id", entry.get("released_by")),
+             "deployment_id": entry["deployment_id"],
              "exported_packet_id": entry.get("exported_packet_id")}
     shown.update({k: entry.get(k) for k in ("snapshot_id", "sealed_at", "departed_at") if k in entry})
     shown.update(target_world=entry["target_world"], packet_expires_at=entry["expires_at"],
