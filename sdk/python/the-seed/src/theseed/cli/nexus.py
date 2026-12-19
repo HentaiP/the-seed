@@ -6,14 +6,17 @@
     seed nexus verify PACKET.json [--trust TRUST.yaml] [--world WORLD_ID [--deployment ID]] [--allow-unsigned]
     seed nexus import PACKET.json --pack PACK_DIR --ledger DIR [--deployment ID] [--trust TRUST.yaml] [--allow-unsigned]
 
-`keygen` writes the private key to `DIR/<key_id>.key` (0600, the directory 0700; an existing key is never overwritten)
-and prints, on standard output, the trust-list entry a target world adds (the public key only; the private key is never
-printed). `export` prints the signed packet, for the one world (and, when named, the one deployment) that may import
-it, valid for `--expires-in` hours (default 168, at most 720); when this world is the avatar's home, the snapshot it seals is
-recorded in `--ledger` (this deployment's ledger, the one its imports use), which only then can restore it. `verify` prints what was checked; `import` prints the converted character
+`keygen` writes the private key to `DIR/<key_id>.key` (0600, the directory 0700; an existing key is never overwritten,
+an existing directory others may use is refused) and prints, on standard output, the trust-list entry a target world
+adds (the public key only; the private key is never printed). `export` prints the signed packet, for the one world (and,
+when named, the one deployment) that may import it, valid for `--expires-in` hours (default 168, at most 720); when this
+world is the avatar's home, the snapshot it seals is recorded in `--ledger` (this deployment's ledger, the one its
+imports use), which only then can restore it. `verify` prints what was checked; `import` prints the converted character
 and the report, and records the import in the ledger directory. Exit status: 0 done, 1 the packet was refused (not
-trusted, damaged, for another world, expired, replayed...), 2 anything else (bad arguments or files, no `cryptography` to sign or verify
-with). `--unsigned` and `--allow-unsigned` are for development only.
+trusted, damaged, for another world, expired, replayed...), 2 anything else that is wrong with the request (bad
+arguments or files, no `cryptography` to sign or verify with), 3 a system error (a file that cannot be written, a ledger
+lock not obtained in time...): one line, no traceback; try again once it is fixed. `--unsigned` and `--allow-unsigned`
+are for development only.
 
 The older `seed nexus --test | --demo | --convert` print legacy v1 packets (see `theseed.nexus.convert`).
 """
@@ -36,6 +39,7 @@ def _id(value: str) -> str:
 
 MAX_HOURS = 24 * 30
 DEFAULT_HOURS = 24 * 7
+EXIT_SYSTEM = 3
 
 
 def _hours(value: str) -> float:
@@ -122,6 +126,14 @@ def run(args, parser) -> int:
     except (NexusError, ProfileError) as exc:
         print(f"{name}: {safe_line(exc)}", file=sys.stderr)
         return 2
+    except OSError as exc:              # a lock not obtained, a disk full, a closed output...: a line, not a traceback
+        where = f"{safe_line(exc.filename)}: " if getattr(exc, "filename", None) else ""
+        why = exc.strerror or str(exc) or type(exc).__name__
+        try:
+            print(f"{name}: system error: {where}{safe_line(why)}", file=sys.stderr)
+        except OSError:
+            pass
+        return EXIT_SYSTEM
 
 
 def _print_json(value) -> None:

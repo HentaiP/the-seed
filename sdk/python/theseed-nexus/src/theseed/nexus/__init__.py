@@ -20,7 +20,9 @@ The v1 converter stays for the commands and tools that print v1 packets (legacy,
 `check_target` are its input and output rules (nexus/character-conversion.schema.json), each refusal an `AvatarError`.
 """
 
-from .convert import WORLD_PROFILES, compute_integrity_hash, convert_avatar, main, run_self_tests
+from typing import Any
+
+from .convert import compute_integrity_hash, convert_avatar, main, run_self_tests, world_profiles
 from .exchange import (DEFAULT_LIFETIME, ImportRefused, ImportResult, MemoryLedger, NexusError, Verified, World,
                        check_character, export_avatar, import_avatar, verify_packet, world_from_manifest)
 from .packet import MAX_LIFETIME, SCHEMA_V1, SCHEMA_V2, PacketError, check_packet_v2, integrity_of
@@ -30,10 +32,21 @@ from .store import FileLedger, read_key, read_packet, read_trust, read_world, wr
 from .trust import (DeploymentKey, SigningUnavailable, TrustList, TrustRefused, generate_key, parse_trust_list,
                     signing_available)
 
-__all__ = ["AvatarError", "DEFAULT_LIFETIME", "MAX_LIFETIME", "DeploymentKey", "FileLedger", "ImportRefused", "ImportResult", "MemoryLedger", "NexusError",
-           "PacketError", "Profile", "ProfileError", "SCHEMA_V1", "SCHEMA_V2", "SigningUnavailable", "TrustList",
-           "TrustRefused", "Verified", "WORLD_PROFILES", "World", "audit_problem", "check_avatar", "check_character",
+
+
+def __getattr__(name: str) -> Any:
+    """`WORLD_PROFILES`, built on first use (`convert.world_profiles`): importing the package reads no profile."""
+    if name == "WORLD_PROFILES":
+        return world_profiles()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+__all__ = ["AvatarError", "DEFAULT_LIFETIME", "DeploymentKey", "FileLedger", "ImportRefused",
+           "ImportResult", "MAX_LIFETIME", "MemoryLedger", "NexusError", "PacketError", "Profile",
+           "ProfileError", "SCHEMA_V1", "SCHEMA_V2", "SigningUnavailable", "TrustList", "TrustRefused",
+           "Verified", "WORLD_PROFILES", "World", "audit_problem", "check_avatar", "check_character",
            "check_packet", "check_packet_v2", "check_target", "compute_integrity_hash", "convert_avatar",
-           "convert_checked", "export_avatar", "generate_key", "import_avatar", "integrity_of", "list_profiles",
-           "load_domains", "load_profile", "main", "parse_trust_list", "read_key", "read_packet", "read_trust",
-           "read_world", "run_self_tests", "signing_available", "verify_packet", "world_from_manifest", "write_key"]
+           "convert_checked", "export_avatar", "generate_key", "import_avatar", "integrity_of",
+           "list_profiles", "load_domains", "load_profile", "main", "parse_trust_list", "read_key",
+           "read_packet", "read_trust", "read_world", "run_self_tests", "signing_available",
+           "verify_packet", "world_from_manifest", "world_profiles", "write_key"]

@@ -8,7 +8,10 @@ anyone can recompute, so it proves nothing about where it came from. New exchang
 The v1 targets are no longer written here: `WORLD_PROFILES` is built from the conversion profiles marked
 `legacy_v1: true` (`seed/profiles/*.yaml`, shipped with this package): every canonical domain a profile maps is
 `(local skill, ratio)`, every one it suspends is `(None, 0.0)`, every other one keeps its name at the profile's
-`default_ratio`, and a profile that suspends the magic category is not `magic_enabled`.
+`default_ratio`, and a profile that suspends the magic category is not `magic_enabled`. It is built the first time it is
+used (`world_profiles()`, or the module attribute `WORLD_PROFILES`), not when the package is imported: a damaged profile
+then fails the v1 converter that needs it (ProfileError), not every import of `theseed.nexus`, the audit and the MCP
+server included.
 
 `main()` is the `nexus_convert.py` command (`--test`, `--demo`); `seed nexus` runs the same.
 """
@@ -18,6 +21,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import threading
 from typing import Any
 
 from .profiles import list_profiles, load_domains, load_profile
@@ -42,7 +46,23 @@ def _legacy_profiles() -> dict[str, dict[str, Any]]:
     return out
 
 
-WORLD_PROFILES: dict[str, dict[str, Any]] = _legacy_profiles()
+_built: dict[str, dict[str, Any]] | None = None
+_building = threading.Lock()
+
+
+def world_profiles() -> dict[str, dict[str, Any]]:
+    """The v1 targets, built from the profiles on first use (ProfileError when they cannot be) and kept."""
+    global _built
+    with _building:
+        if _built is None:
+            _built = _legacy_profiles()
+        return _built
+
+
+def __getattr__(name: str) -> Any:
+    if name == "WORLD_PROFILES":
+        return world_profiles()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def compute_integrity_hash(packet: dict[str, Any]) -> str:
@@ -52,10 +72,11 @@ def compute_integrity_hash(packet: dict[str, Any]) -> str:
 
 
 def convert_avatar(source: dict[str, Any], target_profile_key: str) -> dict[str, Any]:
-    if target_profile_key not in WORLD_PROFILES:
+    profiles = world_profiles()
+    if target_profile_key not in profiles:
         raise ValueError(f"Unknown target world profile: {target_profile_key}")
 
-    profile = WORLD_PROFILES[target_profile_key]
+    profile = profiles[target_profile_key]
     skill_map = profile["skill_map"]
     converted_skills: dict[str, int] = {}
     suspended_skills: dict[str, int] = dict(source.get("suspended_skills", {}))

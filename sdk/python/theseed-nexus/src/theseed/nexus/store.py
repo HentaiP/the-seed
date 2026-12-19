@@ -1,11 +1,15 @@
 """Nexus files: deployment keys, trust lists, packets, world packs and the import ledger, all through `theseed.fs`.
 
-- A key is written by `write_key(directory, key)` into a private directory (made 0700 when missing) as
-  `<key_id>.key`, mode 0600, created exclusively (an existing key is never overwritten); `read_key(path)` reads it only
-  while the file and its directory are this user's alone (POSIX: no permission for group or others; Windows: an
-  owner-only DACL, best effort), so a key others can read is refused rather than used.
-- `read_packet(path)` and `read_trust(path)` read a file the user named (bounded, a regular file only); a packet is
-  strict JSON (`canonical.parse_json`), a trust list YAML (the Seed loader: safe, no aliases, no repeated keys) or JSON.
+- A key is written by `write_key(directory, key)` into a private directory (made 0700 when missing; an existing one
+  must already be private, or nothing is written and the error says how to fix it) as `<key_id>.key`, mode 0600, created
+  exclusively (an existing key is never overwritten); `read_key(path)` reads it only while the file and its directory
+  are this user's alone (POSIX: no permission for group or others; Windows: an owner-only DACL, best effort), so a key
+  others can read is refused rather than used. The directories above the key's are not looked at: one another user could
+  write to lets that user swap the key's directory for another, but not for one of theirs (it would not be this user's).
+- `read_packet(path)` and `read_trust(path)` read a file the user named (bounded, a regular file only; a link in the
+  path is followed: the user named it); a packet is strict JSON (`canonical.parse_json`), a trust list YAML (the Seed
+  loader: safe, no aliases, no repeated keys) or JSON. On POSIX a trust list that another user owns (root excepted) or
+  that its group or others may write to is refused: whoever can write it decides which keys are trusted.
 - `read_world(pack_dir)` parses the pack's world-pack.yaml as validation does (`theseed.pack.parse_manifest`, from the
   pinned pack root) and loads its conversion profile.
 - `FileLedger(directory)` is a deployment's ledger: what it imported and the home snapshots it sealed,
@@ -13,7 +17,6 @@
   exclusive lock (`nexus-imports.lock`), so two imports (or an import and an export) at once cannot both take the same
   packet or the same snapshot. What `exchange.prune_entries` drops is dropped by rewriting the file atomically under the
   same lock, so it does not grow until the size limit stops every import.
-
 """
 
 from __future__ import annotations
@@ -29,7 +32,7 @@ import yaml
 
 from theseed.core.limits import ValidationLimits
 from theseed.core.text import safe_line
-from theseed.fs import NotPrivate, PackRoot, SaveRoot, read_named
+from theseed.fs import NotPrivate, PackRoot, SaveRoot, SharedWrite, read_named
 from theseed.pack.loader import ValidationSession, parse_manifest
 from theseed.pack.yaml_loader import load_yaml
 
@@ -56,6 +59,19 @@ def write_key(directory, key: DeploymentKey) -> Path:
     key of that id is there already."""
     name = f"{key.key_id}.key"
     with SaveRoot.open(directory, create=True) as root:
+        try:
+            root.read_private(name, limit=MAX_KEY_BYTES)    # the directory itself is looked at first
+        except FileNotFoundError:
+            pass
+        except NotPrivate as exc:
+            if exc.where:                                    # the key file: there already
+                raise FileExistsError(errno.EEXIST, "a key of that id is there already", str(root.given / name)) \
+                    from None
+            raise NexusError(f"{safe_line(directory)} is not private ({exc.strerror}), so no key is written there: "
+                             f"make it this user's alone (chmod 700 {safe_line(directory)}) or name a new directory"
+                             ) from None
+        else:
+            raise FileExistsError(errno.EEXIST, "a key of that id is there already", str(root.given / name))
         root.publish(name, key.to_file_bytes())
         return root.given / name
 
@@ -100,7 +116,10 @@ def read_json_object(path, what: str) -> dict:
 def read_trust(path) -> TrustList:
     """The trust list in the file `path` (YAML or JSON), checked (NexusError)."""
     try:
-        raw = read_named(path, limit=MAX_TRUST_BYTES)
+        raw = read_named(path, limit=MAX_TRUST_BYTES, unshared_write=True)
+    except SharedWrite as exc:
+        raise NexusError(f"{safe_line(path)}: the trust list is not used: {exc.strerror}, and whoever may write it "
+                         "chooses the keys trusted (chmod go-w it)") from None
     except OSError as exc:
         raise NexusError(f"{safe_line(path)}: cannot be read ({_why(exc)})") from None
     try:
