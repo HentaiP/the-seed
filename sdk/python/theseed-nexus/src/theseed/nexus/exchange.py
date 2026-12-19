@@ -214,10 +214,12 @@ def _home_event(entry: dict) -> bool:
 
 
 def _presence_event(entry: dict) -> bool:
-    """An entry that says whether a visiting avatar is here: an import (it arrived), `visitor_departed`, or
-    `visitor_released` (the operator undid a departure)."""
+    """An entry that says whether a visiting avatar is here: a visitor's import (it arrived), `visitor_departed`, or
+    `visitor_released` (the operator undid a departure). An import that restored a home snapshot is not one: it is the
+    avatar the home keeps coming back, and a copy of it that left as a visitor (`imported_as_visitor`) has not."""
     return isinstance(entry.get("avatar_id"), str) and (entry.get("event") in (DEPARTED, VISITOR_RELEASED)
-                                                         or "imported_at" in entry)
+                                                         or ("imported_at" in entry
+                                                             and not isinstance(entry.get("home_snapshot_id"), str)))
 
 
 def _away(latest: dict | None) -> dict | None:
@@ -579,9 +581,10 @@ def export_avatar(character: Any, world: World, key: DeploymentKey | None, *, ta
                                             "releases it (seed nexus release), which gives that snapshot up")
             gone = None if sealed_here else _departed(ledger.latest_presence(avatar_id))
             if gone is not None:
-                raise ExportRefused("departed", f"avatar {avatar_id} already left this deployment at "
-                                                f"{gone.get('departed_at')} for {gone.get('target_world')} (packet "
-                                                f"{gone.get('exported_packet_id')}): a visitor leaves once per visit, "
+                raise ExportRefused("departed", f"avatar {avatar_id} already left at {gone.get('departed_at')} for "
+                                                f"{gone.get('target_world')} (packet "
+                                                f"{gone.get('exported_packet_id')}, recorded by deployment "
+                                                f"{gone.get('deployment_id')}): a visitor leaves once per visit, "
                                                 "and may leave again after it is imported here again")
             if key is not None:        # an unsigned packet carries no seal: nothing to restore, nothing to record
                 common = {"avatar_id": avatar_id, "exported_packet_id": packet["packet_id"],
@@ -592,6 +595,7 @@ def export_avatar(character: Any, world: World, key: DeploymentKey | None, *, ta
                                    "deployment_id": home["deployment_id"], "key_id": home["key_id"]})
                 else:
                     ledger.record({"event": DEPARTED, "departed_at": utc_text(moment), **common,
+                                   "deployment_id": deployment,     # who recorded it: only it releases it
                                    "home_world": home["world_id"], "home_deployment": home["deployment_id"]})
     return packet
 
@@ -623,34 +627,74 @@ def _deployment_id(value: Any, what: str) -> str:
     return _target_id(value, "deployment_id")
 
 
-def release_avatar(ledger: Ledger, avatar_id: str, *, now: datetime | None = None) -> dict:
-    """Give up the snapshot an away avatar left with (the home world's operator, explicitly): recorded as
-    `home_released`, after which that snapshot is never restored and the avatar may leave again (a new snapshot). For
-    a visitor this deployment recorded as gone (`visitor_departed`: an export whose packet was never delivered, say),
-    the release is `visitor_released`, and the visitor may leave again. NexusError when the avatar is neither, or the
-    ledger is not there (it is never made here). Returns the record; `packet_still_valid` is true when the packet it
-    left with has not expired yet: a world may still import it, and the avatar is then there as well as here (the
-    operator released it knowing that)."""
+def _pending(ledger: Ledger, avatar_id: str) -> list[dict]:
+    """The records a release could undo for `avatar_id`: its `home_sealed` record when it is away, and its
+    `visitor_departed` record when that is its latest presence event (inside a transaction)."""
+    found = [_away(ledger.latest_home(avatar_id)), _departed(ledger.latest_presence(avatar_id))]
+    return [record for record in found if record is not None]
+
+
+def pending_export(ledger: Ledger, avatar_id: str, packet_id: str) -> dict | None:
+    """The record the export of packet `packet_id` left in `ledger` while it still decides something (the snapshot
+    it sealed, the avatar still away with it; or the departure it recorded, the visitor not back): what a release of
+    that packet would undo. None when there is none. A query (the ledger is never made)."""
+    with ledger.transaction(create=False):
+        for record in _pending(ledger, avatar_id):
+            if record.get("exported_packet_id") == packet_id:
+                return dict(record)
+    return None
+
+
+def release_avatar(ledger: Ledger, avatar_id: str, *, deployment_id: str | None = None, packet_id: str | None = None,
+                   now: datetime | None = None) -> dict:
+    """Undo, as the operator of deployment `deployment_id` (required), what an export of `avatar_id` from that
+    deployment left pending, and only that: a record another deployment sharing the ledger wrote is never touched.
+
+    - The snapshot this deployment sealed, the avatar still away with it: given up, recorded as `home_released`; that
+      snapshot is never restored after this, and the avatar may leave again (a new snapshot).
+    - A visitor this deployment recorded as gone (`visitor_departed`: an export whose packet was never delivered,
+      say): the departure is undone (`visitor_released`), and the visitor may leave again.
+
+    When both are pending (a copy imported as a visitor left, then the avatar the home keeps left too), `packet_id`
+    (the packet the export printed) says which; given, it must name one of them. NexusError when there is nothing of
+    this deployment's to release (the message says what other deployments recorded), when `packet_id` names none, or
+    when the ledger is not there (it is never made here). Returns the record; `packet_still_valid` is true when the
+    packet it left with has not expired yet: a world may still import it, and the avatar is then there as well as
+    here (the operator released it knowing that)."""
     moment = _now(now)
     if not isinstance(avatar_id, str) or not AVATAR_ID_RE.match(avatar_id):
         raise NexusError("avatar_id must match [a-z0-9_-]{3,40}")
+    deployment = _deployment_id(deployment_id, "a release")
+    if packet_id is not None and (not isinstance(packet_id, str) or not packet_id or len(packet_id) > 64):
+        raise NexusError("packet_id must be the packet_id of the packet the export printed")
     with ledger.transaction(create=False):
         ledger.prune(moment)
-        away = _away(ledger.latest_home(avatar_id))
-        if away is None:
-            gone = _departed(ledger.latest_presence(avatar_id))
-            if gone is None:
-                raise NexusError(f"avatar {avatar_id} is neither away nor a departed visitor in this ledger: nothing "
-                                 "to release")
+        pending = _pending(ledger, avatar_id)
+        mine = [r for r in pending if r.get("deployment_id") == deployment]
+        if packet_id is not None:
+            mine = [r for r in mine if r.get("exported_packet_id") == packet_id]
+        if not mine:
+            others = "; ".join(f"{'away with a snapshot' if r.get('event') == 'home_sealed' else 'a departed visitor'}"
+                               f" recorded by deployment {r.get('deployment_id')} (packet "
+                               f"{r.get('exported_packet_id')})" for r in pending)
+            asked = f" for packet {packet_id}" if packet_id is not None else ""
+            raise NexusError(f"avatar {avatar_id} has nothing deployment {deployment} recorded to release{asked}"
+                             + (f" (in this ledger: {others}; only the deployment that recorded it releases it)"
+                                if others else ": it is neither away nor a departed visitor in this ledger"))
+        if len(mine) > 1:
+            raise NexusError(f"avatar {avatar_id} is away with the snapshot of packet "
+                             f"{mine[0].get('exported_packet_id')} and a copy of it left as a visitor with packet "
+                             f"{mine[1].get('exported_packet_id')}: "
+                             "name the packet to release (packet_id, --packet)")
+        record = mine[0]
+        if record.get("event") == DEPARTED:
             entry = {"event": VISITOR_RELEASED, "released_at": utc_text(moment), "avatar_id": avatar_id,
-                     **{k: gone.get(k) for k in ("departed_at", "exported_packet_id", "target_world", "expires_at")}}
-            ledger.record(entry)
-            return {**entry, "packet_still_valid": packet_still_valid(entry, moment)}
-        entry = {"event": "home_released", "released_at": utc_text(moment), "avatar_id": avatar_id,
-                 "snapshot_id": away.get("snapshot_id"), "sealed_at": away.get("sealed_at"),
-                 "deployment_id": away.get("deployment_id"), "key_id": away.get("key_id"),
-                 "exported_packet_id": away.get("exported_packet_id"), "target_world": away.get("target_world"),
-                 "expires_at": away.get("expires_at")}
+                     **{k: record.get(k) for k in ("deployment_id", "departed_at", "exported_packet_id",
+                                                   "target_world", "expires_at")}}
+        else:
+            entry = {"event": "home_released", "released_at": utc_text(moment), "avatar_id": avatar_id,
+                     **{k: record.get(k) for k in ("snapshot_id", "sealed_at", "deployment_id", "key_id",
+                                                   "exported_packet_id", "target_world", "expires_at")}}
         ledger.record(entry)
     return {**entry, "packet_still_valid": packet_still_valid(entry, moment)}
 
@@ -1095,4 +1139,5 @@ def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Le
 __all__ = ["DECIMAL_CONTEXT", "DEFAULT_LIFETIME", "ExportRefused", "ImportRefused", "ImportResult", "Ledger",
            "LedgerIndex", "MemoryLedger", "NexusError", "Verified", "World", "away_status", "check_character",
            "check_partners", "export_avatar", "import_avatar", "is_away", "packet_still_valid", "partnership",
-           "prune_entries", "release_avatar", "split_entries", "verify_packet", "world_from_manifest"]
+           "pending_export", "prune_entries", "release_avatar", "split_entries", "verify_packet",
+           "world_from_manifest"]

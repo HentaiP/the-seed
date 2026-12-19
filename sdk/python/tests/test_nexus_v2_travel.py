@@ -114,7 +114,7 @@ class AwayTests(unittest.TestCase):
 
     def test_release_gives_the_snapshot_up_and_lets_it_leave_again(self):
         out = self.leave()
-        entry = release_avatar(self.home, "sylph_07", now=NOW + timedelta(minutes=1))
+        entry = release_avatar(self.home, "sylph_07", deployment_id="wr-main", now=NOW + timedelta(minutes=1))
         self.assertEqual((entry["event"], entry["snapshot_id"]), ("home_released", out["home"]["snapshot_id"]))
         self.assertFalse(is_away(self.home, "sylph_07"))
         late = self.come_back(out)
@@ -130,7 +130,8 @@ class AwayTests(unittest.TestCase):
         self.assertFalse(result.report["still_away"])
         self.assertIn("released by this world's operator", result.report["home"])
         with self.assertRaises(NexusError):
-            release_avatar(self.home, "sylph_07", now=NOW)                      # not away: nothing to release
+            release_avatar(self.home, "sylph_07",
+                           deployment_id="wr-main", now=NOW)                      # not away: nothing to release
         self.assertTrue(entry["packet_still_valid"])                             # it could still be imported there
         record = {k: v for k, v in entry.items() if k != "packet_still_valid"}
         self.assertEqual(record["expires_at"], out["expires_at"])
@@ -214,11 +215,11 @@ class AwayCommandLineTests(unittest.TestCase):
         code, out, err = seed(*self.export_argv)
         self.assertEqual((code, out), (1, ""))
         self.assertIn("refused (away)", err)
-        code, out, err = seed("nexus", "release", "sylph_07", "--ledger", str(self.ledger))
+        code, out, err = seed("nexus", "release", "sylph_07", "--ledger", str(self.ledger), "--deployment", "mw-main")
         self.assertEqual(code, 0, err)
         self.assertTrue(json.loads(out)["released"])
         self.assertFalse(self.status()["away"])
-        code, out, err = seed("nexus", "release", "sylph_07", "--ledger", str(self.ledger))
+        code, out, err = seed("nexus", "release", "sylph_07", "--ledger", str(self.ledger), "--deployment", "mw-main")
         self.assertEqual((code, out), (2, ""))
         self.assertIn("neither away nor a departed visitor", err)
         self.assertEqual(seed(*self.export_argv)[0], 0)

@@ -158,15 +158,21 @@ def add_subcommands(parser: argparse.ArgumentParser) -> None:
     p.set_defaults(nexus_handler=_status, nexus_parser=p)
 
     p = sub.add_parser("release", help="give up the snapshot an away avatar left with (operator only)",
-                       description="The home world's operator gives up the snapshot AVATAR_ID left with: it is never "
-                                   "restored after this, and the avatar may be exported again (with a new snapshot). "
-                                   "For a visitor this deployment recorded as gone (an export with --ledger whose "
-                                   "packet was never delivered), it undoes the departure instead. "
-                                   "While the packet it left with is still valid, a world may still import it: the "
-                                   "avatar is then there as well as here (a note says so). Exit 2 when the avatar is "
-                                   "neither away nor a departed visitor, or DIR does not exist (it is never made here). " + EXIT_HELP)
+                       description="Undo what an export of AVATAR_ID from this deployment (--deployment) left "
+                                   "pending, and only that: the snapshot it sealed (given up: never restored after "
+                                   "this, and the avatar may be exported again with a new snapshot), or the departure "
+                                   "of a visitor it recorded (an export whose packet was never delivered). A record "
+                                   "another deployment sharing the ledger wrote is never touched. When both are "
+                                   "pending, --packet names the export to undo. While the packet it left with is "
+                                   "still valid, a world may still import it: the avatar is then there as well as "
+                                   "here (a note says so). Exit 2 when this deployment recorded nothing to release, "
+                                   "or DIR holds no ledger (nothing is made here). " + EXIT_HELP)
     p.add_argument("avatar_id", metavar="AVATAR_ID")
     p.add_argument("--ledger", type=Path, required=True, metavar="DIR", help="this deployment's ledger directory")
+    p.add_argument("--deployment", type=_id, required=True, metavar="ID",
+                   help="this deployment's id: only what it recorded is released")
+    p.add_argument("--packet", metavar="PACKET_ID",
+                   help="the packet_id of the export to undo (needed when a snapshot and a departure are both pending)")
     p.set_defaults(nexus_handler=_release, nexus_parser=p)
 
 
@@ -323,15 +329,31 @@ def _export(args, parser) -> int:
         _write_out(_json_text(packet))
     except Exception as exc:            # noqa: BLE001
         if "signature" in packet and ledger is not None:
-            home, origin = packet["home"], packet["origin"]
-            what = ("its home snapshot is recorded and avatar {a} is now away: give that snapshot up"
-                    if (home["world_id"], home["deployment_id"]) == (origin["world_id"], origin["deployment_id"])
-                    else "avatar {a} is recorded as gone from this deployment: undo that")
-            raise AfterTheFact(exc, "the packet was not delivered, but " + what.format(a=packet["avatar_id"])
-                               + f" with `seed nexus release {packet['avatar_id']} --ledger DIR`, then export again") \
-                from None
+            raise AfterTheFact(exc, _undo_export(packet, ledger, args.ledger)) from None
         raise
     return 0
+
+
+def _undo_export(packet: dict, ledger, ledger_dir) -> str:
+    """What the operator must do about a signed export whose packet was not delivered: what its ledger recorded (read
+    back: the snapshot it sealed, or the visitor's departure), and the release that undoes exactly that."""
+    from theseed.core.text import safe_line
+    from theseed.nexus import pending_export
+    avatar, packet_id, deployment = packet["avatar_id"], packet["packet_id"], packet["origin"]["deployment_id"]
+    try:
+        record = pending_export(ledger, avatar, packet_id)
+    except Exception:                   # noqa: BLE001 - the ledger cannot be read now: say what is certain
+        what = (f"its ledger may hold a record of it (the snapshot sealed, avatar {avatar} away; or a visitor's "
+                "departure), which could not be read back now: undo it")
+    else:
+        if record is None:
+            return "the packet was not delivered, and the ledger holds nothing of it to undo: export again"
+        what = (f"its home snapshot is recorded and avatar {avatar} is now away: give that snapshot up"
+                if record.get("event") == "home_sealed"
+                else f"avatar {avatar} is recorded as gone from this deployment (a visitor): undo that")
+    command = shlex.join(["seed", "nexus", "release", avatar, "--ledger", str(ledger_dir), "--deployment",
+                          deployment, "--packet", packet_id])
+    return f"the packet was not delivered, but {what} with `{safe_line(command)}`, then export again"
 
 
 def _verify(args, parser) -> int:
@@ -384,7 +406,8 @@ def _status(args, parser) -> int:
     away = away_status(FileLedger(args.ledger), avatar_id)
     shown = {"avatar_id": avatar_id, "away": away is not None}
     if away is not None:
-        shown.update({k: away.get(k) for k in ("sealed_at", "target_world", "snapshot_id", "exported_packet_id")})
+        shown.update({k: away.get(k) for k in ("deployment_id", "sealed_at", "target_world", "snapshot_id",
+                                               "exported_packet_id")})
         valid = packet_still_valid(away, datetime.now(timezone.utc))
         shown.update(packet_expires_at=away.get("expires_at"), packet_expired=None if valid is None else not valid)
     _print_json(shown)
@@ -393,9 +416,11 @@ def _status(args, parser) -> int:
 
 def _release(args, parser) -> int:
     from theseed.nexus import FileLedger, release_avatar
-    entry = release_avatar(FileLedger(args.ledger), _avatar_id(args.avatar_id, parser))
+    entry = release_avatar(FileLedger(args.ledger), _avatar_id(args.avatar_id, parser), deployment_id=args.deployment,
+                           packet_id=args.packet)
     shown = {"avatar_id": entry["avatar_id"], "released": True, "what": entry["event"],
-             "released_at": entry["released_at"]}
+             "released_at": entry["released_at"], "deployment_id": entry.get("deployment_id"),
+             "exported_packet_id": entry.get("exported_packet_id")}
     shown.update({k: entry.get(k) for k in ("snapshot_id", "sealed_at", "departed_at") if k in entry})
     shown.update(target_world=entry["target_world"], packet_expires_at=entry["expires_at"],
                  packet_still_valid=entry["packet_still_valid"])

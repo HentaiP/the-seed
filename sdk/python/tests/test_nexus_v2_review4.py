@@ -100,7 +100,7 @@ class VisitorCopyTests(unittest.TestCase):
         self.s1 = out["home"]
         visiting = import_avatar(out, MIST, self.keys.trust, MemoryLedger(), deployment_id="mw-main", now=NOW)
         self.late = export(visiting.character, MIST, self.keys.mist, FANTASY)
-        release_avatar(self.home, "sylph_07", now=NOW)
+        release_avatar(self.home, "sylph_07", deployment_id="wr-main", now=NOW)
         self.save = {"sylph_07": {**MAGE, "skills": {**MAGE["skills"], "melee_blade": 950}}}   # trained since
 
     def visitor_copy(self):
@@ -193,7 +193,7 @@ class VisitorCopyTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         first = tmp / "p1.json"
         first.write_text(packet, encoding="utf-8")
-        self.assertEqual(seed("nexus", "release", "sylph_07", "--ledger", str(ledger))[0], 0)
+        self.assertEqual(seed("nexus", "release", "sylph_07", "--ledger", str(ledger), "--deployment", "mw-main")[0], 0)
         code, out, err = seed("nexus", "import", str(first), "--pack", str(EXAMPLE), "--trust", str(trust),
                               "--ledger", str(ledger), "--deployment", "mw-main", "--as-visitor")
         self.assertEqual(code, 0, err)
@@ -242,7 +242,7 @@ class EmptyDirectoryQueryTests(unittest.TestCase):
             empty = Path(tmp) / "ledger"
             empty.mkdir(mode=0o700)
             for call in (lambda: is_away(FileLedger(empty), "sylph_07"),
-                         lambda: release_avatar(FileLedger(empty), "sylph_07", now=NOW),
+                         lambda: release_avatar(FileLedger(empty), "sylph_07", deployment_id="wr-main", now=NOW),
                          lambda: FileLedger(empty).archived()):
                 with self.assertRaises(NexusError) as caught:
                     call()

@@ -859,7 +859,8 @@ class HomeSnapshotTests(unittest.TestCase):
         strong = {**MAGE, "skills": {**MAGE["skills"], "elemental_magic": 900}}
         weak = {**MAGE, "skills": {**MAGE["skills"], "elemental_magic": 100}}
         back_s1 = self.leave_and_come_back(strong, NOW)                         # S1: sealed at 900
-        release_avatar(self.home, "sylph_07", now=NOW)                          # away: only a release lets it leave
+        release_avatar(self.home, "sylph_07",
+                       deployment_id="wr-main", now=NOW)                          # away: only a release lets it leave
         back_s2 = self.leave_and_come_back(weak, NOW + timedelta(minutes=1))    # S2: sealed later at 100
         later = NOW + timedelta(minutes=2)
         second = import_avatar(back_s2, FANTASY, self.keys.trust, self.home, deployment_id="wr-main", now=later)
@@ -876,7 +877,7 @@ class HomeSnapshotTests(unittest.TestCase):
 
     def test_the_older_snapshot_is_refused_in_either_order(self):
         back_s1 = self.leave_and_come_back(MAGE, NOW)
-        release_avatar(self.home, "sylph_07", now=NOW)
+        release_avatar(self.home, "sylph_07", deployment_id="wr-main", now=NOW)
         back_s2 = self.leave_and_come_back(MAGE, NOW + timedelta(minutes=1))
         later = NOW + timedelta(minutes=2)
         with self.assertRaises(ImportRefused) as caught:

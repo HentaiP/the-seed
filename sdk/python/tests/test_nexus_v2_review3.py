@@ -138,7 +138,7 @@ class LateReturnTests(unittest.TestCase):
         visiting = import_avatar(out, MIST, keys.trust, MemoryLedger(), deployment_id="mw-main", now=NOW)
         self.assertEqual(visiting.character["skills"]["one_handed_sword"], 595)
         late = export(visiting.character, MIST, keys.mist, FANTASY)
-        release_avatar(home, "sylph_07", now=NOW)
+        release_avatar(home, "sylph_07", deployment_id="wr-main", now=NOW)
         save = {"sylph_07": {**MAGE, "skills": {**MAGE["skills"], "melee_blade": 950}}}   # trained at home since
         kept = copy.deepcopy(save)
         with self.assertRaises(ImportRefused) as caught:
@@ -173,7 +173,7 @@ class LateReturnTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         first = tmp / "p1.json"
         first.write_text(packet, encoding="utf-8")
-        self.assertEqual(seed("nexus", "release", "sylph_07", "--ledger", str(ledger))[0], 0)
+        self.assertEqual(seed("nexus", "release", "sylph_07", "--ledger", str(ledger), "--deployment", "mw-main")[0], 0)
         importing = ["nexus", "import", str(first), "--pack", str(EXAMPLE), "--trust", str(trust), "--ledger",
                      str(ledger), "--deployment", "mw-main"]
         code, out, err = seed(*importing)
@@ -441,12 +441,13 @@ class QueryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             missing = Path(tmp) / "typo" / "ledger"
             for call in (lambda: is_away(FileLedger(missing), "sylph_07"),
-                         lambda: release_avatar(FileLedger(missing), "sylph_07", now=NOW)):
+                         lambda: release_avatar(FileLedger(missing), "sylph_07", deployment_id="wr-main", now=NOW)):
                 with self.assertRaises(NexusError) as caught:
                     call()
                 self.assertIn("no ledger directory", str(caught.exception))
             self.assertFalse((Path(tmp) / "typo").exists())
-            code, out, err = seed("nexus", "release", "sylph_07", "--ledger", str(missing))
+            code, out, err = seed("nexus", "release", "sylph_07", "--ledger", str(missing), "--deployment",
+                                  "mw-main")
             self.assertEqual((code, out), (2, ""))
             self.assertFalse((Path(tmp) / "typo").exists())
 
@@ -462,7 +463,7 @@ class DepartureTests(unittest.TestCase):
                                  now=NOW)
         here = MemoryLedger()
         export(visiting.character, MIST, keys.mist, FANTASY, ledger=here)
-        record = release_avatar(here, "sylph_07", now=NOW)
+        record = release_avatar(here, "sylph_07", deployment_id="mw-main", now=NOW)
         self.assertEqual(record["event"], "visitor_released")
         self.assertTrue(record["packet_still_valid"])
         export(visiting.character, MIST, keys.mist, FANTASY, ledger=here)
@@ -517,7 +518,7 @@ class ExpiryRecordTests(unittest.TestCase):
                                  str(keys / "k1.key"), "--ledger", str(ledger), "--target-world", "winged-realm",
                                  "--expires-in", "2")
         self.assertEqual(code, 0, err)
-        code, out, err = seed("nexus", "release", "sylph_07", "--ledger", str(ledger))
+        code, out, err = seed("nexus", "release", "sylph_07", "--ledger", str(ledger), "--deployment", "mw-main")
         self.assertEqual(code, 0, err)
         shown = json.loads(out)
         self.assertEqual((shown["packet_expires_at"], shown["packet_still_valid"]),
