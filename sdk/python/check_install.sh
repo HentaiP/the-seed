@@ -7,6 +7,10 @@
 # In each: `seed --help`, `python -m theseed.cli --help`, `seed-mcp --help`, `seed audit kernel/runtime/examples/mistweir --strict` and
 # `seed nexus --test`, and the packages must come from where that kind of install puts them: pip's record of where each
 # SDK distribution came from must name the package directory or the wheel the check made (tests/installed_from.py).
+# theseed-nexus is installed with its `sign` extra (`-e <dir>[sign]`, `<wheel>[sign]`), so pip takes cryptography from
+# what the extra declares, and in each environment the installed `seed` makes a key, signs an export, verifies it and
+# imports it home (tests/nexus_signed_roundtrip.py): a wrong extra fails the check. Offline, the wheelhouse must then hold
+# cryptography and its dependencies too.
 # `seed-mcp` must start: from the checkout it runs from (editable), or, installed outside any checkout, only with
 # `--checkout` (without it, it exits 2 with one line naming the option).
 #
@@ -125,8 +129,18 @@ installed_from() {   # installed_from <venv> <wheel or package directory...>: pi
     "$venv/bin/python" "$HERE/tests/installed_from.py" "$@"
 }
 
+# with_extra <package> <path>: the path as pip is given it: theseed-nexus with its `sign` extra, every other as it is.
+with_extra() {
+    if [ "$1" = theseed-nexus ]; then
+        printf '%s[sign]' "$2"
+    else
+        printf '%s' "$2"
+    fi
+}
+
 # install_built_wheels <venv>: the one wheel built for each package, every one given to pip as a file (an SDK name is
-# never given: pip could resolve it from a package index), then shown to be what the environment holds.
+# never given: pip could resolve it from a package index; theseed-nexus's with its `sign` extra), then shown to be what
+# the environment holds.
 install_built_wheels() {
     venv=$1
     set --
@@ -135,7 +149,7 @@ install_built_wheels() {
         for wheel in "$WORK/wheels/$package"/*.whl; do
             if [ -f "$wheel" ]; then
                 count=$((count + 1))
-                set -- "$@" "$wheel"
+                set -- "$@" "$(with_extra "$package" "$wheel")"
             fi
         done
         if [ "$count" -ne 1 ]; then
@@ -144,6 +158,10 @@ install_built_wheels() {
         fi
     done
     pip_in "$venv" "$@"
+    for given in "$@"; do          # the wheels themselves, without the extra
+        shift
+        set -- "$@" "${given%\[sign\]}"
+    done
     installed_from "$venv" "$@"
 }
 
@@ -157,8 +175,10 @@ commands_in() {   # commands_in <venv> <label>
     "$venv/bin/seed" audit kernel/runtime/examples/mistweir --strict >"$WORK/audit.out"
     grep -q "## ✓ zones/zone-001" "$WORK/audit.out"
     "$venv/bin/seed" nexus --test >/dev/null
+    "$venv/bin/python" -I "$HERE/tests/nexus_signed_roundtrip.py" "$venv/bin/seed" \
+        "$REPO/kernel/runtime/examples/mistweir" "$WORK"
     where=$("$venv/bin/python" -c "import theseed.core, theseed.cli; print(theseed.core.__file__)")
-    echo "$label: seed --help, python -m theseed.cli --help, seed-mcp --help, seed audit --strict, seed nexus --test passed (theseed.core from $where)"
+    echo "$label: seed --help, python -m theseed.cli --help, seed-mcp --help, seed audit --strict, seed nexus --test, the signed round trip passed (theseed.core from $where)"
     found=$("$venv/bin/python" -c "from theseed.mcp import tools; print(tools.REPO_DIR or '')")
     if [ -z "$found" ]; then
         if "$venv/bin/seed-mcp" --root kernel/runtime/examples/mistweir </dev/null 2>"$WORK/mcp.err"; then
@@ -179,7 +199,7 @@ echo "python: $VERSION ($PYTHON)"
 # 1. editable, one package at a time in dependency order, then the meta package (all of them the copy's)
 "$PYTHON" -m venv "$WORK/editable"
 for package in $PACKAGES the-seed; do
-    pip_in "$WORK/editable" -e "$SOURCES/$package"
+    pip_in "$WORK/editable" -e "$(with_extra "$package" "$SOURCES/$package")"
 done
 commands_in "$WORK/editable" "editable"
 "$WORK/editable/bin/python" - "$COPY" <<'EOF'
@@ -218,5 +238,5 @@ for module in (theseed.core, theseed.mcp):
     where = Path(module.__file__).resolve()
     assert copy not in where.parents and sources not in where.parents and "site-packages" in where.parts, (module.__name__, where)
 EOF
-"$WORK/regular/bin/python" -m pip list --disable-pip-version-check 2>/dev/null | grep -i -E "^(the-seed|theseed-|pyyaml)" | tr -s ' ' | sort
+"$WORK/regular/bin/python" -m pip list --disable-pip-version-check 2>/dev/null | grep -i -E "^(the-seed|theseed-|pyyaml|cryptography)" | tr -s ' ' | sort
 echo "install check passed"

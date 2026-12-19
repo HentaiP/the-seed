@@ -24,7 +24,8 @@ package in after the ones it depends on and judge pip by its exit code alone, an
   it); then `installed_from.py` is run in each environment over what the check made, and it passes only when pip's
   record of where each SDK distribution came from (its direct_url.json) names that very wheel (its hash, when
   recorded, and its version too) or, installed editable, that very package directory of the copy, and no other SDK
-  distribution is installed.
+  distribution is installed. theseed-nexus alone is given with its `sign` extra (the wheel and the editable directory
+  both), so the installed packages are shown to sign and verify (`nexus_signed_roundtrip.py`).
 * The installers (`dev-install.sh`, `dev-install.ps1`) and the install check list every package of sdk/python after the
   ones its pyproject.toml depends on; an installer passes its extra arguments to pip first, and its exit status is
   pip's: a pip that writes to stderr and succeeds is a success, also under Windows PowerShell 5.1 with the output
@@ -297,6 +298,9 @@ class InstallCheckTests(unittest.TestCase):
                     editable = [c[c.index("-e") + 1] for c in pip if "-e" in c]
                     self.assertEqual(len(editable), len(PACKAGES), editable)    # every package, from the check's copy
                     self.assertTrue(all(e.startswith(own) for e in editable), editable)
+                    self.assertEqual([e for e in editable if e.endswith("[sign]")],     # the sign extra: nexus only
+                                     [e for e in editable if e.endswith(os.sep + "theseed-nexus[sign]")])
+                    self.assertEqual(len([e for e in editable if e.endswith("[sign]")]), 1, editable)
 
     def test_a_symbolic_link_in_what_the_check_copies_is_refused_before_anything_is_copied(self):
         """Copied as it is, a link would be a link in the copy, and what the check prunes or a build writes below it would
@@ -360,12 +364,15 @@ class InstallCheckTests(unittest.TestCase):
                     self.assertEqual((installs, sorted(proofs)), ([], ["editable"]), calls)
                     continue
                 self.assertEqual(len(installs), 1, regular)
-                given = [a for a in installs[0] if a.endswith(".whl")]
+                named = [a for a in installs[0] if a.endswith((".whl", ".whl[sign]"))]
+                self.assertEqual([a for a in named if a.endswith("[sign]")],     # theseed-nexus with its sign extra
+                                 [a for a in named if os.path.basename(a).startswith("theseed_nexus-")])
+                given = [a.removesuffix("[sign]") for a in named]
                 self.assertEqual(sorted(os.path.basename(w) for w in given), wheels)
                 own = str(self.work) + os.sep
                 self.assertTrue(all(w.startswith(own) for w in given), given)
                 index = ["--no-index", "--find-links", str(self.root / offline)] if offline else []
-                self.assertEqual([a for a in installs[0] if not a.endswith(".whl")],
+                self.assertEqual([a for a in installs[0] if not a.endswith((".whl", ".whl[sign]"))],
                                  ["--quiet", "--disable-pip-version-check", *index])      # nothing by name
                 self.assertEqual(sorted(proofs), ["editable", "regular"])
                 self.assertEqual(sorted(proofs["regular"]), sorted(given))
