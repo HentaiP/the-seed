@@ -35,7 +35,8 @@ KEY_FORMAT = 1
 TRUST_FORMAT = 1
 MAX_TRUST_KEYS = 1024
 MAX_WORLD_IDS = 256
-B64_32_RE = re.compile(r"\A[A-Za-z0-9+/]{43}=\Z")
+# 32 bytes in standard base64, the one canonical way: the last character before "=" has 2 bits that must be zero.
+B64_32_RE = re.compile(r"\A[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=\Z")
 INSTALL_HINT = 'signing and verifying need the "cryptography" package: pip install "theseed-nexus[sign]"'
 
 
@@ -89,7 +90,14 @@ def unb64(text: Any, size: int, where: str) -> bytes:
         raise NexusTrustError(f"{where} is not valid base64") from None
     if len(raw) != size:
         raise NexusTrustError(f"{where} must hold {size} bytes")
+    if b64(raw) != text:
+        raise NexusTrustError(f"{where} is not base64 in its canonical form")
     return raw
+
+
+def _is_format(value: Any, version: int) -> bool:
+    """`value` is the format number `version` itself: an int, not `true` (which Python counts as 1) nor `1.0`."""
+    return type(value) is int and value == version
 
 
 @dataclass(frozen=True)
@@ -146,7 +154,7 @@ def key_from_file_bytes(data: bytes) -> DeploymentKey:
         doc = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         raise NexusTrustError("the key file is not JSON") from None
-    if not isinstance(doc, dict) or doc.get("nexus_key") != KEY_FORMAT or doc.get("algorithm") != "ed25519" \
+    if not isinstance(doc, dict) or not _is_format(doc.get("nexus_key"), KEY_FORMAT) or doc.get("algorithm") != "ed25519" \
             or set(doc) != {"nexus_key", "algorithm", "deployment_id", "key_id", "private_key", "public_key"}:
         raise NexusTrustError(f"the key file must be a nexus_key: {KEY_FORMAT} ed25519 key")
     key = DeploymentKey(_check_id(doc["deployment_id"], "deployment_id"), _check_id(doc["key_id"], "key_id"),
@@ -174,7 +182,8 @@ class TrustList:
 
 def parse_trust_list(data: Any) -> TrustList:
     """A trust list (parsed YAML or JSON) checked against its format, or NexusTrustError."""
-    if not isinstance(data, dict) or data.get("nexus_trust") != TRUST_FORMAT or set(data) - {"nexus_trust", "keys"}:
+    if not isinstance(data, dict) or not _is_format(data.get("nexus_trust"), TRUST_FORMAT) \
+            or set(data) - {"nexus_trust", "keys"}:
         raise NexusTrustError(f"the trust list must be a mapping with nexus_trust: {TRUST_FORMAT} and keys")
     entries = data.get("keys") or []
     if not isinstance(entries, list) or len(entries) > MAX_TRUST_KEYS:
@@ -212,8 +221,11 @@ def _verify(trust: TrustList | None, world_id: str, deployment_id: str, key_id: 
         raise TrustRefused("world_not_allowed", f"{what}: the key {deployment_id}/{key_id} is trusted, but not for "
                                                 f"world {world_id} (it may sign for {', '.join(sorted(entry.world_ids))})")
     try:
-        ed25519.Ed25519PublicKey.from_public_bytes(entry.public).verify(
-            base64.b64decode(signature["value"]), message)
+        raw = unb64(signature["value"], 64, f"{what} signature")
+    except NexusTrustError as exc:
+        raise TrustRefused("bad_signature", f"{what}: {exc}") from None
+    try:
+        ed25519.Ed25519PublicKey.from_public_bytes(entry.public).verify(raw, message)
     except invalid:
         raise TrustRefused("bad_signature", f"{what}: the signature does not match (the content was changed, or "
                                             f"another key signed it)") from None
@@ -221,12 +233,13 @@ def _verify(trust: TrustList | None, world_id: str, deployment_id: str, key_id: 
 
 
 def sign_packet(packet: dict, key: DeploymentKey) -> dict:
-    """`packet` with its signature (by `key`, over `signing_bytes`)."""
+    """`packet` with its signature (by `key`, over `signing_bytes`: the packet prefix and the canonical packet)."""
     body = {k: v for k, v in packet.items() if k != "signature"}
     return {**body, "signature": {"alg": "ed25519", "value": key.sign(signing_bytes(body))}}
 
 
 def seal_home(home: dict, key: DeploymentKey) -> dict:
+    """`home` with its seal (by `key`, over `home_signing_bytes`: the home-seal prefix and the canonical block)."""
     body = {k: v for k, v in home.items() if k != "seal"}
     return {**body, "seal": {"alg": "ed25519", "value": key.sign(home_signing_bytes(body))}}
 

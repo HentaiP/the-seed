@@ -3,9 +3,11 @@
 `canonical_bytes(value)` is UTF-8 JSON with the keys sorted, no whitespace (`,` and `:`), no ASCII escaping, and the
 numbers in one form: an integer as an integer, a float with an integral value (`174.0`) as that integer, any other float
 in Python's shortest round-trip form. What cannot be put in that form is refused (`CanonicalError`) rather than
-approximated: NaN and the infinities, an integer outside +-(2**53 - 1) (what every JSON reader holds exactly), a float
-whose magnitude needs an exponent (outside 1e-6..1e15), a key that is not a string, a string with an unpaired surrogate,
-nesting deeper than `MAX_DEPTH`, anything that is not JSON (a tuple, a set, bytes, None as a key).
+approximated: NaN and the infinities, an integer outside +-(2**53 - 1) (what every JSON reader holds exactly), a
+non-integral float whose magnitude is outside `FLOAT_RANGE` (1e-4 included up to 1e15 excluded: inside it repr() writes
+plain digits, never an exponent, so another language's writer has one form to match: below 1e-4 Python writes `1e-05`),
+a key that is not a string, a string with an unpaired surrogate, nesting deeper than `MAX_DEPTH`, anything that is not
+JSON (a tuple, a set, bytes, None as a key).
 
 `parse_json(data, limit=...)` is the strict reader of a packet from outside: UTF-8, one document, no repeated key, no
 NaN or Infinity literal, bounded in size and nesting. A float the reader gives back with an integral value is given back
@@ -20,7 +22,7 @@ from typing import Any
 
 MAX_DEPTH = 32
 MAX_SAFE_INT = 2**53 - 1
-FLOAT_RANGE = (1e-6, 1e15)          # magnitudes written without an exponent by repr()
+FLOAT_RANGE = (1e-4, 1e15)          # magnitudes repr() writes without an exponent (it uses one below 1e-4)
 MAX_PACKET_BYTES = 262_144          # one packet file
 
 
