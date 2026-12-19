@@ -4,8 +4,8 @@ legacy.
 `check_packet_v2(packet)` refuses anything the schema would refuse, and more the schema cannot say: keys are exactly the
 schema's (`additionalProperties: false` at every level), every value is in its range, the active and the suspended
 skills share no domain, the whole has a canonical form (`canonical.normalise`), and the home block stays under
-`MAX_HOME_BYTES`, `expires_at` comes after `exported_at` and at most `MAX_LIFETIME` later, and a text field holds
-nothing a reader cannot see (`_clean_text`).
+`MAX_HOME_BYTES`, `expires_at` comes after `exported_at` and at most `MAX_LIFETIME` later, a home block was sealed no
+later than the packet carrying it was exported, and a text field holds nothing a reader cannot see (`_clean_text`).
 `integrity_of(packet)` is the SHA-256 of the canonical packet without `integrity` and `signature`: a check that the bytes
 were not damaged, never a proof of where they came from (anyone can recompute it); the proof is the signature
 (`theseed.nexus.trust`). `signing_bytes(packet)` is what the signature covers: `PACKET_SIGNING_PREFIX` and the canonical
@@ -53,6 +53,7 @@ MAX_PROPORTIONS = 32
 MAX_REF_CHARS = 256
 MAX_HOME_BYTES = 65_536
 MAX_LIFETIME = timedelta(days=30)                                   # expires_at - exported_at, at most
+SEAL_SKEW = timedelta(minutes=5)                                     # home.sealed_at may be this much after exported_at
 PACKET_SIGNING_PREFIX = b"the-seed/nexus-avatar/v2 packet\x00"
 HOME_SIGNING_PREFIX = b"the-seed/nexus-avatar/v2 home-seal\x00"
 
@@ -248,6 +249,9 @@ def check_packet_v2(packet: Any, *, require_signature: bool = False) -> dict:
         home = check_home(packet["home"])
         if home["avatar_id"] != packet["avatar_id"]:
             raise PacketError("home.avatar_id must be the packet's avatar_id")
+        if parse_time(home["sealed_at"], "home.sealed_at") > exported + SEAL_SKEW:
+            raise PacketError("home.sealed_at must not come after exported_at: a home block is sealed before the "
+                              "packet carrying it is made")
     if not isinstance(packet["integrity"], str) or not INTEGRITY_RE.match(packet["integrity"]):
         raise PacketError("integrity must be sha256:<64 hex digits>")
     if "signature" in packet:

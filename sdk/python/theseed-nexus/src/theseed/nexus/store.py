@@ -8,9 +8,12 @@
   strict JSON (`canonical.parse_json`), a trust list YAML (the Seed loader: safe, no aliases, no repeated keys) or JSON.
 - `read_world(pack_dir)` parses the pack's world-pack.yaml as validation does (`theseed.pack.parse_manifest`, from the
   pinned pack root) and loads its conversion profile.
-- `FileLedger(directory)` is the import ledger of a target world: `nexus-imports.jsonl` (one JSON object per import,
-  appended, 0600) in a private directory, read and appended under an exclusive lock (`nexus-imports.lock`), so two
-  imports at once cannot both take the same packet.
+- `FileLedger(directory)` is a deployment's ledger: what it imported and the home snapshots it sealed,
+  `nexus-imports.jsonl` (one JSON object per line, 0600) in a private directory, read, indexed and appended under an
+  exclusive lock (`nexus-imports.lock`), so two imports (or an import and an export) at once cannot both take the same
+  packet or the same snapshot. What `exchange.prune_entries` drops is dropped by rewriting the file atomically under the
+  same lock, so it does not grow until the size limit stops every import.
+
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import json
+from datetime import datetime
 from pathlib import Path
 from typing import Iterator
 
@@ -30,7 +34,7 @@ from theseed.pack.loader import ValidationSession, parse_manifest
 from theseed.pack.yaml_loader import load_yaml
 
 from .canonical import MAX_PACKET_BYTES, CanonicalError, parse_json
-from .exchange import NexusError, World, world_from_manifest
+from .exchange import LedgerIndex, NexusError, World, prune_entries, world_from_manifest
 from .profiles import ProfileError
 from .trust import DeploymentKey, NexusTrustError, TrustList, key_from_file_bytes, parse_trust_list
 
@@ -128,13 +132,14 @@ def read_world(pack_dir, profiles_dir=None) -> World:
 
 
 class FileLedger:
-    """The import ledger in a private directory (see the module docstring). Use `seen` and `record` inside
-    `transaction()`, which holds the lock and reads the entries once."""
+    """A deployment's ledger in a private directory (see the module docstring). Use `seen`, `latest_home`, `prune` and
+    `record` inside `transaction()`, which holds the lock and reads and indexes the entries once."""
 
     def __init__(self, directory):
         self.directory = directory
         self._root: SaveRoot | None = None
-        self._entries: list[dict] | None = None
+        self._index: LedgerIndex | None = None
+        self._rewrite = False
 
     def _load(self, root: SaveRoot) -> list[dict]:
         try:
@@ -166,24 +171,44 @@ class FileLedger:
                 from None
         with root:
             with root.lock(LEDGER_LOCK):
-                self._root, self._entries = root, self._load(root)
+                self._root, self._index, self._rewrite = root, LedgerIndex(self._load(root)), False
                 try:
                     yield self
                 finally:
-                    self._root, self._entries = None, None
+                    self._root, self._index, self._rewrite = None, None, False
+
+    def _live(self) -> LedgerIndex:
+        if self._root is None or self._index is None:
+            raise RuntimeError("FileLedger used outside a transaction")
+        return self._index
 
     def seen(self, kind: str, value: str) -> bool:
-        if self._entries is None:
-            raise RuntimeError("FileLedger.seen outside a transaction")
-        return any(e.get(kind) == value for e in self._entries)
+        return self._live().seen(kind, value)
+
+    def latest_home(self, avatar_id: str) -> dict | None:
+        return self._live().latest_home(avatar_id)
+
+    def prune(self, moment: datetime) -> None:
+        """Drop what `exchange.prune_entries` drops; the file is rewritten (atomically) by the next `record`."""
+        index = self._live()
+        kept = prune_entries(index.entries, moment)
+        if len(kept) != len(index.entries):
+            self._index, self._rewrite = LedgerIndex(kept), True
+
+    @staticmethod
+    def _line(entry: dict) -> bytes:
+        return (json.dumps(entry, sort_keys=True, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
 
     def record(self, entry: dict) -> None:
-        if self._root is None or self._entries is None:
-            raise RuntimeError("FileLedger.record outside a transaction")
-        line = json.dumps(entry, sort_keys=True, ensure_ascii=False, separators=(",", ":")) + "\n"
-        self._root.append(LEDGER_FILE, line.encode("utf-8"))
-        self._entries.append(dict(entry))
+        index, root = self._live(), self._root
+        entry = dict(entry)
+        if self._rewrite:
+            root.write_atomic(LEDGER_FILE, b"".join(self._line(e) for e in [*index.entries, entry]))  # type: ignore[union-attr]
+            self._rewrite = False
+        else:
+            root.append(LEDGER_FILE, self._line(entry))  # type: ignore[union-attr]
+        index.add(entry)
 
     def entries(self) -> list[dict]:
         with self.transaction():
-            return list(self._entries or [])
+            return list(self._live().entries)
