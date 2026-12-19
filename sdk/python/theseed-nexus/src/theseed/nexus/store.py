@@ -213,6 +213,10 @@ class FileLedger:
             raise NexusError(f"{safe_line(self.directory)}: the ledger directory cannot be opened ({_why(exc)})") \
                 from None
         with root:
+            if not create and not root.exists(LEDGER_FILE):     # looked at before the lock: no lock file is made
+                raise NexusError(f"{safe_line(self.directory)}: there is no ledger in that directory "
+                                 f"({LEDGER_FILE}: nothing was ever recorded there): name the directory this "
+                                 "deployment's imports and exports use")
             with root.lock(LEDGER_LOCK):
                 entries = self._load(root)
                 if entries is None and not create:
@@ -233,6 +237,9 @@ class FileLedger:
 
     def seen(self, kind: str, value: str) -> bool:
         return self._live().seen(kind, value)
+
+    def seen_from(self, kind: str, origin_world: str, origin_deployment: str, value: str) -> bool:
+        return self._live().seen_from(kind, origin_world, origin_deployment, value)
 
     def latest_home(self, avatar_id: str) -> dict | None:
         return self._live().latest_home(avatar_id)
@@ -292,11 +299,17 @@ class FileLedger:
                                      "there") from None
                 raise NexusError(f"the ledger's archive cannot be read ({_why(exc)})") from None
         records: list[dict] = []
+        given: set[str] = set()
         for number, line in enumerate(raw.decode("utf-8", "replace").splitlines(), 1):
             if not line.strip():
                 continue
             try:
-                records.append(json.loads(line))
+                record = json.loads(line)
             except ValueError:
                 records.append({"unreadable_line": number})
+                continue
+            same = json.dumps(record, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+            if same not in given:                     # a retried batch: the record was given already
+                given.add(same)
+                records.append(record)
         return records

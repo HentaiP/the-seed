@@ -195,6 +195,7 @@ class Ledger(Protocol):
 
     def transaction(self, *, create: bool = True) -> contextlib.AbstractContextManager[Any]: ...
     def seen(self, kind: str, value: str) -> bool: ...
+    def seen_from(self, kind: str, origin_world: str, origin_deployment: str, value: str) -> bool: ...
     def latest_home(self, avatar_id: str) -> dict | None: ...
     def latest_presence(self, avatar_id: str) -> dict | None: ...
     def prune(self, moment: datetime) -> None: ...
@@ -202,6 +203,7 @@ class Ledger(Protocol):
 
 
 SEEN_KEYS = ("packet_id", "nonce", "legacy_integrity")
+SEEN_FROM_KEYS = ("packet_id", "nonce")          # looked up per origin (world, deployment): `seen_from`
 HOME_EVENTS = ("home_sealed", "home_released")
 DEPARTED = "visitor_departed"
 VISITOR_RELEASED = "visitor_released"
@@ -227,12 +229,14 @@ def _away(latest: dict | None) -> dict | None:
     return latest if latest is not None and latest.get("event") == "home_sealed" else None
 
 
-def _carries_away_snapshot(away: dict, home: dict | None, world_id: str, deployment: str, sealed_here: bool) -> bool:
+def _carries_away_snapshot(away: dict, home: dict | None, world_id: str, deployment: str, sealed_here: bool,
+                           signed: bool) -> bool:
     """Whether an export may go ahead although the ledger says the avatar is away: only when the ledger is shared by
-    several deployments of a world, the avatar is away from another one of them, and the character carries the very
-    snapshot it is away with (a visitor on its way, which the deployment that sealed it may still restore). Away from
-    this deployment, or carrying anything else (no block, another snapshot, a block of another world), it is refused."""
-    return (not sealed_here and home is not None and home["world_id"] == world_id
+    several deployments of a world, the avatar is away from another one of them, the character carries the very
+    snapshot it is away with (a visitor on its way, which the deployment that sealed it may still restore), and the
+    export is signed (an unsigned one has no deployment: it is never another one). Away from this deployment, unsigned,
+    or carrying anything else (no block, another snapshot, a block of another world), it is refused."""
+    return (signed and not sealed_here and home is not None and home["world_id"] == world_id
             and away.get("deployment_id") != deployment
             and all(home.get(k) == away.get(k) for k in ("snapshot_id", "deployment_id", "sealed_at", "key_id")))
 
@@ -311,6 +315,7 @@ class LedgerIndex:
     def __init__(self, entries: list[dict]):
         self.entries: list[dict] = []
         self._seen: dict[str, set[str]] = {kind: set() for kind in SEEN_KEYS}
+        self._seen_from: dict[str, set[tuple[Any, Any, str]]] = {kind: set() for kind in SEEN_FROM_KEYS}
         self._home: dict[str, dict] = {}
         self._presence: dict[str, dict] = {}
         for entry in entries:
@@ -321,6 +326,9 @@ class LedgerIndex:
         for kind in SEEN_KEYS:
             if isinstance(entry.get(kind), str):
                 self._seen[kind].add(entry[kind])
+        for kind in SEEN_FROM_KEYS:
+            if isinstance(entry.get(kind), str):
+                self._seen_from[kind].add((entry.get("origin_world"), entry.get("origin_deployment"), entry[kind]))
         if _home_event(entry):
             self._home[entry["avatar_id"]] = entry
         if _presence_event(entry):
@@ -330,6 +338,9 @@ class LedgerIndex:
         if kind in self._seen:
             return value in self._seen[kind]
         return any(e.get(kind) == value for e in self.entries)
+
+    def seen_from(self, kind: str, origin_world: str, origin_deployment: str, value: str) -> bool:
+        return (origin_world, origin_deployment, value) in self._seen_from[kind]
 
     def latest_home(self, avatar_id: str) -> dict | None:
         return self._home.get(avatar_id)
@@ -364,6 +375,9 @@ class MemoryLedger:
 
     def seen(self, kind: str, value: str) -> bool:
         return self._live().seen(kind, value)
+
+    def seen_from(self, kind: str, origin_world: str, origin_deployment: str, value: str) -> bool:
+        return self._live().seen_from(kind, origin_world, origin_deployment, value)
 
     def latest_home(self, avatar_id: str) -> dict | None:
         return self._live().latest_home(avatar_id)
@@ -531,11 +545,11 @@ def export_avatar(character: Any, world: World, key: DeploymentKey | None, *, ta
     # replace the avatar this deployment keeps. It leaves as a visitor with its block, which is never restored again.
     # (An unsigned block, development only, is never restored at all: an unsigned export still makes a new one.)
     sealed_here = not copy and (home is None or (home_here and key is None))
-    if (sealed_here or (home_here and not copy)) and key is not None and ledger is None:
+    if (sealed_here or home_here) and key is not None and ledger is None:
         raise NexusError(f"world {world.world_id} is this avatar's home: the snapshot it seals must be recorded in this "
                          "deployment's ledger (the one its imports use), or it could never be restored; and a "
-                         "character that carries this deployment's home block is told from the avatar it keeps "
-                         "only by that ledger")
+                         "character that carries this deployment's home block (a copy imported as a visitor, "
+                         "marked or not) is told from the avatar it keeps, and recorded as gone, only by that ledger")
     if sealed_here:                                             # this world is the avatar's home: a new snapshot
         home = {"world_id": world.world_id, "deployment_id": deployment, "key_id": key_id, "avatar_id": avatar_id,
                 "snapshot_id": str(uuid.uuid4()), "sealed_at": utc_text(moment), "origin_vault_ref": vault,
@@ -580,7 +594,8 @@ def export_avatar(character: Any, world: World, key: DeploymentKey | None, *, ta
         with ledger.transaction():     # checked and recorded as one step, before the packet is handed out
             ledger.prune(moment)
             away = _away(ledger.latest_home(avatar_id))
-            if away is not None and not _carries_away_snapshot(away, home, world.world_id, deployment, sealed_here):
+            if away is not None and not _carries_away_snapshot(away, home, world.world_id, deployment, sealed_here,
+                                                                key is not None):
                 raise ExportRefused("away", f"avatar {avatar_id} is away: it left at {away.get('sealed_at')} for "
                                             f"{away.get('target_world')} and has not come back; it leaves again once "
                                             "it is home (its snapshot restored), or once this world's operator "
@@ -1026,9 +1041,10 @@ def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Le
     profile = world.profile
     with ledger.transaction():
         ledger.prune(moment)
-        if "packet_id" in view and ledger.seen("packet_id", view["packet_id"]):
+        origin = (view["origin"]["world_id"], view["origin"].get("deployment_id"))
+        if "packet_id" in view and ledger.seen_from("packet_id", *origin, view["packet_id"]):
             raise ImportRefused("replay", f"packet {view['packet_id']} was already imported")
-        if "nonce" in view and ledger.seen("nonce", view["nonce"]):
+        if "nonce" in view and ledger.seen_from("nonce", *origin, view["nonce"]):
             raise ImportRefused("replay", "this packet's nonce was already seen: a replayed packet")
         if view.get("schema") == SCHEMA_V1 and ledger.seen("legacy_integrity", packet["integrity_hash"]):
             raise ImportRefused("replay", "this v1 packet was already imported")

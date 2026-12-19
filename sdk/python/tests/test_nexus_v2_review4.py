@@ -159,14 +159,14 @@ class VisitorCopyTests(unittest.TestCase):
         self.assertEqual(again["home"], out["home"])
         self.assertFalse(is_away(home, "sylph_07"))
 
-    def test_a_copy_needs_the_ledger_or_its_mark(self):
+    def test_a_copy_needs_the_ledger_marked_or_not(self):
         copy_here = self.visitor_copy()
-        out = exchange.export_avatar(copy_here, FANTASY, self.keys.fantasy, target_world="mistweir-example", now=NOW)
-        self.assertEqual(out["home"], self.s1)                               # marked: a visitor without a ledger
         unmarked = {k: v for k, v in copy_here.items() if k != "imported_as_visitor"}
-        with self.assertRaises(NexusError) as caught:
-            exchange.export_avatar(unmarked, FANTASY, self.keys.fantasy, target_world="mistweir-example", now=NOW)
-        self.assertIn("only by that ledger", str(caught.exception))
+        for character in (copy_here, unmarked):                              # review 5, n2: the mark is not enough
+            with self.subTest(marked="imported_as_visitor" in character), self.assertRaises(NexusError) as caught:
+                exchange.export_avatar(character, FANTASY, self.keys.fantasy, target_world="mistweir-example",
+                                       now=NOW)
+            self.assertIn("only by that ledger", str(caught.exception))
 
     def test_the_mark_is_checked(self):
         for bad in ({**MAGE, "imported_as_visitor": False}, {**MAGE, "imported_as_visitor": 1},
