@@ -48,7 +48,7 @@ core ◄── fs ◄── pack ◄── world ◄── session ◄── pro
   ▲                 ▲                 ▲  ▲
   ├── llm ──────────┼─────────────────┘  │
   ├── memory ──(fs)─┼────────────────────┘
-  ├── nexus         │
+  ├── nexus ──(pack)┤
   └── mcp ──────────┴── (pack, nexus)
 the-seed（cli）→ 全部
 ```

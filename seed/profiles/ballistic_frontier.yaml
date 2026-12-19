@@ -1,0 +1,26 @@
+# ballistic_frontier — 示範世界：無魔法的彈道荒野（舊版 v1 轉換器的示範目標之一）
+nexus_profile: 1
+profile_id: ballistic_frontier
+display_name: Post-Apocalyptic Ballistic Frontier
+status: demo
+legacy_v1: true
+
+skills:
+  cap: 1000
+  default_ratio: 0.8
+  map:
+    one_handed_sword: {local: photon_melee_blade, ratio: 0.85}
+    parry_deflection: {local: bullet_line_evasion, ratio: 0.9}
+    blacksmithing: {local: weapon_engineering, ratio: 0.85}
+    tracking_scouting: {local: tactical_recon, ratio: 1.0}
+  suspend:
+    categories: [magic]
+    domains: []
+
+appearance:
+  height_cm: {min: 140, max: 210}
+  proportions: {min: 0.8, max: 1.25}
+
+transfer:
+  currency: stays_in_origin
+  world_exclusive_items: stays_in_origin

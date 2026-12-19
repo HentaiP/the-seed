@@ -1,0 +1,277 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/waterdolphinkiller/the-seed/blob/main/nexus/nexus-avatar-v2.schema.json",
+  "title": "The Seed Nexus avatar packet v2",
+  "description": "A signed cross-world avatar packet. Canonical JSON (sorted keys, no whitespace, UTF-8, no NaN/Infinity, integral numbers as integers) of the packet without `signature` is what the ed25519 signature covers; `integrity` is SHA-256 of the canonical packet without `integrity` and `signature`, a damage check and not a proof of origin. See NEXUS_PROTOCOL.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "packet_id",
+    "exported_at",
+    "nonce",
+    "origin",
+    "avatar_id",
+    "display_name",
+    "titles",
+    "appearance",
+    "skills",
+    "suspended_skills",
+    "origin_vault_ref",
+    "integrity"
+  ],
+  "properties": {
+    "schema": {
+      "const": "the-seed/nexus-avatar/v2"
+    },
+    "packet_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "exported_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "description": "UTC, whole seconds."
+    },
+    "expires_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "description": "Optional; after it the packet is refused. UTC, whole seconds."
+    },
+    "nonce": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{22,86}$",
+      "description": "16-64 random bytes, base64url without padding."
+    },
+    "origin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "world_id",
+        "deployment_id",
+        "key_id"
+      ],
+      "properties": {
+        "world_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$"
+        },
+        "deployment_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$"
+        },
+        "key_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$"
+        }
+      },
+      "description": "The world and deployment that exported (and signed) the packet."
+    },
+    "avatar_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9_-]{3,40}$"
+    },
+    "display_name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 48,
+      "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$"
+    },
+    "titles": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 200,
+        "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$"
+      }
+    },
+    "appearance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "height_cm",
+        "proportions"
+      ],
+      "description": "Humanoid appearance: height, named body proportions, and an opaque reference the humanoid character system resolves.",
+      "properties": {
+        "height_cm": {
+          "type": "number",
+          "minimum": 50,
+          "maximum": 300
+        },
+        "proportions": {
+          "type": "object",
+          "maxProperties": 32,
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_]{0,31}$"
+          },
+          "additionalProperties": {
+            "type": "number",
+            "minimum": 0.5,
+            "maximum": 2.0
+          },
+          "description": "Named ratios, 1.0 = standard for the height (e.g. shoulder_width, arm_length, leg_length)."
+        },
+        "appearance_ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$",
+          "description": "Opaque reference to the full appearance data (not read by Nexus)."
+        }
+      }
+    },
+    "skills": {
+      "type": "object",
+      "maxProperties": 256,
+      "description": "Active proficiencies by canonical domain (seed/profiles/domains.yaml), 0-1000.",
+      "propertyNames": {
+        "pattern": "^[a-z0-9_]{1,64}$"
+      },
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 1000
+      }
+    },
+    "suspended_skills": {
+      "type": "object",
+      "maxProperties": 256,
+      "description": "Suspended proficiencies, kept whole; no domain is in both maps.",
+      "propertyNames": {
+        "pattern": "^[a-z0-9_]{1,64}$"
+      },
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 1000
+      }
+    },
+    "origin_vault_ref": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$",
+      "description": "Where the exporting world keeps this avatar's currency and world-exclusive items, which never travel."
+    },
+    "home": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Sealed by the avatar's home world when it left; carried unread by other worlds; restored only by the home world.",
+      "required": [
+        "world_id",
+        "deployment_id",
+        "key_id",
+        "avatar_id",
+        "snapshot_id",
+        "sealed_at",
+        "origin_vault_ref",
+        "native_skills",
+        "native_suspended"
+      ],
+      "properties": {
+        "world_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$"
+        },
+        "deployment_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$"
+        },
+        "key_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$"
+        },
+        "avatar_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9_-]{3,40}$"
+        },
+        "snapshot_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        },
+        "sealed_at": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+          "description": "UTC, whole seconds."
+        },
+        "origin_vault_ref": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$"
+        },
+        "native_skills": {
+          "type": "object",
+          "maxProperties": 512,
+          "description": "The home world's own skills when the avatar left.",
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9_.:-]{1,64}$"
+          },
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000
+          }
+        },
+        "native_suspended": {
+          "type": "object",
+          "maxProperties": 256,
+          "description": "Domains the home world held suspended when the avatar left.",
+          "propertyNames": {
+            "pattern": "^[a-z0-9_]{1,64}$"
+          },
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000
+          }
+        },
+        "seal": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "alg",
+            "value"
+          ],
+          "properties": {
+            "alg": {
+              "const": "ed25519"
+            },
+            "value": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9+/]{86}==$",
+              "description": "64-byte ed25519 signature, base64."
+            }
+          },
+          "description": "ed25519 by the home deployment over the canonical home block without `seal`."
+        }
+      }
+    },
+    "integrity": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "signature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "alg",
+        "value"
+      ],
+      "properties": {
+        "alg": {
+          "const": "ed25519"
+        },
+        "value": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9+/]{86}==$",
+          "description": "64-byte ed25519 signature, base64."
+        }
+      },
+      "description": "ed25519 by origin.deployment_id/key_id over the canonical packet without `signature`. Absent only in development (unsigned) packets."
+    }
+  }
+}

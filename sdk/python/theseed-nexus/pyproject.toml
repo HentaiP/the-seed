@@ -5,13 +5,23 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "theseed-nexus"
 version = "0.1.0"
-description = "The Seed SDK: Seed Nexus cross-world avatar conversion"
+description = "The Seed SDK: Seed Nexus cross-world avatar exchange (profiles, signed v2 packets, the v1 converter)"
 requires-python = ">=3.11"
 license = "MIT"
 dependencies = [
     "theseed-core==0.1.0",
+    "theseed-fs==0.1.0",
+    "theseed-pack==0.1.0",
 ]
+
+[project.optional-dependencies]
+# ed25519 signing and verifying of v2 packets; without it those paths fail closed (theseed.nexus.trust)
+sign = ["cryptography>=42"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["theseed.nexus", "theseed.nexus.*"]
+
+[tool.setuptools.package-data]
+# a copy of the repository's seed/profiles/*.yaml (sdk/python/tests/test_nexus_v2.py holds the two equal)
+"theseed.nexus" = ["profiles/*.yaml"]
