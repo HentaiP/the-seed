@@ -61,9 +61,9 @@ The rules:
   A release (`release_avatar`, which names the deployment) undoes only a record that deployment wrote: the snapshot
   it sealed, or the departure it recorded; when both are pending, the packet id says which.
 - A visitor an import returns can always leave again: one the next export would refuse (more suspended domains than
-  a packet holds, say) is refused (`unexportable`), nothing recorded. An avatar restored at home is never refused for
-  that (it is home): the report warns (`report["warnings"]`), and its next export is refused (`unexportable`) until
-  the home's profile or the avatar's skills change.
+  a packet holds, say) is refused (`unexportable`), nothing recorded; so is an export of such a character. An avatar
+  restored at home is never refused for that (it is home): the report warns (`report["warnings"]`), and its next
+  export is refused (`unexportable`) until the home's profile or the avatar's skills change.
 - Progress comes home: restored, each native skill takes max(its sealed value, `returned_value` of its domain as the
   packet carries it back: times the home profile's ratio, rounded half up, at most the cap). The home profile may close
   a domain to it (`returns: false`); a domain suspended at home, or carried back suspended, keeps its sealed value. The
@@ -116,6 +116,9 @@ DEFAULT_LIFETIME = timedelta(days=7)          # a packet's expires_at, unless th
 PRUNE_GRACE = timedelta(days=1)               # how long after its packet expired an import is still remembered
 CHARACTER_KEYS = {"avatar_id", "display_name", "titles", "appearance", "appearance_original", "skills",
                   "suspended_skills", "home", "imported_as_visitor"}
+# How many suspended domains an export reads before it refuses the character as `unexportable` (more than a packet
+# carries) rather than as malformed: any count past `MAX_DOMAINS` is refused, this only bounds what is read.
+EXPORT_SUSPENDED_LIMIT = MAX_DOMAINS + MAX_NATIVE
 VISITOR_COPY = "imported_as_visitor"         # the mark an `as_visitor` import puts on the character it returns
 NOT_TRANSFERRED = ["currency", "world_exclusive_items"]
 # Every ratio is computed in this context, never the caller's (`decimal.getcontext()` is theirs to change): 28 digits
@@ -455,8 +458,10 @@ def _target_id(value: Any, where: str) -> str:
     return value
 
 
-def check_character(character: Any) -> dict:
-    """The Nexus fields of a player-layer character, checked (NexusError); everything else in it is ignored."""
+def check_character(character: Any, *, suspended_limit: int = MAX_DOMAINS) -> dict:
+    """The Nexus fields of a player-layer character, checked (NexusError); everything else in it is ignored.
+    `suspended_limit` is how many suspended domains it may hold (an export checks more than a packet carries as
+    `unexportable` instead: the character is well formed, it only cannot leave)."""
     if not isinstance(character, dict):
         raise NexusError("the character must be an object")
     try:
@@ -483,7 +488,7 @@ def check_character(character: Any) -> dict:
         elif "proportions" in original:
             check_appearance({"height_cm": 170, "proportions": original["proportions"]}, "character.appearance_original")
         _int_map(character.get("skills", {}), "character.skills", LOCAL_SKILL_RE, MAX_NATIVE, NATIVE_RANGE)
-        _int_map(character.get("suspended_skills", {}), "character.suspended_skills", DOMAIN_RE, MAX_DOMAINS,
+        _int_map(character.get("suspended_skills", {}), "character.suspended_skills", DOMAIN_RE, suspended_limit,
                  SKILL_RANGE)
         if "home" in character:
             check_home(character["home"])
@@ -538,20 +543,20 @@ def export_avatar(character: Any, world: World, key: DeploymentKey | None, *, ta
     limited: the save layer must then take the visitor out of play itself.
 
     A character whose packet could not be made (its skills standing for more domains than a packet carries, or more
-    suspended domains than that besides: an avatar restored at home after its profile mapped more of its skills, say)
-    is refused (`ExportRefused`, reason `unexportable`), nothing recorded.
+    suspended domains than that: an avatar restored at home after its profile mapped more of its skills, say) is
+    refused (`ExportRefused`, reason `unexportable`), nothing recorded.
 
     The packet's `origin.partners` is the world's partner declaration (`World.partners`), signed with the packet.
 
     `vault_ref` is this world's reference to where the avatar's currency and world-exclusive items stay (opaque, at
     most 256 characters; default `<world_id>:<avatar_id>`)."""
-    character = check_character(character)
+    character = check_character(character, suspended_limit=EXPORT_SUSPENDED_LIMIT)
     try:
         _leaves_again(character, world)
     except NexusError as exc:
         raise ExportRefused("unexportable", f"avatar {character['avatar_id']} cannot leave world {world.world_id}: "
-                                            f"{exc}; it leaves once fewer of its skills map to domains (this world's "
-                                            "profile, or the avatar's skills, changed)") from None
+                                            f"{exc}; it leaves once that is no longer so (this world's profile, or "
+                                            "the avatar's skills or suspended domains, changed)") from None
     if not world.exports_outbound:
         raise NexusError(f"world {world.world_id} does not export avatars (nexus_compatibility.exports_outbound_avatars)")
     if key is None and not unsigned:
@@ -1048,14 +1053,14 @@ def _home_is_here(home: dict | None, world: World, deployment_id: str) -> bool:
 
 def _leaves_again(character: dict, world: World) -> None:
     """NexusError when the next export of `character` (checked) from `world` could not be made: its skills standing for
-    more domains than a packet carries, or more suspended domains than that besides."""
+    more domains than a packet carries, or more suspended domains than that (a home snapshot keeps them all)."""
     domains = {d for d in (world.profile.domain_of(local) for local in character.get("skills", {})) if d is not None}
     if len(domains) > MAX_DOMAINS:
         raise NexusError(f"its skills stand for {len(domains)} domains, and a packet carries at most {MAX_DOMAINS}")
-    suspended = [d for d in character.get("suspended_skills", {}) if d not in domains]
+    suspended = character.get("suspended_skills", {})
     if len(suspended) > MAX_DOMAINS:
-        raise NexusError(f"it would hold {len(suspended)} suspended domains, and a packet carries at most "
-                         f"{MAX_DOMAINS}")
+        raise NexusError(f"it holds {len(suspended)} suspended domains, and a packet (and the home snapshot it "
+                         f"seals) carries at most {MAX_DOMAINS}")
 
 
 def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Ledger, *,
@@ -1190,11 +1195,19 @@ def import_avatar(packet: Any, world: World, trust: TrustList | None, ledger: Le
         warnings: list[str] = []
         try:
             check_character(character)
-            if not at_home:                           # a restore is never refused for what a later export needs
-                _leaves_again(character, world)
         except NexusError as exc:
+            if at_home:                               # no packet that verified can make this: said as it is
+                raise ImportRefused("unexportable", f"restored from its snapshot, avatar {view['avatar_id']} would "
+                                                    f"not be a valid character ({exc}), so it is not taken; it stays "
+                                                    "away") from None
             raise ImportRefused("unexportable", f"imported here, avatar {view['avatar_id']} could never leave "
                                                 f"again ({exc}), so it is not taken") from None
+        if not at_home:                               # a restore is never refused for what a later export needs
+            try:
+                _leaves_again(character, world)
+            except NexusError as exc:
+                raise ImportRefused("unexportable", f"imported here, avatar {view['avatar_id']} could never leave "
+                                                    f"again ({exc}), so it is not taken") from None
         if at_home:
             try:
                 _leaves_again(character, world)
