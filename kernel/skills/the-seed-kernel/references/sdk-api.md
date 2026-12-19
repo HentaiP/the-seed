@@ -349,7 +349,8 @@ snapshot the ledger recorded is restored, each native skill at max(sealed, min(c
 rounded half up, the cap)): `returned_value`, `report["returned"]`; a skill learned away is added only between partner
 worlds (`nexus_compatibility.partners`, `origin.partners` in the signed packet, `partnership`); `report["still_away"]`;
 `deliver` hands the result over before the import is recorded), queries never make a ledger (`transaction(create=False)`),
-the ledger archives what no longer decides anything (`split_entries`, `nexus-archive.jsonl`), the files through `read_world`, `read_key`, `read_trust`, `read_packet`, `write_key`,
+the ledger archives what no longer decides anything (`split_entries`, `nexus-archive.jsonl`) and refuses, whole, a
+ledger an unreleased development version wrote (`check_record`: its format starts with v2's first release), the files through `read_world`, `read_key`, `read_trust`, `read_packet`, `write_key`,
 `FileLedger`; signing needs the `sign` extra (`cryptography`) and raises `SigningUnavailable` without it. The legacy
 v1 converter: `convert_checked(avatar, target)` (the rules the MCP tool and `seed nexus --convert` share),
 `check_avatar`, `check_packet`, `AvatarError`; its table `WORLD_PROFILES` is main's, frozen (it reads no profile).
