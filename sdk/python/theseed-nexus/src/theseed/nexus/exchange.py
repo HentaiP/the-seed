@@ -82,10 +82,13 @@ The rules:
   packets of the same origin world and deployment: another origin cannot use up an id it saw), or into a world that
   takes no avatars in.
 - The ledger forgets what can no longer matter (`split_entries`): an import whose packet expired more than
-  `PRUNE_GRACE` ago (that packet is refused as expired anyway), and a home or departure record a newer one of the same
-  avatar superseded. What it forgets of the snapshots (superseded seals, restores and releases) goes to its archive,
-  which is never read again: the latest home record of each avatar decides everything, so the ledger grows with the
-  avatars that ever left, not with their trips.
+  `PRUNE_GRACE` ago (that packet is refused as expired anyway), a home record a newer one of the same avatar
+  superseded, and a departure a newer arrival or departure of the same avatar at the same deployment superseded (each
+  deployment that sent an avatar on keeps its own). What it forgets of the snapshots (superseded seals, restores and
+  releases) and of the departures goes to its archive, which is never read again: the latest home record of each
+  avatar decides everything, so the ledger grows with the avatars that ever left, not with their trips.
+- The ledger format starts with the first release of v2: a ledger holding a record an unreleased development version
+  wrote (`check_record`) is refused whole (NexusError), never read in part or guessed at.
 """
 
 from __future__ import annotations
