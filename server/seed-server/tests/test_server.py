@@ -1187,6 +1187,28 @@ class HealthTests(Running):
         time.sleep(0.1)
         self.assertEqual(self.request("GET", "/health", auth=None)[:3:2], (503, b"fail\n"))
 
+    def test_health_checks_the_conversion_profile_as_the_strict_audit_does(self):
+        """A world pack whose conversion profile cannot be used fails `seed audit --strict` and MCP `audit_pack`: it is
+        not healthy either. The same pack naming a profile that exists is."""
+        from theseed.nexus.profiles import audit_problem
+        from theseed.pack import audit as audited
+        for profile, expected in (("standard_melee_v1", (200, b"ok\n")), ("no_such_profile_v1", (503, b"fail\n")),
+                                  ("Not An Id", (503, b"fail\n"))):
+            with self.subTest(profile=profile):
+                pack = self.base / f"pack-{len(expected[1])}-{profile.replace(' ', '_')}"
+                shutil.copytree(EXAMPLE, pack, ignore=shutil.ignore_patterns("__pycache__"))
+                manifest = pack / "world-pack.yaml"
+                text = manifest.read_text(encoding="utf-8")
+                self.assertIn('conversion_profile: "standard_melee_v1"', text)
+                manifest.write_text(text.replace('conversion_profile: "standard_melee_v1"',
+                                                 f'conversion_profile: "{profile}"'), encoding="utf-8")
+                strict = audited(pack, strict=True, profile_check=audit_problem).code
+                self.assertEqual(strict == 0, expected[0] == 200)              # what `seed audit --strict` says
+                self.start(root=pack)
+                self.assertEqual(self.request("GET", "/health", auth=None)[:3:2], expected)
+                answer = self.rpc(call(1, "audit_pack", path="."), self.session())
+                self.assertEqual(json.loads(answer[2])["result"]["structuredContent"]["ok"], expected[0] == 200)
+
     def test_a_pack_with_no_zone_is_not_healthy(self):
         (self.base / "empty").mkdir()
         self.start(root=self.base / "empty")
