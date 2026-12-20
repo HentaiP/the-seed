@@ -391,11 +391,11 @@ Discord 應用程式的 client secret 與機器人憑證屬祕密值，不放在
 
 這一節定義客服的路由、身分與資料範圍；客服的個性與口吻是部署的事，不在本 RFC。
 
-- **顯示名**：客服在客戶端的名稱由部署設定 `play.support.display_name` 決定（預設「客服」），由 `GET /play/v1/session` 的 `support.display_name` 回給客戶端：
+- **顯示名與可用狀態**：客服在客戶端的名稱由部署設定 `play.support.display_name` 決定（1～24 字元，預設「客服」）。`GET /play/v1/session` 的 `support` 回給客戶端顯示名，以及客服是否開放（`available`；`false` 時送訊息是 `503 support_unavailable`）：
 
   ```json
   {"session": {"player_id": "p_9f2c…", "display_name": "…", "csrf": "…", "has_character": true,
-               "limits": null, "support": {"display_name": "客服"}}}
+               "limits": null, "support": {"available": true, "display_name": "客服"}}}
   ```
 
   客戶端不內建任何客服名稱。想讓玩家不能用這個名字當角色名時，部署端把它加進 `reserved_names`（§2.4）。
@@ -449,7 +449,7 @@ Discord 應用程式的 client secret 與機器人憑證屬祕密值，不放在
 | `reserved_names` | `[]` | 額外的保留角色名；與內建清單（NPC 的 id、名稱與 `aliases`，以及 `GM`、`Admin`、`System`）合併。特定世界的保留字（含客服顯示名、常見稱呼）放這裡。 |
 | `world_clock_seconds`、`world_clock_minutes` | `60`、`1` | 世界時鐘的流速：每 `world_clock_seconds` 秒推進 `world_clock_minutes` 分鐘；`0` 分鐘讓時鐘停止（RFC-0003 §2.2）。 |
 | `travel.closed_zones` | `[]` | 換區不開放的 `zone_id`（§2.4）；列了世界包裡沒有的區域，或全部關閉時拒絕啟動。 |
-| `support.display_name` | `"客服"` | 客服在客戶端的顯示名，由 `GET /play/v1/session` 回給客戶端（§2.11）。 |
+| `support.display_name` | `"客服"` | 客服在客戶端的顯示名（1～24 字元），由 `GET /play/v1/session` 回給客戶端（§2.11）。 |
 | `support.persona_file` | 無 | 內建客服的人格檔（§2.11）；不設就沒有內建客服。檔案放在部署的祕密目錄，只有伺服器的使用者能讀。 |
 | `trusted_proxies` | `[]` | 可信的反向代理位址。封測部署設為 `["127.0.0.1"]`。 |
 | `rate_limits.enabled` | `false` | 啟用 §2.8 的限流。 |
@@ -536,7 +536,7 @@ Discord 的 client secret 與機器人憑證不屬於這個物件（見 §2.3）
 | 角色名稱為任一 NPC 的 id、名稱或 `aliases`，或 `GM`、`Admin`、`System`（含大小寫、全形變化），或 `reserved_names` 內的名字 | `422 invalid_name`，`details.reason` 為 `reserved` |
 | 角色名稱以分隔符開頭或結尾、含連續兩個分隔符 | `422 invalid_name`，`details.reason` 為 `format` |
 | 角色名稱在 NFC 後是 24 個字元、NFC 前較長（含組合用音標） | `201` |
-| `GET /play/v1/session` | `support.display_name` 是 `play.support.display_name` 的值（未設定時「客服」） |
+| `GET /play/v1/session` | `support.display_name` 是 `play.support.display_name` 的值（未設定時「客服」）；客服沒有設定時 `support.available` 為 `false` |
 | 角色名稱為合規的中文、日文假名、拉丁字母、數字混合，長度 2 與 24 | `201` |
 | 玩家嘗試改名、刪除、重置角色 | 沒有對應端點，`404`／`405`；營運端手動重置後，該玩家可重新建立角色 |
 | `GET /play/v1/me` | `quests` 只有 `title`，`flags` 只有 `id`，沒有說明文字 |
