@@ -27,7 +27,7 @@ RFC-0003 定義了多位玩家共用一個世界時的狀態分層、記憶隱�
 
 - 所有玩家端點在 `/play/v1/` 之下。沒有版本的 `/play` 與未知路徑回 `404`。
 - 請求與回應本文一律 `application/json; charset=utf-8`（串流端點除外，見 §2.7）。時間一律 RFC 3339 UTC，例如 `2026-12-19T01:23:45Z`。
-- 沿用 seed-server 現有的規則：header 與 framing 檢查、`Origin` 檢查（登入兩個路徑的 `Origin: null` 例外見 §2.3）、`Content-Length` 必填、不接受 `Transfer-Encoding`、`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`。
+- 沿用 seed-server 現有的規則：header 與 framing 檢查、`Origin` 檢查（在 framing 之後、其他所有檢查之前；登入兩個路徑的 `Origin: null` 例外見 §2.3）、有本文的請求 `Content-Length` 必填、不接受 `Transfer-Encoding`、`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`。
 - 客戶端把伺服器給的文字（敘事、建議行動、客服回覆、公告、錯誤訊息、角色名稱）一律當純文字顯示，不解譯 HTML 或 Markdown。
 - `/play` 的本文上限獨立設定（預設 8 KiB），不沿用 `/mcp` 的 1 MiB。
 - 路徑與本文裡**沒有任何 `player_id` 參數**。玩家是誰，只由登入身分決定（見 §2.3）。
@@ -80,7 +80,7 @@ RFC-0003 定義了多位玩家共用一個世界時的狀態分層、記憶隱�
 | session cookie | 名稱 `__Host-seed_play`；值是 32 位元組隨機（`secrets.token_urlsafe`），**伺服器只存雜湊**；`HttpOnly`、`Secure`、`SameSite=Strict`、`Path=/`、不帶 `Domain`。閒置 24 小時、最長 7 天後失效。每位玩家最多 10 個 session，再登入時結束最久沒用的那個。 |
 
 - **`/mcp` 的伺服器 token 與玩家 session 互不通用。** 伺服器 token 打到 `/play/v1/*` 是 `401`；玩家 session cookie 打到 `/mcp` 也是 `401`。`/health` 不變，不需憑證。
-- 憑證驗證順序：framing → `Origin` → 憑證 → 成員 → 路由與方法 → 本文。與現有 `/mcp` 的順序一致，`Origin` 檢查仍在所有路由、所有其他檢查之前。`/play/v1/auth/login` 與 `/play/v1/auth/callback` 不需憑證，但仍先過 framing 與 `Origin`（`Origin: null` 的例外見下方）。
+- 憑證驗證順序：framing → `Origin` → 憑證 → 成員 → 路由與方法 → 本文。與現有 `/mcp` 的順序一致，`Origin` 檢查仍在 framing 之後、所有路由與其他檢查之前。`/play/v1/auth/login` 與 `/play/v1/auth/callback` 不需憑證，但仍先過 framing 與 `Origin`（`Origin: null` 的例外見下方）。
 - **資料範圍：玩家只能讀寫自己的玩家層。** 每個端點的資料都以 session 解出的 `player_id` 查詢。別人的回合、訊息、角色，一律回 `404`，與「不存在」的回應完全一樣，不洩漏是否存在。
 
 **Discord 登入（內建於 seed-server）。** 不另立服務。最小流程如下，使用授權碼流程加 PKCE，scope 只要 `identify`：
@@ -89,7 +89,7 @@ RFC-0003 定義了多位玩家共用一個世界時的狀態分層、記憶隱�
 2. **回呼。** `GET /play/v1/auth/callback?code=…&state=…`：
    - 用 `state` 查暫存，一經查詢就從暫存移除（單次使用）。暫存裡要有這個 `state`、未過期，而且 `__Host-seed_play_oauth` 的值的雜湊等於與它一起暫存的那個；否則視為失敗（`state_invalid`）。使用者在 Discord 端拒絕授權也視為失敗。
    - 用 `code` 與 `code_verifier` 向 Discord 換取 token，呼叫一次「取得目前使用者」，得到 Discord 使用者 ID，然後**立即丟掉 token**。
-   - **向 Discord 查詢的上限**：被 Discord 拒絕的授權碼，每個用戶端位址（取法見 §2.14）每分鐘最多 10 個、全伺服器每分鐘最多 30 個。任一上限已滿時，回呼不向 Discord 送出，直接以 `unavailable` 結束。名額在向 Discord 查詢之前佔用，Discord 接受時歸還，所以正常的登入不計入。不論是否啟用限流都生效：Discord 會封鎖送出大量無效請求的位址，封鎖後登入與成員重檢都會失效。
+   - **向 Discord 查詢的上限**：沒有被 Discord 接受的授權碼查詢（拒絕、`429`、逾時或 `5xx`），每個用戶端位址（取法見 §2.14）每分鐘最多 10 個、全伺服器每分鐘最多 30 個。任一上限已滿時，回呼不向 Discord 送出，直接以 `unavailable` 結束。名額在向 Discord 查詢之前佔用，只有 Discord 接受時歸還，所以正常的登入不計入，Discord 開始限流或出錯時也不會無上限地繼續送。不論是否啟用限流都生效：Discord 會封鎖送出大量無效請求的位址，封鎖後登入與成員重檢都會失效。
 3. **成員檢查。** 用伺服器層保存的 Discord 應用程式憑證（機器人），查詢該使用者是否在指定的 Discord 伺服器，並取得伺服器暱稱當 `display_name`。不是成員：不建立 session，失敗原因是 `not_member`。
 4. **建立 session。** 以 Discord 使用者 ID 在對照表查 `player_id`，沒有就新建。產生 session 值，**只把雜湊寫入儲存**，用 `Set-Cookie` 把原值給瀏覽器，並清掉 `__Host-seed_play_oauth`。
 5. **結果轉址。** 成功與失敗都回 `302` 到網頁客戶端的設定路徑（`post_login_path`，§2.13）。失敗時帶 `?login_error=<code>`，`code` 只會是 `denied`、`state_invalid`、`not_member`、`unavailable`，不帶其他細節。轉址目標是靜態頁，不需要憑證。登入與回呼的轉址都帶 `Referrer-Policy: no-referrer`，不把帶 `code`、`state` 的網址當作來源送出。
@@ -118,7 +118,7 @@ Discord 應用程式的 client secret 與機器人憑證屬祕密值，不放在
 
 - 帶 `Origin` 的請求，來源不在 `allowed_origins` 就是 `403`。這是現有規則，所有路由都適用（唯一的例外是登入兩個路徑上的 `Origin: null`，見上）。部署時 `allowed_origins` 只放網頁客戶端的來源。反向代理必須把 `Origin` 原樣轉發（見 §2.14）。
 - cookie 的 `POST`／`DELETE` 另外要求：(1) 必須有 `Origin`，且在 `allowed_origins` 裡；(2) 必須帶 `X-Seed-CSRF`，值等於 `GET /play/v1/session` 回的 `csrf`（綁定該 session，登出即失效）。缺任一項是 `403 csrf_failed`。
-- `GET` 不改變狀態，允許沒有 `Origin`（同源導覽不會送），有就照上面檢查。
+- `GET` 不改變遊戲狀態（登入兩個路徑除外：它們暫存登入、建立 session，防偽造靠 `state` 綁定與 PKCE），允許沒有 `Origin`（同源導覽不會送），有就照上面檢查。
 - 有本文的請求必須是 `application/json`（否則 `415`）；這也讓跨站表單送不出去。
 
 ### 2.4 角色與狀態
@@ -175,7 +175,7 @@ Discord 應用程式的 client secret 與機器人憑證屬祕密值，不放在
 
 **換區。** `POST /play/v1/travel`，本文 `{"zone_id": "zone-022"}`（cookie 請求，適用 §2.3 的 CSRF 規則）。
 
-- `/me.travel.destinations` 是玩家去過的區域，加上「去過的最後一區之後的下一個開放區域」，不含目前所在的區。區域順序是世界包 `zone_id` 的排序，起始區域是最前面的開放區域；「開放」是不在 `travel.closed_zones`（§2.13）裡。
+- `/me.travel.destinations` 是玩家去過的區域，加上「去過的最後一區之後的下一個開放區域」，不含目前所在的區。區域順序是世界包 `zone_id` 的排序，起始區域是最前面的開放區域；「開放」是不在 `travel.closed_zones`（§2.13）裡。「去過的最後一區」是去過的區域裡排序最後的那一區，不是最近一次去的。`closed_zones` 只擋還沒去過的區域：去過的區域之後被關閉，仍在 `destinations` 裡，可以回去。
 - 成功回 `200`，本文是換區後的 `{"me": …}`（`opening` 依上面的規則出現）。
 - 不在 `destinations` 裡：`422 invalid_destination`。有進行中的回合：`409 turn_in_progress`。每位玩家每分鐘最多 10 次（不論是否啟用限流），超過 `429 rate_limited`。
 - 換區不是回合：不進佇列、不經模型，由伺服器裁決。營運端可以把玩家移到任何區域（不經 `/play`）。
@@ -224,11 +224,12 @@ Discord 應用程式的 client secret 與機器人憑證屬祕密值，不放在
 | 已結束 | `committed` 或 `voided` | — |
 
 - **提交檢查**：世界在持有世界鎖、寫入任何東西之前詢問伺服器。回合仍在執行、沒有被取消、還沒到檢查期限，伺服器也沒有在停止時，伺服器先把這個回合的提交標記（RFC-0003 §2.7）寫進回合紀錄，寫不進去就拒絕；之後回合才進入寫入中。所以不論何時停止，回合紀錄與世界存檔對「有沒有提交」的判斷一致。
-- **檢查期限**：執行逾時的最後一段（`turn_timeout_seconds` 的四分之一，最多 10 秒）保留給寫入。模型呼叫在檢查期限放棄；到了檢查期限還沒通過提交檢查的回合，以 `turn_timeout` 作廢。
+- **檢查期限**：執行逾時的最後一段（`turn_timeout_seconds` 的四分之一，最多 10 秒）保留給寫入。模型呼叫在檢查期限放棄；到了檢查期限還沒通過提交檢查的回合，以 `turn_timeout` 作廢。等世界鎖的時間計入執行逾時：另一區的回合正在寫入、這個回合等到檢查期限還拿不到鎖時，提交檢查拒絕，同樣是 `turn_timeout`，什麼都沒有寫入。
 - **寫入超過執行逾時**：回合帶 `commit_unknown` 離開執行池（不再佔名額），仍是 `running`，等世界回覆後依提交標記結束。同區的下一個回合在它寫完後才開始（世界依序處理一區的回合）。
-- **提交狀態未知**：共用世界寫世界存檔失敗又讀不回時（RFC-0003 §2.7），這個回合不算提交也不算作廢：維持 `running`，回合物件帶 `"commit_unknown": {"code": "commit_unknown", "message": …}`，串流送 `commit_unknown` 事件，取消回 `409 commit_unknown`。世界從此拒絕任何提交：其他正在執行的回合在提交檢查時被拒絕，作廢為 `internal`；新回合、換區與營運的變更回 `503 server_busy`。伺服器從磁碟重新開啟世界後，以世界是否持有這個回合的提交標記判定：有就是 `committed`，沒有就是 `voided`／`internal`。
+- **提交狀態未知**：共用世界寫世界存檔失敗又讀不回時（RFC-0003 §2.7），這個回合不算提交也不算作廢：維持 `running`，回合物件帶 `"commit_unknown": {"code": "commit_unknown", "message": …}`，串流送 `commit_unknown` 事件，取消回 `409 commit_unknown`。世界從此拒絕任何提交：其他正在執行的回合（含正在等世界鎖的）在提交檢查時被拒絕，作廢為 `internal`；已在佇列的回合留在佇列、不開始執行（仍受排隊逾時限制），世界重新開啟後照常開始；世界時鐘停止推進；新回合、換區與營運的變更回 `503 server_busy`。伺服器從磁碟重新開啟世界後，以世界是否持有這個回合的提交標記判定：有就是 `committed`，沒有就是 `voided`／`internal`。
 - **重啟**：啟動時，紀錄為 `queued` 或 `running` 的回合，世界持有其提交標記就是 `committed`，否則作廢為 `server_restarted`。依提交標記恢復為 `committed` 的回合，`narration` 取自玩家層的對話歷史（取不到時是空字串），`suggestions` 為 `[]`。
-- **更正**：啟動與重開時，紀錄為作廢、記有提交標記而世界持有它的回合（例如程序在寫入中途遇到無法判定的中斷），更正為 `committed`：回合物件帶 `"corrected": {"code": "corrected", "message": …}`，串流在曾送出的 `voided` 之後送 `corrected` 事件（§2.7）。這是終態唯一會改變的情況，而且只會從 `voided` 變成 `committed`。
+- **世界存檔回退的核對**：啟動時，每位玩家最新一筆 `committed` 回合紀錄的提交標記，必須就是世界存檔記的這位玩家的標記（RFC-0003 §2.7 的 `commits`）。不符表示世界存檔被放回較舊的版本，而 `<data>` 沒有一起放回；伺服器拒絕啟動並指出玩家，不改任何紀錄。否則已被回退的回合仍是 `committed`，同一個 `client_turn_id` 重送會拿到世界裡已不存在的結果。手動回退世界時，必須在伺服器停止時放回同一時間的世界存檔、玩家檔與整個 `<data>`；只回退世界不支援。沒有 `committed` 紀錄的玩家（已到期或已刪除）不核對。
+- **更正**：啟動與重開時，紀錄為作廢、記有提交標記而世界持有它的回合（例如程序在寫入中途遇到無法判定的中斷），更正為 `committed`：回合物件帶 `"corrected": {"code": "corrected", "message": …}`，串流送 `corrected` 事件（§2.7；不論當時是否有人收到 `voided`）。這是終態唯一會改變的情況，而且只會從 `voided` 變成 `committed`。
 - 所以**提交標記優先於逾時、取消與重啟**：通過提交檢查的回合，不會因為逾時或重啟而被當成作廢、讓玩家重送一次；沒通過的回合什麼都沒寫入，重送是安全的。
 
 **取得回合。** `GET /play/v1/turns/{turn_id}`
@@ -259,7 +260,8 @@ Discord 應用程式的 client secret 與機器人憑證屬祕密值，不放在
 **併發規則（與 RFC-0003 §2.2、§2.6 一致）。**
 
 - **每位玩家同時最多一個進行中的回合。** 還有 `queued` 或 `running` 的回合時再送：`409 turn_in_progress`，`details.turn_id` 指向它。這是封測的主要濫用防護。
-- **同區序列化，不同區並行。** 佇列以玩家目前所在區域為鍵，先進先出。
+- **同區序列化，不同區並行。** 佇列以玩家目前所在區域為鍵，先進先出。不同區的回合各自排隊，在模型回應期間並行；提交需要同一把世界鎖，依序寫入（RFC-0003 §2.6）。
+- **名稱守門作廢的上限**：每位玩家每小時最多 20 個回合因 RFC-0003 §2.4 的名稱守門作廢（`rule_violation`，日誌代碼 `other_player`），不論是否啟用限流。達到之後，到最早那一筆滿一小時之前，送出回合回 `429 rate_limited`（帶 `Retry-After`）。這限制以間接誘導反覆探測其他玩家是否近期相關的速度。計數在記憶體，重啟歸零。
 - 回合提交時若世界層版本已被別的回合改過，引擎重新驗證；不通過則作廢，`voided`／`revalidation_failed`。伺服器**不自動重跑**，由玩家重新送出。
 - 每區佇列長度有上限（預設 32）。滿了：`503 zone_busy`，帶 `Retry-After`。
 - 排隊逾時（預設 120 秒）：作廢，`queue_timeout`。執行逾時（預設 90 秒，含模型回應、驗證與提交）：還在決定中的回合作廢，`turn_timeout`，並釋放佇列，下一位照常進行；寫入中的回合見上方「提交檢查、逾時與重啟」。
@@ -297,15 +299,16 @@ Discord 應用程式的 client secret 與機器人憑證屬祕密值，不放在
 | `commit_unknown` | `{"code": "commit_unknown", "message": "…"}` | 提交狀態未知（§2.5）。不是終態；之後會有 `narration`…`committed` 或 `voided`。 |
 | `committed` | `{"narration": "…全文…", "state": {…}, "suggestions": […]}` | 終態。`narration` 是全文，必定等於所有 `narration` 段落依序相接；`state` 與 `suggestions` 同 §2.5。 |
 | `voided` | `{"error": {…}}` | 終態。`error` 是 §2.9 的錯誤物件。因為驗證在送出之前，`voided` 之前不會有任何 `narration`。 |
-| `corrected` | `{"code": "corrected", "message": "…"}` | 只在曾送出 `voided`、後來更正為提交的回合出現（§2.5），接在 `voided` 之後，再接 `narration`…`committed`。 |
+| `corrected` | `{"code": "corrected", "message": "…"}` | 只在回合紀錄曾為 `voided`、後來更正為 `committed` 的回合出現（§2.5），不論當時是否有人收到 `voided`。之後接 `narration`…`committed`。 |
 
 - **串流反映回合紀錄的目前狀態，事件不另存。** 事件的 `id:` 由事件的意義決定，在一個回合裡只增不減，重啟後不變：
   - `queued` 是 1000 減去當時的 `position`（位置只會變小，id 只會變大）；`started` 是 1001；`commit_unknown` 是 1002。
   - 結束時：`voided` 是 1003；或 `narration` 從 1003 起逐段遞增，接著是 `committed`。
-  - 更正的回合：`corrected` 是 1004，`narration` 從 1005 起，接著是 `committed`。
+  - 更正的回合：紀錄已是 `committed`，串流不再含 `voided`；`corrected` 是 1004，`narration` 從 1005 起，接著是 `committed`。曾收到 `voided`（1003）的客戶端以 `Last-Event-ID: 1003` 重連，接著收到 `corrected` 與之後的事件；沒收過的客戶端第一次連線也收到 `corrected`。
+  - 敘事的分段只由敘事全文依固定規則決定（每段有字數上限，盡量在行尾切開），所以重啟前後同一個 id 是同一段內容。
 - 開串流或以 `Last-Event-ID` 重連時，伺服器送出「回合目前狀態」裡 id 大於 `Last-Event-ID` 的事件，之後有變化再送。所以不會重複送出已送過的事件，也不會漏掉回合目前所在的狀態與結果。中間經過的 `queued` 位置不保證每一個都送到：例如斷線期間位置從 3 變成 1，重連只拿到位置 1。第一次連線得到的就是回合的目前狀態。
 - 終態事件送出後，伺服器關閉串流。已送出 `voided` 的回合之後被更正（§2.5）時，客戶端從 `GET /play/v1/turns/{turn_id}`（帶 `corrected`）或 `GET /play/v1/turns` 得知；以 `Last-Event-ID: 1003` 重開串流，會收到 `corrected` 與之後的事件。客戶端重新整理或重連時，應重新讀取最近的回合。事件可以重建到回合紀錄過期為止。
-- 名稱守門維持 RFC-0003 §2.4 的**整回合檢查**：整回合敘事提到 RFC-0003 §2.4 檢查名單裡的其他玩家，而他沒有出現在本回合可見的事件裡，整個回合作廢（`rule_violation`），一個段落都不送。不在名單裡的名字不檢查。因為先驗證再串流，不需要逐段檢查。
+- 名稱守門維持 RFC-0003 §2.4 的**整回合檢查**：整回合敘事提到 RFC-0003 §2.4 檢查名單裡的其他玩家（近期相關的玩家，以及玩家自己在行動裡寫出的其他玩家名稱），整個回合作廢（`rule_violation`），一個段落都不送。不在名單裡的名字不檢查。因為先驗證再串流，不需要逐段檢查。
 - 回合在送出 `narration` 時已經提交，所以客戶端在串流中途斷線，不會有狀態不一致的問題，用 `GET /play/v1/turns/{turn_id}` 就能取回全文與狀態。
 - 客戶端也可以不用串流，輪詢 `GET /play/v1/turns/{turn_id}`（建議間隔不短於 2 秒）；兩種方式得到的終態相同。
 - 串流最長存活時間是排隊逾時加執行逾時再加 30 秒（預設 240 秒）；超過就由伺服器關閉，客戶端用 `GET` 取回終態，或以 `Last-Event-ID` 重連。
@@ -325,7 +328,7 @@ Discord 應用程式的 client secret 與機器人憑證屬祕密值，不放在
 | 每位玩家，建立角色 | 每小時 5 次 | `429 rate_limited` |
 | 每個用戶端位址，憑證驗證失敗 | 每分鐘 20 次 | `429 rate_limited_auth` |
 
-- **只有被接受的請求才扣額度。** 被拒絕的請求（4xx、429、`turn_in_progress`、`client_turn_id` 重送）不扣。
+- **只有被接受的請求才扣額度。** 被拒絕的請求（4xx、429、`turn_in_progress`、`client_turn_id` 重送）不扣。例外是「憑證驗證失敗」這一列：它計的就是被拒絕的請求，帶了 session cookie 而驗證失敗的每一次（`401`）都計入這個位址的次數；超過之後，這個位址驗證失敗的請求回 `429 rate_limited_auth`，有效的 session 照常通過，沒帶 cookie 的請求不計。換區、建立角色失敗與名稱守門作廢的常開上限（§2.4、§2.5）也不在這個規則內。
 - **額度退還。** 回合作廢的原因不在玩家時，退還該回合在每分鐘與每日額度的各一次：`queue_timeout`、`turn_timeout`、`revalidation_failed`、`rule_violation`、`model_unavailable`、`server_restarted`、`internal`，以及 `queued` 時的 `cancelled`。`running` 時取消成功的回合不退還。
 - 每日額度的計數保存在 `<data>` 底下，重啟不重置。每分鐘的視窗只在記憶體，重啟後歸零。
 - 超過時一律帶 `Retry-After`（整數秒，無條件進位）。每日額度的 `Retry-After` 是距離下次重置的秒數。錯誤本文的 `retry_after` 同值。
@@ -363,8 +366,8 @@ Discord 應用程式的 client secret 與機器人憑證屬祕密值，不放在
 | 409 | `name_taken` | 角色名稱已被其他玩家使用。 |
 | 409 | `turn_in_progress` | 已有進行中的回合。`details.turn_id`。 |
 | 409 | `idempotency_conflict` | 同一個 `client_turn_id`，內容不同。 |
-| 409 | `turn_already_committed` | 取消時回合已提交。 |
-| 409 | `turn_finished` | 回合已是終態，不能取消。 |
+| 409 | `turn_already_committed` | 取消時回合已通過提交檢查（寫入中）或已提交。 |
+| 409 | `turn_finished` | 取消時回合已作廢。 |
 | 409 | `commit_unknown` | 取消時回合的提交狀態未知（§2.5）。 |
 | 409 | `message_in_progress` | 上一則客服訊息還在等回覆（§2.11）。 |
 | 411 | `length_required` | 有本文但沒有 `Content-Length`（路由內才判斷的情況）。 |
@@ -376,7 +379,7 @@ Discord 應用程式的 client secret 與機器人憑證屬祕密值，不放在
 | 422 | `invalid_destination` | 換區的目的地不在 `/me.travel.destinations`。 |
 | 429 | `rate_limited_minute` | 啟用限流時：每分鐘額度用完。 |
 | 429 | `rate_limited_daily` | 啟用限流時：每日額度用完。 |
-| 429 | `rate_limited` | 啟用限流時：讀取、建立角色超額。不論是否啟用限流：換區每分鐘超過 10 次，或建立角色每小時失敗超過 20 次（§2.4）。 |
+| 429 | `rate_limited` | 啟用限流時：讀取、建立角色超額。不論是否啟用限流：換區每分鐘超過 10 次，建立角色每小時失敗超過 20 次（§2.4），或一小時內已有 20 個回合因名稱守門作廢（§2.5）。 |
 | 429 | `rate_limited_auth` | 啟用限流時：同一位址憑證驗證失敗太多次。 |
 | 429 | `too_many_streams` | 這位玩家的串流連線已達上限（不論是否啟用限流）。 |
 | 500 | `internal` | 伺服器內部錯誤；本文不說明原因，只有 `request_id`。 |
@@ -385,7 +388,7 @@ Discord 應用程式的 client secret 與機器人憑證屬祕密值，不放在
 | 503 | `world_paused` | 世界暫停（維護中）。帶 `Retry-After`（可估才帶）。 |
 | 503 | `support_unavailable` | 客服服務沒有設定或沒有回應。 |
 
-作廢原因（§2.5）只出現在回合的 `error` 裡，不是 HTTP 錯誤：`GET` 一個作廢回合是 `200`，`status` 為 `voided`。它們使用同一個錯誤物件格式。
+作廢原因（清單在 §2.5）放在回合的 `error` 裡，是回合的結果，不是這次 HTTP 請求的錯誤：`GET` 一個作廢回合是 `200`，`status` 為 `voided`。它們使用同一個錯誤物件格式。其中作廢原因 `internal` 與上表 HTTP `500` 的 `internal` 同名：前者是回合因伺服器內部原因作廢，後者是這次請求本身失敗。
 
 ### 2.10 世界公告與世界層摘要
 
@@ -413,7 +416,7 @@ Discord 應用程式的 client secret 與機器人憑證屬祕密值，不放在
 - `kind`：`world_event`（`audience: world` 的世界事件）或 `notice`（營運公告）。
 - `after` 是不透明的游標；省略時回最近的 `limit` 筆。`next` 是下一次呼叫要帶的游標。`limit` 最大 50。
 - 客戶端自己保存游標。這個端點不會移動引擎內「玩家可見的世界事件游標」（RFC-0003 §2.1），那個游標只由回合提交推進。
-- **公開世界事件不寫出觸發的玩家。** 事件文字不含觸發者的名稱，即使該事件本身是公開的；引擎內的公開事件也一樣（RFC-0003 §2.3 的白名單），所以其他玩家的回合與公告都不會得知是誰。需要記錄誰做了什麼的事件（例如「首殺」紀錄）不在本 RFC，交給相關 RFC 處理。
+- **公開世界事件不寫出觸發的玩家。** 事件文字不含觸發者的名稱，即使該事件本身是公開的；引擎內的公開事件也一樣（RFC-0003 §2.3 的白名單，也不含任務檔的觸發說明），所以其他玩家的回合與公告都不會得知是誰。世界事件的內部欄位（`actor`、`zone`，RFC-0003 §2.4）不出現在 `/world` 與 `/announcements`。需要記錄誰做了什麼的事件（例如「首殺」紀錄）不在本 RFC，交給相關 RFC 處理。
 
 ### 2.11 客服（Support）
 
@@ -450,14 +453,14 @@ Discord 應用程式的 client secret 與機器人憑證屬祕密值，不放在
   - 存取紀錄維持現有格式：用戶端位址、方法、路由名稱、狀態碼，再加 `X-Request-Id`。**不記**請求目標、查詢字串、cookie、`Authorization`、`X-Seed-CSRF`、行動原文、敘事、客服訊息。路由名稱仍是 `/play`。
   - 例外狀況（內部錯誤、逾時）的紀錄只寫例外型別與 `request_id`，不引用請求內容，與現有的 `500` 處理一致。
   - 守門作廢的回合記一行：代碼（`other_player`、`plan` 或 `flag_or_cast`）與回合、請求、區域的 id，不記名字與敘事。
-- **行動原文保存 30 天。** 回合紀錄保存行動原文與回合結果，到期刪除；共用世界玩家層裡的對話歷史與各區的上一段敘事也依回合時間到期，包括玩家檔裡回合前狀態（`previous`，RFC-0003 §2.7）裡的那一份。
+- **行動原文保存 30 天。** 回合紀錄保存行動原文與回合結果，到期刪除；啟動時因損毀而隔離的回合紀錄與客服對話副本，從隔離時起同樣 30 天到期刪除；共用世界玩家層裡的對話歷史與各區的上一段敘事也依回合時間到期，包括玩家檔裡回合前狀態（`previous`，RFC-0003 §2.7）裡的那一份。
 - **NPC 記憶裡的玩家原話**：NPC 的 `told` 記憶事件會保存玩家說過的話（`玩家說：「…」`，`audience: player:<自己>`）。它是遊戲狀態的一部分，**不隨 30 天到期**，依 NPC 層級的記憶上限與整理規則保留；只有這位玩家自己的回合召回得到（RFC-0003 §2.3）。
 - **玩家可以要求刪除**自己的資料：向營運提出，由營運端刪除，v1 沒有自助刪除的端點。
   - **刪除範圍**：回合紀錄（行動原文與敘事）、客服對話、啟動時因損毀而隔離的這兩類檔案的副本、玩家層裡的對話歷史與各區的上一段敘事（含 `previous` 裡的），以及**所有 NPC 記憶中 `audience: player:<這位玩家>` 的事件**（含 `told` 原話、依據它們的推論與核心印象行）。
-  - **不刪除的**：角色（名稱與外觀）；Discord 使用者 ID 與 `player_id` 的對照（角色還在，要靠它辨識同一位玩家）；已提交的旗標與狀態；世界事件紀錄裡他自己的私人事件（只有區域與旗標 id，不含原話；紀錄只保留最新的 1000 筆，RFC-0003 §2.4）；`audience: world` 的事件與公開世界事件。公開內容依 RFC-0003 §2.3 的白名單，不含玩家的名稱與原話，所以刪除之後，NPC 的世界記憶裡沒有「這個人何時在何地」。
+  - **不刪除的**：角色（名稱與外觀）；玩家紀錄裡的 Discord 使用者 ID 與 `player_id` 的對照（角色還在，要靠它辨識同一位玩家），以及登入時取得的 Discord 伺服器暱稱（`display_name`）；已提交的旗標與狀態；世界事件紀錄裡他自己的私人事件（區域、旗標 id 與內部的 `actor`，不含名稱與原話；紀錄只保留最新的 1000 筆，RFC-0003 §2.4）；`audience: world` 的事件與公開世界事件。公開內容依 RFC-0003 §2.3 的白名單，不含玩家的名稱與原話，所以刪除之後，NPC 的世界記憶裡沒有「這個人何時在何地」。
   - 任何一步沒有完成，營運端得到「未完成」與停在哪一步，不會回報成功；再執行一次即可。
-  - 部署端對 `<data>` 的備份不在這個刪除範圍內，依備份自己的保存期輪替；部署文件要寫明這個期限。
-- 除此之外不保存玩家的私人資料：不存 Discord OAuth token、電子郵件、頭像；Discord 使用者 ID 只存在 `player_id` 的對照表裡。
+  - 部署端對 `<data>` 的備份不在這個刪除範圍內，依備份自己的保存期輪替；部署文件要寫明這個期限。備份含 Discord 使用者 ID 對照與 CSRF 金鑰（§3），要與 `<data>` 同等保護。
+- 除此之外不保存玩家的私人資料：不存 Discord OAuth token、電子郵件、頭像；Discord 使用者 ID 只存在 `player_id` 的對照表裡；Discord 伺服器暱稱存在玩家紀錄裡，並作為 `display_name` 轉給客服後端（§2.11）。
 - **送到模型服務的內容**：行動、對話歷史與召回的記憶會送到部署設定的文字模型服務；內建客服另外送出客服訊息與 §2.11 列出的身分欄位。模型服務端的保存規則由部署選用的服務決定，部署端應告知玩家。
 - **`<data>` 的權限**：`<data>` 之下的目錄只有伺服器的使用者能讀寫（目錄 `0700`、檔案 `0600`）。
 - 憑證只存雜湊。session 的原值只在建立時給瀏覽器一次。
@@ -482,7 +485,7 @@ Discord 應用程式的 client secret 與機器人憑證屬祕密值，不放在
 | `support_retention_days` | `30` | 客服對話的保存天數。 |
 | `reserved_names` | `[]` | 額外的保留角色名；與內建清單（NPC 的 id、名稱與 `aliases`，以及 `GM`、`Admin`、`System`）合併。特定世界的保留字（含客服顯示名、常見稱呼）放這裡。 |
 | `world_clock_seconds`、`world_clock_minutes` | `60`、`1` | 世界時鐘的流速：每 `world_clock_seconds` 秒推進 `world_clock_minutes` 分鐘；`0` 分鐘讓時鐘停止（RFC-0003 §2.2）。 |
-| `name_guard_window` | `200` | 名稱守門查看的「近期」範圍：世界事件紀錄最新的筆數（RFC-0003 §2.4）。至少 `1` 的整數，否則拒絕啟動；守門不能關閉。 |
+| `name_guard_window` | `200` | 名稱守門查看的「近期」範圍：世界事件紀錄最新的筆數（RFC-0003 §2.4）。至少 `1` 的整數，否則拒絕啟動。設成 `1` 幾乎等於沒有近期名單，只剩「行動文字裡的名字」一項仍檢查；守門本身沒有關閉的設定。 |
 | `travel.closed_zones` | `[]` | 換區不開放的 `zone_id`（§2.4）；列了世界包裡沒有的區域，或全部關閉時拒絕啟動。 |
 | `support.display_name` | `"客服"` | 客服在客戶端的顯示名（1～24 字元），由 `GET /play/v1/session` 回給客戶端（§2.11）。 |
 | `support.persona_file` | 無 | 內建客服的人格檔（§2.11）；不設就沒有內建客服。檔案放在部署的祕密目錄，只有伺服器的使用者能讀。 |
@@ -517,10 +520,11 @@ Discord 的 client secret 與機器人憑證不屬於這個物件（見 §2.3）
 - **`/assets`**：維持 `501`。
 - **未啟用 `/play`（預設，包含單人本機模式）**：行為與現在完全一樣，`/play` 與其下路徑需要伺服器 token，回 `501`。單人遊玩不需要這組 API，也不需要 Discord 設定。
 - **啟用後**：`/play/v1/*` 改用玩家 session，不再要求伺服器 token；`/play` 其他路徑回 `404`。
-- **現有檢查**：framing、`Origin`、`Content-Length`、header 區塊上限都照舊；`Origin` 檢查仍在所有路由、所有其他檢查之前。唯一的新例外是登入兩個路徑的 `GET` 接受 `Origin: null`（§2.3）。
+- **現有檢查**：framing、`Origin`、`Content-Length`、header 區塊上限都照舊；`Origin` 檢查仍在 framing 之後、所有路由與其他檢查之前。唯一的新例外是登入兩個路徑的 `GET` 接受 `Origin: null`（§2.3）。
 - **新增設定**：`server.json` 的 `play` 物件是新的已知鍵；沒有它時等於未啟用。其他鍵不變。限流預設關閉，所以啟用 `/play` 不會同時啟用任何額度。
 - **存檔**：玩家層與世界層沿用 RFC-0003 的 `the-seed/player-save/v1`、`the-seed/world-save/v1`。本 RFC 另在 `<data>` 之下保存下列資料，不進世界包也不進存檔，重啟後仍然有效：
-  - 玩家紀錄：`player_id` 與 Discord 使用者 ID 的對照、角色、去過的區域、開場卡狀態、成員檢查的結果。
+  - 玩家紀錄：`player_id` 與 Discord 使用者 ID 的對照、Discord 伺服器暱稱（`display_name`）、角色、去過的區域、開場卡狀態、成員檢查的結果。
+  - 伺服器產生的 CSRF 金鑰（用來導出各 session 的 `csrf`）。
   - session 的雜湊，含因成員資格撤銷而保留的紀錄（§2.3）。
   - 每位玩家的回合紀錄：`client_turn_id` 與行動內容的雜湊（冪等比對）、行動原文、敘事、狀態、提交標記（§2.5）。
   - 客服對話，含 `client_message_id`（§2.11）。
@@ -553,9 +557,9 @@ Discord 的 client secret 與機器人憑證不屬於這個物件（見 §2.3）
 - **佇列公平性**：先進先出，一位玩家不會佔兩個位置（同時一個回合），但熱門區域人多時排隊仍會長。RFC-0003 已列為風險。
 - **未設額度**：封測不設回合額度，單一玩家仍可在回合間隔連續送出，消耗模型資源。濫用防護只靠同時一個回合與佇列／逾時上限；若封測發現有人濫用，可以直接啟用 §2.8 的限流，不必改程式。
 - **成員資格的延遲**：Discord 正常時，被移出 Discord 伺服器的玩家最多在 6 小時內仍可用舊 session；Discord 一直查不到時最多約 24 小時（§2.3）。被偵測到後進行中的回合會完成，之後的請求一律 `403 not_member`。營運可以直接撤銷某位玩家的所有 session。
-- **守門檢查的誤判**：見 RFC-0003 §2.4：輸入端隔離為主，守門只查近期相關私人事件裡的名字，拉丁字母名稱對齊詞邊界。誤殺的回合記錄 `rule_violation`（啟用限流時退還額度）；伺服器日誌只記代碼與 id，不記名字與敘事。部署端可以用 `reserved_names` 擋掉常見稱呼當角色名。
-- **OAuth 回呼的攻擊面**：`state` 單次使用並綁定瀏覽器 cookie，加上 PKCE；OAuth token 換完使用者 ID 就丟，不保存。未登入的人也能拿到合法的 `state` 再帶假的授權碼打回呼，所以向 Discord 查詢的次數有常開的上限（§2.3），避免伺服器位址被 Discord 封鎖。「每個位址」的上限依賴通道正確傳遞用戶端位址（§2.14）。
-- **客服入口擴大攻擊面**：客服的資料範圍限制在玩家自己可見的內容與世界公開資料（§2.11）；客服能做什麼不在這裡定義。
+- **守門檢查的誤判與探測**：見 RFC-0003 §2.4、§4：輸入端隔離為主，守門只查近期相關的玩家與行動文字裡寫出的名字，拉丁字母名稱對齊詞邊界。以間接誘導讓模型拼出名字、看回合是否作廢，仍可能得知某位玩家近期是否在這一區；這是殘留風險，以每小時 20 個的常開作廢上限限制速度（§2.5）。誤殺的回合記錄 `rule_violation`（啟用限流時退還額度）；伺服器日誌只記代碼與 id，不記名字與敘事。部署端可以用 `reserved_names` 擋掉常見稱呼當角色名。
+- **OAuth 回呼的攻擊面**：`state` 單次使用並綁定瀏覽器 cookie，加上 PKCE；OAuth token 換完使用者 ID 就丟，不保存。未登入的人也能拿到合法的 `state` 再帶假的授權碼打回呼，所以向 Discord 查詢的次數有常開的上限（§2.3），避免伺服器位址被 Discord 封鎖。「每個位址」的上限依賴通道正確傳遞用戶端位址（§2.14）。取捨：全伺服器的上限可以被用來擋住所有人的新登入（幾個位址每分鐘各送 10 個假授權碼即可；取不到位址、全部算同一個位址時 10 個就夠）。已登入的 session 不受影響；這是為了不讓伺服器被 Discord 封鎖而接受的代價，封測依實際情況評估是否調高。
+- **客服入口擴大攻擊面**：客服的資料範圍限制在玩家自己可見的內容與世界公開資料（§2.11）；客服能做什麼不在這裡定義。內建客服的名稱檢查比對所有玩家名稱，請客服複述某個詞、看是否 `failed`，可以得知它是不是某位玩家的名字。這與 `name_taken` 同級、不含位置，敏感度低；速度受客服「同時一則」與回覆時間限制。
 
 ## 5. 驗收標準（Acceptance Criteria）
 
@@ -573,8 +577,9 @@ Discord 的 client secret 與機器人憑證不屬於這個物件（見 §2.3）
 | 回呼帶 `Origin: null` 且 `state` 正確 | 照常建立 session |
 | 登入兩個路徑以外的路由、或登入路徑的非 `GET` 方法帶 `Origin: null`；登入路徑帶兩個 `Origin` 標頭 | 都是現有的 `403` |
 | 同一位址連續開始 9 個登入（全伺服器未滿） | 該位址最早的登入被淘汰（回呼時 `state_invalid`），其他位址的不受影響 |
-| 全伺服器已有 1024 個未完成的登入時再開始一個 | 淘汰全伺服器最早到期的那個；總數不超過 1024 |
-| 同一位址在 1 分鐘內以合法的 `state` 帶入 11 個被 Discord 拒絕的授權碼（未啟用限流） | 第 11 個起不向 Discord 送出，`login_error=unavailable`；其他位址的正常登入不受影響 |
+| 全伺服器已有 1024 個未完成且未過期的登入，一個還不到 8 個的位址再開始一個 | 淘汰全伺服器最早到期的那個；總數不超過 1024 |
+| 全伺服器已有 1024 個，位址 A 已有 8 個（全伺服器最早到期的那個屬於 B），A 再開始一個 | 只淘汰 A 自己最早的那個，B 的登入不受影響；總數仍是 1024 |
+| 同一位址在 1 分鐘內以合法的 `state` 帶入 11 個沒有被 Discord 接受的授權碼（拒絕、`429` 或逾時；未啟用限流） | 第 11 個起不向 Discord 送出，`login_error=unavailable`；全伺服器上限未滿時，其他位址的正常登入不受影響 |
 | 登入與回呼的轉址 | 帶 `Referrer-Policy: no-referrer`；`__Host-seed_play_oauth` 帶 `Path=/`、不帶 `Domain` |
 | Discord 成員查詢逾時 | 玩家的請求不等待、照常回應；沿用上次結果；連續 4 次後 session 失效 |
 | 不是成員的 Discord 帳號登入 | `302` 回網頁客戶端，`login_error=not_member`，不建立 session |
@@ -593,6 +598,7 @@ Discord 的 client secret 與機器人憑證不屬於這個物件（見 §2.3）
 | 角色名稱為合規的中文、日文假名、拉丁字母、數字混合，長度 2 與 24 | `201` |
 | 玩家嘗試改名、刪除、重置角色 | 沒有對應端點，`404`／`405`；營運端手動重置後，該玩家可重新建立角色 |
 | `GET /play/v1/me` | `quests` 是 `[]`；`flags` 每項只有 `id` 與 `zone`，沒有說明文字；不列世界旗標 |
+| 玩家去過 `zone-b` 之後，`zone-b` 被加進 `travel.closed_zones` | `zone-b` 仍在 `destinations`，可以回去；沒去過的關閉區域不在 |
 | 兩個區域各有同名的私有旗標，玩家都成立了 | `flags` 裡是兩項，`zone` 不同 |
 | 角色建立後第一次 `GET /play/v1/me`；該區第一個回合提交後 | `opening` 是開場卡；提交後變 `null`（進行中或作廢時仍在） |
 | `POST /play/v1/travel` 到 `destinations` 裡的區域／不在裡面的區域／回合進行中 | `200` 與新的 `/me`（含 `opening`）／`422 invalid_destination`／`409 turn_in_progress` |
@@ -608,17 +614,18 @@ Discord 的 client secret 與機器人憑證不屬於這個物件（見 §2.3）
 | 超過 24 小時後以同一個 `client_turn_id` 送出 | 視為新的回合，`202` |
 | 原回合還在 `queued` 或 `running` 時，同一個 `client_turn_id`、同樣內容重送 | `200` 與那個回合，不是 `409 turn_in_progress` |
 | 伺服器重啟後，以重啟前已提交回合的 `client_turn_id` 重送 | `200` 與那個回合 |
-| 提交的回合 | 帶 `suggestions`（0～4 個，每個最多 40 字元）；提到 RFC-0003 §2.4 檢查名單裡、本回合看不到的玩家的選項被拿掉，回合照常提交 |
-| 世界存檔寫入失敗且讀不回 | 回合維持 `running` 並帶 `commit_unknown`，串流送 `commit_unknown`，取消回 `409 commit_unknown`；另一區正在執行的回合作廢為 `internal`，新回合 `503 server_busy`；世界重開後依提交標記變成 `committed` 或 `voided`／`internal` |
-| 紀錄為作廢、但世界持有其提交標記的回合 | 啟動時更正為 `committed`，帶 `corrected`；以 `Last-Event-ID: 1003` 重開串流，收到 `corrected`、`narration`、`committed` |
-| 回合通過提交檢查後，寫入超過執行逾時 | 不作廢；帶 `commit_unknown` 維持 `running`，寫完後依提交標記結束；其他區的回合照常進行 |
+| 提交的回合 | 帶 `suggestions`（0～4 個，每個最多 40 字元）；提到 RFC-0003 §2.4 檢查名單裡的玩家的選項被拿掉，回合照常提交 |
+| 世界存檔寫入失敗且讀不回 | 回合維持 `running` 並帶 `commit_unknown`，串流送 `commit_unknown`，取消回 `409 commit_unknown`；另一區正在執行或等世界鎖的回合作廢為 `internal`；第三區在佇列裡的回合留在佇列、不開始，世界重開後照常執行（超過排隊逾時則 `queue_timeout`）；時鐘不推進；新回合 `503 server_busy`；世界重開後依提交標記變成 `committed` 或 `voided`／`internal` |
+| 紀錄為作廢、但世界持有其提交標記的回合（作廢時有串流訂閱者／沒有） | 啟動時更正為 `committed`，帶 `corrected`；以 `Last-Event-ID: 1003` 重開串流，收到 `corrected`、`narration`、`committed`；第一次開串流收到 `started`、`corrected`、`narration`、`committed`，兩種情況相同 |
+| 回合通過提交檢查後，寫入超過執行逾時 | 不作廢；帶 `commit_unknown` 維持 `running`，寫完後依提交標記結束；其他區的回合照常排隊與等模型回應，它們的提交要等這個寫入結束；等到檢查期限的是 `turn_timeout`，沒有寫入 |
+| 伺服器停止後只放回較舊的世界存檔與玩家檔（RFC-0003 §2.7），`<data>` 維持原樣，再啟動 | 拒絕啟動並指出玩家，不改任何紀錄；同時放回同一時間的 `<data>` 後照常啟動，已回退的 `client_turn_id` 重送不會拿到不存在的結果 |
 | 回合寫入中伺服器停止，世界已寫入 | 重啟後回合是 `committed`，不是 `server_restarted`；用同一個 `client_turn_id` 重送拿回這個回合 |
 | 回合在提交檢查之前伺服器停止 | 重啟後 `voided`／`server_restarted`，世界沒有這個回合 |
 | A、B 同區同時送出 | 依序執行；B 先收到 `queued` 且 `position` 為 `1`，A 完成後 B 收到 `started` |
-| A、B 在不同區同時送出 | 兩區並行，B 的 `position` 為 `0`，互不等待 |
-| 串流事件順序 | `queued`→`started`→`narration`（`segment` 遞增）→`committed`；全部 `narration` 相接等於 `committed.narration`；第一個 `narration` 出現時，`GET /turns/{id}` 已是 `committed` |
+| A、B 在不同區同時送出 | 各自排隊，B 的 `position` 為 `0`；模型回應期間兩區並行，提交依序寫入 |
+| 串流事件順序（訂閱時回合仍在 `queued`） | `queued`→`started`→`narration`（`segment` 遞增）→`committed`；回合已開始後才訂閱的，從 `started` 開始；全部 `narration` 相接等於 `committed.narration`；第一個 `narration` 出現時，`GET /turns/{id}` 已是 `committed` |
 | 假模型輸出的整回合驗證失敗 | 串流沒有任何 `narration` 事件，直接 `voided` |
-| 串流中途斷線，帶 `Last-Event-ID` 重連 | 送出回合目前狀態裡 id 更大的事件：不重複已送過的，不漏目前的狀態與結果（中間的 `queued` 位置可以略過）；重啟前後同一個事件的 id 相同 |
+| 串流中途斷線，帶 `Last-Event-ID` 重連 | 送出回合目前狀態裡 id 更大的事件：不重複已送過的，不漏目前的狀態與結果（中間的 `queued` 位置可以略過）；重啟前後同一個事件的 id 相同，同一個 `narration` id 的內容也相同 |
 | 串流回應的標頭 | 有 `Connection: close`，沒有 `Content-Length` 與 `Transfer-Encoding` |
 | 用戶端停止讀取（半開連線） | 寫入逾時後伺服器關閉串流，該玩家與全伺服器的串流名額釋放，可以再開新的串流 |
 | 輪詢 `GET /turns/{id}` 與串流的終態 | 內容相同 |
@@ -627,14 +634,17 @@ Discord 的 client secret 與機器人憑證不屬於這個物件（見 §2.3）
 | 啟用限流時：1 分鐘內送第 7 個回合 | `429 rate_limited_minute`，`Retry-After` 為視窗剩餘秒數；之後視窗過去即可再送 |
 | 啟用限流時：當日第 201 個回合 | `429 rate_limited_daily`，`Retry-After` 為距下次重置的秒數；重啟伺服器後仍然受限 |
 | 啟用限流時：被拒絕的請求（422、409、429） | 不扣額度 |
+| 啟用限流時：同一位址 1 分鐘內第 21 次帶無效的 session 請求 | 前 20 次是 `401 unauthenticated`，第 21 次是 `429 rate_limited_auth`，帶 `Retry-After` |
 | 啟用限流時：作廢的回合（逾時、重新驗證失敗、`rule_violation`、`server_restarted`、`internal`、`queued` 時取消） | 退還額度；`running` 時取消成功不退還 |
 | 假模型逾時 | 回合 `voided`／`turn_timeout`，佇列釋放，下一位玩家照常進行 |
 | 排隊超過 `queue_timeout_seconds` | `voided`／`queue_timeout` |
 | 回合進行中 B 成立一個與 A 這回合要成立的旗標互斥的世界旗標 | A 的回合 `voided`／`revalidation_failed`，A 的狀態不變 |
 | B 近期在 A 所在的區域有私人事件（在 RFC-0003 §2.4 的檢查名單裡），假模型為 A 輸出的敘事提到 B 的名稱 | 整回合驗證不過，A 的回合 `voided`／`rule_violation`，串流沒有送出任何含該名稱的內容 |
-| B 不在檢查名單裡（近期沒有相關的私人事件），敘事用到與 B 同名的詞 | 不因此作廢 |
+| B 不在檢查名單裡（近期沒有相關的私人事件，A 的行動也沒有寫出這個詞），敘事用到與 B 同名的詞 | 不因此作廢 |
+| A 在行動裡寫出 B 的名字，假模型的敘事照寫；B 在近期名單裡／不在 | 兩種情況的回應完全相同：`voided`／`rule_violation` |
+| 同一位玩家一小時內第 21 次送出回合，前面已有 20 個回合因名稱守門作廢（未啟用限流） | `429 rate_limited`，帶 `Retry-After`；最早那一筆滿一小時後可以再送 |
 | 取消 `queued` 的回合／決定中的 `running` 回合 | `200`，`voided`／`cancelled`／`202`，提交檢查時被拒絕，變成 `voided`／`cancelled` |
-| 取消已提交／已作廢的回合 | `409 turn_already_committed`／`409 turn_finished` |
+| 取消寫入中或已提交／已作廢的回合 | `409 turn_already_committed`／`409 turn_finished` |
 | 同區佇列已滿再送 | `503 zone_busy`，帶 `Retry-After` |
 | 伺服器重啟時有還在決定中的回合 | 該回合 `voided`／`server_restarted`，已提交的回合不變 |
 | 同一位玩家開第 3 條串流 | `429 too_many_streams`（不論是否啟用限流） |
@@ -646,7 +656,7 @@ Discord 的 client secret 與機器人憑證不屬於這個物件（見 §2.3）
 | 上一則客服訊息還在 `pending` 時再送 | `409 message_in_progress` |
 | 客服訊息 | 走 `/play/v1/support/messages`；轉給客服後端的身分只有 §2.11 列出的欄位；客服讀不到別的玩家的玩家層與未公開的世界層；不進回合佇列；未設定客服時 `503 support_unavailable` |
 | 玩家回合送出後立刻送客服訊息，以及連續送客服訊息 | 不受回合額度影響；預設不限；啟用限流時客服額度與回合額度各算各的 |
-| 客服對話與行動原文超過 30 天 | 已刪除 |
+| 客服對話與行動原文超過 30 天（含啟動時隔離的副本） | 已刪除 |
 | 玩家要求刪除資料，營運端刪除後 | 回合紀錄、客服對話、它們被隔離的副本、對話歷史（含 `previous` 裡的）已刪；NPC 記憶裡 `audience: player:<他>` 的事件（含 `told` 原話）與依據它們的核心印象行已刪；已提交的旗標與狀態不變 |
 | 登出（`POST /play/v1/auth/logout`） | `204`；cookie 與 `csrf` 立即失效，之後 `401` |
 | 存取紀錄與例外紀錄 | 不含行動原文、敘事、cookie、查詢字串、客服訊息 |
@@ -664,7 +674,7 @@ Discord 的 client secret 與機器人憑證不屬於這個物件（見 §2.3）
 
 - **個人 bearer token** 與 `/tokens`：封測不做。若之後出現文字客戶端或腳本，另開 RFC。
 - **玩家自助改名、刪除、重置角色**：v1 不開放；封測由營運端手動重置。
-- **玩家可見的任務與旗標說明文字**：`/me` 只回任務 `title` 與旗標 `id`；說明文字與階段另開 RFC。
+- **玩家可見的任務與旗標說明文字**：`/me` 的旗標只有 `id` 與 `zone`，任務只有 `title`（目前 `quests` 一律是 `[]`）；說明文字與階段另開 RFC。
 - **「首殺」等需要寫出觸發玩家的紀錄**：交給相關 RFC。本 RFC 的公開世界事件預設不寫出觸發者。
 - **回合以外的世界讀取端點**（例如「附近有誰」、線上名單）：留給後續 RFC。
 - **多程序部署**：封測接受單一程序；需要時另行設計共享狀態。
