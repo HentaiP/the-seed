@@ -448,6 +448,7 @@ Discord 應用程式的 client secret 與機器人憑證屬祕密值，不放在
 | `support_retention_days` | `30` | 客服對話的保存天數。 |
 | `reserved_names` | `[]` | 額外的保留角色名；與內建清單（NPC 的 id、名稱與 `aliases`，以及 `GM`、`Admin`、`System`）合併。特定世界的保留字（含客服顯示名、常見稱呼）放這裡。 |
 | `world_clock_seconds`、`world_clock_minutes` | `60`、`1` | 世界時鐘的流速：每 `world_clock_seconds` 秒推進 `world_clock_minutes` 分鐘；`0` 分鐘讓時鐘停止（RFC-0003 §2.2）。 |
+| `name_guard_window` | `200` | 名稱守門查看的「近期」範圍：世界事件紀錄最近的筆數（RFC-0003 §2.4）。 |
 | `travel.closed_zones` | `[]` | 換區不開放的 `zone_id`（§2.4）；列了世界包裡沒有的區域，或全部關閉時拒絕啟動。 |
 | `support.display_name` | `"客服"` | 客服在客戶端的顯示名（1～24 字元），由 `GET /play/v1/session` 回給客戶端（§2.11）。 |
 | `support.persona_file` | 無 | 內建客服的人格檔（§2.11）；不設就沒有內建客服。檔案放在部署的祕密目錄，只有伺服器的使用者能讀。 |
