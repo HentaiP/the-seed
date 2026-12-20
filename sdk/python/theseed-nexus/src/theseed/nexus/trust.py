@@ -185,9 +185,10 @@ def parse_trust_list(data: Any) -> TrustList:
     if not isinstance(data, dict) or not _is_format(data.get("nexus_trust"), TRUST_FORMAT) \
             or set(data) - {"nexus_trust", "keys"}:
         raise NexusTrustError(f"the trust list must be a mapping with nexus_trust: {TRUST_FORMAT} and keys")
-    entries = data.get("keys") or []
-    if not isinstance(entries, list) or len(entries) > MAX_TRUST_KEYS:
-        raise NexusTrustError(f"keys must be a list of at most {MAX_TRUST_KEYS} entries")
+    entries = data.get("keys")
+    if not isinstance(entries, list) or len(entries) > MAX_TRUST_KEYS:     # missing, null, false, {} or "" too
+        raise NexusTrustError(f"keys must be a list of at most {MAX_TRUST_KEYS} entries, each {{deployment_id, "
+                              "key_id, public_key, world_ids}} (keys: [] trusts no key)")
     keys: dict[tuple[str, str], TrustedKey] = {}
     for i, entry in enumerate(entries):
         where = f"keys[{i}]"

@@ -112,10 +112,12 @@ class Profile:
         return category is not None and category in (self.suspend_categories | extra_categories)
 
     def local_for(self, domain: str) -> tuple[str, float] | None:
-        """The local skill and ratio a canonical domain becomes here, None when it has none (it is then suspended)."""
+        """The local skill and ratio a canonical domain becomes here, None when it has none (it is then suspended).
+        A domain this profile suspends keeps no name by `default_ratio`: it has no local skill here."""
         if domain in self.skill_map:
             return self.skill_map[domain]
-        if self.default_ratio is not None and self.domains is not None and domain in self.domains.domains:
+        if self.default_ratio is not None and self.domains is not None and domain in self.domains.domains \
+                and not self.suspends(domain):
             return domain, self.default_ratio
         return None
 
@@ -125,8 +127,8 @@ class Profile:
             if name == local:
                 return domain
         if self.default_ratio is not None and self.domains is not None and local in self.domains.domains \
-                and local not in self.skill_map:
-            return local
+                and local not in self.skill_map and not self.suspends(local):
+            return local                # a local skill named as a domain suspended here stands for no domain
         return None
 
 

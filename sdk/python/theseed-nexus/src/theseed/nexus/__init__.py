@@ -1,7 +1,8 @@
 """The Seed SDK Seed Nexus: cross-world avatar exchange.
 
     world = read_world("path/to/pack")                         # world-pack.yaml and its conversion profile
-    packet = export_avatar(character, world, read_key("keys/k1.key"))   # a signed the-seed/nexus-avatar/v2 packet
+    packet = export_avatar(character, world, read_key("keys/k1.key"),  # a signed the-seed/nexus-avatar/v2 packet
+                           target_world="winged-realm", ledger=FileLedger("state/"))  # this deployment's ledger
     result = import_avatar(packet, target, read_trust("trust.yaml"), FileLedger("state/"), deployment_id="mw-main")
 
 Conversion is data: `seed/profiles/domains.yaml` lists the canonical skill domains and `seed/profiles/<id>.yaml` how a

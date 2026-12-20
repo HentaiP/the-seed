@@ -132,7 +132,9 @@ class Health:
         """The audit, and its result published as the answer before the job completes: whoever sees the job done sees
         this answer, never a stale failure."""
         try:
-            ok = audit(self.app.tools.pack, strict=True).code == 0
+            # the profile checked as `seed audit --strict` and MCP `audit_pack` check it: one verdict for the pack
+            ok = audit(self.app.tools.pack, strict=True,
+                       profile_check=self.app.tools.profile_catalog.audit_problem).code == 0
         except Exception:             # whatever the pack provokes, the answer is "fail", never a traceback
             ok = False
         self.answer = (ok, time.monotonic())

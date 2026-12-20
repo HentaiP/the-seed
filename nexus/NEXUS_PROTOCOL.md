@@ -38,6 +38,7 @@ nexus_compatibility:
 - `seed audit --strict`：世界包的 `conversion_profile` 找不到、id 不合格或檔案格式不對，稽核失敗（`## ✗ nexus conversion profile`）。世界包開啟交換（`accepts_inbound_avatars` 或 `exports_outbound_avatars` 不是 `false`；沒寫視為開啟）卻沒寫 `conversion_profile`，或 `world_id` 不符合 `[a-z0-9][a-z0-9_.-]{0,63}`，也一樣失敗：嚴格稽核通過的世界包，`export` 與 `import` 一定讀得了。兩個開關都是 `false` 時不需要轉換設定。`partners` 寫了就必須是最多 64 個世界 id 的清單、不重複、不含自己，否則嚴格稽核也失敗（`read_world` 同樣拒絕）。
 - 格式不對一律是 `ProfileError`，不會默默當成別的值，也不會變成 `TypeError` 中止稽核。例如 `suspend.domains: false`、`map: null` 不會被當成空的；`domains.yaml` 的 `category: [melee]` 會被拒絕。欄位沒寫才用預設值。
 - 一個 `map` 項目不能把別的技能域換成某個技能域靠 `default_ratio` 同名保留的名字（例如在 `default_ratio: 0.85` 下把 `one_handed_sword` 對應到 `cooking`）：兩個技能域會變成同一個本地技能，再匯出時熟練度會算到錯的技能域上。那個技能域自己也列進 `map`、被暫停，或 `default_ratio: null` 時才可以。
+- 被暫停的技能域（`suspend` 列出的技能域與分類）不靠 `default_ratio` 同名保留：在這個世界沒有本地技能，同名的本地技能也不代表任何技能域。所以匯出時，這樣的本地技能不會當成活躍的技能域送出、蓋掉角色原本的暫停值（`suspended_skills`）。
 
 格式（`nexus_profile: 1`）：
 
@@ -142,6 +143,8 @@ keys:
     public_key: "<32 位元組，base64>"
     world_ids: [mistweir-example]
 ```
+
+`keys` 一定要寫，而且是清單；沒寫、`null`、`false`、`{}`、`""`、`0` 都是格式錯誤（`NexusTrustError`），不會當成空清單。`keys: []` 是合法的清單，表示不信任任何金鑰。
 
 匯入時依序檢查，任一不過就拒絕，並說明原因：
 
@@ -358,7 +361,7 @@ seed nexus release AVATAR_ID --ledger STATE_DIR --deployment wr-main [--packet P
 ```
 
 - `keygen` 印出的信任清單項目由 YAML 序列化器寫出，再讀回檢查：`123`、`yes`、`2026-12-19` 這類 id 會加引號，讀回仍是同樣的文字。私鑰寫好、項目卻沒印出來時（例如管線關閉），訊息會給出 `seed nexus trust-entry --key ... --world ...` 這行指令，從金鑰檔重印項目；金鑰路徑寫成 `--key=PATH` 一個參數，路徑含空白等字元時已依平台加上引號（POSIX shell 用單引號；Windows 用雙引號，含 `&`、`|`、`<`、`>`、`^`、`(`、`)` 的也加），可以直接貼上執行；路徑含控制字元（或在 Windows 上含 `"`）時寫成 `--key=FILE`，並註明 `FILE` 是哪個路徑（以 JSON 字串顯示，同「外出中」）。Windows 的引號是給命令提示字元的：路徑含 `%`（命令提示字元）、`$` 或反引號（PowerShell）時，請先檢查再執行（見「外出中」）。一把金鑰最多代表 256 個世界：`--world` 超過時 `keygen` 與 `trust-entry` 都以結束碼 2 拒絕，`keygen` 不寫入金鑰。
-- `export` 一定要給 `--target-world`，`--key` 與 `--unsigned` 二選一。`--expires-in` 以小時計，預設 168（7 天），最多 720（30 天）。角色的原世界就是這裡時，有簽章的匯出要給 `--ledger`（本部署的紀錄目錄，也就是 `import` 用的那個），快照才記得住、之後才能還原；角色在外出中時拒絕（`away`）。
+- `export` 一定要給 `--target-world`，`--key` 與 `--unsigned` 二選一。`--expires-in` 以小時計，預設 168（7 天），最多 720（30 天），至少 1 秒（封包時間以整秒記，不到 1 秒的效期會讓 `expires_at` 等於 `exported_at`，匯出前就拒絕）。角色的原世界就是這裡時，有簽章的匯出要給 `--ledger`（本部署的紀錄目錄，也就是 `import` 用的那個），快照才記得住、之後才能還原；角色在外出中時拒絕（`away`）。
 - `verify` 沒給 `--world` 時不比對目標世界：報告的 `target_checked` 是 `false`，標準錯誤另印一行提醒。
 - `import` 的 `--deployment` 必填：本部署的 id（金鑰建立時 `keygen --deployment` 給的那個）。封包指定了部署時要相符；也決定角色的原世界是不是本部署（只有封存快照的部署會還原）。沒給時結束碼 2，什麼都不驗、不記錄。報告的 `warnings` 不是空的時（例如還原後出不了門），每一則在標準錯誤印成一行 `warning:`。`--as-visitor` 只用在 `home_not_restorable` 的情況：營運者明確要把這個角色當訪客匯入（結果不能寫回原世界保留的角色）。`import` 先把角色與報告完整印出（先確認輸出寫得出這些字元），成功後才寫入紀錄：輸出失敗時不留紀錄，同一個封包排除問題後可以再匯入。若印出後寫紀錄失敗，訊息會說明「印出的角色沒有記錄，不要使用」，結束碼 3。
 

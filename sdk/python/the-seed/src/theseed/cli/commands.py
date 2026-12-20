@@ -5,7 +5,7 @@
     seed play <zone> [--pack-root DIR] [--script FILE] [--base-url URL --model NAME] [--save DIR | --memory DIR] [...]
     seed preview <zone> [--pack-root DIR] [--no-plan] [--save DIR | --memory DIR] [...]
     seed probe <zone> [--pack-root DIR] [--npc ID] [--base-url URL --model NAME] [--dry-run] [...]
-    seed nexus keygen | export | verify | import | status | release ...   (signed v2 packets: theseed.cli.nexus)
+    seed nexus keygen | trust-entry | export | verify | import | status | release ...   (signed v2: theseed.cli.nexus)
     seed nexus [--test | --demo | --convert AVATAR.json --target PROFILE]   (legacy v1 packets)
     seed-mcp [--root DIR] [--checkout DIR]
 
@@ -158,8 +158,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(handler=_probe, parser=p)
 
     p = commands.add_parser("nexus", help="the Seed Nexus: signed avatar exchange (and the legacy v1 converter)",
-                            description="The Seed Nexus. keygen, export, verify and import exchange signed v2 packets; "
-                                        "the options below are the legacy v1 converter (unsigned v1 packets).")
+                            description="The Seed Nexus. keygen, trust-entry, export, verify, import, status and release "
+                                        "exchange signed v2 packets and keep track of them; the options below are "
+                                        "the legacy v1 converter (unsigned v1 packets).")
     p.add_argument("--demo", action="store_true", help="legacy v1: run a live cross-world conversion demo")
     p.add_argument("--test", action="store_true", help="legacy v1: run built-in unit self-tests")
     p.add_argument("--convert", type=Path, metavar="AVATAR_JSON",

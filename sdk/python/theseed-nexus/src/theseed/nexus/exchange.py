@@ -692,8 +692,9 @@ def export_avatar(character: Any, world: World, key: DeploymentKey | None, *, ta
     if target_deployment is not None:
         target["deployment_id"] = _target_id(target_deployment, "target_deployment")
     lifetime = DEFAULT_LIFETIME if expires_in is None else expires_in
-    if not isinstance(lifetime, timedelta) or lifetime <= timedelta(0) or lifetime > MAX_LIFETIME:
-        raise NexusError(f"expires_in must be more than 0 and at most {MAX_LIFETIME.days} days")
+    # the packet's times are whole seconds: under one second, expires_at would be exported_at
+    if not isinstance(lifetime, timedelta) or lifetime < timedelta(seconds=1) or lifetime > MAX_LIFETIME:
+        raise NexusError(f"expires_in must be at least 1 second and at most {MAX_LIFETIME.days} days")
     moment = _now(now)
     avatar_id = character["avatar_id"]
     vault = vault_ref if vault_ref is not None else f"{world.world_id}:{avatar_id}"
@@ -1068,6 +1069,7 @@ def _restore_home(home: dict, view: dict, world: World, signed: bool) -> tuple[d
         elif domain not in carried:
             row["note"] = "not carried back active (suspended or absent): restored as sealed"
         elif profile.suspends(domain, extra):
+            used.add(domain)                    # named here, so not in `not_taken` as well
             row["note"] = "suspended in this world: restored as sealed"
         elif profile.local_for(domain) is None or profile.local_for(domain)[0] != local:
             row["note"] = "this world's profile no longer maps the domain to this skill: restored as sealed"

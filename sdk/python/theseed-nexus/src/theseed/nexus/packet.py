@@ -340,6 +340,8 @@ def legacy_view(packet: Any) -> dict:
     suspended = {k: v for k, v in _int_map(packet.get("suspended_skills", {}), "v1 suspended_skills", DOMAIN_RE,
                                              MAX_DOMAINS, SKILL_RANGE).items() if k not in skills}
     titles = list(packet.get("titles", []))
+    if len(titles) > MAX_TITLES:                # what import refuses, verify refuses too
+        raise PacketError(f"v1 titles must be a list of at most {MAX_TITLES} texts")
     for i, title in enumerate(titles):
         _clean_text(title, f"v1 titles[{i}]", MAX_TITLE_CHARS)
     return {

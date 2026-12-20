@@ -185,7 +185,7 @@ def _hours(value: str) -> float:
 
 
 def add_subcommands(parser: argparse.ArgumentParser) -> None:
-    """The four v2 subcommands below `seed nexus` (whose own options stay the legacy v1 converter's)."""
+    """The v2 subcommands below `seed nexus` (whose own options stay the legacy v1 converter's)."""
     sub = parser.add_subparsers(dest="nexus_action", metavar="ACTION")
     p = sub.add_parser("keygen", help="make a deployment signing key (ed25519)",
                        description="Make a deployment's ed25519 signing key: the private key goes to DIR/<key_id>.key "
