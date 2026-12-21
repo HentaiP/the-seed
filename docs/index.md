@@ -5,7 +5,7 @@
 - **官方網站**: https://waterdolphinkiller.github.io/the-seed/
 - **GitHub 倉庫**: https://github.com/waterdolphinkiller/the-seed
 - **授權**: MIT（程式碼、SDK、伺服器、Schema、腳本與測試）；`templates/`、`kernel/*.md`、`nexus/*.md` 另提供 CC BY-SA 4.0
-- **快照**: `15dc3e8` (2026-12-21) · 1 stars · 11 SDK 套件 · 2 個生態世界
+- **快照**: `ce8ee1e` (2026-12-22) · 1 stars · 11 SDK 套件 · 2 個生態世界
 
 ## 前沿核心技術
 1. **11 套件跨平台 Python SDK（`theseed`）**: Python 3.11+、零重框架依賴（標準庫 + PyYAML）、`O_NOFOLLOW` / Windows handle 釘選安全 I/O、嚴格拒絕重複鍵的單一 JSON 解碼器與 `INVARIANTS.md` 測試鎖定。
@@ -18,12 +18,11 @@
 ## 開放討論中的 RFC
 - [PR #13: fix(session): 強化敘事一致性、事實延續與選項差異](https://github.com/waterdolphinkiller/the-seed/pull/13)
 - [PR #10: RFC-0004｜玩家 API（seed-server /play）](https://github.com/waterdolphinkiller/the-seed/pull/10)
-- [PR #9: RFC-0003｜多人共用世界](https://github.com/waterdolphinkiller/the-seed/pull/9)
 - [PR #6: RFC-0001｜角色骨架與動畫格式（Humanoid / VRMA）](https://github.com/waterdolphinkiller/the-seed/pull/6)
 
 ## 最新提交紀錄
+- `ce8ee1e` (2026-12-22) RFC-0003｜多人共用世界 (#9)
+- `afe40dd` (2026-12-21) chore(pages): auto-sync live telemetry, RFCs, llms.txt & sitemap [skip ci]
 - `15dc3e8` (2026-12-21) RFC-0002｜跨區存檔與共用旗標 (#8)
 - `3105f42` (2026-12-21) chore(pages): auto-sync live telemetry, RFCs, llms.txt & sitemap [skip ci]
 - `165a114` (2026-12-20) chore(pages): auto-sync live telemetry, RFCs, llms.txt & sitemap [skip ci]
-- `a39f26b` (2026-12-20) feat(nexus): 資料驅動的轉換設定、簽章封包、可無損來回的跨世界角色交換 (#12)
-- `093be25` (2026-12-20) chore(pages): auto-sync live telemetry, RFCs, llms.txt & sitemap [skip ci]
