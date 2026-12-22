@@ -4,7 +4,7 @@
 
 Base URL: https://waterdolphinkiller.github.io/the-seed/
 
-Live snapshot: HEAD 2fef9cd (2026-12-22) · 1 GitHub star · 11 Python SDK packages · 33 SDK test suites · 10 golden scenarios · 26 compatibility cases · 11 templates (10 core + persona.md companion) · 4 Web3D runtime modules · 2 registered external World-Packs.
+Live snapshot: HEAD 5a2daa9 (2026-12-22) · 1 GitHub star · 11 Python SDK packages · 33 SDK test suites · 10 golden scenarios · 26 compatibility cases · 11 templates (10 core + persona.md companion) · 4 Web3D runtime modules · 2 registered external World-Packs.
 
 ## Landing Pages (Trilingual)
 
