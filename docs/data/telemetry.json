@@ -2,16 +2,16 @@
   "schema": "the-seed/pages-telemetry/v1",
   "base_url": "https://waterdolphinkiller.github.io/the-seed/",
   "repository": "https://github.com/waterdolphinkiller/the-seed",
-  "content_hash": "2cf0cd15cb23f694",
-  "last_modified": "2026-12-22T07:10:34+08:00",
+  "content_hash": "93dfa37d4bd90ef9",
+  "last_modified": "2026-12-22T14:37:49+08:00",
   "last_modified_date": "2026-12-22",
   "data_source": "github-api",
   "repo": {
-    "head_sha": "ce8ee1e",
+    "head_sha": "2fef9cd",
     "stars": 1,
     "forks": 4,
-    "open_issues": 3,
-    "pushed_at": "2026-12-21T23:10:34Z"
+    "open_issues": 2,
+    "pushed_at": "2026-12-22T06:37:49Z"
   },
   "metrics": {
     "sdk_packages": 11,
@@ -36,14 +36,6 @@
       "url": "https://github.com/waterdolphinkiller/the-seed/pull/13"
     },
     {
-      "number": 10,
-      "title": "RFC-0004｜玩家 API（seed-server /play）",
-      "author": "HentaiP",
-      "draft": true,
-      "updated_at": "2026-12-21T07:12:44Z",
-      "url": "https://github.com/waterdolphinkiller/the-seed/pull/10"
-    },
-    {
       "number": 6,
       "title": "RFC-0001｜角色骨架與動畫格式（Humanoid / VRMA）",
       "author": "CyberNovaPixelPulse",
@@ -53,6 +45,20 @@
     }
   ],
   "commits": [
+    {
+      "sha": "2fef9cd",
+      "date": "2026-12-22T14:37:49+08:00",
+      "author": "HentaiP",
+      "subject": "RFC-0004｜玩家 API（seed-server /play） (#10)",
+      "url": "https://github.com/waterdolphinkiller/the-seed/commit/2fef9cd"
+    },
+    {
+      "sha": "cdbe518",
+      "date": "2026-12-21T23:11:13Z",
+      "author": "github-actions[bot]",
+      "subject": "chore(pages): auto-sync live telemetry, RFCs, llms.txt & sitemap [skip ci]",
+      "url": "https://github.com/waterdolphinkiller/the-seed/commit/cdbe518"
+    },
     {
       "sha": "ce8ee1e",
       "date": "2026-12-22T07:10:34+08:00",
@@ -94,20 +100,6 @@
       "author": "HentaiP",
       "subject": "feat(nexus): 資料驅動的轉換設定、簽章封包、可無損來回的跨世界角色交換 (#12)",
       "url": "https://github.com/waterdolphinkiller/the-seed/commit/a39f26b"
-    },
-    {
-      "sha": "093be25",
-      "date": "2026-12-20T11:27:18Z",
-      "author": "github-actions[bot]",
-      "subject": "chore(pages): auto-sync live telemetry, RFCs, llms.txt & sitemap [skip ci]",
-      "url": "https://github.com/waterdolphinkiller/the-seed/commit/093be25"
-    },
-    {
-      "sha": "d034bf3",
-      "date": "2026-12-20T19:26:46+08:00",
-      "author": "waterdolphin",
-      "subject": "docs(pages): clarify read-only MCP flow and separate Phase 1 RFC-0003/0004 from Phase 2 WebRTC",
-      "url": "https://github.com/waterdolphinkiller/the-seed/commit/d034bf3"
     }
   ],
   "ecosystem": [
@@ -118,8 +110,8 @@
       "genre": "100-Floor Action RPG Tower",
       "demo": "https://waterdolphinkiller.github.io/sao-100-floors/",
       "stars": 236,
-      "forks": 74,
-      "pushed_at": "2026-12-21T17:24:27Z"
+      "forks": 75,
+      "pushed_at": "2026-12-22T06:31:34Z"
     },
     {
       "id": "world-pack-002",
@@ -129,7 +121,7 @@
       "demo": "https://kttcat.github.io/ProjectGO/townplace/",
       "stars": 1,
       "forks": 0,
-      "pushed_at": "2026-12-20T15:41:27Z"
+      "pushed_at": "2026-12-22T06:08:17Z"
     }
   ],
   "architects": [

@@ -5,7 +5,7 @@
   <subtitle>Automated feed of real commits and open RFC proposals for The Seed open-source virtual world kernel.</subtitle>
   <link rel="self" type="application/atom+xml" href="https://waterdolphinkiller.github.io/the-seed/feed.xml" />
   <link rel="alternate" type="text/html" href="https://waterdolphinkiller.github.io/the-seed/" />
-  <updated>2026-12-22T07:10:34+08:00</updated>
+  <updated>2026-12-22T14:37:49+08:00</updated>
   <entry>
     <id>tag:waterdolphinkiller.github.io,2026:the-seed:pr:13</id>
     <title>[PR #13] fix(session): 強化敘事一致性、事實延續與選項差異</title>
@@ -15,20 +15,28 @@
     <summary type="text">Open RFC pull request by @Cardinal-git</summary>
   </entry>
   <entry>
-    <id>tag:waterdolphinkiller.github.io,2026:the-seed:pr:10</id>
-    <title>[PR #10 Draft] RFC-0004｜玩家 API（seed-server /play）</title>
-    <link rel="alternate" href="https://github.com/waterdolphinkiller/the-seed/pull/10" />
-    <updated>2026-12-21T07:12:44Z</updated>
-    <author><name>HentaiP</name></author>
-    <summary type="text">Draft RFC pull request by @HentaiP</summary>
-  </entry>
-  <entry>
     <id>tag:waterdolphinkiller.github.io,2026:the-seed:pr:6</id>
     <title>[PR #6 Draft] RFC-0001｜角色骨架與動畫格式（Humanoid / VRMA）</title>
     <link rel="alternate" href="https://github.com/waterdolphinkiller/the-seed/pull/6" />
     <updated>2026-12-20T07:45:04Z</updated>
     <author><name>CyberNovaPixelPulse</name></author>
     <summary type="text">Draft RFC pull request by @CyberNovaPixelPulse</summary>
+  </entry>
+  <entry>
+    <id>tag:waterdolphinkiller.github.io,2026:the-seed:commit:2fef9cd</id>
+    <title>[commit 2fef9cd] RFC-0004｜玩家 API（seed-server /play） (#10)</title>
+    <link rel="alternate" href="https://github.com/waterdolphinkiller/the-seed/commit/2fef9cd" />
+    <updated>2026-12-22T14:37:49+08:00</updated>
+    <author><name>HentaiP</name></author>
+    <summary type="text">RFC-0004｜玩家 API（seed-server /play） (#10)</summary>
+  </entry>
+  <entry>
+    <id>tag:waterdolphinkiller.github.io,2026:the-seed:commit:cdbe518</id>
+    <title>[commit cdbe518] chore(pages): auto-sync live telemetry, RFCs, llms.txt &amp; sitemap [skip ci]</title>
+    <link rel="alternate" href="https://github.com/waterdolphinkiller/the-seed/commit/cdbe518" />
+    <updated>2026-12-21T23:11:13Z</updated>
+    <author><name>github-actions[bot]</name></author>
+    <summary type="text">chore(pages): auto-sync live telemetry, RFCs, llms.txt &amp; sitemap [skip ci]</summary>
   </entry>
   <entry>
     <id>tag:waterdolphinkiller.github.io,2026:the-seed:commit:ce8ee1e</id>
@@ -77,21 +85,5 @@
     <updated>2026-12-20T20:55:15+08:00</updated>
     <author><name>HentaiP</name></author>
     <summary type="text">feat(nexus): 資料驅動的轉換設定、簽章封包、可無損來回的跨世界角色交換 (#12)</summary>
-  </entry>
-  <entry>
-    <id>tag:waterdolphinkiller.github.io,2026:the-seed:commit:093be25</id>
-    <title>[commit 093be25] chore(pages): auto-sync live telemetry, RFCs, llms.txt &amp; sitemap [skip ci]</title>
-    <link rel="alternate" href="https://github.com/waterdolphinkiller/the-seed/commit/093be25" />
-    <updated>2026-12-20T11:27:18Z</updated>
-    <author><name>github-actions[bot]</name></author>
-    <summary type="text">chore(pages): auto-sync live telemetry, RFCs, llms.txt &amp; sitemap [skip ci]</summary>
-  </entry>
-  <entry>
-    <id>tag:waterdolphinkiller.github.io,2026:the-seed:commit:d034bf3</id>
-    <title>[commit d034bf3] docs(pages): clarify read-only MCP flow and separate Phase 1 RFC-0003/0004 from Phase 2 WebRTC</title>
-    <link rel="alternate" href="https://github.com/waterdolphinkiller/the-seed/commit/d034bf3" />
-    <updated>2026-12-20T19:26:46+08:00</updated>
-    <author><name>waterdolphin</name></author>
-    <summary type="text">docs(pages): clarify read-only MCP flow and separate Phase 1 RFC-0003/0004 from Phase 2 WebRTC</summary>
   </entry>
 </feed>
