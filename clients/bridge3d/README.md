@@ -1,0 +1,132 @@
+# 3D 場景橋接模組（`clients/bridge3d/`）
+
+讓**本站自己的頁面**接上玩家 API（RFC-0004，`/play/v1/*`）：走到角色旁邊說一句話，回合由伺服器的引擎驗證並提交，頁面收到旁白與台詞、自己的狀態、可以前往的區域。
+
+> **不要在別人寫的場景裡直接用這個模組。** 它要與 API 同源，等於把玩家的帳號交給那支程式。3D 場景放在另一個來源，由外殼頁嵌入：見 [`clients/shell/`](../shell/README.md)。
+
+- 不依賴任何繪圖函式庫、沒有 npm 依賴、不含任何世界的名稱。也不碰 DOM；對話面板在 `clients/shell/`。
+- HTTP、SSE、冪等重送、回合狀態機直接用網頁文字客戶端的模組（`../web/src/`），兩個客戶端遵守同一套規則。
+- 與 API 同源；憑證是 `HttpOnly` cookie，這裡讀不到，CSRF 值只在記憶體。
+
+## 使用
+
+```js
+import { createBridge } from '/clients/bridge3d/src/bridge.js';
+import { describeError, describeProgress, describeVoid } from '/clients/bridge3d/src/messages.js';
+
+const bridge = createBridge({ npcNames: ['老樂師', '守門人'] });   // 場景裡有身體的角色，名字與世界包相同
+bridge.on('state', (s) => drawStatus(s));
+bridge.on('turn-part', ({ parts }) => parts.forEach((p) => (p.kind === 'line' ? say(p.speaker, p.text) : narrate(p.text))));
+bridge.on('turn-done', ({ suggestions }) => showButtons(suggestions));
+
+await bridge.connect();                       // 不丟例外；缺什麼看 state.status
+await bridge.talk('老樂師', '那支笛子是誰的？');   // 伺服器受理後 resolve；結果走事件
+```
+
+| 方法 | 說明 |
+| :--- | :--- |
+| `connect()` | 讀 `/session` 與 `/me`，回傳 `state`。沒登入、沒角色、連不上都不丟例外。登入或建角後、以及**每次分頁重新取得焦點時**再呼叫一次：它會核對現在是哪位玩家，並補上錯過的回合結果。進行中再呼叫，結束後會再核對一次 |
+| `state` | `status`、`loginUrl`、`character`、`zone {id,label}`、`quests`（標題）、`flags`、`opening`、`travel`、`suggestions`、`consent`、`stateVersion`、`turnActive`、`npcs`、`here`（後兩個見下方「這一區的人、時段與天氣」） |
+| `talk(npcName, text)` | 送出行動「我對〈名字〉說：「…」」。字裡的「」改成『』，換行折成空格 |
+| `act(text, {near})` | 送出玩家自己寫的行動。`near`（選填）是當時站在旁邊的角色，會原樣出現在這個回合的事件裡，不送給伺服器 |
+| `cancel()` | 要求取消；結果以 `turn-void` 或 `turn-done` 為準 |
+| `travel(zoneId)`、`canTravel(zoneId)` | 換區；只能去伺服器列出的區域 |
+| `answerConsent(collect)` | 玩家對資料使用的回答（`true`／`false`），不替玩家選。回傳的狀態多一個 `asked`：`false` 表示伺服器已經不再詢問，沒有記錄任何回答 |
+| `createCharacter(name, appearance)` | 建立角色。名稱先用 `../web/src/validate.js` 檢查；伺服器不收時丟出 `name_taken` 或 `invalid_name`；已經有角色就用那一個 |
+| `logout()` | 玩家自己按的登出：這一頁不留下他的任何東西 |
+| `remember(until)`、`holds(ids)` | 離開頁面去登入時用：`remember()` 是還沒有結果的提交（純資料），交給下一頁的 `createBridge({ recall })`，同一位玩家登入後接回。`holds` 回答同樣的字再送一次會不會算成同一次 |
+| `close()` | 結束：不再送出、等待或發出任何東西。可以重複呼叫；場景在同一頁卸載時要呼叫 |
+
+`status`：`idle`、`connecting`、`ready`、`login`、`not_member`、`no_character`、`consent`、`offline`、`closed`。只有 `ready` 能送回合與換區。`offline` 時橋接會自己重試（3、6、12、30 秒）。`no_character` 時也會自己再看有沒有角色了（5、10、20 秒，之後每 30 秒），期間 `status` 不變；頁面隱藏時不看——橋接不碰 DOM，所以由 `createBridge({ visible: () => document.visibilityState === 'visible' })` 告訴它。
+
+| 事件 | 內容 |
+| :--- | :--- |
+| `state` | 狀態有變（內容同 `state`） |
+| `auth` | 登入失效或不是成員；`expired` 表示原本是登入的 |
+| `identity` | `{reason}`：收到就清掉私人內容（對話、泡泡、語音、還沒播的段落）。`signed_out`、`not_member`、`player_changed`：這一頁的玩家不再是同一位，草稿與輸入框也要清掉。`expired`：離頁時留下的東西過了期限，一樣全部清掉。`no_character`、`character_remade`：角色被重置了（後者是已經建好新的），同樣連草稿一起清掉。`view_changed`：伺服器說登入或角色變了，還不知道是誰；**還沒送出的字先留著**，不要自動送出。接著查到是別人時，會再來一次 `player_changed` |
+| `connection` | `{online}`：斷線與重新連上，各一次 |
+| `turn-…`（全部） | 都帶 `{submissionId, turnId, kind: 'talk'｜'act', npc, near, words, action, zone, resumed}`。同一個 `submissionId` 就是同一次提交，接回、作廢、更正都不變；`npc` 是 `null` 表示不是對誰說的，不要猜；`zone` 是回合發生的區域，不是這個場景的就不要在這裡播 |
+| `turn-start` | 回合開始；`resumed` 是接回的回合，伺服器說明它是什麼之後才會發出 |
+| `turn-progress` | `phase`、`position`、`attempt`、`retryCode`、`connection`、`commitUnknown`、`slow`（`describeProgress` 轉成一句話）。`retryCode` 是自動重送的原因，`last_turn` 是上一個取消或逾時的回合還沒收尾；`slow` 在開始寫之後 20 秒是 1、45 秒是 2，各發一次 |
+| `turn-part` | `{parts}`：回合的段落，`{kind:'narration', text}` 或 `{kind:'line', speaker, text}`。一個回合一次，提交時才有：那之前伺服器還沒說是誰在說話 |
+| `turn-done` | `parts`（全部）、`suggestions`、`state`、`corrected`、`timing` |
+| `turn-void` | `error`：作廢，世界沒有改變。`began`：作廢前伺服器已經開始寫，下一句可能要等它收尾 |
+| `turn-failed` | `{error, uncertain}`：沒有送成。同樣的字再送一次會沿用同一個 `client_turn_id`；`uncertain` 表示伺服器可能已經收到（`describeFailed` 會說明）。`error.code` 是 `zone_changed`：玩家已經到了別的區域，所以沒有再送；`view_changed`：送出前登入或角色變了 |
+| `turn-known` | `{known}`：這一次其實早就送到了，而且它的回合已經以另一個 `submissionId`（`known`）說過結果。沒有多算 |
+| `turn-interrupted` | `reason: 'auth'｜'player'｜'character'｜'view'｜'lost'`：這一頁跟不下去了。`auth` 與 `view` 的回合，之後還是同一位玩家時會接回，或直接收到它的結果 |
+| `announcements` | `{items, first}` |
+
+伺服器給的文字一律當純文字顯示（`textContent`）。
+
+### 這一區的人、時段與天氣
+
+| `state` 的欄位 | 內容 |
+| :--- | :--- |
+| `npcs` | 這一區裡，已經是這位玩家故事一部分的人（名字的清單，來自 `GET /play/v1/npcs`）。不在清單裡，不代表不存在或不能搭話：能不能回應由引擎決定 |
+| `here` | `{period, weather}`：這一區自己的時段與天氣 id（`/world` 的 `here`），場景照它打光；`weather` 是 `null` 表示這一區沒有天氣。`describeHere` 轉成文字 |
+
+連線、回合結束、自己換區之後會讀，之後與公告一起每分鐘讀一次（連同 `/me`；`visible()` 是 `false` 時不讀）。只採用最後一次請求的回應，而且要與 `/me` 的區域相同；其他情況，以及伺服器沒有這些端點時，都是 `null`（不知道）。有變才發 `state`。
+
+### 登入後回到場景
+
+`createBridge({ returnTo: '〈這一頁的路徑與查詢字串〉' })`：`state.loginUrl` 會帶 `return_to`，登入後回到這一頁；沒有成功時網址多一個 `login_error`（`denied`、`not_member`、`unavailable`），這一頁說明原因之後要把它從網址拿掉，不然下一次的 `returnTo` 就對不上清單。只有伺服器的 `play.auth.return_paths` 裡有**一模一樣**的一項時才有用；沒有這一項、或舊伺服器，登入結束在文字版。
+
+### 對話紀錄與草稿（`conversations.js`）
+
+場景通常要記住「每個角色旁邊說過什麼、還沒送出的字」。`createConversations({names, zone})` 替場景做這件事，沒有 DOM、沒有計時器：
+
+```js
+import { GENERAL, TURN_EVENTS, createConversations } from '/clients/bridge3d/src/conversations.js';
+
+const book = createConversations({ names: ['老樂師', '守門人'], zone: '〈這個場景的 zone_id〉' });
+for (const type of TURN_EVENTS) bridge.on(type, (e) => { book.event(type, e); redraw(); });
+```
+
+| 方法 | 說明 |
+| :--- | :--- |
+| `draft(name)`、`write(name, {mode, text})` | 讀寫草稿；`mode` 是 `talk` 或 `act` |
+| `take(name)`、`giveBack(taken)` | 送出時取走草稿；根本沒送出去就放回 |
+| `event(type, e)` | 收下事件；回傳是誰的紀錄，`GENERAL` 是沒有對象的行動，`null` 是不在這個區域（不要播） |
+| `next()` | 放出下一段；什麼時候放由場景決定 |
+| `lines(name)`、`waiting` | 要畫的紀錄；正在等誰回應 |
+| `greet(name, text)` | 場景自己的招呼，放進紀錄 |
+| `unsent()` | 還沒送出的字（純資料，沒有是 `null`）；交給下一頁的 `createConversations({ kept })` |
+| `confirm()`、`aside`、`owned` | 只有 `guests: true` 時要管，見下 |
+
+沒登入也能先寫字的頁面用 `guests: true`：伺服器不再說是這位玩家時，他沒送出的字收進 `aside`（只供保存，不要顯示），這段時間寫的是訪客的；伺服器確認是同一位時呼叫 `confirm()` 放回來，換了人則由 `identity` 清掉。兩邊都有字時，新寫的留在草稿，舊的進紀錄。
+
+## 規則
+
+- **連線與提交。** 一次連線是一位玩家的一個 session，有自己的 CSRF 值與中止訊號；換人、登出或 `close()` 之後，它開始的請求、重試與等待全部作廢，不會用下一位玩家的身分送出。還沒有結果的提交只留給同一位玩家。每次自動重送前先讀 `/me`，玩家已經到了別的區域就不再送。
+- **同一時間一個回合。** 進行中再送是 `turn_in_progress`，不會送到伺服器；另一個分頁的回合會接上。
+- **不猜。** 新版伺服器在 `/session`、`/me` 給 `view`：之後每個請求與串流都帶 `X-Seed-View`，收到 `409 view_changed` 就發 `identity`、從頭開始，`player_id` 相同時接回沒有結果的提交；`2xx` 少了 `X-Seed-View-Checked`（有東西把標頭拿掉）時不採用，之後每次讀取前後都重讀 `/session`，兩次的 `view` 都等於這條連線綁定的那一個才採用，主控台會有一行警告；回合有 `client_turn_id` 時，用它認出沒收到回答的提交。現行伺服器沒有這兩樣：回合清單要在前後兩次核對都是同一次登入時才採用；沒收到回答的提交保留「結果不確定」與原本的 id，不從文字猜它是哪個回合。
+- **CSRF 過期**（同一位玩家在別的分頁重新登入）：送回合、換區、取消與資料使用的回答都會重讀 session、再送一次；換了人就不送。
+- **不重複送出。** 沒收到回答時以同一個 `client_turn_id` 重送；串流斷了帶 `Last-Event-ID` 接回，好好結束卻沒有結果時先讀那個回合，再不行改輪詢；重新整理靠 `/me.active_turn` 接回。
+- **旁白與台詞**：誰在說話只看伺服器給的 `passages`。是 `null`，或舊伺服器沒有這個欄位時，整段文字當一段旁白（結尾的建議行動段落除外），不從文字猜：旁白也可能寫出 `名字：「…」`。這時台詞照樣讀得到，只是沒有泡泡與語音。
+- **進度**：只有伺服器給的任務標題與旗標 id；`opening.quests` 是那一區有哪些任務，不是玩家的進度。
+
+## 在本機試
+
+`dev/serve.py` 開兩個站：本站（文字版、外殼頁、`/play`）與場景站，名字與埠號都不同，所以測得到真的邊界。
+
+```bash
+# 假伺服器；/docs/ 是放場景的靜態網站，只在場景站提供
+python3 clients/bridge3d/dev/serve.py --docs 〈靜態網站目錄〉 --scenes 〈scenes.json〉 --speaking --zone 〈zone_id〉=〈名稱〉
+
+# 真的 seed-server（腳本模型、假的登入頁；不用任何金鑰）
+python3 clients/bridge3d/dev/scripted_server.py --checkout 〈有 play API 的 checkout〉 --pack 〈世界包〉 --data 〈資料目錄〉 --origin http://127.0.0.1:8790
+python3 clients/bridge3d/dev/serve.py --docs 〈靜態網站目錄〉 --scenes 〈scenes.json〉 --play http://127.0.0.1:8791
+```
+
+先在 `http://127.0.0.1:8790/`（文字版）登入、建立角色，再開 `/clients/shell/?scene=〈場景〉`；清單的格式見 [`clients/shell/`](../shell/README.md)。`scripted_server.py` 需要 PyYAML 與 markdown-it-py（`pip install pyyaml "markdown-it-py>=4.3,<5"`）。兩個站都只回應以 `127.0.0.1` 或 `localhost` 加它的埠號為名的請求，`/play` 只收自己頁面的 `Origin`；其他名字（例如指到 127.0.0.1 的外部網域）一律拒絕。
+
+`--return-path 〈路徑〉`（兩支都有，可重複）：登入可以結束在這一頁，用來試 `signInHere`。
+
+`--csp scene`、`--three 〈解開的 three 套件〉`、`--rewrite` 用來試場景部署時的 CSP：`script-src 'self'` 會擋掉行內 import map，所以 `--rewrite` 把裸的 `three` import 改寫成路徑，並放進框裡用的暫時儲存。場景站一律送 `Access-Control-Allow-Origin: *`，所以全部放在一段每次啟動都不同的隨機路徑下面。
+
+## 測試
+
+```bash
+node --test clients/bridge3d/tests/*.test.js                  # 預設是新的伺服器；舊伺服器的情況逐一寫明
+python3 clients/bridge3d/dev/test_serve.py
+```
