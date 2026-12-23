@@ -1,0 +1,124 @@
+"""An NPC memory as the writer of one save has it.
+
+A store is of one session, or one shared world, as long as it lasts (`belongs`): the first it is given to, and nobody after it,
+whatever became of that one. What it is given to never holds the store itself, but this. It reads like the store; whatever
+changes the memory (`WRITES`) goes through `gate()`, the block in
+which its owner may write (`theseed.fs.Lease.using`), and is refused with whatever the gate raises once that owner is not
+the writer of the save any more. A change that began is finished before another gets the save. (A store on disk asks the
+lease again where it writes, whoever calls it and by whatever method: `SqliteStore.hold_by`.)
+"""
+
+from __future__ import annotations
+
+import functools
+import threading
+import weakref
+
+from .events import MemoryRuleError
+
+#: why a store is refused by the second it is given to
+ANOTHERS = ("this memory store is another session's or world's: a store is of one as long as it lasts, though that one is over. Open "
+            "another (SqliteStore(...), InMemoryStore())")
+#: and why one whose owner could not be told from then on is refused at once
+NO_REFERENCE = ("a memory store has to take weak references, or whose it is could be kept only by keeping it for good: a class with "
+                "__slots__ lists \"__weakref__\" among them")
+#: whose each store is: its id -> (the store, its owner), each asked for by a call; the entry goes with the store
+_OWNERS: dict[int, tuple] = {}
+_GIVING = threading.Lock()
+
+
+def is_anothers(store, owner=None) -> bool:
+    """Whether the store was given to a session or a world, one that is gone too, that is not `owner`."""
+    store = _bare(store)
+    _reference(store)
+    with _GIVING:
+        held = _OWNERS.get(id(store))
+        return held is not None and (owner is None or held[1]() is not owner)
+
+
+def belongs(store, owner) -> None:
+    """The store is `owner`'s from now on (MemoryRuleError when it is somebody else's already, or takes no weak reference)."""
+    store, key = _bare(store), id(_bare(store))
+    with _GIVING:
+        held = _OWNERS.get(key)
+        if held is None:
+            _OWNERS[key] = _reference(store, lambda _gone: _OWNERS.pop(key, None)), weakref.ref(owner)
+        elif held[1]() is not owner:
+            raise MemoryRuleError(ANOTHERS)
+
+
+def _reference(store, gone=None):
+    try:
+        return weakref.ref(store, gone)
+    except TypeError:
+        raise MemoryRuleError(NO_REFERENCE) from None
+
+
+def _bare(store):
+    return object.__getattribute__(store, "_store") if type(store) is LeasedMemory else store
+
+
+#: every method of a store that only looks at the memory, or that sets the store up. Any method is one of these or of WRITES
+READS = frozenset(("recall", "core", "core_parts", "events", "log", "prepare_consolidation", "group_by_audience", "clock", "hold_by",
+                   "rebuild_index", "fts5_available", "looked_at", "close"))
+#: those of them that look at what an NPC remembers: a store may finish what it owes to a save before it answers
+LOOKS = frozenset(("recall", "core", "core_parts", "events", "log", "prepare_consolidation", "rebuild_index"))
+#: every method that changes the memory, or what a later start will make of it
+WRITES = frozenset(("record", "consolidate", "commit_consolidation", "forget", "forget_audience", "expire_log", "reset_zone",
+                    "discard_after", "split_by_audience", "import_memory"))
+
+
+class LeasedMemory:
+    """`store`, its changes made inside `gate()` (see the module docstring), and looked at (`LOOKS`) as `look(store)` gives it,
+    a block too, for an owner who may not be the holder just now. `check` is asked before any other method of it is called, and raises
+    once it is not the owner's memory any more. Any other attribute is the store's own, set as well as read."""
+
+    __slots__ = ("_store", "_gate", "_look", "_check")
+
+    def __init__(self, store, gate, look=None, check=None):
+        object.__setattr__(self, "_store", store)
+        object.__setattr__(self, "_gate", gate)
+        object.__setattr__(self, "_look", look)
+        object.__setattr__(self, "_check", check)
+
+    @classmethod
+    def of(cls, store, gate, look=None, check=None) -> "LeasedMemory":
+        """`store` as its owner has it; one that is had so already, anew, never one inside the other."""
+        return cls(_bare(store), gate, look, check)
+
+    def __getattr__(self, name):
+        found = getattr(self._store, name)
+        if name in LOOKS and self._look is not None:
+            @functools.wraps(found)
+            def look(*args, **options):
+                with self._look(self._store) as shown:
+                    return (found if shown is self._store else getattr(shown, name))(*args, **options)
+            return look
+        if name not in WRITES:
+            if self._check is None or not callable(found):
+                return found
+
+            @functools.wraps(found)
+            def ask(*args, **options):
+                self._check()
+                return found(*args, **options)
+            return ask
+
+        @functools.wraps(found)
+        def change(*args, **options):
+            with self._gate():
+                return found(*args, **options)
+        return change
+
+    def __setattr__(self, name, value) -> None:
+        setattr(self._store, name, value)
+
+    def __delattr__(self, name) -> None:
+        delattr(self._store, name)
+
+    @property
+    def __class__(self):                                  # what it is to whoever asks: a store like the one it holds
+        return type(self._store)
+
+    def __repr__(self) -> str:
+        return f"<{type(self._store).__name__}, of one writer>"

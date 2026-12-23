@@ -15,6 +15,12 @@ it: kept as "X 說：…", never a fact the NPC holds), `inferred` (a conclusion
 it rests on in `evidence`) and `authored` (written by the pack's author). `importance` is 1-10, given by engine rules.
 `recalled` marks text that came back from a recall (an echo): it is kept for the record and never recalled or
 consolidated into anything again.
+
+`audience` (RFC-0003, optional) says who may recall the event in a shared world: `world` (a world memory: what the
+engine confirmed happened in public, every player's turns may read it) or `player:<id>` (a personal memory: a dialogue
+with that player, their personal flags: only that player's turns may read it). An event written without an audience (a
+single-player save) is the memory of its save's player alone: a recall for an audience (`RecallQuery.audience`) never
+reads it, and importing a single-player save gives each such event `player:<the imported player>`.
 """
 
 from __future__ import annotations
@@ -23,11 +29,24 @@ import json
 import re
 from dataclasses import dataclass, field
 
-from theseed.core.ids import NAME_RE
+from theseed.core.ids import NAME, NAME_RE
 from theseed.core.text import has_unpaired_surrogate, has_visible_text
 
 ORIGINS = ("witnessed", "narrated", "told", "inferred", "authored")
+#: the kinds of an event that hold what somebody said: the first of its `actors` is who did, an NPC's id or `player`
+SPOKEN = frozenset(("said", "utterance"))
 ORIGIN_LABELS = {"witnessed": "親眼所見", "narrated": "敘事", "told": "有人說過", "inferred": "推論", "authored": "作者設定"}
+#: Who may recall an event (RFC-0003): `world` (every player) or `player:<player id>` (that player alone).
+AUDIENCE_RE = re.compile(r"\A(?:world|player:" + NAME + r")\Z")
+
+
+def audience_visible(event_audience: str | None, audience: str) -> bool:
+    """Whether an event of `event_audience` may be recalled by a turn of `audience` (itself `world` or `player:<id>`):
+    a world memory is every player's, a personal memory is its own player's; an event without an audience (a
+    single-player save's) is recalled only without an audience (a single-player session)."""
+    return event_audience == "world" or event_audience == audience
+
+
 NARRATED_MAX_IMPORTANCE = 4     # model prose weighs little, whatever flags the turn established
 #: An event id as `event_id` writes it, and no other spelling of its number: `e-`, then ASCII digits, a number from 1 to
 #: 999,999,999, zero-padded to six digits below a million and never padded above (e-000001, e-1000000), so one number
@@ -40,6 +59,7 @@ MAX_TEXT_CHARS = 500
 #: What any reader may take for the end of a line (str.splitlines does): LF, CR, VT, FF, FS, GS, RS, NEL, LS and PS. An
 #: event's text holds none of them, so it can never start a line of its own wherever it is written.
 LINE_BREAKS = frozenset("\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029")
+WORLD_AUDIENCE = "world"         # RFC-0003 §2.3: what every player's turns may read
 MAX_ACTORS = 16
 MAX_FLAGS = 8
 MAX_EVIDENCE = 32
@@ -127,6 +147,7 @@ class MemoryEvent:
     recalled: bool = False
     evidence: tuple[str, ...] = ()
     id: str | None = None
+    audience: str | None = None
 
     def __post_init__(self):
         if self.id is not None and (not isinstance(self.id, str) or not EVENT_ID_RE.match(self.id)):
@@ -162,6 +183,8 @@ class MemoryEvent:
             raise MemoryRuleError("an inferred event cites the events it rests on in evidence")
         if self.origin != "inferred" and self.evidence:
             raise MemoryRuleError("only an inferred event carries evidence")
+        if self.audience is not None and (not isinstance(self.audience, str) or not AUDIENCE_RE.match(self.audience)):
+            raise MemoryRuleError("audience is 'world' or 'player:<player id>'")
 
     @property
     def layer(self) -> str:
@@ -178,6 +201,8 @@ class MemoryEvent:
                 "origin": self.origin, "kind": self.kind, "text": self.text, "actors": list(self.actors),
                 "flags": list(self.flags), "importance": self.importance, "supersedes": self.supersedes,
                 "recalled": self.recalled}
+        if self.audience is not None:
+            data["audience"] = self.audience
         if self.evidence:
             data["evidence"] = list(self.evidence)
         return data
@@ -189,7 +214,7 @@ class MemoryEvent:
     @classmethod
     def from_json(cls, data) -> "MemoryEvent":
         """An event from a stored line's object: exactly its keys (MemoryRuleError otherwise) and a recorded id."""
-        if not isinstance(data, dict) or not set(EVENT_KEYS) <= set(data) or set(data) - set(EVENT_KEYS) - {"evidence"}:
+        if not isinstance(data, dict) or not set(EVENT_KEYS) <= set(data) or set(data) - set(EVENT_KEYS) - {"evidence", "audience"}:
             raise MemoryRuleError(f"a stored event has the keys {list(EVENT_KEYS)} (and evidence when inferred)")
         if data["id"] is None:
             raise MemoryRuleError("a stored event has an id")
@@ -199,7 +224,7 @@ class MemoryEvent:
         return cls(npc_id=data["npc_id"], world_minute=data["world_minute"], turn=data["turn"], origin=data["origin"],
                    kind=data["kind"], text=data["text"], actors=tuple(data["actors"]), flags=tuple(data["flags"]),
                    importance=data["importance"], supersedes=data["supersedes"], recalled=data["recalled"],
-                   evidence=tuple(data.get("evidence", [])), id=data["id"])
+                   evidence=tuple(data.get("evidence", [])), id=data["id"], audience=data.get("audience"))
 
 
 @dataclass(frozen=True)
@@ -209,7 +234,9 @@ class RecallQuery:
     memory weighs half. At most `limit` memories and `max_chars` characters of them come back. The optional second lane:
     `embedding` (an Embedding) adds the vectors' cosine similarity, `decision` (a Decision) picks among the best
     `candidates` the engine lists; either one failing leaves the first lane's answer. `budget` (a RecallBudget) is what
-    the recalls of one turn may spend together on embedding calls; without one, a recall is bounded by its own."""
+    the recalls of one turn may spend together on embedding calls; without one, a recall is bounded by its own.
+    `audience` (RFC-0003: "world" or "player:<id>") limits the recall to the events that audience may read: world memories
+    and its own personal ones; without one every recallable event of the NPC is read (a single-player session)."""
 
     text: str
     now_minute: int
@@ -220,6 +247,7 @@ class RecallQuery:
     embedding: object = None
     decision: object = None
     budget: RecallBudget | None = None
+    audience: str | None = None
 
     def __post_init__(self):
         if not isinstance(self.text, str):
@@ -231,6 +259,8 @@ class RecallQuery:
         _int(self.candidates, "candidates", 1, 64)
         if self.budget is not None and not isinstance(self.budget, RecallBudget):
             raise MemoryRuleError("a query's budget is a RecallBudget")
+        if self.audience is not None and (not isinstance(self.audience, str) or not AUDIENCE_RE.match(self.audience)):
+            raise MemoryRuleError("a query's audience is 'world' or 'player:<player id>'")
 
 
 @dataclass(frozen=True)
@@ -269,7 +299,9 @@ class ConsolidationReport:
     "skipped" (no new events since the last one), "conflict" (a file changed while it ran: nothing was written) or
     "not_kept" (this NPC's tier keeps no memory). `method` is "rules", or the model version's name once it is used
     (phase 2: never; its interface answers "not used"). `unsupported` counts the inferred events that went because
-    what they rested on went (an echo, a superseded or trimmed event, an id the ledger never held)."""
+    what they rested on went (an echo, a superseded or trimmed event, an id the ledger never held). `failures` says, for
+    each group of a shared world's NPC that could not be read or written and stayed as it was, the class of what went
+    wrong, never whose group it was; the other groups were consolidated."""
 
     npc_id: str
     status: str
@@ -283,9 +315,11 @@ class ConsolidationReport:
     method: str = "rules"
     notes: tuple[str, ...] = field(default=())
     unsupported: int = 0
+    failures: tuple[str, ...] = ()
 
     def to_json(self) -> dict:
         return {"npc_id": self.npc_id, "status": self.status, "before": self.before, "kept": self.kept,
                 "duplicates": self.duplicates, "superseded": self.superseded, "trimmed": self.trimmed,
                 "echoes": self.echoes, "unsupported": self.unsupported, "core_changed": self.core_changed,
-                "method": self.method, "notes": list(self.notes)}
+                "method": self.method, "notes": list(self.notes),
+                **({"failures": list(self.failures)} if self.failures else {})}

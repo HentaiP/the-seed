@@ -13,25 +13,28 @@ consolidation happens when the NPC's day ends; and a memory failure never blocks
 memory and says so in a note).
 
 Modules: `events` (MemoryEvent, RecallQuery, Recalled, ConsolidationReport), `policy` (tiers: who remembers and how
-much), `ranking` (tokens, BM25, decay, cosine, the echo guard), `consolidation` (the rules version; the model version is an
-interface that answers "not used"), `stores` (the MemoryStore contract, InMemoryStore, SqliteStore). This package uses
+much), `groups` (a shared world's memory: one group per audience), `ranking` (tokens, BM25, decay, cosine, the echo guard), `consolidation` (the rules version; the model version is an
+interface that answers "not used"), `stores` (the MemoryStore contract, InMemoryStore, SqliteStore), `leased` (a memory as the writer of one save has it). This package uses
 `theseed.core` and `theseed.fs` only: the optional models of the second recall lane (an Embedding, a Decision) come in
 with the query and are used through their protocols.
 """
 
 from .consolidation import (FACT_IMPORTANCE, IMPRESSION_IMPORTANCE, NOT_USED, accept_model_core, build_core, cited,
-                            confirmed_problem, model_core, plan_consolidation)
-from .events import (LINE_BREAKS, MAX_EMBEDDING_CALLS, MAX_TEXT_CHARS, ORIGIN_LABELS, ORIGINS, ConsolidationReport,
-                     MemoryConflict, MemoryEvent, MemoryRuleError, RecallBudget, RecallBudgetSpent, RecallQuery, Recalled,
-                     Recollection)
+                            confirmed_problem, core_for_request, model_core, plan_consolidation, renumbered)
+from .events import (AUDIENCE_RE, LINE_BREAKS, MAX_EMBEDDING_CALLS, MAX_TEXT_CHARS, ORIGIN_LABELS, ORIGINS, SPOKEN,
+                     ConsolidationReport, MemoryConflict, MemoryEvent, MemoryRuleError, RecallBudget, RecallBudgetSpent,
+                     RecallQuery, Recalled, Recollection, audience_visible)
+from .leased import READS, WRITES, LeasedMemory, belongs, is_anothers
 from .policy import TIER_RULES, TIERS, TierPolicy, TierRule, zone_id_of
-from .ranking import bm25, compact, cosine, decay, is_echo, keyword_scores, query_tokens, tokens, unigrams
-from .stores import InMemoryStore, MemoryStore, SqliteStore, check_npc_id, parse_ledger
+from .ranking import bm25, cosine, decay, is_echo, keyword_scores, query_tokens, tokens, unigrams
+from .stores import (InMemoryStore, MemoryStore, PreparedConsolidation, ReturnNotKept, SplitReport, SqliteStore, check_npc_id,
+                     parse_ledger)
 
-__all__ = ["ConsolidationReport", "FACT_IMPORTANCE", "IMPRESSION_IMPORTANCE", "InMemoryStore", "LINE_BREAKS",
+__all__ = ["AUDIENCE_RE", "ConsolidationReport", "FACT_IMPORTANCE", "IMPRESSION_IMPORTANCE", "InMemoryStore", "LINE_BREAKS", "LeasedMemory",
            "MAX_EMBEDDING_CALLS", "MAX_TEXT_CHARS",
-           "MemoryConflict", "MemoryEvent", "MemoryRuleError", "MemoryStore", "NOT_USED", "ORIGINS", "ORIGIN_LABELS", "RecallBudget", "RecallBudgetSpent", "RecallQuery",
-           "Recalled", "Recollection", "SqliteStore", "TIERS", "TIER_RULES", "TierPolicy", "TierRule",
-           "accept_model_core", "bm25", "build_core", "check_npc_id", "cited", "compact", "confirmed_problem", "cosine", "decay", "is_echo",
-           "keyword_scores", "model_core", "parse_ledger", "plan_consolidation", "query_tokens", "tokens", "unigrams",
+           "MemoryConflict", "MemoryEvent", "MemoryRuleError", "MemoryStore", "NOT_USED", "ORIGINS", "ORIGIN_LABELS",
+           "PreparedConsolidation", "READS", "RecallBudget", "RecallBudgetSpent", "RecallQuery",
+           "Recalled", "Recollection", "ReturnNotKept", "SPOKEN", "SplitReport", "SqliteStore", "TIERS", "TIER_RULES", "TierPolicy", "TierRule", "WRITES",
+           "accept_model_core", "audience_visible", "belongs", "bm25", "build_core", "check_npc_id", "cited", "confirmed_problem", "core_for_request", "cosine", "decay", "is_anothers", "is_echo",
+           "keyword_scores", "model_core", "parse_ledger", "plan_consolidation", "query_tokens", "renumbered", "tokens", "unigrams",
            "zone_id_of"]

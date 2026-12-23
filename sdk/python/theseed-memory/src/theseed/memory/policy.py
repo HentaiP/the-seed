@@ -8,8 +8,9 @@
 | WORLD_UNIQUE  | permanent          | yes (+ intents)  | no                   | 2000       |
 
 An NPC's tier is its persona's `tier`; an NPC without a persona is AMBIENT and remembers nothing. A policy is built from
-the zones a session plays (`TierPolicy.from_zone`); a store without one keeps everything at the COMPANION rule. One NPC
-id learned from two zones must have one tier in both, and an NPC whose memory a zone owns (VENDOR) one zone: otherwise
+the zones a session plays (`TierPolicy.from_zone`); a store without one keeps everything at the COMPANION rule. A zone
+that has an NPC and no persona of it states no tier: the persona another zone has gives the NPC its tier in both, in
+whichever order they are learned. The personas two zones have of one NPC id must state one tier, and an NPC whose memory a zone owns (VENDOR) one zone: otherwise
 one zone's reset would clear, or miss, the other's (ValueError). A zone that states no zone id counts as a zone of its
 own there: a vendor learned from it and from a named zone is refused too. What a policy was given explicitly (a tier, a
 zone) stays as it was given; a vendor whose tier was given is still learned from one zone only, unless its zone was
@@ -72,6 +73,7 @@ class TierPolicy:
         self._given_tiers = set(self._tiers)          # explicit: never changed nor questioned by a zone
         self._given_zones = set(self._zones)
         self._first: dict[str, str | None] = {}      # the zone each NPC was first learned from (None: it states no id)
+        self._stated: set[str] = set()                # the NPCs a persona gave their tier; the others are AMBIENT until one does
 
     @classmethod
     def from_zone(cls, zone) -> "TierPolicy":
@@ -80,8 +82,9 @@ class TierPolicy:
         return policy
 
     def add_zone(self, zone) -> None:
-        """Learn the NPCs of `zone`: their persona's tier (AMBIENT without one) and this zone as theirs. An NPC already
-        learned from another zone must have the same tier there (unless its tier was given), and, when its tier's
+        """Learn the NPCs of `zone`: their persona's tier (without one, the tier a persona of another zone gives them,
+        AMBIENT while none does) and this zone as theirs. Two personas of one NPC must state the same tier (unless its
+        tier was given), and, when its tier's
         memory belongs to a zone (VENDOR), the same zone (unless its zone was given): a zone that states no id is a zone
         of its own here, never the same as a named one. ValueError otherwise, and nothing of this zone is learned. A tier
         or zone the policy was given stays as it was given."""
@@ -89,9 +92,9 @@ class TierPolicy:
         where = zone_id_of(zone)
         learned: list[tuple[str, str]] = []
         for npc in getattr(zone, "npcs", []):
-            tier = tiers.get(npc.id, "AMBIENT")
+            tier = tiers.get(npc.id) if npc.id in tiers else self._tiers.get(npc.id, "AMBIENT")
             tier = tier if tier in TIERS else "AMBIENT"
-            if npc.id not in self._given_tiers and npc.id in self._tiers and self._tiers[npc.id] != tier:
+            if npc.id not in self._given_tiers and npc.id in self._stated and self._tiers[npc.id] != tier:
                 raise ValueError(f"NPC {npc.id} has the tier {self._tiers[npc.id]} in one zone and {tier} in another")
             effective = self._tiers[npc.id] if npc.id in self._given_tiers else tier
             if (TIER_RULES[effective].zone_scoped and npc.id not in self._given_zones and npc.id in self._first
@@ -100,7 +103,10 @@ class TierPolicy:
                                  f"{_named(self._first[npc.id])} and {_named(where)}: give it an id of its own in each")
             learned.append((npc.id, tier))
         for npc_id, tier in learned:
-            self._tiers.setdefault(npc_id, tier)
+            if npc_id not in self._given_tiers:
+                self._tiers[npc_id] = tier
+            if npc_id in tiers:
+                self._stated.add(npc_id)
             self._first.setdefault(npc_id, where)
             if where is not None:
                 self._zones.setdefault(npc_id, where)

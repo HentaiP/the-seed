@@ -16,10 +16,10 @@ and with an Embedding the relevance becomes kw / (1 + kw) + max(0, cosine simila
 
 from __future__ import annotations
 
-import difflib
 import math
 import re
 
+from theseed.core.said import same_said, statements
 from theseed.core.text import report_text
 
 _RUN_RE = re.compile(r"[A-Za-z0-9]+|[^\W\d_A-Za-z]+")
@@ -30,8 +30,7 @@ CJK_RANGES = ((0x1100, 0x11FF), (0x2E80, 0x2FDF), (0x3005, 0x3007), (0x3021, 0x3
               (0x3038, 0x303C), (0x3040, 0x30FF), (0x3100, 0x318F), (0x31A0, 0x31BF), (0x31F0, 0x31FF),
               (0x3400, 0x4DBF), (0x4E00, 0x9FFF), (0xA960, 0xA97F), (0xAC00, 0xD7FF), (0xF900, 0xFAFF),
               (0xFF66, 0xFFDC), (0x1B000, 0x1B16F), (0x20000, 0x2FA1F), (0x30000, 0x323AF))
-ECHO_MIN_CHARS = 8          # a shorter shared piece is a coincidence, not an echo
-ECHO_SHARE = 0.5            # ... and so is one shorter than this share of the shorter text
+ECHO_MIN_CHARS = 8          # what is shorter is said again by chance, not from a recall
 
 
 def tokens(text: str) -> list[str]:
@@ -93,13 +92,15 @@ def keyword_scores(query: list[str], texts: dict[str, str]) -> dict[str, float]:
     return combine(pairs, chars)
 
 
-def bm25(query: list[str], documents: dict[str, list[str]]) -> dict[str, float]:
+def bm25(query: list[str], documents: dict[str, list[str]], *, count: int | None = None,
+         total: int | None = None) -> dict[str, float]:
     """BM25 of every document (id -> its tokens) for `query` (distinct tokens), as FTS5's bm25() but positive (FTS5 gives
-    the negative): only documents that hold a query token get a score."""
-    count = len(documents)
+    the negative): only documents that hold a query token get a score. A caller that hands over only the documents
+    holding a query token says how many there are in all (`count`) and how many tokens they hold together (`total`)."""
+    count = len(documents) if count is None else count
     if not count or not query:
         return {}
-    average = sum(len(d) for d in documents.values()) / count
+    average = (sum(len(d) for d in documents.values()) if total is None else total) / count
     frequency = {t: sum(1 for d in documents.values() if t in d) for t in query}
     idf = {}
     for token, holders in frequency.items():
@@ -132,24 +133,10 @@ def cosine(a: list[float], b: list[float]) -> float:
     return dot / norm if norm else 0.0
 
 
-def compact(text: str) -> str:
-    """`text` as a reader sees it, without spaces or punctuation and in lower case: what dedupe and the echo guard
-    compare."""
-    return "".join(ch for ch in report_text(text).lower() if ch.isalnum())
-
-
 def is_echo(text: str, recalled: list[str]) -> bool:
-    """Whether `text` repeats a recalled memory: the two share one unbroken piece (spaces and punctuation aside) of at
-    least ECHO_MIN_CHARS characters that is at least ECHO_SHARE of the shorter of them. Then it came back from a recall
-    ("小芮說：…" repeated without its speaker, a line said again) and is not a new memory."""
-    mine = compact(text)
-    if len(mine) < ECHO_MIN_CHARS:
+    """Whether `text` says again what was recalled, and nothing else (`theseed.core.said.same_said`): then it came back from a
+    recall ("小芮說：…" repeated without its speaker, a line said again) and is not a new memory. One that says anything
+    more, a word or a sign, is a memory of its own; and what is shorter than ECHO_MIN_CHARS is said by chance."""
+    if sum(map(len, statements(text))) < ECHO_MIN_CHARS:
         return False
-    for other in recalled:
-        theirs = compact(other)
-        if len(theirs) < ECHO_MIN_CHARS:
-            continue
-        block = difflib.SequenceMatcher(None, mine, theirs, autojunk=False).find_longest_match(0, len(mine), 0, len(theirs))
-        if block.size >= ECHO_MIN_CHARS and block.size >= ECHO_SHARE * min(len(mine), len(theirs)):
-            return True
-    return False
+    return any(same_said(text, other) for other in recalled)
