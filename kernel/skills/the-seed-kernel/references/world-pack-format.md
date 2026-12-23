@@ -59,6 +59,7 @@ Only `ruleset.magic_system` is required. Every key below is optional otherwise, 
 | :--- | :--- |
 | `schema`, `world_id`, `display_name`, `version`, `license_content`, `license_code` | text |
 | `non_commercial` | boolean |
+| `shared_flags.<flag>.owner` | zone id: the one zone that may make the shared flag `<flag>` hold (flags are monotonic: never withdrawn); other zones read it as `<zone_id>/<flag>` |
 | `topology.type` | one of `vertical_tower`, `open_continent`, `archipelago`, `orbital_ring` |
 | `topology.total_zones` | integer >= 1 |
 | `topology.scale_unit` | text |
@@ -73,6 +74,12 @@ Only `ruleset.magic_system` is required. Every key below is optional otherwise, 
 What the engine uses: `display_name` (else `world_id`, else `Seed World`) is the world's name in every request;
 `ruleset.magic_system: none` switches on the magic check of every turn and the probe's `world_rule` probes;
 `world_id` is stored in a save's world snapshot and checked when it is restored.
+`shared_flags` is optional: each entry is `<flag>: {owner: <zone_id>}`. The flag is still declared by the owner zone's
+quests (in `flag_rules` or the quest body); only the owner zone's engine may make it hold (once it holds it holds for good: there is no withdrawal), and any zone's
+`flag_rules` may read it as `<zone_id>/<flag>`. A zone that is not the owner may not declare the bare name.
+Without `shared_flags` a single-player game loads only the zone it plays: it does not know that an NPC of another zone may
+not appear yet, and tells its models of a quest whose title names one (`seed audit` warns of such a title; a shared world,
+which loads the whole pack, holds the quest back).
 
 ## Zone `README.md` (template: [`templates/zone-README.md`](../../../../templates/zone-README.md))
 
@@ -90,12 +97,40 @@ Optional. Its frontmatter (`---` lines, at most 64 KiB) takes only these keys, a
 The body feeds three things:
 
 - **The zone's name:** frontmatter `name`, else `environment.yaml`'s `zone_name`, else the directory name.
-- **The opening line:** the first line that starts with `>` is sent (as a JSON string) in the first turn's request,
-  under `【開場（區域作者撰寫）】`.
+- **The opening line:** the first paragraph of the first quotation (`>` lines, folded into one) before the first `## ` is sent
+  (as a JSON string) in the requests of each player's first turn there (in a game of one: of its first turn), under `【開場（區域作者撰寫）】`, as players read it: without its emphasis marks, at
+  most 600 characters. A quotation with a link anywhere in it is passed over, and so is one with nothing to be seen in it (spaces of any width). **It must be paragraphs of
+  text and nothing else**: `**bold**`, `*italics*` and backquotes may be in them. One with anything else in it (a tag, a
+  comment, `[a](b)`, a list, a block of code, a quotation) or with an HTML tag before it is not used, nor is one after it:
+  the zone then has no opening, and the validation says which quotation it was and why.
+- **What is Markdown** in it is what CommonMark says (`markdown-it-py`), the same for both: code (in a fence, or four spaces
+  in), HTML comments and tags, and link definitions are nothing a model or a player is told; a comment is no part of a name or a heading
+  either. A comment left open hides the
+  rest of the page, as it does from a reader; a fence left open takes the rest of the file along, or of its list item. The
+  validation says so, and what bullets went with it.
 - **Places:** under a `## ` heading whose text matches `空間|地圖|地形|拓撲|地標|Map|Layout|Spatial`, every bullet that
   starts with `**bold text**` names a place (the part before `（`, `(`, `／` or `/`; at least two characters). Every
-  request lists the place names under `【本區地點】`; when the player's line or the last reply names a place, its bullet
-  text (up to three places, 900 characters each) is added under `【相關地點（區域作者原文，描寫不得與此矛盾）】`.
+  request lists the place names under `【本區地點】`; when the player's line means a place, or the last reply names one,
+  its bullet text (up to three places, 900 characters each) is added under
+  `【相關地點（區域作者原文，描寫不得與此矛盾）】`, in the README's order. **It is sent before the player knows of the place
+  and whatever flags hold**, so write nothing there that is still locked: the validation warns of `隱藏`, `解鎖`,
+  `完成…後開啟` in it. A list item its author calls `隱藏` is nothing at all, with a name in bold (`**舊場（隱藏）**`,
+  `**秘湯**：隱藏區`, `**秘湯**在山後（隱藏）`) or without (`隱藏區域`, `舊礦坑（隱藏）`), in a numbered list too: neither it nor what stands below it, or after it and
+  further in, is sent, by itself or in the text of the place it stands under. `seed audit` lists the names it took for hidden
+  (`note:`, after all errors and warnings). A list in a quotation names nothing. A bullet with an HTML tag beside its name is none either, and a paragraph with one is left out (the validation says
+  which). The items of a numbered list name no places otherwise; the validation warns of a list that reads as if they did. A part of the name is enough in the player's line, by the letters alone:
+  three characters in a row, the last two (`草原` for `蘆花草原`), or the one that says what it is, where a word ends with
+  it: `木牌` for `牌子` and the other way round, 「那座橋」 or 「過橋」 for `舊石橋`. Which words agreed is said beside it
+  (`對上的字`). What the line says beside such names is looked for in the text of the other places (`傳送門廣場` written in
+  the text of `主城安全區`): three characters in a row that both have, anywhere (「我去傳送門」), two only where the player goes there or asks where it is
+  (「去酒館」, 「酒館在哪」), never a number, an amount, a word in Latin letters or the name of an NPC. **Do not write of an NPC who
+  is not always there** (`appears_when`) in a place's text: the validation warns of it. A name in Latin letters is met whole, or by its last word. The longest name wins where one holds another; two that are meant equally are both given, so give two
+  places of a zone names that end differently. Endings that say no place in particular (`區域`, `附近`) and a
+  last character that ends many words (`門`, `路`, `地`) do not count on their own. A name of one character (`塔`) is no
+  place at all: the validation warns of it. In a zone with such a list, a definite place the player names that is written
+  nowhere is told as not found this time, never as not existing; a zone without a list has no such rule. A word of the
+  engine's own list of what is only there when an author wrote of it (`暗門`, `密道`, `密室`, `地窖`, `藏寶室`…) that the player
+  says and nothing written has is named to both models as such.
 
 The example pack's README yields `["霧堰村", "燈守塔", "蘆葦淺灘"]`:
 
@@ -172,13 +207,14 @@ block is a mapping:
 
 | Key | Type | Required |
 | :--- | :--- | :--- |
-| `npc_id` | name | **yes** |
+| `npc_id` | name, and not `player` (what the engine calls whoever plays) | **yes** |
 | `name` | text | **yes** |
 | `role` | text | no |
 | `is_ai_npc` | boolean | no |
 | `height_m` | number | no |
 | `aliases` | list of text | no |
-| `appears_when` | `{requires_flags: [flag names]}` (no other key) | no |
+| `appears_when` | `{requires_flags: [flag names or <zone_id>/<flag> references], until_flags: [the same]}`, either or both, and with `until_flags` `afterwards`: a line of text (no other key) | no |
+| `publicly_known` | boolean | no |
 | `persona` | mapping (below) | **yes** |
 | `persona.speech_style` | text | **yes** |
 | `persona.knowledge_scope` | `{knows: [...], does_not_know: [...]}`: both non-empty lists of text, no other key | **yes** |
@@ -186,12 +222,31 @@ block is a mapping:
 | `persona.daily_routine` | non-empty mapping: phase id of this zone -> text | **yes** |
 | `persona.boundaries` | list of text | no |
 
-`aliases` and `appears_when` are optional; `templates/npc-persona.md` shows both as commented-out lines.
+`aliases`, `appears_when` and `publicly_known` are optional; `templates/npc-persona.md` shows the first two as
+commented-out lines and says when to use the third.
 
 - `npc_id`, `name` and every alias share one namespace across the zone, compared as a reader sees them (invisible
   characters removed, runs of spaces collapsed): two NPCs cannot answer to the same name.
+- The `name`s of a zone's NPCs also differ once folded (full-width letters, case and invisible
+  characters set aside): a player's client knows an NPC by the name alone.
+- `publicly_known: true`: whoever comes to this zone knows of this person and their name (a shopkeeper, a guard at the
+  gate), so the play API may list the name before the player met them. It changes no cast, request or save. `seed audit
+  --strict` refuses it for an NPC whose `appears_when` names a `player` scope flag, whose `name` holds the id, name or
+  alias of another NPC with a condition, or of an unmarked NPC of the same zone, or whose `npc_id` has a card with a
+  condition in another zone. A `name` that holds an unmarked NPC of another zone is a warning.
+- A card without that mark must not give anyone away either: when its `name` holds the id, name or alias of an NPC with
+  a condition (anywhere in the pack), it waits for the same flags, or for flags that need them. `seed audit --strict`
+  fails naming both cards; a server that runs the pack only warns.
 - `appears_when.requires_flags`: the NPC may appear (be planned on stage, speak) only once all these flags are set.
   Every flag listed must be declared by a quest of the zone.
+- `appears_when.until_flags`: once any of these flags is set the NPC appears no more, for good (a flag never goes): not
+  on the roster, not on stage, not in the play API's list, though the player met them. A `player` flag ends it for that
+  player alone, a `scope: world` flag for everyone. They may be on stage in the very turn that sets it.
+- `appears_when.afterwards` (with `until_flags`): one line, 120 characters at most, of what **anybody here** may say once they
+  have left: where to, why, whether they come back (`跟著車隊往南邊去了，說好月底回來`). It is sent with the note that they
+  are gone and nowhere before, and the models are told to say that and add nothing. Without it nobody can say where they
+  went, but for what the turns before told; the validation reminds you. Several `until_flags` share the one line, so write
+  one that holds whichever ended it.
 - `knows`, `does_not_know` and `boundaries` go to the model as the NPC's limits. The engine never reads a line of
   dialogue to enforce them: they are a soft boundary that `seed probe` samples (see
   [personas-and-probe.md](personas-and-probe.md)). A trailing `（…）` note on an item is an author's note: the probe
@@ -242,7 +297,7 @@ not do, is in [personas-and-probe.md](personas-and-probe.md); the format:
 | `## 測試錨點` | optional section, exactly that heading, at most once; one table `類型｜試探｜通過的反應` |
 
 The engine section markers a body line may not start with are, exactly: `【引擎`, `【引擎狀態】`, `【可登場 NPC】`,
-`【任務】`, `【目前可成立的旗標`, `【開場`, `【本區地點】`, `【相關地點`, `【人格檔案`, `【上一回合結果`, `【玩家行動】`,
+`【任務】`, `【目前可成立的旗標`, `【開場`, `【本區地點】`, `【相關地點`, `【別的區域`, `【已離場`, `【沒有寫到的地方`, `【人格檔案`, `【上一回合結果`, `【玩家角色`, `【玩家行動】`,
 `【本回合規劃`, `【引擎】`.
 
 The anchor table: the heading line is exactly `## 測試錨點`; the section runs to the next `#` or `##` heading; it holds
@@ -263,14 +318,19 @@ A quest has frontmatter (required, at most 64 KiB) with these keys, all optional
 | `recommended_level` | integer >= 0 |
 | `repeatable` | boolean |
 | `prerequisites` | list of text |
+| `until_flags` | list of flag names or `<zone_id>/<flag>` references: once any of them is set the quest is over |
 | `flag_rules` | mapping: flag name -> rule |
+
+A quest that is over is told no model and is on no opening card, and none of its flags can be set any more; one of its
+own flags may be what ends it. (A flag that another quest declares too goes on while that one does.)
 
 **World flags** are declared in two ways: a line of the body that contains `world_flag.<name> = true` (only that
 positive form counts), or a key of `flag_rules`. Every quest must declare at least one flag. A flag is a name
 (`[A-Za-z][A-Za-z0-9_\-]{0,63}`).
 
 **Flag rules** (optional; without a rule a declared flag can be set at any time the planner judges the player's action
-to have earned it):
+to have earned it, once its quest is open: while the quest waits for a flag, or its title names an NPC who may not appear
+yet, only a flag with a `trigger` can be set. Write a `trigger` for each):
 
 ```yaml
 flag_rules:                              # from the example pack
@@ -288,11 +348,12 @@ flag_rules:                              # from the example pack
 
 | Rule key | Meaning (checked by the engine on every proposal) |
 | :--- | :--- |
-| `requires_flags` | every one of these is already set |
+| `requires_flags` | every one of these is already set (a bare name is a flag of this zone; `<zone_id>/<flag>` is a shared flag from the save's shared list) |
 | `excludes_flags` | none of these is set; the pair excludes each other both ways, for the pair listed only |
 | `phases` | one of these phase ids (of any cycle) is active now; empty or absent means any time |
 | `npc_present` | each of these NPCs may appear now **and** is in this turn's validated cast |
-| `trigger` | text the planner reads to decide whether the player's action earns the flag; the engine never interprets it |
+| `trigger` | text the planner reads to decide whether the player's action earns the flag; the engine never interprets it. A rule without one says nothing of what brings its flag about: until a quest that declares it is told of (a flag among its `prerequisites` does not hold, or its title names an NPC who does not appear yet), the flag is not offered and is refused. A quest that would wait for its own flag that way fails validation: give the rule a `trigger` **Write one for every flag**: without it the planner judges by the flag's name and the first 900 characters of the quest. `seed audit` lists each flag that has none (`suggestion:`), with the line of the quest's text that has the flag, as it is written, to make one of; no model is given that line |
+| `scope` | optional: `player` (the default) or `world`. In a shared world (RFC-0003) a `world` flag, once it holds, holds for every player in that zone, and a `player` flag only for the player who earned it; a single-player game reads both alike. Scope and sharing are two dimensions (RFC-0002 §2.2): a shared flag (the manifest's `shared_flags`) has the scope its owner zone's rule gives it, `player` when it says none. A `player` shared flag is the cross-zone progress of the player who established it (that player reads `<zone_id>/<flag>` in every zone, no other player does); a `world` one is every player's. The two ends of an `excludes_flags` pair must be of one scope: a `world` flag and a `player` flag (a shared `<zone_id>/<flag>` has its owner's scope) that exclude each other fail `seed audit --strict`. In a shared world `excludes_flags` is checked within one layer: a `world` flag against the zone's `world` flags and the world-scope shared flags, a `player` flag against its player's own `player` flags and player-scope shared flags. The world layer is one layer across zones: when a zone's `world` flag excludes a world-scope shared `<zone_id>/<flag>`, the owner zone refuses that shared flag while the other holds too, so the second of the two is refused in either order. `requires_flags` may name a flag of either scope. A `world` flag's id is public (RFC-0003 §2.3): it may not hold the id, name or an alias of an NPC whose `appears_when` names a `player` flag (`seed audit --strict`) |
 
 `zones`, which World #001's RFC-0002 proposal also listed, is not a rule key here, because a quest's
 rules apply in its own zone.
@@ -306,12 +367,39 @@ optional block.
 ## Rules across files
 
 - `zone_id`: when `README.md` or any quest states one, `environment.yaml` must state one too, and they must be equal.
-- Every flag a rule or an `appears_when` names must be declared in this zone; a rule may not name itself; a flag may
-  not be both required and excluded by one rule.
+- Every flag a rule's `requires_flags`/`excludes_flags` names with a bare name must be declared in this zone, and a
+  `<zone_id>/<flag>` entry must be a shared flag that `world-pack.yaml` lists with that zone as owner (an unlisted flag or
+  another owner is an error); a rule may not name itself; a flag may not be both required and excluded by one rule.
+  An `appears_when` may name a flag of this zone, or another zone's shared flag as `<zone_id>/<flag>` (the same rules as
+  a flag rule's reference; in a shared world judged by what this turn's player sees, RFC-0003 §2.5).
+- `seed audit --strict` (over a whole pack) also checks that a qualified reference's zone exists, that the owner zone
+  really declares the shared flag, and that a zone declares no shared flag owned by another zone; that no two zones
+  state one `zone_id` (whether anything names it or not); and, in a pack that uses `shared_flags` or any
+  `<zone_id>/<flag>` reference, that every zone states a `zone_id`; that the main cycles of a pack that declares
+  `shared_flags` are of one length (the minutes of the first of `cycles`; 1,440 in a zone that declares none: phases,
+  other cycles and weather may differ), which a shared world asks of every pack; and that the `requires_flags` of all the zones, joined into one graph (`<zone_id>/<flag>` nodes; `npc_present` counts as the NPCs' `appears_when` flags),
+  hold no loop across zones (nor by what a flag without a `trigger` waits for; of a pack without `shared_flags` that is a
+  warning, and an error once the pack is loaded whole).
+- A pack that declares `shared_flags` is played whole or not at all: when one zone does not validate, or a check above
+  fails, no zone of it is begun or resumed. In a pack without `shared_flags` each zone stands alone. Keep only the pack
+  in its directory: another world pack below it (a `world-pack.yaml` with zones of its own), or a link of any kind (a
+  Python `.venv` holds one), fails `seed audit --strict` and stops such a pack from being played.
 - Every phase in `phases` must be a phase id of this zone; every NPC in `npc_present` an `npc_id` of this zone.
 - Prerequisites may not loop, counting `npc_present` as "needs that NPC's `appears_when` flags".
-- A rule whose prerequisites include two mutually exclusive flags can never be set, and an NPC whose `appears_when`
-  needs both of a pair can never appear: both are errors. (This check runs only when there is no loop.)
+- Whatever `until_flags` ends must not be over before it begins: an NPC whose `requires_flags` hold only once an end of
+  theirs does, and a flag that needs one while its quest, or an NPC in its `npc_present`, ends with it, are errors
+  (followed all the way, from zone to zone too). An end that may come before a flag something else still waits for, and
+  does not need that flag, is a warning: a player who comes to the end first can never go on there.
+- A rule whose prerequisites include two mutually exclusive flags, and an NPC whose `appears_when` needs both of a pair,
+  are errors: flags are monotonic and a pair excludes both ways, so such a flag never unlocks and such an NPC never
+  appears. The prerequisites are followed all the way, through `npc_present` too, and the flag itself counts (a flag
+  that needs what it excludes). For a pair of two `player` flags, what a `scope: world` flag met on the way needs does
+  not count (in a shared world another player may have established it); the flag looked at counts its own
+  prerequisites, whatever its scope. (Looked for only when there is no loop.) The two ends of an
+  exclusive pair must be of one scope (two `scope: world` flags, or two player flags; a `<zone_id>/<flag>` reference has
+  its owner's scope): a pair of two scopes is a `seed audit --strict` error, in one zone or across zones (RFC-0003
+  §2.5). `seed audit` over a pack, and `zones_of_pack`, follow the prerequisites from zone to zone and look for the pairs of
+  every zone: such a rule or NPC is an error of the pack, `zones/<zone_id>: …`.
 - A persona's `npc_id` must be an NPC of the zone; `persona_id` and the NPC it belongs to are each used once.
 
 ## Budgets

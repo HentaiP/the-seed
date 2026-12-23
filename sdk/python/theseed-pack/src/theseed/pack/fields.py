@@ -56,6 +56,7 @@ MAGIC_SYSTEMS = ("none", "elemental", "tactical_tech", "custom")
 MANIFEST_SPEC = {
     "schema": _txt, "world_id": _txt, "display_name": _txt, "version": _txt, "license_content": _txt,
     "license_code": _txt, "non_commercial": _is_bool,
+    "shared_flags": lambda v: True,   # validated separately (flag name -> {owner: zone_id})
     "topology": {"type": _enum("vertical_tower", "open_continent", "archipelago", "orbital_ring"),
                  "total_zones": lambda v: _is_int(v, 1), "scale_unit": _txt},
     "ruleset": {"combat_model": _txt, "magic_system": _enum(*MAGIC_SYSTEMS), "permadeath_mode": _txt,
@@ -84,7 +85,7 @@ ENV_SPEC = {
 }
 ENV_REQUIRED = [("atmosphere", "temperature_c"), ("hearing", "layers"), ("touch", "ground_materials"), ("smell", "primary_notes")]
 NPC_SPEC = {"npc_id": _name, "name": _txt, "role": _txt,
-            "is_ai_npc": _is_bool, "height_m": _is_num, "aliases": _strs,
+            "is_ai_npc": _is_bool, "publicly_known": _is_bool, "height_m": _is_num, "aliases": _strs,
             "appears_when": lambda v: True, "persona": lambda v: True}   # last two validated separately
 PERSONA_TIERS = ("AMBIENT", "VENDOR", "QUEST_GIVER", "COMPANION", "WORLD_UNIQUE")
 PERSONA_SOURCES = ("original", "derived")
@@ -94,8 +95,17 @@ PERSONA_SPEC = {"speech_style": _txt, "knowledge_scope": lambda v: True, "values
                 "daily_routine": lambda v: True, "boundaries": _strs}
 QUEST_SPEC = {"quest_id": _txt, "title": _txt, "type": _enum("main_story", "side_story", "dynamic_ecology", "hidden_chain"),
               "zone_id": _txt, "recommended_level": _is_int, "repeatable": _is_bool, "prerequisites": _strs,
+              "until_flags": lambda v: _flag_ref_list(v),
               "flag_rules": lambda v: True}
-RULE_KEYS = {"requires_flags", "excludes_flags", "phases", "npc_present", "trigger"}
+#: `scope` (optional, RFC-0003): "player" (the default, a flag of the player who established it) or "world" (the
+#: world layer: every player of a shared world sees it). A shared flag (RFC-0002) takes the scope its owner zone's rule
+#: says, "player" by default: scope and sharing are two dimensions (RFC-0002 §2.2).
+RULE_KEYS = {"requires_flags", "excludes_flags", "phases", "npc_present", "trigger", "scope"}
+RULE_SCOPES = ("player", "world")
+#: an NPC card's `appears_when`: from when on they may appear, until when, and what is said of them after that
+APPEARS_KEYS = {"requires_flags", "until_flags", "afterwards"}
+#: the most characters of `appears_when.afterwards`
+AFTERWARDS_CHARS = 120
 
 
 def check_fields(d: dict, spec: dict, where: str, errors: list[str]) -> None:
@@ -144,6 +154,21 @@ def _text_list(v, allow_empty: bool = False) -> bool:
 
 def _name_list(v) -> bool:
     return isinstance(v, list) and all(isinstance(x, str) and NAME_RE.fullmatch(x) for x in v)
+
+
+def _flag_ref(v) -> bool:
+    """A flag reference: a flag of this zone (`<flag>`), or a shared flag of another zone (`<zone_id>/<flag>`).
+    A zone id is any text without `/` or NUL; the flag part follows the flag-name rule."""
+    if not isinstance(v, str):
+        return False
+    if "/" in v:
+        zone, _, flag = v.partition("/")
+        return bool(zone) and "\x00" not in zone and "/" not in flag and bool(NAME_RE.fullmatch(flag))
+    return bool(NAME_RE.fullmatch(v))
+
+
+def _flag_ref_list(v) -> bool:
+    return isinstance(v, list) and all(_flag_ref(x) for x in v)
 
 
 def _unknown(d: dict, allowed: set[str], where: str, errors: list[str]) -> None:

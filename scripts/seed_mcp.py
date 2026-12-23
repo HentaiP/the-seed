@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-The Seed — MCP stdio server (stdlib + PyYAML only): the command line.
+The Seed — MCP stdio server (stdlib, PyYAML and markdown-it-py only): the command line.
 
 Serves The Seed's specs and templates to any MCP-capable coding agent and lets it run a write → validate → fix loop for
 new zones, entirely offline. The server is `theseed.mcp` (sdk/python/theseed-mcp): the tools in `theseed.mcp.tools`, the

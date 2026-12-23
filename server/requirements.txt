@@ -1,5 +1,10 @@
-# The one third-party package the server installs, pinned by version and SHA-256 (pip --require-hashes): the CPython
-# 3.11 wheels for the two platforms of the base image, linux/amd64 (x86_64) and linux/arm64 (aarch64).
+# The third-party packages the server installs, each pinned by version and SHA-256 (pip --require-hashes; what they are
+# licensed under: THIRD_PARTY.md). PyYAML: the CPython 3.11 wheels for the two platforms of the base image, linux/amd64
+# (x86_64) and linux/arm64 (aarch64). markdown-it-py and mdurl, which it needs, are pure Python: one wheel each.
 pyyaml==6.0.4 \
     --hash=sha256:622aa875fa6533f25fedcffe23079357d65a690d462200afed5d8e9d0e01ebee \
     --hash=sha256:71bb5b87465d88d1dfc577115af6d435bff9b26f2512936f610c26aa55966028
+markdown-it-py==4.4.0 \
+    --hash=sha256:54aabf22be5c222fb6267aa11bed4c616658c7cee1ba0dc9bd87a1e3258395ad
+mdurl==0.1.2 \
+    --hash=sha256:84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8

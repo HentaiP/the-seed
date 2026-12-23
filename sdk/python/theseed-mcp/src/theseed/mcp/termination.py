@@ -39,8 +39,11 @@ _terminating: int | None = None
 
 
 def _exit_on_signal(signum, _frame) -> None:
-    """Turn a termination signal into an exception no error handler can swallow (or defer it)."""
+    """Turn a termination signal into an exception no error handler can swallow (or defer it). The first one: what comes while the
+    server is on its way out interrupts nothing of that."""
     global _pending, _terminating
+    if _terminating is not None:
+        return
     _terminating = signum
     if _critical:
         _pending = signum

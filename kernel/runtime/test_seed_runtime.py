@@ -3629,10 +3629,17 @@ class FlagAnalysisBudgetTests(unittest.TestCase):
         rows += ["  w199: {excludes_flags: [zz]}\n", "  zz: {}\n"]
         files = {"z/quests/q.md": quest("flag_rules:\n" + "".join(rows))}
         self.assertEqual(zone_of(files, self.LIMITS).errors, [])
-        errs = zone_of(files, S.ValidationLimits(max_graph_steps=5_000)).errors
+        stopped = zone_of(files, S.ValidationLimits(max_graph_steps=700))      # 400 to look for loops, 802 in all
+        # spent while looking for exclusive prerequisites: a warning that not all were looked for, and the validation goes on
+        self.assertEqual(stopped.errors, [])
+        self.assertEqual(len(stopped.warnings), 1, stopped.warnings)
+        self.assertIn("700 steps", stopped.warnings[0])
+        self.assertLess(len(stopped.warnings[0]), 300)
+        # spent while looking for loops: an error, as before
+        chain = "".join(f"  c{i:03d}: {{requires_flags: [c{i + 1:03d}]}}\n" for i in range(300)) + "  c300: {}\n"
+        errs = zone_of({"z/quests/q.md": quest("flag_rules:\n" + chain)}, S.ValidationLimits(max_graph_steps=200)).errors
         self.assertEqual(len(errs), 1, errs)
-        self.assertIn("5000 steps", errs[0])
-        self.assertLess(len(errs[0]), 300)
+        self.assertIn("200 steps", errs[0])
 
     def test_a_budget_stop_does_not_hide_the_problems_found_before_it(self):
         q = quest("flag_rules:\n  a: {excludes_flags: [b]}\n  b: {}\n  e: {requires_flags: [a, b]}\n  f: {requires_flags: [e]}\n")

@@ -3,7 +3,7 @@
 #   1. every package installed editable, one by one in dependency order, then the meta package `the-seed`;
 #   2. every package installed normally (not editable) from the wheels built from these local paths, each wheel given to
 #      pip as a file: pip is never given an SDK name it could resolve from a package index, only the third-party
-#      dependencies (PyYAML) are left to it.
+#      dependencies (PyYAML, markdown-it-py) are left to it.
 # In each: `seed --help`, `python -m theseed.cli --help`, `seed-mcp --help`, `seed audit kernel/runtime/examples/mistweir --strict` and
 # `seed nexus --test`, and the packages must come from where that kind of install puts them: pip's record of where each
 # SDK distribution came from must name the package directory or the wheel the check made (tests/installed_from.py).
@@ -15,7 +15,8 @@
 # `--checkout` (without it, it exits 2 with one line naming the option).
 #
 #   sdk/python/check_install.sh [python] [work directory]
-#   SEED_WHEELHOUSE=/path/to/wheels sdk/python/check_install.sh python3.11    # offline: setuptools and PyYAML from there
+#   SEED_WHEELHOUSE=/path/to/wheels sdk/python/check_install.sh python3.11    # offline: setuptools, PyYAML,
+#                                                                             markdown-it-py and mdurl from there
 #
 # The check writes and removes nothing but a directory of its own: a new one (mktemp -d) inside the work directory, which
 # must exist (default: the temporary directory). The sources are copied there first (the packages, and templates/ with
@@ -238,5 +239,5 @@ for module in (theseed.core, theseed.mcp):
     where = Path(module.__file__).resolve()
     assert copy not in where.parents and sources not in where.parents and "site-packages" in where.parts, (module.__name__, where)
 EOF
-"$WORK/regular/bin/python" -m pip list --disable-pip-version-check 2>/dev/null | grep -i -E "^(the-seed|theseed-|pyyaml|cryptography)" | tr -s ' ' | sort
+"$WORK/regular/bin/python" -m pip list --disable-pip-version-check 2>/dev/null | grep -i -E "^(the-seed|theseed-|pyyaml|markdown-it-py|mdurl|cryptography)" | tr -s ' ' | sort
 echo "install check passed"

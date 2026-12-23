@@ -12,6 +12,7 @@ dependencies = [
     "theseed-core==0.1.0",
     "theseed-fs==0.1.0",
     "PyYAML>=6.0",
+    "markdown-it-py>=4.3,<5",
 ]
 
 [tool.setuptools.packages.find]

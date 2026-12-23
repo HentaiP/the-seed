@@ -239,7 +239,7 @@ def clip_text(text: str, limit: int = MAX_RESULT_TEXT_BYTES) -> tuple[str, bool]
 
 
 def cap_errors(errors: list[str], limit: int = MAX_ERRORS,
-               max_bytes: int = MAX_DIAGNOSTIC_BYTES, total: int | None = None) -> list[str]:
+               max_bytes: int = MAX_DIAGNOSTIC_BYTES, total: int | None = None, noun: str = "錯誤") -> list[str]:
     """Bound an unbounded error list: at most `limit` entries and `max_bytes` UTF-8 bytes in all.
 
     When something is left out, the last entry (counted in both limits) says how much. `total` is how
@@ -259,7 +259,7 @@ def cap_errors(errors: list[str], limit: int = MAX_ERRORS,
             break
         kept.append(text)
         used += size
-    kept.append(f"{OMISSION_PREFIX}{total - len(kept)} 個錯誤未列出（共 {total} 個）")
+    kept.append(f"{OMISSION_PREFIX}{total - len(kept)} 個{noun}未列出（共 {total} 個）")
     return kept
 
 
@@ -395,6 +395,8 @@ def zone_summary(zone) -> dict:
     return {
         "ok": zone.valid,
         "errors": cap_errors(list(zone.errors), total=zone.error_total),
+        # what does not stop the zone from running (the prerequisite analysis passed its work budget)
+        "warnings": cap_errors(list(getattr(zone, "warnings", ())), noun="警告"),
         "zone_id": zone_id if isinstance(zone_id, str) and zone_id.strip() else None,
         "npcs": sorted({sanitize_text(npc.id) for npc in zone.npcs}),
         # a quest without a quest_id is named after its file, and a file name is not necessarily text
@@ -411,6 +413,7 @@ def zone_text(label: str, summary: dict, total: int | None = None) -> str:
         for key, caption in (("npcs", "NPC"), ("quests", "任務"), ("flags", "旗標")):
             values = summary[key]
             lines.append(f"- {caption} {len(values)}" + (f"：{', '.join(values)}" if values else ""))
+        lines += [f"- 警告：{warning}" for warning in summary.get("warnings", [])]
         return "\n".join(lines)
     errors = summary["errors"]
     listed = len(errors) - (1 if errors and errors[-1].startswith(OMISSION_PREFIX) else 0)
@@ -584,6 +587,7 @@ def _text(description: str, **constraints) -> dict:
 
 ZONE_OUTPUT = {
     "errors": _string_array(),
+    "warnings": _string_array(),
     "zone_id": {"type": ["string", "null"]},
     "npcs": _string_array(),
     "quests": _string_array(),

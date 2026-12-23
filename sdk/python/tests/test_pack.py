@@ -23,6 +23,7 @@ for _src in sorted(HERE.parent.glob("*/src"), reverse=True):      # run from a c
     if str(_src) not in sys.path:
         sys.path.insert(0, str(_src))
 
+import links  # noqa: E402,F401
 from theseed.core import PackError, ValidationLimits, ValidationResult, Zone  # noqa: E402
 from theseed.fs import PackRoot  # noqa: E402
 from theseed.pack import audit, load_zone, load_zone_at, validate_zone  # noqa: E402
