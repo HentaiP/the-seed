@@ -22,6 +22,7 @@ from theseed.core.numeric import finite_number
 
 from .client import MAX_AUDIO_BYTES, Endpoint, EndpointAdapter
 from .contracts import Capability, EmbeddingCapability
+from .usage import watched
 
 MAX_EMBEDDING_TEXTS = 256          # texts in one request
 MAX_EMBEDDING_CHARS = 32_768       # characters of one text
@@ -44,6 +45,8 @@ class OpenAIEmbedding(EndpointAdapter):
     `route` is None (the whole URL, as configured). `dimensions`, when given, is sent and every vector must have it;
     otherwise the first answer fixes it and every later one must agree. `capabilities()` states `model_id` (the model's
     name) and `dimensions` (0 until known): the key an index of these vectors is versioned by."""
+
+    tells_usage = True                          # as `OpenAICompatible`
 
     def __init__(self, base_url: str, model: str, *, api_key: str | None = None, dimensions: int | None = None,
                  timeout: float = 60, user_agent: str | None = None, headers=None, session_id: str | None = None,
@@ -72,26 +75,27 @@ class OpenAIEmbedding(EndpointAdapter):
         payload = {"model": self.model, "input": texts}
         if self.asked:
             payload["dimensions"] = self.asked
-        answer = self.endpoint.post_json(self.route, payload)
-        rows = answer.get("data") if isinstance(answer, dict) else None
-        if not isinstance(rows, list) or len(rows) != len(texts):
-            raise ValueError("malformed embeddings: one vector per text is expected")
-        vectors: list[list[float] | None] = [None] * len(texts)
-        for row in rows:
-            index = row.get("index") if isinstance(row, dict) else None
-            vector = row.get("embedding") if isinstance(row, dict) else None
-            if (isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(texts)
-                    or vectors[index] is not None):
-                raise ValueError("malformed embeddings: the indices do not match the texts")
-            if (not isinstance(vector, list) or not 1 <= len(vector) <= MAX_DIMENSIONS
-                    or not all(finite_number(x) for x in vector)):
-                raise ValueError("malformed embeddings: a vector is a list of finite numbers")
-            vectors[index] = [float(x) for x in vector]
-        sizes = {len(v) for v in vectors}
-        if len(sizes) != 1 or (self.dimensions and sizes != {self.dimensions}):
-            raise ValueError("malformed embeddings: the vectors are not all of the stated size")
-        self.dimensions = sizes.pop()
-        return vectors
+        with watched("embedding", "", self.model) as call:
+            answer = call.answer = self.endpoint.post_json(self.route, payload)
+            rows = answer.get("data") if isinstance(answer, dict) else None
+            if not isinstance(rows, list) or len(rows) != len(texts):
+                raise ValueError("malformed embeddings: one vector per text is expected")
+            vectors: list[list[float] | None] = [None] * len(texts)
+            for row in rows:
+                index = row.get("index") if isinstance(row, dict) else None
+                vector = row.get("embedding") if isinstance(row, dict) else None
+                if (isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(texts)
+                        or vectors[index] is not None):
+                    raise ValueError("malformed embeddings: the indices do not match the texts")
+                if (not isinstance(vector, list) or not 1 <= len(vector) <= MAX_DIMENSIONS
+                        or not all(finite_number(x) for x in vector)):
+                    raise ValueError("malformed embeddings: a vector is a list of finite numbers")
+                vectors[index] = [float(x) for x in vector]
+            sizes = {len(v) for v in vectors}
+            if len(sizes) != 1 or (self.dimensions and sizes != {self.dimensions}):
+                raise ValueError("malformed embeddings: the vectors are not all of the stated size")
+            self.dimensions = sizes.pop()
+            return vectors
 
 
 class OpenAISpeech(EndpointAdapter):

@@ -40,6 +40,7 @@ from theseed.core.text import dump_json
 
 from .client import DECODE_ERRORS, TRANSPORT_ERRORS, Endpoint, EndpointAdapter, bind_session, error_category
 from .contracts import Capability, NotConfigured, UnconfiguredDecision, is_configured
+from .usage import judged, watched
 
 MAX_DECISION_BYTES = 24 * 1024        # state and questions, serialised together
 MAX_CRITERIA = 64                     # candidates of one question
@@ -219,6 +220,10 @@ class TextBackedDecision:
     def __init__(self, text, temperature: float = 0.0):
         self.text, self.temperature = text, temperature
 
+    @property
+    def tells_usage(self) -> bool:
+        return getattr(self.text, "tells_usage", False) is True
+
     def capabilities(self) -> Capability:
         return Capability(configured=is_configured(self.text))
 
@@ -238,12 +243,15 @@ class TextBackedDecision:
         messages = [{"role": "system", "content": DECISION_PROMPT},
                     {"role": "user", "content": dump_json({"state": state, "questions": shown}, 1)}]
         try:
-            answers = self.text.chat_json(messages, decision_schema(questions), "decision", temperature=self.temperature)
+            with judged() as verdict:
+                answers = self.text.chat_json(messages, decision_schema(questions), "decision", temperature=self.temperature)
+                result = check_result(questions, {"status": "selected", "answers": answers})
+                verdict.failed = result["status"] == "error"
+            return result
         except NotConfigured:
             return dict(NOT_CONFIGURED, answers={})
         except TRANSPORT_ERRORS + DECODE_ERRORS as failure:
             return error_result(error_category(failure))
-        return check_result(questions, {"status": "selected", "answers": answers})
 
 
 # --------------------------------------------------------------------------- a dedicated service
@@ -253,6 +261,8 @@ class DecisionHTTP(EndpointAdapter):
     `{"model": <name, when one is given>, "state": ..., "questions": ...}`, answered by a DecisionResult
     (`{"status": ..., "answers": {...}}`), which is checked here like any other. Interface and wire shape only: the SDK
     ships no such service. A failed call is an "error" result whose `error` is the failure's category."""
+
+    tells_usage = True
 
     def __init__(self, base_url: str, model: str | None = None, *, api_key: str | None = None, timeout: float = 60,
                  user_agent: str | None = None, headers=None, session_id: str | None = None):
@@ -275,10 +285,13 @@ class DecisionHTTP(EndpointAdapter):
         if self.model:
             payload = {"model": self.model, **payload}
         try:
-            raw = self.endpoint.post_json("decide", payload)
+            with watched("decision", "", self.model) as call:
+                raw = call.answer = self.endpoint.post_json("decide", payload)
+                result = check_result(questions, raw)
+                call.failed = result["status"] == "error"
         except TRANSPORT_ERRORS + DECODE_ERRORS as failure:
             return error_result(error_category(failure))
-        return check_result(questions, raw)
+        return result
 
 
 # --------------------------------------------------------------------------- a typed-questions service
@@ -387,6 +400,8 @@ class TypedQuestionsHTTP(EndpointAdapter):
     other (`check_request`: the same 24 KB cap on the state and the questions), and every level of a score needs a text:
     it is the label the service answers with. A refused request or a failed call is an "error" result; nothing raises."""
 
+    tells_usage = True
+
     def __init__(self, base_url: str, model: str, *, api_key: str | None = None, timeout: float = 60,
                  user_agent: str | None = None, headers=None, session_id: str | None = None):
         if not isinstance(model, str) or not model.strip() or not model.isprintable():
@@ -411,10 +426,13 @@ class TypedQuestionsHTTP(EndpointAdapter):
                 return error_result(f"{name}: every level of a score needs a text (the label the service answers with)")
         payload = {"model": self.model, "state": state_text(state), "questions": typed_questions(questions)}
         try:
-            raw = self.endpoint.post_json(None, payload)
+            with watched("decision", "", self.model) as call:
+                raw = call.answer = self.endpoint.post_json(None, payload)
+                result = read_typed_answers(questions, raw)
+                call.failed = result["status"] == "error"
         except TRANSPORT_ERRORS + DECODE_ERRORS as failure:
             return error_result(error_category(failure))
-        return read_typed_answers(questions, raw)
+        return result
 
 
 # --------------------------------------------------------------------------- scripted

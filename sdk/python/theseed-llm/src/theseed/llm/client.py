@@ -44,6 +44,7 @@ from theseed.core.text import _short, decoded_nodes, json_nesting_exceeds
 
 from .contracts import Capability
 from .replies import MAX_RESPONSE_DEPTH, REPEATED_KEY, _pairs_hook, check_decoded_json, decode_strict, parse_model_json
+from .usage import watched
 
 #: The SDK's version: every package of it has this one (a test holds it to their pyproject.toml files).
 VERSION = "0.1.0"
@@ -696,6 +697,8 @@ class OpenAICompatible(EndpointAdapter):
     capability names), the URL built from its parsed parts, userinfo and fragments refused, the response read up to a
     limit, and an error saying its category and HTTP status, never its message."""
 
+    tells_usage = True                          # every request it sends is told to a recorder (`theseed.llm.usage`)
+
     def __init__(self, base_url: str, model: str, api_key: str | None = None, temperature: float = 0.8,
                  max_tokens: int = DEFAULT_MAX_TOKENS, extra: dict | None = None, timeout: int = 600, *,
                  user_agent: str | None = None, headers=None, session_id: str | None = None):
@@ -735,15 +738,35 @@ class OpenAICompatible(EndpointAdapter):
         # The envelope is not checked as a whole (its nesting depth still is, by the decoder): only the content is used,
         # and `parse_model_json` checks it while keeping the object it could decode, so that an unusable reply is still
         # judged.
-        data = self.endpoint.post_json("chat/completions", body, check=False)
-        choices = data.get("choices") if isinstance(data, dict) else None
-        message = choices[0].get("message") if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
-        content = message.get("content") if isinstance(message, dict) else None
-        if not isinstance(content, str):
-            raise ValueError("malformed completion envelope")
-        text = THINK_RE.sub("", content, count=1).strip() if content.lstrip().startswith("<think>") else content.strip()
-        text = text.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-        return parse_model_json(text)
+        with watched("text", name, self.model) as call:
+            data = call.answer = self.endpoint.post_json("chat/completions", body, check=False)
+            choices = data.get("choices") if isinstance(data, dict) else None
+            choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+            call.cut = choice.get("finish_reason") == "length"
+            message = choice.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            try:
+                if not isinstance(content, str):
+                    raise ValueError("malformed completion envelope")
+                text = THINK_RE.sub("", content, count=1).strip() if content.lstrip().startswith("<think>") else content.strip()
+                text = text.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+                return parse_model_json(text)
+            except ValueError as failure:
+                # what the reply itself cannot say: whether it was cut at the limit of its length, or never came. A code
+                # (`reply_fault`), nothing of the reply
+                if choice.get("finish_reason") == "length":
+                    failure.fault = "cut"
+                elif content is None or isinstance(content, str) and not content.strip():
+                    failure.fault = "empty"
+                raise
+
+
+def reply_fault(failure: BaseException, default: str = "json") -> str:
+    """What was wrong with a reply no usable object came of, as a code for the host's records: "cut" (the model stopped
+    at the limit of its length: `max_tokens` is too small for what it thinks and writes), "empty" (it answered with
+    nothing), else `default`."""
+    fault = getattr(failure, "fault", None)
+    return fault if fault in ("cut", "empty") else default
 
 
 DECODE_ERRORS = (KeyError, IndexError, TypeError, ValueError, AttributeError)
