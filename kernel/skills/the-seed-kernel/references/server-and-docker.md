@@ -52,7 +52,7 @@ session_idle_seconds)`.
 
 | Route | Token | Behaviour (real answers) |
 | :--- | :--- | :--- |
-| `GET /health` | no | `200` `ok` when the pack root audits cleanly (strict), else `503` `fail`: a root with no zone is `fail` on purpose (nothing to serve); computed at most every `health_cache_seconds` (10), by a worker like any request, waited for at most `health_timeout_seconds` (5), else the last answer is said (`fail` while there is none); `Age` says how old the answer is |
+| `GET /health` | no | `200` `ok` when the pack root audits cleanly (strict), else `503` `fail`: a root with no zone is `fail` on purpose (nothing to serve). With `play.enabled` the pack is judged as the shared world that is played: what only the zones together make impossible fails without `shared_flags` too, and a name that gives somebody away is a warning. Computed at most every `health_cache_seconds` (10), by a worker like any request, waited for at most `health_timeout_seconds` (5), else the last answer is said (`fail` while there is none); `Age` says how old the answer is |
 | `POST /mcp` | yes | JSON-RPC; `initialize` returns an `Mcp-Session-Id` header that every later request must send (400 without, 404 unknown or ended); a sent `MCP-Protocol-Version` must be the session's (400); only notifications or responses: `202` |
 | `DELETE /mcp` | yes | ends the session named by `Mcp-Session-Id` |
 | `GET /mcp` | yes | `405 method not allowed: POST JSON-RPC here (this server opens no event stream)` |
@@ -184,7 +184,7 @@ The image (`server/Dockerfile`, built from the repository root) holds the server
 `/opt/the-seed/checkout`:
 
 - base `python:3.11-slim`, pinned by the digest of its multi-platform index; a multi-stage build that installs wheels
-  only; from PyPI only the build backend and PyYAML, each pinned by version and SHA-256
+  only; from PyPI only the build backend, PyYAML, markdown-it-py and mdurl, each pinned by version and SHA-256
   (`server/requirements-build.txt`, `server/requirements.txt`, fetched with `pip --require-hashes`; PyYAML with a
   hash for amd64 and one for arm64), the packages built without build isolation so nothing else is fetched;
   `compose.yaml` never pulls the image (`pull_policy: never`): the run scripts build it from this checkout;
@@ -205,7 +205,18 @@ The image (`server/Dockerfile`, built from the repository root) holds the server
 | :--- | :--- | :--- |
 | `/packs` | `SEED_PACKS`: the pack root | read only |
 | `/config` | `SEED_CONFIG`: may hold `server.json` | read only |
-| `/data` | `SEED_DATA`: the token (`secrets/token`) | the only writable mount |
+| `/data` | `SEED_DATA`: the token (`secrets/token`) | writable |
+| `/erasure` (optional) | `SEED_ERASURE`: the directory of `play.erasure_log` | writable; not mounted unless set |
+
+The `/erasure` mount is in `server/compose.erasure.yaml`, which the run scripts hand compose after `compose.yaml` only
+when `SEED_ERASURE` (Windows: `-Erasure` or `SEED_ERASURE`) is set; unset or empty, nothing of it is looked at and
+`compose.yaml` alone is used. It holds the erasure log, which must lie outside `<data>` and its backups (RFC-0004
+§2.5): `server.json` names `"erasure_log": "/erasure/erasure.log"`. The scripts check it as they check the data
+directory (an existing absolute directory without `..` or a control character; neither inside the data directory nor
+holding it, nor overlapping packs or config, compared by device and inode or volume and file id; owned by the
+container's user on Linux and macOS, by you, SYSTEM or Administrators on Windows, where a junction there is refused;
+yours alone, refused with the fix, which `--protect-data`/`-ProtectData` runs). Keep it out of the data directory's
+backups, and keep it at least as long as the longest of them.
 
 ### The run scripts
 
@@ -213,6 +224,7 @@ The image (`server/Dockerfile`, built from the repository root) holds the server
 server/run_linux.sh /path/to/packs /path/to/config /path/to/data
 server/run_mac.sh /path/to/packs /path/to/config /path/to/data
 server/run_linux.sh --protect-data /path/to/packs /path/to/config /path/to/data
+server/run_linux.sh --accept-pack-change /path/to/packs /path/to/config /path/to/data
 server/run_linux.sh down
 ```
 
@@ -222,9 +234,13 @@ powershell -ExecutionPolicy Bypass -File server\run_windows.ps1 -Packs C:\path\t
 powershell -ExecutionPolicy Bypass -File server\run_windows.ps1 -Down
 ```
 
+`--accept-pack-change` (the pack changed since the world was saved) and `--after-restore TIME` (a backup was put back;
+Windows: `-AcceptPackChange`, `-AfterRestore TIME`) are handed to the server for one start alone, through
+`compose.options.yaml`: once it is healthy the script starts it again without them, so no restart repeats them.
+
 The directories can also come from `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` (arguments win). Each script, in order:
 
-1. **Checks the three mount sources**: each must be an absolute path (on Windows one on a drive, `C:\...`) without a
+1. **Checks the three mount sources** (four with `SEED_ERASURE`): each must be an absolute path (on Windows one on a drive, `C:\...`) without a
    `..` component and without a control character (U+0000 to U+001F, or U+007F) in any component of the path as given
    or as it resolves (links followed: a shell would drop a trailing line feed and act on another directory, and none of
    them can be shown as it is, so a refused path is not shown), and an existing directory. U+007F is refused with the

@@ -17,7 +17,7 @@ seed preview pack/zones/zone-001 --pack-root pack --memory saves/one
 
 | Option | Effect |
 | :--- | :--- |
-| `--save DIR` | `seed play` writes `DIR/world.json` after every line (turn or command) and resumes it when it exists |
+| `--save DIR` | `seed play` writes the save in `DIR` (`index.json` and one file per zone) after every line (turn or command) and resumes it when it exists |
 | `--memory DIR` | the same save, plus NPC memory in `DIR/memory/`; it implies `--save DIR` (a different `--save` is refused: `--memory keeps memory and the save in one directory: give it alone, or --save the same directory`) |
 | `--accept-pack-change` | resume although the pack changed since the save was written |
 | `seed preview --save DIR` / `--memory DIR` | show a preview of the next turn of that save, memory blocks included, the memory as the resumed play holds it (nothing of a turn later than the save), recalled by keyword alone for every NPC who may appear (no decision or embedding model is called); reads only (a missing DIR is a new save) |
@@ -29,7 +29,10 @@ nothing into one and brings no memory back to a save.
 
 ## Who remembers: the tier
 
-An NPC's tier is its persona's `tier`; an NPC without a persona is `AMBIENT` and remembers nothing.
+An NPC's tier is its persona's `tier`; an NPC without a persona is `AMBIENT` and remembers nothing. A persona in one zone
+of the pack gives the NPC its tier in every zone it is in; two personas that state different tiers, or a `VENDOR` in two
+zones, stop a shared world from opening (`seed play --memory` warns, and the NPC remembers nothing in a zone without
+its persona).
 
 | Tier | Events | Core impressions (`core.md`) | Cleared by a zone reset | Ledger kept to | Core kept to |
 | :--- | :--- | :--- | :--- | ---: | ---: |
@@ -60,7 +63,7 @@ Only the engine writes memory; a model never does. For every NPC of the turn's v
 | Origin | Kind | Text | Importance |
 | :--- | :--- | :--- | ---: |
 | `witnessed` | `flag` | what the engine itself confirmed, when a flag was set: `第 N 輪・<phase>，<zone>：在場的有玩家、<cast names>。引擎確認成立：<flag>（<its trigger from the quest file>）。` | 8 |
-| `witnessed` | `scene` | the same engine facts (when, where, who was on stage), when no flag was set | 4 if the NPC spoke, else 2 |
+| `witnessed` | `scene` | the same engine facts (when, where, who was on stage), when no flag was set (in a shared world, what every player's turns may recall says 一位玩家 for 玩家, and a world flag without its trigger) | 4 if the NPC spoke, else 2 |
 | `narrated` | `scene` | what the model wrote about the scene: the validated plan's `beat` (without a plan the first 200 characters of the narration) | 4 when a flag was set, else 3 if the NPC spoke, else 2 |
 | `narrated` | `said` | `我說：「…」`, its own lines (a model wrote them) | 3 |
 | `told` | `utterance` | `玩家說：「…」`, the player's line, word for word | 4 if it names the NPC, else 3 |
@@ -104,7 +107,8 @@ sees memory**, and `--no-plan` sends none.
 - **Lane 1 (always):** tokens are ASCII words and every pair of neighbouring characters of other text (Chinese needs no
   spaces); a one-character CJK query token matches single characters. The keyword score is BM25 (k1 = 1.2, b = 0.75,
   as SQLite FTS5 computes it), and a memory's score is `keyword x 0.5 ** (age in world minutes / half life) x
-  importance / 10`, where the session uses the world's day length as the half life. At most 5 memories and 600
+  importance / 10`, where the session uses the world's day length as the half life (`MemoryPace` of the SDK gives a world
+  whose days are short several of them). At most 5 memories and 600
   characters come back. `SqliteStore` asks FTS5; without FTS5 it falls back to `LIKE` with the same ranking and warns
   once: `this SQLite has no FTS5: NPC memory is searched with LIKE (slower, same ranking)`.
 - **Lane 2 (optional):** with an embedding model, relevance becomes `kw / (1 + kw) + max(0, cosine)`; with a decision
@@ -122,7 +126,8 @@ sees memory**, and `--no-plan` sends none.
   (`MemoryRuleError`, a memory note of the turn) and a save opened later reads every NPC an earlier session made. A
   return to a save lists each directory of `memory/` once, and 16,384 entries in all; past that it brings back what
   it listed and every other NPC when it is next used (see the commit point below).
-- **Echoes:** what was recalled into a turn and then repeated in what the turn records is stored with
+- **Echoes:** what was recalled into a turn and then said again in what the turn records, that and nothing more (a word or a
+  symbol more, `⛔`, makes it a memory of its own), is stored with
   `"recalled": true`: kept for the record, never recalled or consolidated again. A memory the core impressions already
   cite, within the part of the core the request carries (its first 1,200 characters), is not recalled a second time.
 - **Failures never block a turn:** the turn goes on without memory and a note says so: a recall that fails as a whole
@@ -164,7 +169,8 @@ When the world's main cycle has completed a loop (in a turn, or in a `/wait`), e
 events (new since the store's last consolidation of it: a new process looks once more, and finds nothing to change) is
 consolidated by the rules version, at the start of the next turn or `/wait`: after the world save of the turn or wait
 that ended the day, never before it, so a consolidation never folds a committed event into one of a turn whose world
-save may still fail. The save keeps the last day whose end was handled (`consolidated_day` in `world.json`), so a game
+save may still fail. The save keeps the last day whose end was handled (`consolidated_day` in the zone's file of
+the save), so a game
 stopped right after the turn or `/wait` that ended a day consolidates that day at the start of the next turn or
 `/wait` once it is resumed, exactly as it would have had it gone on (a save that holds no such day counts the day its
 world is in as handled):
@@ -172,8 +178,9 @@ world is in as handled):
 1. echoes (`recalled: true`) go;
 2. an event that a later one of equal or higher trust `supersedes` goes (`witnessed` and `authored`, then `inferred`,
    then `told` and `narrated`: words never remove what the engine confirmed or the author wrote);
-3. duplicates go: of the events with the same origin, kind and visible text the newest stays, with the highest
-   importance and the flags of them all; an `inferred` event that cited one that went cites the one that stays;
+3. duplicates go: of the events with the same origin, kind and visible text (spaces and punctuation aside, but
+   for a question mark or a symbol: `⛔` may turn what is said round; for what the engine confirmed, also the very same flags and people: `light_house` and `lighthouse` are two) the newest stays, with the highest
+   importance of them all; an `inferred` event that cited one that went cites the one that stays;
 4. the ledger is trimmed to the tier's cap, keeping the highest importance x decay; an `inferred` event resting on an
    event that went with no equivalent (an echo, a superseded or trimmed event, an id the ledger never held) goes too,
    and so does every inference resting on it in turn, so every inference the ledger keeps cites events it keeps
@@ -215,7 +222,9 @@ writing: if one changed meanwhile, nothing is written and the note reads `（記
 `consolidation.md` stays within 1 MiB (it is read back up to 2 MiB): its oldest entries go first, whole, and a backup
 larger than that keeps the lines that fit and says how many it left out (`（另有 1203 筆沒有備份：整理紀錄有大小上限）`).
 Every file a consolidation, a forget or a reset writes is measured first: one larger than it is read back with (the
-ledger past 16 MiB, `core.md` past 256 KiB) writes nothing at all, and the last readable state stays. A rebuilt
+ledger past 16 MiB, `core.md` past 256 KiB) writes nothing at all, and the last readable state stays. The files of one
+change are one: all of them are written into `.change` first, so a stop at any point leaves the memory as it was or as
+it is to be, and the next change of it writes what is left. A rebuilt
 `core.md` keeps the first hand-written lines that fit 64 KiB (the old core is backed up first), and a core that only
 loses lines never grows, so no NPC is stuck because a person wrote much into its core. A model version of consolidation
 exists as an interface only: it answers `not used`, and a model's core would have to pass the same structure, cap and
@@ -229,8 +238,9 @@ names the inference itself before what it rests on (`- 她覺得玩家點燈很�
 the inference alone takes its line out too.
 `store.forget(npc_id, all=True)` removes everything including the core; `store.reset_zone(zone_id)` clears the `VENDOR`
 NPCs of that zone: every NPC directory kept below `memory/zones/<zone_id>/` in the save, known to the store's policy or
-not (a store opened without a policy clears them too; what lives at `memory/<npc_id>/` is never touched). What is removed is backed up in `consolidation.md` first. `seed play` never calls them: moving
-between zones is still open work.
+not (a store opened without a policy clears them too; what lives at `memory/<npc_id>/` is never touched). What is removed is backed up in `consolidation.md` first. `seed play` never calls them: it has no separate switch-zone command, but naming another zone with the same `--save`
+loads that zone's snapshot (or starts it from the beginning) with the save's shared flags, and `seed play --save DIR`
+without a zone continues from the save's `current_zone`.
 
 ## The save directory
 
@@ -238,6 +248,7 @@ After the session above, `saves/one` held (modes as listed by the file system):
 
 ```text
 drwx------ saves/one
+-rw------- saves/one/index.json
 drwx------ saves/one/memory
 -rw------- saves/one/memory/.lock
 drwx------ saves/one/memory/zones
@@ -249,12 +260,16 @@ drwx------ saves/one/memory/zones/zone-001/npc-mw-ferry-girl
 -rw------- saves/one/memory/zones/zone-001/npc-mw-ferry-girl/events.jsonl
 -rw------- saves/one/memory/zones/zone-001/npc-mw-ferry-girl/intents.jsonl
 -rw------- saves/one/memory/zones/zone-001/npc-mw-ferry-girl/next_id
--rw------- saves/one/world.json
+drwx------ saves/one/zones
+-rw------- saves/one/zones/<32 hex digits>.json
 ```
 
 | File | What it is |
 | :--- | :--- |
-| `world.json` | the save: schema, pack lock, world snapshot, turn count, the last day whose end was handled; replaced atomically after every line |
+| `index.json` | the save (v2) and its one commit point: the manifest's pack lock, `current_zone`, `elapsed_minutes` (the played minutes of the save), the shared flag list (recomputed on every resume), and for each zone the file of its state, that file's `sha256` and its turn count; replaced atomically after every line |
+| `zones/<32 hex digits>.json` | one zone's state (`the-seed/zone-save/v1`): its pack lock, world snapshot, turn count and the last day whose end was handled; a write puts a zone that changed in a file of a new name (the engine draws it), so a line writes this zone's file and the index, two files whatever the number of zones |
+| `world.v1.json` | the v1 `world.json` of a save read in the v1 format, kept when the first write turns it into v2 |
+| `world.v2.json` | a v2 `world.json` of the earlier single-file layout (never released), kept when the first write turns it into the index and zone files |
 | `memory/.lock` | what every directory below `memory/` is made under (never written) |
 | `memory/<npc_id>/` | one NPC's memory: a `COMPANION`'s or a `WORLD_UNIQUE`'s; a `VENDOR`'s is `memory/zones/<zone_id>/<npc_id>/` instead (the same files) |
 | `memory/<npc_id>/events.jsonl` | the ledger, one event per line, appended: **the source of truth** |
@@ -263,6 +278,8 @@ drwx------ saves/one/memory/zones/zone-001/npc-mw-ferry-girl
 | `memory/<npc_id>/intents.jsonl` | empty until intents get their triggers |
 | `memory/<npc_id>/next_id` | the number of the next event id: it only grows, so a removed id is never given again; ids never come from a text (a save without it, or with one that holds no number, takes one past the highest id of its ledger, and every change that removes events writes it from the ledger first); one that is there but cannot be read stops recording and every change of that NPC until it can |
 | `memory/<npc_id>/.lock` | what every change of this NPC's files is made under (never written) |
+| `memory/<npc_id>/.change` | a change of several of these files, whole; there only until each of them is written, and read before them |
+| `memory/.return` | which memories could not be brought back to a save yet, and to what turn; there only while one waits |
 
 The ledger is the only truth. The search index is not a file of the save: each store builds it in memory from the
 validated ledger (again whenever the ledger changed), and every search result is that NPC's own recallable event of the
@@ -275,11 +292,33 @@ reports `conflict`, `forget` and `reset_zone` raise `MemoryConflict`) and nothin
 be read is moved out (into `consolidation.md`) at the next consolidation. NPC ids that differ only in case cannot keep
 separate directories and are refused.
 
-`world.json` from the session above:
+`index.json` from the session above, and the zone file it points to:
 
 ```json
 {
- "schema": "the-seed/save/v1",
+ "schema": "the-seed/save/v2",
+ "pack": {
+  "files": {
+   "world-pack.yaml": "sha256:790f9fe80d6d28b2a8081996de3e9bb36481ad7fd02201758acb79b716458c23"
+  }
+ },
+ "current_zone": "zone-001",
+ "elapsed_minutes": 45,
+ "shared_flags": [],
+ "zones": {
+  "zone-001": {
+   "file": "zones/<32 hex digits>.json",
+   "sha256": "sha256:<the digest of that file>",
+   "turn": 4
+  }
+ }
+}
+```
+
+```json
+{
+ "schema": "the-seed/zone-save/v1",
+ "zone_id": "zone-001",
  "pack": {
   "files": {
    "world-pack.yaml": "sha256:790f9fe80d6d28b2a8081996de3e9bb36481ad7fd02201758acb79b716458c23",
@@ -307,11 +346,60 @@ separate directories and are refused.
 }
 ```
 
+`index.json` is the one commit point (RFC-0002 §2.6). A write puts each zone that changed in a zone file of a new
+name, never the one the index points to, then replaces `index.json` atomically, then removes the zone files it no
+longer points to; a write that stops part way leaves the old index and every file it points to, so the save is the last
+one committed, its shared list and snapshots in agreement. A read reads the index and only the files it points to,
+each checked against its `sha256` (one that does not match stops the resume and names the zone); a file the index does
+not point to is ignored and removed by the next write. The index and each zone file are read back up to 1 MiB each.
+`elapsed_minutes` is the played minutes the save has gone through: a committed turn adds the minutes its zone's
+clock moved on in that turn and writes it with that commit, so it only grows (a zone reset does not lower it); a v1
+save migrates with its snapshot's `minute`. A memory shared across zones (`COMPANION`, `WORLD_UNIQUE`) is recorded,
+recalled and consolidated by it; a `VENDOR`'s memory, which belongs to its zone, stays on that zone's `minute`.
+An index replacement that raises is read back: the new index on disk means the write is committed, the old index
+means nothing was written (the failure stands), and an index that cannot be read leaves the outcome unknown
+(`SaveCommitUnknown`). Memory then goes back to the last confirmed commit, and `seed play` accepts no further turn
+until it has re-read and verified the save from disk and rebuilt the session from what it holds (`SaveGame.resume`);
+when the save cannot be read back it ends play and says why.
+
+One save covers the zones of the pack: each zone file holds the content a v1 save held (`pack`, `world`, `turn`,
+`consolidated_day`), each zone kept apart, so a file of one zone changing only affects that zone's resume. A zone's
+`pack` holds the `world-pack.yaml` it was saved against too, so a manifest change accepted in one zone still stops every
+other zone saved before it. The top-level `pack` locks only `world-pack.yaml`, as the last write read it, under the path the
+load found it at below the pack root (`world-pack.yaml`, or `<dir>/world-pack.yaml` when `--pack-root` is a directory
+above the pack): a zone the save holds no snapshot of is resumed against it. A save is of one world: a snapshot of another `world_id` is never
+resumed or written beside it, and a shared flag of the list the manifest does not share stops the resume (once a pack
+change is accepted it is dropped and named). `shared_flags` holds the established shared flags, each written
+`<owner zone>/<flag>` (declared in the manifest's optional `shared_flags`; only the owner zone may make one hold;
+flags are monotonic and never withdrawn; any zone's `flag_rules` reads it as `<zone_id>/<flag>`); the owner's snapshot and this list are
+written together. The list is recomputed on every resume, whether or not a pack change was accepted, as the flags the
+manifest shares now whose owner zone's snapshot holds (`shared_now`): an entry dropped is named `shared flag <ref> is
+no longer shared: it is dropped`, one added `shared flag <ref> is now shared: it is added`, and the next write records
+the list. A save that holds both ends of an exclusive pair is refused with a SaveError naming the pair, whether or not
+the change is accepted. In a pack that declares `shared_flags` a pair of any zone counts, across zones included,
+whatever zone is resumed; the whole pack is loaded for it, and when another zone of it does not validate, or the pack
+fails a check across its zones, no zone of it is begun or resumed. In a pack without `shared_flags` only the zone
+played is loaded and only its own pairs count: a conflict or an error in another zone is that zone's. The list the
+index kept must agree with the snapshots either way (each entry established in the zone it names). A save keyed `""` is a zone that states no `zone_id`; the zone directory its lock's
+files lie in (below the manifest's directory) says which zone it is, and another zone without an id never resumes or
+writes it. `SaveGame.hold`, `start`, `resume` and `reopen` take the save directory's lock (`.lock`)
+and hold it until the root closes: one save has one writer; another process is refused (`the save
+is in use`), and whether there is a save is asked once the lock is held (`start` never begins over one). A session has a save
+by `start` or `resume` alone, and one whose memory stays on disk does not play before (where a session stands:
+[sdk-api.md](sdk-api.md)). The save belongs
+to the session that began or resumed it last: the one before plays, remembers and writes nothing more. `seed preview`
+reads with `lock_save=False` and makes no lock file, and what it resumed is never written. `current_zone` is the zone last played, and `seed play --save DIR` without a zone continues there. A
+v1 save is read as a one-zone v2 in memory (`shared_flags` empty; its zone key the snapshot's `zone_id`, `""` for a
+zone that states none) and written back as v2 on the first write, the v1 file renamed to `world.v1.json`; the resume
+recomputes the shared list from the pack like any other. A v2 `world.json` of the earlier single-file layout is read
+the same way and turned into the index and zone files on the first write, kept as `world.v2.json`.
+
 The world snapshot holds only what the engine decided (its keys, always in this order: `version`, `world_id`,
 `zone_id`, `seed`, `minute`, `flags`, `last_reply`); phase, weather, temperature and who may appear follow from it and
 the zone. Restoring checks it whole before anything changes: exactly these keys, version 1, the same world and zone
-ids, integers for seed and minute, flags this zone declares (each once, no excluded pair), a last reply of at most 600
-characters.
+ids, integers for seed and minute, flags this zone declares (each once, no excluded pair of this zone's own flags; a
+pair with another zone's shared flag may hold, since the two may be established in either order), a last reply of at
+most 600 characters.
 
 ## Resuming, and a pack that changed
 
@@ -345,39 +433,67 @@ A save that cannot be resumed stops with `the save cannot be resumed: <reason>` 
 
 | Reason | Meaning |
 | :--- | :--- |
-| `world.json cannot be read (<reason>)` | the file is there but unreadable (or a link) |
-| `world.json is not a save of this format (one JSON object: schema, pack, world, turn, consolidated_day)` | not JSON, repeated keys, NaN, or other keys (`consolidated_day` may be missing: a save written before it was kept) |
-| `world.json is not a the-seed/save/v1 save` | another schema |
-| `world.json: pack must be {"files": {path: "sha256:<hex>"}}` | a malformed lock |
-| `world.json: world must be a world snapshot` | `world` is not an object |
-| `world.json: turn must be an integer that is not negative` | a bad turn count |
-| `world.json: consolidated_day must be an integer that is not negative` | a bad day (one past the day the world is in is taken as that day: a pack whose days grew longer) |
+| `index.json cannot be read (<reason>)` | the file is there but unreadable (or a link) |
+| `index.json is not a save of this format (one JSON object)` | not JSON, repeated keys, NaN, or not an object |
+| `index.json is not a save of this format (the-seed/save/v2: schema, pack, current_zone, elapsed_minutes, shared_flags, zones)` | a v2 object with other keys |
+| `index.json is not a the-seed/save/v2 save` | another schema |
+| `index.json: pack must be {"files": {"[<dir>/]world-pack.yaml": "sha256:<hex>"}}` | a malformed top-level lock: more than one file, or a file not named `world-pack.yaml` |
+| `index.json: pack must be {"files": {path: "sha256:<hex>"}}` | a malformed zone lock |
+| `index.json: zones must be a non-empty mapping of zone id to its save` | `zones` is not an object with at least one zone |
+| `index.json: each zone must be an object with pack, world, turn and consolidated_day` | a zone entry with other keys (`consolidated_day` may be missing: a save written before it was kept) |
+| `index.json: a zone key must be a zone id` | a zone key that is not text, or holds NUL (a zone id may hold `/`) |
+| `index.json: current_zone must name a zone of this save` | `current_zone` is not one of `zones` |
+| `index.json: shared_flags must be a list of distinct <zone_id>/<flag> names` | a malformed shared flag list |
+| `index.json: elapsed_minutes must be an integer from 0 to 9007199254740991` | a bad played-minutes count |
+| `index.json: a shared flag is not established in its zone's snapshot` | a shared flag the owner's snapshot does not hold |
+| `index.json: world must be a world snapshot` | `world` is not an object |
+| `index.json: turn must be an integer from 0 to 9007199254740991` | a bad turn count (below 0, past 2^53 − 1, or not a whole number) |
+| `index.json: the turns of all the zones must add up to at most 9007199254740991` | the zones' turns add up past 2^53 − 1 (what memory ranks without losing precision) |
+| `index.json: consolidated_day must be an integer that is not negative` | a bad day (one past the day the world is in is taken as that day: a pack whose days grew longer) |
+| `index.json: each zone must be {"file": "zones/<hex>.json", "sha256": "sha256:<hex>", "turn": <turn>}` | a malformed zone entry of the index |
+| `index.json: two zones point to one file` | two zones name the same zone file |
+| `index.json: the file of zone '<zone>' cannot be read (<reason>): it is not resumed` | the zone file the index points to is missing or unreadable |
+| `index.json: the file of zone '<zone>' does not match its sha256: it is not resumed` | the zone file was changed (or replaced) after the index was written |
+| `the file of zone '<zone>' is not a the-seed/zone-save/v1 save (schema, zone_id, pack, world, turn, consolidated_day)` | a zone file with another shape |
+| `the file of zone '<zone>' is not the zone or the turn the index names` | its `zone_id` or `turn` differs from the index |
+| `world.json …` | the same rules, for a save of an earlier layout (v1, or the single-file v2) that holds no `index.json` |
+| `the save holds two flags that exclude each other: <flag> excludes <flag>` | the pack, as it is now, lets two flags the save holds exclude each other (`--accept-pack-change` does not help: flags are never withdrawn) |
+| `the save would hold two flags that exclude each other: <flag> excludes <flag>: it was not written (the last one stays)` | said by a write (`SaveGame.write`), only to a host that set a flag of the world itself, or began the save with what was played before the pack was loaded whole: no zone would resume it |
+| `the world pack declares shared_flags, so every zone of it must load: <zone and its first error>` | another zone of the pack does not validate, or the pack fails a check across its zones (`seed audit --strict` lists all of it). `seed play` and `seed preview` say it before the save is opened, as `the zone cannot be played: <reason>` |
 | `the save does not fit this zone: <rule>` | the snapshot fails a restore rule, for example `the snapshot is of another world or zone` |
 
-A write that fails during play is reported as `（存檔失敗：<category>）` and play goes on; the last save stays whole, and
-the memory of the turns it does not hold is discarded (see the commit point below). A
-save is read back up to 1 MiB, so one that would be larger is never written: `（存檔失敗：the save would be <n> bytes,
-and one is read back up to 1048576: it was not written (the last one stays)）`. An NPC's ledger is read back up to
+A write that fails during play before the index is replaced is reported as `（存檔失敗：<category>）` and play goes
+on; the last save stays whole, and the memory of the turns it does not hold is discarded (see the commit point below).
+When the index was replaced before the error the write is committed (no failure is reported); when the index cannot be
+read back the outcome is unknown: `（存檔寫入結果未知：…）`, play reads the save back and rebuilds the session from
+it (`（已重新讀取磁碟上的存檔並重建工作階段：第 <n> 回合…）`), and when the save cannot be read back
+`（磁碟上的存檔讀不回（…）：遊玩結束）` and play ends with exit status 2. A
+save's index and each zone file are read back up to 1 MiB (`SaveGame(root, max_bytes=…)` sets another limit), so one
+that would be larger is never written: `（存檔失敗：the file of zone '<zone>' would be <n> bytes, and one is read back up
+to 1048576: it was not written (the last one stays)）`. An NPC's ledger is read back up to
 16 MiB in the same way: an event that would take it past that is refused before a byte is appended (`the ledger of
 <npc> is full (16777216 bytes): consolidate or forget before more is recorded`, a memory note of the turn).
 
 ## The world save is the commit point
 
-A turn's memory is recorded while the turn is played, before `world.json` is written after it, so the memory of a save
-can run ahead of its world: a world save that failed, a process that ended between the two, an older `world.json` put
-back. The world save decides. Every event carries the turn it was recorded in (`turn`), and whatever the memory holds
-of a turn later than the save is discarded:
+A turn's memory is recorded while the turn is played, before the save (its index) is written after it, so the memory of
+a save can run ahead of its world: a world save that failed, a process that ended between the two, an older save put
+back. The world save decides. One save has one memory and one commit point: the turns it committed in all its zones
+(the sum of every zone's `turn`; for a save of one zone, that zone's turn). Every event carries the turn it was
+recorded in (`turn`, counted the same way), and whatever the memory holds of a turn later than the save is discarded
+(entering a zone, even one with fewer turns, never discards what the other zones committed):
 
-- when a save is resumed (`seed play`, `SaveGame.resume`, `Session.resume`): back to the save's turn;
-- when a save without `world.json` is begun (`seed play` on a new save, `SaveGame.start`): back to turn 0, so a game
+- when a save is resumed (`seed play`, `SaveGame.resume`), or reopened after its root was closed (`SaveGame.reopen`): back to
+  the save's turn, whether this session plays with that memory, with another or with none;
+- when a save without an index is begun (`seed play` on a new save, `SaveGame.start`): back to turn 0, so a game
   whose world was never saved leaves no memory;
 - when a world save fails (`SaveGame.write`): back to the turn of the save on disk, at once; play goes on, and the NPCs
   do not remember the turns that were not saved.
 
 For every NPC directory of the save, whatever the policy knows of it, under the NPC's lock: the events of a later turn
 go, with every inference resting on one; the counter stays past every id they had, so no id is given twice; the core
-impressions of an NPC whose tier keeps them are rebuilt from what is left by the rules version of consolidation
-(hand-written lines stay), any other `core.md` only loses the lines resting on what went; the NPC's next consolidation
+impressions of an NPC whose tier keeps them are rebuilt from what is left by the rules version of consolidation, at the
+clock of that save (its `elapsed_minutes`: a wait after the last event counts as time gone by; hand-written lines stay), any other `core.md` only loses the lines resting on what went; the NPC's next consolidation
 looks at its whole ledger again; and `consolidation.md` keeps a backup first, under `## 回到存檔：第 <turn> 回合`. An NPC
 with nothing newer is not touched. Every change writes `core.md` before `events.jsonl`, and the new core rests only on
 events the new ledger keeps, so a change that stops part way (a full disk, a process that ends) never leaves a core

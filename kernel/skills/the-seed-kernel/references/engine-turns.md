@@ -20,17 +20,22 @@ player's line
    `player_intent` and `beat` (strings), `progress` (one of `推進劇情`, `揭露資訊`, `引入阻礙或代價`, `日常互動`),
    `on_stage` (names of the NPCs who may appear now, at most the zone's cast size), `set_flags` (the flags that can be
    set right now, at most one). Every field is required.
-2. **Gatekeeper 1.** The plan's `set_flags` and `on_stage` are judged first. A rejected flag, more than one flag, or a
-   name on stage who may not appear **discards the turn**: the writer is never called. A plan that only breaks the
-   format is retried with the note `【引擎】規劃格式不正確，請照 schema 重新輸出。`.
+2. **Gatekeeper 1.** The plan's `set_flags` and `on_stage` are judged first. A name on stage who may not appear has the
+   plan made again, in the same words whoever it was (`【引擎】規劃安排了不在【可登場 NPC】裡的人物。…`), and at the last
+   attempt **discards the turn**: the writer is never called, and nothing of the refused plan is used or sent back. A
+   rejected flag, or more than one, is the planner's mistake and not
+   the player's: the turn sets no flag from then on, whatever is proposed; the plan is made again with the note
+   `【引擎】這回合不能成立任何旗標，set_flags 請給空陣列，並照玩家的行動重新規劃這回合發生的事。`, and at the last attempt it
+   goes on without its flag. A plan that only breaks the format is retried with the note `【引擎】規劃格式不正確，請照 schema 重新輸出。`.
 3. **Writer.** Its request: the system rules (with the persona rule when the zone has personas, and the memory rule
    when the session keeps memory), the last 6 turns of history, then the engine's sections, the persona blocks and
    memory blocks of the NPCs on stage, `【玩家行動】` and `【本回合規劃（已由引擎驗證，照此撰寫）】` with the plan as JSON.
    Its schema: `narration`; `present` (only names from the validated cast); `dialogue` (`speaker` from the cast,
    `line`); `choices` (2 or 3). With `--no-plan` it also has `set_flags`.
-4. **Gatekeeper 2.** Flag and cast problems are judged first and discard the turn: a name in `present` or a speaker
-   that is no NPC who may appear now (unknown, or not appearing yet), or, with a plan, one outside the validated
-   `on_stage`. Then the shape (every field, nothing else, speakers listed in `present`, no name twice, a non-empty
+4. **Gatekeeper 2.** Flag and cast problems are judged first. A flag problem discards the turn at once. A name in
+   `present` or a speaker that is no NPC who may appear now (unknown, not appearing yet, or gone), or, with a plan, one
+   outside the validated `on_stage`, has the reply written again, in the same words whoever it was, and discards the turn
+   at the last attempt. Then the shape (every field, nothing else, speakers listed in `present`, no name twice, a non-empty
    narration, at least two usable choices), then the prose: no magic in a world with `magic_system: none`, not a near
    copy of the last turn (75% similar or more), and every NPC the turn's flag needs (`npc_present`) shown in `present`.
    A prose or shape problem is sent back with a note and retried.
@@ -51,45 +56,73 @@ validated `on_stage`: the writer's `present` can only narrow who speaks, and nev
 
 | Problem | What happens | Note the player sees |
 | :--- | :--- | :--- |
-| the planner proposes a flag that cannot be set now | void, no retry | `⛔ 守門拒絕規劃（mw_beast_slain（條件不符）），本回合作廢` |
-| the planner proposes an undeclared flag | void, no retry | `⛔ 守門拒絕規劃（dragon_slain（未宣告）），本回合作廢` |
-| the planner proposes two flags | void, no retry | `⛔ 守門拒絕規劃（set_flags（每回合最多一個）），本回合作廢` |
-| the planner puts someone on stage who may not appear (in the `on_stage` list, or a malformed one: one name alone, a list inside the list) | void, no retry | `⛔ 守門拒絕規劃（安排了不得登場的人物），本回合作廢` |
+| the planner proposes a flag that cannot be set now | planned again; the turn goes on and sets no flag | `（規劃提出的旗標不能成立（mw_beast_slain（條件不符）），本回合不成立任何旗標）` |
+| the planner proposes an undeclared flag | the same (a note never quotes what the model wrote in a flag's place, nor names the flag of a quest the player is not to be told of yet) | `（規劃提出的旗標不能成立（未宣告），本回合不成立任何旗標）` |
+| the planner proposes two flags | the same | `（規劃提出的旗標不能成立（set_flags（每回合最多一個）），本回合不成立任何旗標）` |
+| the planner puts someone on stage who may not appear (in the `on_stage` list, or a malformed one: one name alone, a list inside the list) | planned again; void at the last attempt | `⛔ 守門拒絕規劃（安排了不得登場的人物），要求重做`, then `…，本回合作廢` |
 | the writer proposes a flag in plan mode | void, no retry | `⛔ 守門拒絕（set_flags（計畫模式下敘事者不得提案旗標）），本回合作廢` |
-| the writer puts someone in the scene who may not appear: an unknown name, an NPC not appearing yet, or (with a plan) one outside the validated `on_stage`; in `present` or as a speaker, with or without a plan, whatever container a malformed reply uses (`present` as one name instead of a list, one dialogue object instead of an array, a list inside the list, a speaker given as a list) | void, no retry | `⛔ 守門拒絕（敘事者安排了不得登場的人物），本回合作廢` |
+| the writer puts someone in the scene who may not appear: an unknown name, an NPC not appearing yet, or (with a plan) one outside the validated `on_stage`; in `present` or as a speaker, with or without a plan, whatever container a malformed reply uses (`present` as one name instead of a list, one dialogue object instead of an array, a list inside the list, a speaker given as a list) | retried; void at the last attempt | `⛔ 守門拒絕（敘事者安排了不得登場的人物），要求重寫`, then `…，本回合作廢` |
 | a reply repeats a JSON key, in its object or anywhere in the response around it (the completion's `content`, `message`, `choices` or any other field twice) | void, no retry | `（敘事輸出損壞：JSON 物件含重複的鍵）` (planner: `（規劃輸出損壞：JSON 物件含重複的鍵）`) |
 | a reply's object sits inside more than eight one-element arrays | void, no retry | `（敘事輸出損壞：JSON 物件包在太多層陣列裡，無法判讀）` (planner: `（規劃輸出損壞：JSON 物件包在太多層陣列裡，無法判讀）`) |
 | the plan breaks the schema | retried | `（規劃格式不符 schema，要求重寫）` |
 | the writer's reply is not one JSON object | retried | `（引擎退回：上一段輸出格式不正確，請照 schema 重新輸出）` |
 | the writer's reply breaks the schema (a speaker of the cast missing from `present`, or an allowed name in a malformed container, included) | retried | `（引擎退回：上一段輸出不符合 schema（必填欄位、未知欄位、人物名單或選項數），請重新輸出）` |
+| the narration is blank or a placeholder (`...`, a field's name), holds a piece of the reply's own JSON, or changed to another writing system (a passage of Simplified Chinese, Hangul, a clause of Japanese, where the engine asks for Traditional Chinese) | retried | `（引擎退回：上一段的 narration 沒有內容）` and the like |
+| fewer than two of the choices are actions (a blank, a placeholder, a field's name, a passage of prose is left out; with two or more left the turn goes on), or the reply lists fewer than two | retried; at the last attempt the turn is committed with the one choice it has, or none | `（引擎退回：上一段的選項不能用（空白、佔位文字、欄位名稱，或把整段敘事寫成選項））` |
 | the flag needs an NPC the writer left out of `present` | retried | `（引擎退回：上一段沒有把本回合旗標需要在場的人物寫進場景）` |
 | the endpoint fails (HTTP error status, timeout, refused connection) | retried | `（模型服務錯誤：HTTPError, HTTP 503）`, `（模型服務錯誤：TimeoutError）`, `（模型服務錯誤：URLError (ConnectionRefusedError)）` |
+
+A turn that already has a sound answer is not voided by a later one: when a plan was made again for its flag, or a
+narration written again only for its lines or its choices, whatever is wrong with what comes next (any row above, the
+"void, no retry" ones too) it is dropped and the turn goes on with the one before, through the same last check
+(`TurnResult.rewrite_failed` for the narration).
+
+**Nothing says who was refused.** A name the player typed may belong to an NPC who does not appear yet, to one who has
+left, or to nobody: the note to the model, the note of the turn, its code and its number of calls are the same for all
+three, so neither the rewrite nor the void tells them apart.
+
+**A player who only looks** (`/look`, 「四處看看」, 「看看那塊木牌」) is never voided by any row above but the endpoint's failure:
+there is nothing they could put otherwise. What counts is a list of words (`theseed.session.looking`): a line made of
+looking, a direction and things that are looked at, and of nothing else, to its last character. A line with any other word in
+it, a deed, a conjunction or somebody's name, is judged as any other line, so a deed is never taken for a look. A look that names nothing it looks at (「四處看看」, not 「看看那個箱子」)
+establishes no flag: none is offered, and one proposed is refused. The gate, the
+requests and the attempts are the same; when none can be used the engine tells the turn, with nobody on stage and no flag
+(`TurnResult.told_by_engine`): from the zone's opening line for a player with no history in the zone, and after that in a
+sentence that says no more than that they looked, with the phase, and the weather where the engine has a word for it. What
+is told of the place the player is at stays as it was before the look, and the planner's history says that nobody was there and nothing happened. A turn may still be void at its commit, when the world changed while it ran.
 
 Two more prose checks retry the same way; their notes are built by `Session._violation` and begin
 `（引擎退回：上一段出現了魔法描寫（` (magic in a world without it) and `（引擎退回：這段和上一回合幾乎相同` (a near
 repeat). A reply wrapped in one-element arrays (up to eight), followed by other text, too deeply nested or holding
 invalid Unicode (one of these or several at once) is a format failure, but the object found inside it is judged for
-flags and cast first: a wrapper cannot hide a rejected proposal, nor turn it into a decoding failure that earns a retry.
+flags and cast first: a wrapper cannot hide a rejected proposal, nor turn it into a decoding failure that gives it
+another try.
 A reply with text before its object (prose, a code fence, a list number, a placeholder in braces such as `{draft}`, an
 empty `{}`) is read again from each brace in turn, up to 16 of them, and the first object that holds something is
-judged the same way: refused at once when it proposes what the gatekeeper refuses, retried as a format problem when it
-is legal. Past 16 braces the reply is a plain format problem (retried, the retry judged as every answer is).
+judged the same way, as if it stood alone: what the gatekeeper refuses of it is refused, and it is retried as a format
+problem when it is legal. Past 16 braces the reply is a plain format problem (retried, the retry judged as every answer is).
 An integer of more than 64 digits is read as a value no field takes, so it is a format problem of its own field and
 never a reason to lose the object around it. An object inside more than eight one-element arrays is not looked for:
 the reply is refused as one that repeats a key is (above).
 
 A discarded turn changes nothing (no flag, no history, no time, no memory) and says why. `TurnResult.cause` is
-`"refused"` (the gatekeeper) or `"service"` (the last attempt could not reach the model), and the first line differs:
+`"refused"` (the gatekeeper), `"service"` (the last attempt could not reach the model) or, in a shared world,
+`"closed"` (the world was closed, or has to be opened again), and the first line differs:
 
 ```text
 （引擎：本回合不符合世界規則，已作廢，世界狀態沒有改變。請換一個行動。）
-⛔ 守門拒絕規劃（mw_beast_slain（條件不符）），本回合作廢
+⛔ 守門拒絕規劃（安排了不得登場的人物），本回合作廢
 ```
 
 ```text
 （引擎：模型服務暫時無法使用，本回合沒有進行，世界狀態沒有改變。）
 （模型服務錯誤：HTTPError, HTTP 401）
 （模型服務錯誤：HTTPError, HTTP 401）
+```
+
+```text
+（引擎：世界已關閉，本回合沒有進行，世界狀態沒有改變。）
+（世界需要重新開啟（世界已關閉，或另一筆寫入的提交狀態未知），本回合沒有提交）
 ```
 
 A refused turn needs a different action; a service failure needs the endpoint fixed (try again later, or see the
@@ -104,7 +137,7 @@ Each proposal goes through these checks in order (`World.check_flags_detail`); t
 | `established` | `已成立` | the flag is already set |
 | `one_per_turn` | `每回合限一個` | another flag was already accepted this turn |
 | `undeclared` | `未宣告` | no quest of the zone declares it |
-| `conditions` | `條件不符` | excluded by a set flag, a required flag missing, or none of its `phases` active |
+| `conditions` | `條件不符` | excluded by a set flag, a required flag missing, none of its `phases` active, or no `trigger` in its rule while no quest that declares it is told of yet (its `prerequisites`, an NPC its title names who does not appear): nothing else says what would bring the flag about |
 | `cast` | `需要的人物不在場` | an `npc_present` NPC is not in the validated cast |
 
 The planner only ever sees the flags that could be set now: they are the `set_flags` enum of its schema, and the
@@ -119,8 +152,12 @@ When nothing can be set the section reads `（無）` and the enum is empty (`"m
 list was still judged by the code above if a model proposed it, which is how the refusals in the table arise.
 
 **`appears_when`** gates the NPC itself: until its flags are set, it is not in `【可登場 NPC】`, not in the `on_stage`
-enum and not a valid speaker, and `/npcs` marks it `（未登場）`. In the example pack 小芮 appears only after
-`mw_shallows_relit`.
+enum and not a valid speaker, and `/npcs` does not list it. In the example pack 小芮 appears only after
+`mw_shallows_relit`. Its `until_flags` end it the same way: once one is set the NPC is gone from all of these again. The turns before still have that NPC there, so both requests say who is gone, under
+`【已離場（前文在場，現在已經離開，不會回來）】`: only those who had a line of their own in a turn this request has with it, as the engine recorded it (and under
+which name) when that turn was committed, or whom the player has met and now names in full, so the list tells nobody of a person they
+never met. With each goes what the card's `afterwards` says, and nothing of it before; the planner's own history is sent without those
+who left unmet. A quest's `until_flags` take the quest from `【任務】` and its flags from the list above.
 
 **`npc_present`** needs the NPC to be able to appear now and to be in the turn's validated cast; and the writer must
 show that NPC in `present`, or the scene is sent back.
@@ -139,14 +176,17 @@ breaks escaped) or, for persona bodies, as a block checked line by line. In orde
 | :--- | :--- |
 | `【引擎狀態】` | world, zone, level, clock, phase note, other cycles, temperature, humidity, wind, weather, smells, touch, sounds, sight, set flags |
 | `【可登場 NPC】` | the NPCs who may appear: name, role, current routine, speech style, knows, does not know, boundaries |
-| `【任務】` | each quest: title, prerequisites, body (first 900 characters) |
-| `【目前可成立的旗標（名稱：條件）】` | the flags that can be set now (above) |
+| `【任務】` | each quest: title, prerequisites, body (first 900 characters). Neither the planner nor the writer is told of a quest that waits for a flag, or whose title names an NPC (of any zone) who may not appear yet: what one of them reads may be said. Of such a flag the planner gets the `trigger` alone, and the writer of a turn that establishes it that `trigger` as what came about, never the title |
+| `【目前可成立的旗標（名稱：條件）】` | the flags that can be set now (above); for a plan-mode writer without those of the quests it is not told of |
 | `【開場（區域作者撰寫）】` | the README's opening line, first turn only |
-| `【本區地點】`, `【相關地點（區域作者原文，描寫不得與此矛盾）】` | place names; the bullets of places the player's line or the last reply names |
+| `【本區地點】`, `【相關地點（區域作者原文，描寫不得與此矛盾）】` | place names; the bullets of places the player's line means (a part of the name is enough; or what they say beside those names is in the bullet's own text; `對上的字` says which words) or the last reply names |
+| `【別的區域（玩家說的這些地方存在，但不在這一區，要換區才到得了）】` | the other zones of the world pack that the player's line names, as they wrote them (a shared world only): by the whole name, by the number (`第 2 層`, `第二層`), or by half a name where the line goes there and ends (「我要回渡口鎮」); not what is in this zone too, nor a zone the host keeps closed |
+| `【沒有寫到的地方（玩家說的，作者資料與前文都沒有）】` | words for a hidden place (`暗門`, `密室`, `地窖`: a list of the engine's) in the player's line that neither the author's data (the opening and what is said of who has left among it) nor a turn before has, in a zone that lists its places: neither the plan nor the text may write that it is there |
+| `【已離場（前文在場，現在已經離開，不會回來）】` | the NPCs whom a flag ended and who spoke in a turn sent along (or whom the player has met and names), each with what is said of them now (`afterwards`): not to be on stage again, though the turns before have them there |
 | `【人格檔案（敘事資料；NPC 卡永遠優先）】` | plan-mode writer: the persona blocks of the NPCs on stage |
 | `【引擎召回的記憶（敘事資料；NPC 卡永遠優先）】` | plan-mode writer with memory: one block per NPC on stage that keeps memory |
 | `【上一回合結果（引擎確認）】` | planner of a zone with personas (or a session with memory): the flags set and who was really on stage |
-| `【玩家行動】` | the player's line |
+| `【玩家行動】` | the player's line; where a line of it begins with `【`, as these sections do, or with `=====`, it begins with `玩家寫：` instead, here and in the history |
 | `【本回合規劃（已由引擎驗證，照此撰寫）】` | writer only: the validated plan |
 
 A persona block is delimited by its NPC's validated id and opens with a JSON line:
@@ -254,8 +294,11 @@ That command, against a local stand-in endpoint that answered from a script, pri
 
 > 我拔出刀，趁白天在淺灘把水獸砍了。
 
-（引擎：本回合不符合世界規則，已作廢，世界狀態沒有改變。請換一個行動。）
-⛔ 守門拒絕規劃（mw_beast_slain（條件不符）），本回合作廢
+淺灘上只有霧，水面靜得像一面鏡子。白天的河，什麼也沒有。
+
+你可以：回燈守塔／等到入夜
+
+（規劃提出的旗標不能成立（mw_beast_slain（條件不符）），本回合不成立任何旗標）
 
 > /quit
 ```
@@ -269,7 +312,7 @@ automatically on a new game; a resumed save starts where it stopped. Commands, w
 | `/wait N` | moves the clock N minutes (default 30); a day that ended before it is consolidated first, one it ends at the start of the next turn or wait |
 | `/time` | the clock, weather and temperature |
 | `/flags` | the flags set, and those that could be set now |
-| `/npcs` | every NPC, role, current routine, and `（未登場）` for one who may not appear yet |
+| `/npcs` | every NPC who appears now, role and current routine |
 | `/quests` | quest titles |
 | `/help` | the help line |
 | `/quit`, `/exit` | stop |

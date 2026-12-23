@@ -1,6 +1,6 @@
 # 🔌 `scripts/seed_mcp.py` — MCP 標準接口（離線）
 
-[`ROADMAP.md`](../ROADMAP.md) Phase 1 的「AI Agent 協作標準接口（MCP / JSON Schema）」：任何支援 MCP 的程式碼代理，都能直接讀 The Seed 的規格與範本、在寫入磁碟**之前**驗證新區域，並在同一個 session 裡跑完「寫入 → 驗證 → 修正」迴圈。整個過程不需要網路，也不需要安裝 MCP SDK——只用標準庫與 PyYAML。
+[`ROADMAP.md`](../ROADMAP.md) Phase 1 的「AI Agent 協作標準接口（MCP / JSON Schema）」：任何支援 MCP 的程式碼代理，都能直接讀 The Seed 的規格與範本、在寫入磁碟**之前**驗證新區域，並在同一個 session 裡跑完「寫入 → 驗證 → 修正」迴圈。整個過程不需要網路，也不需要安裝 MCP SDK——只用標準庫、PyYAML 與 markdown-it-py。
 
 **目錄**
 
@@ -64,7 +64,7 @@ seed-mcp --root ./my-pack --checkout ~/the-seed
 python3 scripts/test_seed_mcp.py
 ```
 
-需要 Python 3.11+ 與 PyYAML。
+需要 Python 3.11+、PyYAML 與 markdown-it-py 4.3 以上（`pip install pyyaml "markdown-it-py>=4.3,<5"`）。
 
 - Linux 與 macOS 用 POSIX 的檔案描述符相對操作：`dir_fd=`（`open`、`stat`、`mkdir`、`unlink`、`rmdir`——runtime 讀世界包、伺服器建立與清除私有暫存目錄都靠它）、不跟隨符號連結的 `stat`、對目錄描述符的 `os.scandir()`，與 `O_NOFOLLOW`、`O_NONBLOCK`、`O_DIRECTORY`、`O_NOCTTY`、`O_CLOEXEC` 這五個旗標。
 - Windows 用 `theseed.fs` 的 **windows 後端**：根目錄以 handle 開啟一次，其下每一層都相對於上一層的 handle 開啟（`NtCreateFile` 的 `RootDirectory`），開的是 reparse point 本身而不是它指向的地方，符號連結、junction、掛載點等任何 reparse point 一律拒收；名稱照 Windows 的規則檢查（`CON`、`NUL.md` 這類裝置名、`:` 的替代資料流、結尾的點或空白都拒收）。
@@ -264,13 +264,15 @@ JSON-RPC 2.0 規定讀不出 id 的錯誤（解析錯誤、無效請求、請求
 
 成功、驗證失敗、丟錯、呼叫中途收到 `SIGTERM`、`SIGHUP`（終端機或父行程關閉時送的）或 `SIGINT`（Ctrl+C；Windows 上另有 Ctrl+Break）都會在呼叫結束時刪除。
 
+Windows 的已知限制：伺服器閒置、正在等下一行時，Ctrl+Break 要等下一行進來或輸入關閉才生效。要結束它，關閉它的標準輸入（立即以 0 結束）或直接終止行程，MCP 客戶端用的就是這兩種。
+
 暫存目錄建不起來（`TMPDIR` 不存在、不可寫、不受信任，見下）是一般的工具錯誤，不是內部錯誤；建好之後才出的問題（寫入時磁碟滿或開啟的檔案太多、呼叫中目錄被移走或換掉、讀回時打不開）也一樣：呼叫端只收到同一則固定的「暫存目錄不可用」訊息，不含主機路徑，發生了什麼只寫在伺服器的 stderr，目錄照樣清掉。
 
 **這項保證有範圍**：目錄的建立與刪除這兩段期間，`SIGTERM`、`SIGHUP` 與 `SIGINT` 只被記下、等該段結束才生效（所以不會建到一半或刪到一半）；落在「刪除段開始前」那一瞬間的也一樣，伺服器接住後仍照常進入受保護段、刪完才把它再拋出；其餘時間收到會在下一個位元組碼邊界中斷呼叫，由 `finally` 清掉目錄。
 
 **不保證**：`SIGKILL`、斷電、作業系統層級的故障；以及檔案系統拒絕刪除的時候（會在 stderr 報告，目錄留在原地）。
 
-`SIGINT` 跟另外兩個一樣延後，結束碼 130；啟動時就被設成忽略 `SIGINT` 的伺服器（背景工作、自己處理 Ctrl+C 的上層程式）會照 Python 的慣例繼續忽略它。
+`SIGINT` 跟另外兩個一樣延後，結束碼 130；啟動時就被設成忽略的任何一個（背景工作的 `SIGINT`、`nohup` 的 `SIGHUP`、自己處理 Ctrl+C 的上層程式），伺服器都繼續忽略。
 
 - **暫存目錄的位置是明確選出來、而且要受信任的。** `TMPDIR` 有設（非空字串）就**只**用它：必須是絕對路徑，沒有「退而求其次」——設錯了就是一則工具錯誤——給呼叫端的是同一則固定的「暫存目錄不可用」訊息，不含主機路徑；點名 `TMPDIR` 與原因的完整診斷（有界）寫在伺服器的 stderr 給操作者——不會悄悄改用別處。
   - 沒設（或空字串）才依序試 `/tmp`、`/var/tmp`、`/usr/tmp`。**絕不會用目前工作目錄**（Python 的 `tempfile` 在所有候選都失敗時最後會退到那裡，所以本伺服器不用它）。

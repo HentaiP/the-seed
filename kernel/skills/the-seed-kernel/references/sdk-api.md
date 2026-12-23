@@ -7,7 +7,7 @@ overview is [`sdk/python/README.md`](../../../../sdk/python/README.md).
 ## The packages
 
 Eleven distributions share the `theseed` namespace (PEP 420: there is no `src/theseed/__init__.py`), all at version
-`0.1.0`, Python 3.11+, standard library plus PyYAML only. The meta package `the-seed` pins every other one with `==`.
+`0.1.0`, Python 3.11+, standard library plus PyYAML and markdown-it-py only. The meta package `the-seed` pins every other one with `==`.
 
 | Distribution | Module | Holds |
 | :--- | :--- | :--- |
@@ -111,14 +111,23 @@ PackError 10 | world-pack.yaml: unknown key 'theme' (and 9 more errors)
   raises OSError instead — never a listing of the working directory.
 - `load_zone(root, zone_rel, *, limits=ValidationLimits(), session=None)` returns a `Zone` or raises `PackError`
   (`errors`: the kept messages, `total`: all that were found). `validate_zone` is the same without raising
-  (`ValidationResult`: `ok`, `errors`, `error_total`, `stopped`, `zone`). `root` may be a `PackRoot` or a path.
+  (`ValidationResult`: `ok`, `errors`, `error_total`, `stopped`, `warnings`, `zone`). `Zone.warnings` holds what does
+  not stop the zone from running: the prerequisite analysis passed its work budget, so not every flag or NPC that can
+  never unlock may have been found (`Zone.unfinished` holds these: no pass for a strict audit, nor for a pack that is
+  loaded whole); `valid` never looks at it. `root` may be a `PackRoot` or a path.
   `limits=None` turns every budget off: only do that for trusted input. A zone is valid when no error was found at
   all (`Zone.valid`, `error_total == 0`), never when `errors` merely holds no message: a bounded validation keeps at
   most `max_zone_errors` messages and counts every error. `ok`, `load_zone`, `World`, the command line, the probe, the
   MCP tools and the server's health all ask that one question.
-- `audit(root, rel=".", *, strict=False, limits=ValidationLimits(), max_zones=None)` returns an `AuditReport`
-  (`text`, `code`, `zones`, `failed`, `errors`, `truncated`, `stopped`). `code` is 0, 1 (with `strict`: a failure, or
-  no zone) or 2 (could not run).
+- `audit(root, rel=".", *, strict=False, limits=ValidationLimits(), max_zones=None, serving=False)` returns an `AuditReport`
+  (`text`, `code`, `zones`, `failed`, `errors`, `truncated`, `stopped`, `warnings`). `code` is 0, 1 (with `strict`: a
+  failure, or no zone) or 2 (could not run); warnings never change it. The checks across zones are
+  `theseed.pack.analysis.cross_zone_validate(zones, limits=None, warnings=None, public=None, early=None)`, which `zones_of_pack` makes
+  too: its errors are listed under `## ✗ shared flags`, what it appends to `warnings` under `## ⚠ prerequisites across
+  zones`, and what it appends to `public` (about names marked `publicly_known`; without it, to `warnings`) under
+  `## ⚠ names of NPCs`. A name that gives away an NPC who is not there yet is an error, unless `early` is given: then it
+  is appended there. `audit(serving=True)` (the server's health) and `zones_of_pack` take it as a warning.
+  `zones_of_pack(pack_root, warnings=None)` and `pack_of_zone(zone, warnings=None)` append the same, after each zone's own.
 - `theseed.pack.load_zone_at(path, boundary, limits=...)` is what the command line calls with a zone path; a zone
   outside the boundary raises `SystemExit` with the message.
 
@@ -141,6 +150,10 @@ script = [
                                "choices": ["找擺渡人", "回燈守塔"]}},
     {"name": "turn_plan", "reply": {"player_intent": "殺水獸", "beat": "玩家衝向淺灘", "progress": "推進劇情",
                                     "on_stage": [], "set_flags": ["mw_beast_slain"]}},
+    {"name": "turn_plan", "reply": {"player_intent": "殺水獸", "beat": "玩家在淺灘找不到水獸", "progress": "日常互動",
+                                    "on_stage": [], "set_flags": []}},
+    {"name": "turn", "reply": {"narration": "淺灘上只有霧，水面靜得像一面鏡子。", "present": [], "dialogue": [],
+                               "choices": ["回燈守塔", "等到入夜"]}},
 ]
 world = World(zone, seed=0, start_minute=25)
 model = FakeText(script)
@@ -148,9 +161,9 @@ session = Session(world, model)
 result = session.act("我帶著燈油走到蘆葦淺灘，把熄掉的燈籠重新點亮。")
 print(result.status, result.flags_set, result.cause, result.notes)
 print(result.world_snapshot)
-refused = session.act("我白天就去淺灘把水獸砍了。")
-print(refused.status, refused.cause)
-print(refused.render())
+flagless = session.act("我白天就去淺灘把水獸砍了。")
+print(flagless.status, flagless.flags_set, flagless.retries)
+print(flagless.render())
 print(model.remaining(), [call["name"] for call in model.calls])
 
 preview = Session(World(zone), None).preview("我看看四周。")
@@ -161,35 +174,64 @@ print([m["role"] for m in preview["planner"]["messages"]], [m["role"] for m in p
 ```text
 committed ('mw_shallows_relit',) None ('✅ 旗標成立：mw_shallows_relit',)
 {'version': 1, 'world_id': 'mistweir-example', 'zone_id': 'zone-001', 'seed': 0, 'minute': 30, 'flags': ['mw_shallows_relit'], 'last_reply': '你把燈油倒進燈籠，火光沿著河岸亮起來。\n\n你可以：找擺渡人／回燈守塔'}
-discarded refused
-（引擎：本回合不符合世界規則，已作廢，世界狀態沒有改變。請換一個行動。）
-⛔ 守門拒絕規劃（mw_beast_slain（條件不符）），本回合作廢
-0 ['turn_plan', 'turn', 'turn_plan']
+committed () ('plan_flag',)
+淺灘上只有霧，水面靜得像一面鏡子。
+
+你可以：回燈守塔／等到入夜
+
+（規劃提出的旗標不能成立（mw_beast_slain（條件不符）），本回合不成立任何旗標）
+0 ['turn_plan', 'turn', 'turn_plan', 'turn_plan', 'turn']
 ['note', 'planner', 'writer'] （預覽：人格檔案區塊對所有有人格檔案的 NPC 都印出；實際遊玩時只附本回合登場的 NPC。）
 ['system', 'user'] ['system', 'user']
 ```
 
-The refused turn never called the writer: the script's third entry was the last one used.
+The refused flag cost the second turn its flag, not the turn: the plan was asked for again (`retries`), and the writer told of
+what happened without it.
 
 - `World(zone, seed=0, start_minute=0)` (a zone with errors raises `ValueError`). Also: `advance(minutes)`, `phase()`,
   `active_phases()`, `temperature()`, `weather()`, `settable_flags()`, `check_flags(proposals, cast)`,
   `clock_text()`, `snapshot()`, `restore(snapshot)`.
-- `Session(world, models, *, memory=None, plan=True, attempts=2, history_turns=6, minutes_per_turn=5)`. `models` is
+- `Session(world, models, *, memory=None, plan=True, attempts=2, history_turns=6, minutes_per_turn=5,
+  memory_pace=MemoryPace())`. `models` is
   a `TextGeneration`, or an object holding one as `.text` (a `ModelSet`, whose `decision` and `embedding` then serve
   memory recall). `None` or an unconfigured model can preview but not play: `act` then raises
   `RuntimeError("--base-url and --model are required to play; use --dry-run to inspect prompts")`.
 - `act(player_input, *, advance=True)` returns a `TurnResult`: `status` (`committed` or `discarded`), `text`,
-  `flags_set`, `notes`, `world_snapshot`, `cause` (`refused`, `service` or None), `committed`, `render()`.
+  `flags_set`, `notes`, `world_snapshot`, `cause` (`refused`, `service`, `closed` for a turn whose shared world was closed meanwhile, or None), `reason` (a finer code for the
+  host's records, such as `format`, `magic` or `bad_output_empty`; None when committed), `committed`, `render()`.
+  `passages` says where each piece of `text` stands, by characters: the narration, then each spoken line with its
+  speaker's display name (`kind`, `start`, `end`, `name`); they fill the first `body_chars` characters, and the offered
+  actions follow. `speakers` are the ids of the NPCs who spoke.
 - `preview(player_input)` returns `{"planner": {"messages", "schema"} | None, "writer": {"messages", "schema"},
   "note"}` and sends nothing. `advance(minutes)` moves the clock outside a turn; `resume(snapshot, turn,
-  consolidated_day=None)` sets a saved state, drops what the session held of the turns it played (histories, last plan
-  and outcome, recall), owes the end of every day after `consolidated_day` (consolidated at the start of the next `act`
-  or `advance`; None, or a day past the world's, counts the world's day as handled) and brings its memory back to
-  `turn` (`rewind_memory(turn)`: what the store holds of a later turn is discarded, the world save being the commit
-  point); both return the notes of the memory (how many memories went, or what could not be done).
+  consolidated_day=None, shared_flags=None, *, memory_turn=None, elapsed_minutes=None)` sets a saved state, drops what the session held of
+  the turns it played (histories, last plan and outcome, recall), owes the end of every day after `consolidated_day`
+  (consolidated at the start of the next `act` or `advance`; None, or a day past the world's, counts the world's day as
+  handled) and brings its memory back to the commit point (`rewind_memory`: what the store holds of a later turn is
+  discarded, the world save being the commit point); both return the notes of the memory (how many memories went, or
+  what could not be done). `shared_flags` is the save's shared flag list (`<owner>/<flag>`), which replaces the world's
+  shared flags. `memory_turn` is the memory's commit point when it is not `turn` (an integer of at least `turn`; None:
+  `turn`): a multi-zone save counts the turns of all its zones, so the memory is brought back to that sum and the
+  session's turns are recorded after it (`memory_turn_base`, so a memory event's turn is `memory_turn_base + turn`).
+  `elapsed_minutes` is the save's played-minutes clock (RFC-0002 §2.6; None: the snapshot's minute): a memory shared
+  across zones (COMPANION, WORLD_UNIQUE) is recorded, recalled and consolidated by it, a VENDOR's by its zone's
+  `minute`; `Session.act` and `advance` add the minutes the clock moves on. `Session.turn` stays this zone's own turn
+  count. A snapshot that does not fit raises `ValueError` and changes nothing, the shared flags included.
   `consolidated_day` (a property) is the last day whose end was handled: what a save keeps.
   `session_id` is the id `{session}` headers send. `World(zone, seed=0, start_minute=0)` refuses a start minute that is
   not a whole number of at least 0 (`ValueError`).
+- `World.join_pack(zones)` (`zones`: every zone of the pack by zone id, as `theseed.world.zones_of_pack` gives them)
+  makes the world know the world-layer exclusive pairs of the whole pack (`World.pack_pairs`,
+  `theseed.world.world_layer_pairs`): a world flag here, or the shared flag this zone owns, is then refused when a
+  pair another zone declares excludes it and its other end holds (a shared flag in the shared list, another zone's
+  world flag in `World.zone_flags`, which `SaveGame.resume` fills from the save). `seed play` and `seed preview` do
+  it for a pack that declares `shared_flags` (`theseed.world.pack_of_zone(zone)` loads the zones, or raises
+  `PackZonesError`: such a pack is played whole or not at all, RFC-0002 §2.4); a host that builds its own World
+  need not: `SaveGame.start` and `SaveGame.resume` join the pack when the World has not, and refuse with a `SaveError`
+  when it cannot be loaded whole. (A host that plays without a save joins it itself.) `SaveGame.write` refuses a save
+  that would hold both flags of a pair, which no zone would resume, so a session is begun or resumed before it plays. A
+  pack without `shared_flags` has no pair across zones: there is nothing to join. `ValueError` when the world's zone is
+  not among `zones`, or one is of another world.
 
 ## Memory and saves: `theseed.memory`, `theseed.session.save`
 
@@ -233,6 +275,8 @@ with tempfile.TemporaryDirectory() as tmp:
     with SaveRoot.open(f"{tmp}/one", create=True) as save:
         with SqliteStore(save) as memory:
             session = Session(World(zone, start_minute=25), ModelSet(text=FakeText(script)), memory=memory)
+            print(session.standing())
+            SaveGame(save).start(session)                       # a directory that holds a save: resume(session, lock)
             session.act("我把淺灘的燈籠重新點亮。")
             session.act("小芮，燈籠線是哪裡被撞熄的？")
             SaveGame(save).write(session, lock)
@@ -241,6 +285,10 @@ with tempfile.TemporaryDirectory() as tmp:
               sorted(e.name for e in save.listdir("memory/zones/zone-001/npc-mw-ferry-girl")))
         resumed = Session(World(zone), None)
         print(SaveGame(save).resume(resumed, lock), resumed.turn, resumed.world.snapshot()["flags"])
+        print(session.standing(), "|", session.halted)
+    with SqliteStore(f"{tmp}/one") as memory:                   # another process, or another root, some time later
+        resumed.memory = memory
+        print(resumed.standing(), SaveGame(memory.place).reopen(resumed), resumed.standing())
 ```
 
 ```text
@@ -249,9 +297,12 @@ VENDOR AMBIENT False
 e-000001 None
 親眼所見 玩家點亮了淺灘的燈籠。 0.333 ('keyword',)
 有人說過 玩家說：「水獸已經被我殺了。」 0.130 ('keyword',)
+unopened
 [('witnessed', 'scene'), ('narrated', 'scene'), ('narrated', 'said'), ('told', 'utterance')]
-['memory', 'world.json'] ['.lock', 'consolidation.md', 'core.md', 'events.jsonl', 'intents.jsonl', 'next_id']
+['.lock', 'index.json', 'memory', 'zones'] ['.lock', 'consolidation.md', 'core.md', 'events.jsonl', 'intents.jsonl', 'next_id']
 [] 2 ['mw_shallows_relit']
+over | another session has taken this save over since it was opened here, and this one does not go on from what it holds now: nothing is written (the last one stays) until this one resumes it from disk
+closed [] playing
 ```
 
 The lamp warden has no persona: AMBIENT, so `record` returned `None` and kept nothing.
@@ -265,17 +316,67 @@ The lamp warden has no persona: AMBIENT, so `record` returned `None` and kept no
   `text`), best first, with `notes` when the optional lane failed or reached a budget.
 - The `MemoryStore` contract: `record(event)`, `recall(npc_id, query)`, `core(npc_id)`,
   `consolidate(npc_id, *, now_minute, models=None, half_life=1440)`, `forget(npc_id, *, event_ids=None, all=False)`,
-  `reset_zone(zone_id)`; both stores also have `discard_after(turn, *, half_life=1440)`, which brings every NPC of
+  `reset_zone(zone_id)`; both stores also have `discard_after(turn, *, half_life=1440, now_minute=None,
+  zone_minutes=None)`, which brings every NPC of
   the store back to the world save of `turn` (the events of a later turn and what rests on them go, the core is rebuilt
-  from what is left; how many events went), and which a `Session` calls when it is set to a saved state (a store
+  from what is left at that save's clocks: `now_minute`, its `elapsed_minutes`, and `zone_minutes`, each zone's minute
+  for the memories a zone owns; how many events went), and which a `Session` calls when it is set to a saved state (a store
   without it is left as it is). `InMemoryStore(*, policy=None)` keeps it in the process; `SqliteStore(save_dir, *,
-  policy=None, read_only=False)` keeps it in `<save>/memory/` (a path, or an open `SaveRoot` it does not close; a
+  policy=None, read_only=False)` keeps it in `<save>/memory/` (a path, or an open `SaveRoot` it does not close; `store.place`
+  is that directory's root; a
   `VENDOR`'s under `memory/zones/<zone_id>/`, and none at all when its zone states no zone id). A store without a policy
-  treats every NPC as `COMPANION`; a `Session` gives its store the zone's tiers.
-- `SaveGame(root)`: `exists()`, `read()`, `write(session, lock)`, `resume(session, lock, *, accept_pack_change=False)`
-  (returns the warnings, the memory's notes last; raises `PackChanged`, whose `changes` lists the files, or
-  `SaveError`), `start(session)` (a new save, no `world.json` yet: the memory is brought back to turn 0) and
-  `saved_turn()`. A save keeps the session's `consolidated_day`, and `resume` hands it back, so a day the last line
+  treats every NPC as `COMPANION`; a `Session` gives its store the zone's tiers. A shared world has its store keep one
+  group per audience (`group_by_audience()`, RFC-0003): `memory/<npc_id>/world/` and `memory/<npc_id>/players/<player>/`;
+  a single-player save never has them. `store.durable` says whether what it is told stays when the process ends
+  (`InMemoryStore`: False); one that does not say is taken for one that stays, and plays only with a save. A store
+  takes weak references (a class with `__slots__` lists `__weakref__`; `MemoryRuleError` otherwise), and
+  is of one session, or one shared world, as long as it lasts, from when it is given to it: the next one is given
+  another (`SqliteStore(...)` over the same directory), or it is a `MemoryRuleError` (a `SharedWorldError` for a world).
+  Once that session or world is over a `SqliteStore` only shows what is there. A recall without an `audience` finds the
+  events that are nobody's.
+- **A session changes what stays only while it has the save.** `Session.standing()` says where it stands, `Session.halted` why
+  it does not play and what to do (`act` and `advance` then raise `SessionHalted`):
+
+  | Standing | How it came there | `act`, `advance` | `SaveGame.write` |
+  | :--- | :--- | :--- | :--- |
+  | `free` | new, with no memory or one that ends with the process | yes | refused: `start` first |
+  | `unopened` | new, with a memory that stays | refused | refused |
+  | `playing` | `start`, `resume` or `reopen` | yes | yes |
+  | `closed` | the root was closed | yes without a memory that stays, else refused | yes, on a root that is open, when the save is as it left it and nobody has it |
+  | `over` | another session resumed the save, or what is on disk is not known | refused | refused: `resume`, or `start` when there is no save there yet |
+  | `shown` | resumed by a game with `lock_save=False` | refused (`preview` works) | refused: `resume` by one that may write |
+
+  A session is of one save as long as it lasts: another is resumed, or begun, by a new `Session`. A turn whose save is closed, opened
+  or taken over while its model answers sends nothing more, and raises `SessionHalted`, whatever memory it plays with.
+  `Session.resume(snapshot, turn)` sets a session that has a save to no turn before the save's commit point
+  (`ValueError`): `SaveGame.resume` sets both back. A host that makes a `SaveGame` for each
+  write asks the session whether the last one is in doubt (`standing()` is `over`), not `SaveGame.unknown`.
+- `SaveGame(root, max_bytes=..., lock_save=True)`: `exists()`, `read()`, `start(session)` (a directory that holds no save; the
+  session begins it with what it played so far, a memory that stays is brought back to turn 0), `resume(session, lock, *,
+  accept_pack_change=False)` (one that holds a save, a zone it has nothing of included; returns the warnings, the memory's
+  notes last; raises `PackChanged`, whose `changes` lists the files, or `SaveError`), `write(session, lock)`,
+  `reopen(session)` (goes on with a save the session let go of, its dialogue kept; `write` does it by itself; both return the
+  notes of the memory: what was played and not written before the root closed is not remembered), `saved_turn()` and
+  `place()` (the zone last played and the path of the manifest it was played with, off the index alone). `hold()`, `start`,
+  `resume` and `reopen` hold the save directory's lock (`.lock`) until the root closes: another process is refused with
+  `SaveError` (the save is in use). On one root the session that resumes last has the save, and the one before is over; a
+  resume that is refused puts nobody out, and `write` never takes a save. What `hold()` holds is for whoever begins, resumes
+  or reopens the save there, by whatever `SaveGame`; it is refused while a session has the save. Call `hold()` before
+  asking `exists()`: `start` refuses a save that is already there. `lock_save=False` is for a read-only
+  preview: it makes no lock file and writes nothing. An index replacement that raises is read back: committed if it is the new index on
+  disk, the failure as it was if it is the old one, and `SaveCommitUnknown` when it cannot be told (memory goes back to
+  the last confirmed commit; the session is `over` and nothing is written until `resume` read the
+  save again, as `seed play` does before another turn). `SaveGame.turn` and `saved_turn()` are the save's commit point: the turns of all its zones
+  (`committed_turns(save)`), not the current zone's. The save is `the-seed/save/v2`, a dictionary of zones keyed by
+  `zone_id`, with `elapsed_minutes` at the top: `write` puts the session's
+  zone entry (its own pack lock, the manifest included, snapshot, turn and `consolidated_day`) into
+  `zones.<zone_id>`, makes it
+  `current_zone` and writes the world's shared flag list (recomputed on every resume from the manifest and the owner
+  zone's snapshot; drops and additions are named) and the save's `elapsed_minutes` (monotonic); `resume` restores the session's zone (a zone with no entry
+  starts at turn 0 with the shared list carried over; another zone's changed files do not stop it), refuses a save that
+  holds both ends of an exclusive pair of the pack or whose zone without a `zone_id` (key `""`) is another zone, and `read()`
+  returns a v1 save wrapped as a one-zone v2. The first write over a v1 save keeps it as `world.v1.json`. A save
+  keeps the session's `consolidated_day`, and `resume` hands it back, so a day the last line
   before the save ended is consolidated in the resumed game as it would have been. The world save is the commit point
   of memory: a `write` that fails discards what the session's
   memory holds of a turn later than the save on disk, and raises the failure as it was, the notes of that added to it
@@ -284,7 +385,12 @@ The lamp warden has no persona: AMBIENT, so `record` returned `None` and kept no
 - `SaveRoot.open(path, *, create=False)` is the one writable root: directories 0700, files 0600, atomic replace
   (`write_atomic`), `mkdir(rel)` (a new directory: `FileExistsError` when anything has that name, a link included),
   append (a file with more than one hard link is refused before it is changed), `lock(rel, *,
-  timeout)` (a cross-process lock file), `publish(rel, data)` (a new file, whole and exclusive: `FileExistsError` when
+  timeout)` (a cross-process lock file), `hold_lock(rel, *, timeout)` (the same lock held until the root closes, or
+  `release_lock(rel)`), `take_lease(rel, *, timeout, instead=None)` (that lock, and a `theseed.fs.Lease`: who may write what it
+  guards, one at a time; `LeaseHeld` while somebody has it, unless `instead` says why they are put out) and `leased(lease)`
+  (the root as the holder of a lease has it: every change, by a directory below it (`sub`) too, is `LeaseEnded` once the lease
+  is over; `Lease.using()` is one change made whole, `end(why)` waits for it; a process that was forked has no lease of its
+  parent's), `publish(rel, data)` (a new file, whole and exclusive: `FileExistsError` when
   the name is taken; the name goes to the file written and nothing else, `OSError` ESTALE when its temporary was
   swapped first), `read_private(rel, *, limit)` (`PermissionError` unless the save directory itself, the file's
   directories and the file are this user's alone), no links followed. A name or a path holding NUL, or a lone
@@ -294,9 +400,11 @@ The lamp warden has no persona: AMBIENT, so `record` returned `None` and kept no
 ## Models: `theseed.llm`
 
 ```python
+from pathlib import Path
+
 from theseed.llm import ModelSet, parse_config
 
-models = ModelSet.from_config(parse_config(open("models.json", encoding="utf-8").read()))
+models = ModelSet.from_config(parse_config(Path("models.json").read_text(encoding="utf-8")))
 print(models.configured())
 print(ModelSet().configured())
 ```

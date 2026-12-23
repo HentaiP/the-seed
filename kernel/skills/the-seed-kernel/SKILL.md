@@ -20,7 +20,7 @@ short, a reference file is long: see [the index](#references).
 The Seed is an open world kernel: a **world pack** (a YAML manifest plus zones, each with an environment, NPC cards,
 quests and optional personas) is validated strictly, then a deterministic **engine** owns time, weather, world flags
 and who may appear, while language models only plan and narrate inside JSON schemas it writes. The Python SDK
-(`sdk/python/`, eleven packages in the `theseed` namespace, standard library plus PyYAML, Python 3.11+) also gives
+(`sdk/python/`, eleven packages in the `theseed` namespace, standard library plus PyYAML and markdown-it-py, Python 3.11+) also gives
 coding agents an offline **MCP server**, ships **seed-server** (the same tools over HTTP, in Docker), keeps **NPC memory**
 in **saves**, and samples whether NPCs keep their knowledge limits with a **knowledge-boundary probe**.
 
@@ -29,7 +29,7 @@ in **saves**, and samples whether NPCs keep their knowledge limits with a **know
 | 1 | **The engine holds the state.** | Clock, phases, temperature, seeded weather, flags, who may appear and what memory records are computed by `theseed.world` and `theseed.session`. | Never write content that expects a model to set a flag, move time or change the weather; put it in `flag_rules`, `cycles` or `appears_when`. Never let a model's reply write state directly. |
 | 2 | **Models only narrate and judge.** | Planner, writer, probe judge and decisions return proposals in a schema; the gatekeeper checks them. | A persona or prompt line cannot grant a power. To make something possible, add a rule the engine checks. |
 | 3 | **The engine lists the candidates.** | Speakers, `on_stage`, `set_flags` and decision answers are enums of what is legal now; an answer off the list is refused. | A flag that cannot be set now is not even offered. New code that lets a model choose lists the options first. |
-| 4 | **Flag violations are never retried.** | A refused flag or cast discards the whole turn; only format, prose and transport problems are retried (two attempts per model call). | A flag that "never sets" is a rule problem (phase, prerequisite, `npc_present`), not bad luck. Never add retries around a gate refusal. |
+| 4 | **A refused flag gets no second chance.** | The planner's refused flag costs the turn its flag, not the turn: the plan is made again, told only that none can be established, and whatever it proposes then sets nothing. A flag the writer proposes discards the whole turn at once. Someone on stage who may not appear, like a format, prose or transport problem, is retried and discards the turn at the last attempt (two attempts per model call). | A flag that "never sets" is a rule problem (phase, prerequisite, `npc_present`), not bad luck. Never add retries around a gate refusal. |
 | 5 | **Unconfigured still runs.** | Each of the five capabilities has a stand-in; `validate`, `audit`, `preview`, `probe --dry-run` and the MCP server need no model; memory off sends exactly the old requests. | A missing model turns a feature off, never crashes. New capabilities need an Unconfigured stand-in and a Fake. |
 | 6 | **Validate first; reject the whole zone, listing every error.** | One error and nothing runs; all errors are listed (bounded); nothing is guessed or half-accepted. | Fix every listed error, then validate again. Do not look for a way to "run it anyway". |
 | 7 | **No special cases.** | No branch on a pack's, NPC's or model's name; model names are opaque strings. | Behaviour lives in data or in a shared mechanism. `if npc_id == ...` is always the wrong fix. |
@@ -57,7 +57,7 @@ in **saves**, and samples whether NPCs keep their knowledge limits with a **know
 
 ## 3. Install
 
-Python 3.11 or newer; the only third-party package is PyYAML. Docker is needed for the server image only.
+Python 3.11 or newer; the only third-party packages are PyYAML and markdown-it-py (4.3 or newer; with mdurl, which it needs). Docker is needed for the server image only.
 
 ```bash
 python3 -m venv .venv && . .venv/bin/activate
@@ -196,7 +196,9 @@ or persona, run again: [personas-and-probe.md](references/personas-and-probe.md)
   (the probe asks about each one and fails an NPC that refuses) and `does_not_know` items the NPC can plausibly lack.
 - **Flags are rules.** Declare each flag in a quest (`world_flag.<name> = true` or a `flag_rules` key); express "when"
   with `phases`, "after what" with `requires_flags`, "not both" with `excludes_flags`, "only with this person" with
-  `npc_present`. The `trigger` text is what the planner reads to decide whether the action earned the flag.
+  `npc_present`. The `trigger` text is what the planner reads to decide whether the action earned the flag. A flag
+  that other zones read is listed in `world-pack.yaml`'s `shared_flags` with its owner zone: only the owner zone may
+  set it, and another zone reads it as `<zone_id>/<flag>` in `requires_flags`/`excludes_flags`.
 - **No hidden characters.** Files under `npcs/` and `personas/` refuse invisible format characters (zero-width, bidi
   controls, ...; U+200C and U+200D excepted), raw or as YAML escapes; every YAML file refuses unpaired surrogates,
   anchors, aliases and duplicate keys.
@@ -212,7 +214,7 @@ or persona, run again: [personas-and-probe.md](references/personas-and-probe.md)
 - **One HTTP client.** Model traffic goes through `theseed.llm.client.Endpoint` only: configured endpoint, no
   redirects, no environment proxies, keys from `SEED_*` variables, `User-Agent: the-seed/<version>`, reserved headers
   refused, failures reported as category and status. Never log a header value, a key or a URL with credentials.
-- **Standard library and PyYAML only** for the SDK (the one optional extra is `theseed-nexus[sign]`, `cryptography`,
+- **Standard library, PyYAML and markdown-it-py only** for the SDK (the one optional extra is `theseed-nexus[sign]`, `cryptography`,
   for Seed Nexus signatures; without it signing fails closed); the server adds nothing either. One version for every package.
 - **Golden turns:** `python tests/golden/run_golden.py` must report `10 of 10 scenarios identical`. Update fixtures
   (`--update`) only for an intended change of behaviour, in the same commit, saying why; the memory-off scenarios are
@@ -236,7 +238,8 @@ or persona, run again: [personas-and-probe.md](references/personas-and-probe.md)
 | the same with `URLError (ConnectionRefusedError)` or `TimeoutError` | nothing is listening, or it is too slow | start the endpoint; check the port and path (`/v1` gets `/chat/completions` appended) |
 | `seed play: error: base URL may not carry user:password@ credentials or a #fragment (the value is not echoed)` | credentials in the URL | put the key in `SEED_LLM_API_KEY` |
 | `seed play: error: --base-url sends the text requests to a host the models file does not give them; ...` (or `SEED_LLM_BASE_URL sends ...`) | with a models file, a capability's requests would go to a host the file does not give it, where neither the file's key nor its headers may go | `--api-key-env SEED_<NAME>` naming the key for that host, or give the host in the models file ([models.md](references/models.md)) |
-| `（引擎：本回合不符合世界規則，已作廢，世界狀態沒有改變。請換一個行動。）` with `⛔ 守門拒絕規劃（<flag>（條件不符）），本回合作廢` | the gatekeeper refused a flag or the cast | a rule says no: phase, prerequisite, exclusion, `npc_present`, `appears_when`; try another action, or fix the rule |
+| `（引擎：本回合不符合世界規則，已作廢，世界狀態沒有改變。請換一個行動。）` with `⛔ 守門拒絕規劃（安排了不得登場的人物），本回合作廢` | the gatekeeper refused the cast | someone may not appear yet (`appears_when`), or is no NPC of the zone; try another action, or fix the card |
+| a turn that goes on with `（規劃提出的旗標不能成立（<flag>（條件不符）），本回合不成立任何旗標）` | the planner proposed a flag the rules refuse; the turn is played without any | a rule says no: phase, prerequisite, exclusion, `npc_present`; try another action, or fix the rule |
 | `<file>: cannot be read (symlinks are refused)` on Windows for a file that is no link | every reparse point is refused: OneDrive placeholders, deduplicated files | keep packs and saves outside folders OneDrive manages (for example `C:\path\to\packs`) |
 | lines `System.Management.Automation.RemoteException` among docker's output (older `run_windows.ps1`) | Windows PowerShell 5.1 turned blank stderr lines into error records | current `run_windows.ps1` prints their text and drops blank lines; update the checkout |
 | `run_linux.sh: these mount sources are missing; nothing was started:` | a Docker mount directory does not exist | create the three directories first |
@@ -257,7 +260,7 @@ or persona, run again: [personas-and-probe.md](references/personas-and-probe.md)
 | [references/engine-turns.md](references/engine-turns.md) | planner, gatekeeper, writer, commit; what voids a turn and what retries; flags, `appears_when`, `npc_present`, cycles; `--no-plan`; `seed preview`; in-game commands; golden turns |
 | [references/personas-and-probe.md](references/personas-and-probe.md) | the persona layer (frontmatter, sections, anchor table) and the boundary probe (kinds, prechecks, judge, evidence rule, verdicts, reports) |
 | [references/models.md](references/models.md) | the five capabilities, Unconfigured and Fake, the OpenAI-compatible text endpoint, keys, network rules, User-Agent, headers and `{session}`, the models file, decisions (typed questions), embeddings (base or whole URL), speech and transcription |
-| [references/memory-and-saves.md](references/memory-and-saves.md) | tiers, origins, what is recorded, recall lanes, consolidation, the save directory, `world.json`, the pack lock, `--save`, `--memory`, `--accept-pack-change`, preview with memory |
+| [references/memory-and-saves.md](references/memory-and-saves.md) | tiers, origins, what is recorded, recall lanes, consolidation, the save directory, `index.json` and the zone files, the pack lock, `--save`, `--memory`, `--accept-pack-change`, preview with memory |
 | [references/mcp.md](references/mcp.md) | `seed-mcp`: the protocol, the eight tools with their input schemas, requests and responses from a real session, limits, `--root`, `--checkout` |
 | [references/server-and-docker.md](references/server-and-docker.md) | `seed-server` routes, token, limits, health, `check_server.py`; the image, compose mounts, the three run scripts (start, stop, data protection), PowerShell 5.1 |
 | [references/sdk-api.md](references/sdk-api.md) | the package map and dependency rules; Python examples (`PackRoot`, `load_zone`, `validate_zone`, `audit`, `World`, `Session.act`, `Session.preview`, `ModelSet`, memory stores, saves) with their real output |
