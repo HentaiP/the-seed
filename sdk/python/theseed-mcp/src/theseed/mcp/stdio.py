@@ -41,7 +41,7 @@ from .termination import TerminationSignal
 from .tools import (INSTRUCTIONS, MAX_ECHO_CHARS, MAX_RESULT_BYTES, SeedTools, StartupError, clip_chars)
 
 SERVER_NAME = "the-seed"
-SERVER_VERSION = "0.1.0"   # the packages' version
+SERVER_VERSION = "0.2.0"   # the packages' version
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
 DEFAULT_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
 BATCH_PROTOCOL_VERSION = "2025-03-26"        # requires receivers to accept JSON-RPC batches

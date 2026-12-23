@@ -25,7 +25,7 @@ Live snapshot: HEAD d1a7725 (2026-12-22) · 1 GitHub star · 11 Python SDK packa
 - [Autonomous World Kernel Spec](https://github.com/waterdolphinkiller/the-seed/blob/main/kernel/KERNEL_SPEC.md): Five-sense physics bus, dynamic ecology equilibrium, telegraphed combat frames, and NPC knowledge boundaries.
 - [Seed Nexus Protocol v1.0](https://github.com/waterdolphinkiller/the-seed/blob/main/nexus/NEXUS_PROTOCOL.md): Five conversion laws, proficiency mapping (0–1000), currency/item vaulting, and SHA-256 integrity_hash packets.
 - [Core Mechanics Spec](https://github.com/waterdolphinkiller/the-seed/blob/main/systems/CORE_MECHANICS_SPEC.md): Lv.1–100 EXP/HP/DEF formulas, Pre-Motion / Active / Recovery frame protocol, Just Parry, Switch relay.
-- [Python SDK README](https://github.com/waterdolphinkiller/the-seed/blob/main/sdk/python/README.md): 11 PEP 420 theseed packages (Python 3.11+, stdlib + PyYAML only) with descriptor-pinned anti-symlink IO.
+- [Python SDK README](https://github.com/waterdolphinkiller/the-seed/blob/main/sdk/python/README.md): 11 PEP 420 theseed packages (Python 3.11+, stdlib + PyYAML + markdown-it-py only) with descriptor-pinned anti-symlink IO.
 - [SDK Invariants](https://github.com/waterdolphinkiller/the-seed/blob/main/sdk/python/INVARIANTS.md): Every engine choke point and the table-driven test suite that enforces it.
 - [Docker Server README](https://github.com/waterdolphinkiller/the-seed/blob/main/server/README.md): seed-server MCP over HTTP with Linux, macOS, and Windows launchers.
 - [AI Agent Kernel Skill](https://github.com/waterdolphinkiller/the-seed/blob/main/kernel/skills/the-seed-kernel/SKILL.md): Agent skill guide plus 10 reference specs verified by test_skill_docs.py.

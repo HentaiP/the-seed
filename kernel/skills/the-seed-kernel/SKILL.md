@@ -10,7 +10,7 @@ the MCP and HTTP servers, model endpoints, NPC memory and saves, and the knowled
 `systems/`, `engine/web3d/`, `nexus/` — are still being built by the community; each is meant to get its own skill
 beside it when it is ready (one skill per layer, owned by that layer).
 
-This skill describes The Seed SDK as the code at version 0.1.0 behaves (`the-seed/0.1.0`). Every command shown here
+This skill describes The Seed SDK as the code at version 0.2.0 behaves (`the-seed/0.2.0`). Every command shown here
 was run, every output quoted was printed by such a run (against local stand-ins where a model would be needed), and
 every validation message is checked against the source by `sdk/python/tests/test_skill_docs.py`. Where this page is
 short, a reference file is long: see [the index](#references).
@@ -75,7 +75,7 @@ sdk/python/check_install.sh python3            # the install check, in fresh env
   ```bash
   python -m pip install -e sdk/python/theseed-core -e sdk/python/theseed-fs -e sdk/python/theseed-pack
   ```
-- The meta package `the-seed` depends on every package at `==0.1.0`. A regular (non-editable) install builds wheels
+- The meta package `the-seed` depends on every package at `==0.2.0`. A regular (non-editable) install builds wheels
   from the local paths first and gives pip those files, as `sdk/python/check_install.sh` does (asked for `the-seed` by
   name, pip may take a distribution of that name from the package index instead); such an install, outside a
   checkout, has no templates to serve, so start `seed-mcp` with `--checkout /path/to/the-seed`.

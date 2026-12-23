@@ -1,6 +1,6 @@
 # The Seed server image: seed-server (MCP over HTTP) and the SDK packages it uses, built from this repository.
 #
-#   docker build -f server/Dockerfile -t the-seed/seed-server:0.1.0 .          (from the repository root)
+#   docker build -f server/Dockerfile -t the-seed/seed-server:0.2.0 .          (from the repository root)
 #
 # The base is pinned by the digest of the multi-platform index of python:3.11-slim (amd64 and arm64 alike). Our own
 # code comes from the build context only (server/Dockerfile.dockerignore lets in nothing else). From PyPI come only
@@ -45,7 +45,7 @@ COPY AI_COLLABORATION.md LICENSE /checkout/
 FROM python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34
 LABEL org.opencontainers.image.title="seed-server" \
       org.opencontainers.image.description="The Seed server: MCP over HTTP for one trusted world-pack root" \
-      org.opencontainers.image.version="0.1.0" \
+      org.opencontainers.image.version="0.2.0" \
       org.opencontainers.image.licenses="MIT"
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_CACHE_DIR=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 RUN --mount=type=bind,from=build,source=/wheels,target=/wheels \

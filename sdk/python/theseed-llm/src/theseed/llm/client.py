@@ -47,7 +47,7 @@ from .replies import MAX_RESPONSE_DEPTH, REPEATED_KEY, _pairs_hook, check_decode
 from .usage import watched
 
 #: The SDK's version: every package of it has this one (a test holds it to their pyproject.toml files).
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 #: What a request says it is unless `user_agent` says otherwise. Never the HTTP library's default: some services refuse it.
 USER_AGENT = f"the-seed/{VERSION}"
 MAX_USER_AGENT = 256

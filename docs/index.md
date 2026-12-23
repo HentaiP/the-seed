@@ -8,8 +8,9 @@
 - **快照**: `d1a7725` (2026-12-22) · 1 stars · 11 SDK 套件 · 2 個生態世界
 
 ## 前沿核心技術
-1. **11 套件跨平台 Python SDK（`theseed`）**: Python 3.11+、零重框架依賴（標準庫 + PyYAML）、`O_NOFOLLOW` / Windows handle 釘選安全 I/O、嚴格拒絕重複鍵的單一 JSON 解碼器與 `INVARIANTS.md` 測試鎖定。
+1. **11 套件跨平台 Python SDK（`theseed`）**: Python 3.11+、零重框架依賴（標準庫 + PyYAML + markdown-it-py）、`O_NOFOLLOW` / Windows handle 釘選安全 I/O、嚴格拒絕重複鍵的單一 JSON 解碼器與 `INVARIANTS.md` 測試鎖定。
 2. **MCP 與 Docker 伺服器**: 唯讀／驗證導向的離線 JSON-RPC 2.0 stdio 伺服器 `seed-mcp`（`scaffold_zone` 僅回傳內容、`validate_zone_files` 僅在私有暫存目錄驗證後清除，伺服器端不寫檔；通過後由代理自行寫入），以及支援 HTTP 的 `seed-server` Docker 映像（Linux / macOS / Windows 啟動腳本）。
+   - 多人共用世界的玩家 API（`/play/v1`，`seed-server` 提供，預設關閉）、GM 後台 [`server/gm-console`](https://github.com/waterdolphinkiller/the-seed/tree/main/server/gm-console)、網頁文字版 [`clients/web`](https://github.com/waterdolphinkiller/the-seed/tree/main/clients/web)、3D 場景的橋接 [`clients/bridge3d`](https://github.com/waterdolphinkiller/the-seed/tree/main/clients/bridge3d) 與外殼頁 [`clients/shell`](https://github.com/waterdolphinkiller/the-seed/tree/main/clients/shell)。
 3. **Web3D PBR 執行時**: Meshopt `.glb` 即時 GPU 9 骨骼自動綁骨、世界空間反重複風化＋接觸陰影 Shader、閒置 0% CPU/GPU 多邊形消散特效，以及零依賴五感潛行登入過場（`dive-login.js`）。
 4. **五感物理總線與預判戰鬥**: `sensory-bus.schema.yaml`（視/聽/觸溫/嗅/味五感參數）、`180–450 ms` 前搖動作幀數、`Just Parry` 與 `Switch` 輪換機制。
 5. **Seed Nexus Protocol v1.0**: 跨世界熟練度（0–1000）無損映射、貨幣與專屬裝備安全封存、SHA-256 `integrity_hash` 往復校驗。

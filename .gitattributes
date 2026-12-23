@@ -1,2 +1,4 @@
+# The same bytes on every system: a pack's fingerprint, the shell scripts and the tests that compare files need them
+* text=auto eol=lf
 # What main printed, byte for byte: never converted at checkout
 tests/compat/main/** -text

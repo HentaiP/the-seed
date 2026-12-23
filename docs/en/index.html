@@ -85,7 +85,7 @@
         "name": "The Seed",
         "codeRepository": "https://github.com/waterdolphinkiller/the-seed",
         "url": "https://waterdolphinkiller.github.io/the-seed/en/",
-        "version": "0.1.0",
+        "version": "0.2.0",
         "license": "https://opensource.org/licenses/MIT",
         "programmingLanguage": ["Python", "JavaScript", "GLSL", "YAML", "JSON"],
         "runtimePlatform": ["Python 3.11+", "WebGL2 / Three.js", "Docker", "MCP (Model Context Protocol)"],
@@ -101,7 +101,7 @@
         "name": "The Seed — Virtual World Kernel & SDK",
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "Linux, macOS, Windows, Web Browser",
-        "softwareVersion": "0.1.0",
+        "softwareVersion": "0.2.0",
         "url": "https://waterdolphinkiller.github.io/the-seed/en/",
         "downloadUrl": "https://github.com/waterdolphinkiller/the-seed",
         "license": "https://opensource.org/licenses/MIT",
@@ -191,7 +191,7 @@
         <div>
           <div class="telemetry-pill">
             <span class="pulse-dot" aria-hidden="true"></span>
-            <span>AUTONOMOUS WORLD KERNEL v0.1.0</span>
+            <span>AUTONOMOUS WORLD KERNEL v0.2.0</span>
             <span class="sep" aria-hidden="true"></span>
             <!-- BOT:START:PILL_DATE -->
 <span>HEAD <code data-metric="head_sha">d1a7725</code> · 2026-12-22</span>
@@ -303,6 +303,7 @@
                 <li>Five-sense physics bus &amp; telegraphed combat frame schemas</li>
                 <li>11-package cross-platform Python SDK (<code>theseed</code>) with enforced invariants</li>
                 <li>Offline MCP server (<code>seed-mcp</code>) &amp; Docker HTTP server (<code>seed-server</code>)</li>
+                <li>Player API of a shared world (<code>/play/v1</code>), <a href="https://github.com/waterdolphinkiller/the-seed/tree/main/server/gm-console" rel="noopener">GM console</a>, <a href="https://github.com/waterdolphinkiller/the-seed/tree/main/clients/web" rel="noopener">web text client</a>, <a href="https://github.com/waterdolphinkiller/the-seed/tree/main/clients/shell" rel="noopener">shell page</a> and <a href="https://github.com/waterdolphinkiller/the-seed/tree/main/clients/bridge3d" rel="noopener">bridge</a> for 3D scenes</li>
                 <li>Web3D PBR runtime modules &amp; 10 core + 1 companion templates</li>
                 <li>Automated IP firewall scanning 9 core directories</li>
               </ul>
@@ -342,7 +343,7 @@
             <div class="card-inner">
               <span class="card-kicker">01 · PYTHON SDK (PEP 420)</span>
               <h3>11-Package Minimal-Dependency SDK</h3>
-              <p>Python 3.11+ using stdlib + PyYAML only. <code>theseed.fs</code> pins root descriptors with <code>O_NOFOLLOW</code> (and Windows handle pinning rejecting reparse points) to block symlink escapes.</p>
+              <p>Python 3.11+ using stdlib, PyYAML and markdown-it-py only. <code>theseed.fs</code> pins root descriptors with <code>O_NOFOLLOW</code> (and Windows handle pinning rejecting reparse points) to block symlink escapes.</p>
               <ul>
                 <li>Strict single JSON decoder rejects duplicate keys</li>
                 <li>19 SDK test suites, 10 golden turns, 26 compat cases</li>

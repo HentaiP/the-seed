@@ -37,6 +37,8 @@
    node --check engine/web3d/glb-rig-loader.js
    node --check engine/web3d/pbr-weathering.js
    node --check engine/web3d/optical-vfx.js
+   node --test clients/web/tests/*.test.js
+   python clients/web/dev/test_fake_play_server.py
 
    sdk/python/dev-install.sh
    python sdk/python/tests/test_import_direction.py

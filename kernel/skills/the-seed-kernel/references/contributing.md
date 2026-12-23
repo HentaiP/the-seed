@@ -33,7 +33,7 @@ same bytes.
 1. **Dependency direction.** The graph in [sdk-api.md](sdk-api.md) is one-way. `core` does no IO. `theseed.fs` is
    the only package that opens files and the only one that uses descriptor-relative calls or `ctypes`, `msvcrt`,
    `_winapi`, `winreg`, `fcntl`. Signals are named only in `theseed.cli.signals` and `theseed.mcp.stdio`. Each
-   `pyproject.toml` declares the siblings its package imports, at `==0.1.0`. No SDK module imports the server.
+   `pyproject.toml` declares the siblings its package imports, at `==0.2.0`. No SDK module imports the server.
    `sdk/python/tests/test_import_direction.py` checks all of it from the source (a relative import resolved as Python
    resolves it; a builtin `open()` or a path's `read_text()` outside `theseed.fs` is caught: read a file the user
    names with `theseed.fs.read_named`).

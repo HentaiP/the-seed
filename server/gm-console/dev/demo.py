@@ -204,7 +204,7 @@ class Demo(ConsoleCase):
             f"{stamp(5200)} seed-server: a player's turn record could not be written: OSError\n"
             f"{stamp(1200)} seed-server: 203.0.113.9 POST /play 500 r_00000000000000aa\n", "utf-8")
         self.usage()
-        (self.base / "VERSION").write_text("示範 0.1.0\n", "utf-8")
+        (self.base / "VERSION").write_text("示範 0.2.0\n", "utf-8")
         (self.base / "backup-ok").write_text("", "utf-8")
         (self.base / "server.json").write_text(json.dumps({"play": {
             "enabled": True, "rate_limits": {"enabled": True, "turns_per_day": 50}, "consent": {"enabled": True, "version": 1}}}),

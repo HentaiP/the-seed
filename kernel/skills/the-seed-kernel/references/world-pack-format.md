@@ -1,7 +1,7 @@
 # World-pack format
 
 Every rule here is what `theseed.pack` enforces (`loader.py`, `fields.py`, `analysis.py`, `yaml_loader.py`) at SDK
-version 0.1.0. When a rule and a template disagree, the loader wins: run `seed validate`. The longer, Chinese-language
+version 0.2.0. When a rule and a template disagree, the loader wins: run `seed validate`. The longer, Chinese-language
 description of the same formats is the "資料格式" section of [`kernel/runtime/README.md`](../../../../kernel/runtime/README.md).
 
 ## Layout

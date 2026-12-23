@@ -326,7 +326,7 @@ The directories can also come from `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` (
    or a junction put in its place, or an owner given away, is refused and reported. A `secrets` folder or token that is exposed, or owned by someone else, is never repaired:
    `-ProtectData` included, it is refused with the command that deletes the secrets directory
    (`Remove-Item -LiteralPath "<data>\secrets" -Recurse -Force`); the next start makes a new token, yours alone.
-3. Builds the image from this checkout when `SEED_IMAGE` (default `the-seed/seed-server:0.1.0`) is not there yet.
+3. Builds the image from this checkout when `SEED_IMAGE` (default `the-seed/seed-server:0.2.0`) is not there yet.
 4. Runs `docker compose -f server/compose.yaml --env-file server/compose.env up -d` (port `SEED_PORT`, default 8765;
    on Windows each path becomes the final path of the directory that was checked, read from an open handle of it
    (links, junctions, 8.3 names and the trailing dots and spaces Windows drops resolved), never the path as given, in

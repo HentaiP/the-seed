@@ -86,7 +86,7 @@
         "name": "The Seed",
         "codeRepository": "https://github.com/waterdolphinkiller/the-seed",
         "url": "https://waterdolphinkiller.github.io/the-seed/",
-        "version": "0.1.0",
+        "version": "0.2.0",
         "license": "https://opensource.org/licenses/MIT",
         "programmingLanguage": ["Python", "JavaScript", "GLSL", "YAML", "JSON"],
         "runtimePlatform": ["Python 3.11+", "WebGL2 / Three.js", "Docker", "MCP (Model Context Protocol)"],
@@ -102,7 +102,7 @@
         "name": "The Seed — Virtual World Kernel & SDK",
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "Linux, macOS, Windows, Web Browser",
-        "softwareVersion": "0.1.0",
+        "softwareVersion": "0.2.0",
         "url": "https://waterdolphinkiller.github.io/the-seed/",
         "downloadUrl": "https://github.com/waterdolphinkiller/the-seed",
         "license": "https://opensource.org/licenses/MIT",
@@ -165,7 +165,7 @@
             "name": "需要什麼環境才能開始使用？",
             "acceptedAnswer": {
               "@type": "Answer",
-              "text": "基礎驗證與 Seed Nexus CLI 只需零依賴的 Python 標準庫；Python SDK（11 個 theseed 套件）與 seed-mcp 需要 Python 3.11+ 與 PyYAML；Web3D 執行時模組為標準瀏覽器 ES Modules，其中 dive-login.js 與 optical-vfx.js 更完全零依賴，開箱即用。"
+              "text": "基礎驗證與 Seed Nexus CLI 只需零依賴的 Python 標準庫；Python SDK（11 個 theseed 套件）與 seed-mcp 需要 Python 3.11+、PyYAML 與 markdown-it-py；Web3D 執行時模組為標準瀏覽器 ES Modules，其中 dive-login.js 與 optical-vfx.js 更完全零依賴，開箱即用。"
             }
           }
         ]
@@ -208,7 +208,7 @@
         <div>
           <div class="telemetry-pill">
             <span class="pulse-dot" aria-hidden="true"></span>
-            <span>AUTONOMOUS WORLD KERNEL v0.1.0</span>
+            <span>AUTONOMOUS WORLD KERNEL v0.2.0</span>
             <span class="sep" aria-hidden="true"></span>
             <!-- BOT:START:PILL_DATE -->
 <span>HEAD <code data-metric="head_sha">d1a7725</code> · 2026-12-22</span>
@@ -321,6 +321,7 @@
                 <li>五感物理總線與預判動作戰鬥幀數 Schema</li>
                 <li>11 套件跨平台 Python SDK（<code>theseed</code>）與引擎不變量測試</li>
                 <li>離線 MCP 伺服器（<code>seed-mcp</code>）與 Docker HTTP 伺服器（<code>seed-server</code>）</li>
+                <li>多人共用世界的玩家 API（<code>/play/v1</code>）、<a href="https://github.com/waterdolphinkiller/the-seed/tree/main/server/gm-console" rel="noopener">GM 後台</a>、<a href="https://github.com/waterdolphinkiller/the-seed/tree/main/clients/web" rel="noopener">網頁文字版</a>、<a href="https://github.com/waterdolphinkiller/the-seed/tree/main/clients/shell" rel="noopener">3D 場景外殼頁</a>與<a href="https://github.com/waterdolphinkiller/the-seed/tree/main/clients/bridge3d" rel="noopener">橋接模組</a></li>
                 <li>瀏覽器 Web3D PBR 執行時與 10 核心＋1 搭檔世界開創模板</li>
                 <li>自動化 IP 防火牆（掃描 9 個核心目錄）</li>
               </ul>
@@ -362,7 +363,7 @@
             <div class="card-inner">
               <span class="card-kicker">01 · PYTHON SDK (PEP 420)</span>
               <h3>11 套件零框架依賴內核 SDK</h3>
-              <p>基於 Python 3.11+，只依賴標準函式庫與 PyYAML。<code>theseed.fs</code> 以描述符釘選根目錄並逐層採 <code>O_NOFOLLOW</code>（Windows 採 handle 釘選與 reparse point 拒收），杜絕符號連結逃逸與競態條件。</p>
+              <p>基於 Python 3.11+，只依賴標準函式庫、PyYAML 與 markdown-it-py。<code>theseed.fs</code> 以描述符釘選根目錄並逐層採 <code>O_NOFOLLOW</code>（Windows 採 handle 釘選與 reparse point 拒收），杜絕符號連結逃逸與競態條件。</p>
               <ul>
                 <li>單一嚴格 JSON 解碼器拒絕重複鍵，防範隱藏越權提案</li>
                 <li>19 套 SDK 測試、10 組黃金回合與 26 組舊版相容快照</li>
@@ -651,7 +652,7 @@ server/run_linux.sh &lt;packs_dir&gt; &lt;config_dir&gt; &lt;data_dir&gt;</pre>
           </details>
           <details class="faq-item">
             <summary>需要什麼環境才能開始使用？</summary>
-            <p>基礎驗證與 Seed Nexus CLI 只需零依賴的 Python 標準庫；Python SDK（11 個 theseed 套件）與 seed-mcp 需要 Python 3.11+ 與 PyYAML；Web3D 執行時模組為標準瀏覽器 ES Modules，其中 dive-login.js 與 optical-vfx.js 更完全零依賴，開箱即用。</p>
+            <p>基礎驗證與 Seed Nexus CLI 只需零依賴的 Python 標準庫；Python SDK（11 個 theseed 套件）與 seed-mcp 需要 Python 3.11+、PyYAML 與 markdown-it-py；Web3D 執行時模組為標準瀏覽器 ES Modules，其中 dive-login.js 與 optical-vfx.js 更完全零依賴，開箱即用。</p>
           </details>
         </div>
       </div>

@@ -42,13 +42,13 @@ Newline-delimited JSON-RPC 2.0, one message per line (at most 1 MiB). Methods: `
 
 ```json
 {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "example-agent", "version": "1.0"}}}
-{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"the-seed","version":"0.1.0"},"instructions":"The Seed 世界包工具伺服器：唯讀規格與範本、離線的區域驗證。所有路徑都相對於 --root 指定的世界包根目錄；不連網、不執行外部程式，validate_zone／validate_zone_files／audit_pack 只會寫入私有暫存目錄（呼叫結束即刪除）。建議流程：get_spec／get_template 讀規格 → scaffold_zone 取得起點 → validate_zone_files 在寫入磁碟前驗證 → 依 errors 修正 → 寫檔後用 validate_zone 與 audit_pack 複驗。"}}
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"the-seed","version":"0.2.0"},"instructions":"The Seed 世界包工具伺服器：唯讀規格與範本、離線的區域驗證。所有路徑都相對於 --root 指定的世界包根目錄；不連網、不執行外部程式，validate_zone／validate_zone_files／audit_pack 只會寫入私有暫存目錄（呼叫結束即刪除）。建議流程：get_spec／get_template 讀規格 → scaffold_zone 取得起點 → validate_zone_files 在寫入磁碟前驗證 → 依 errors 修正 → 寫檔後用 validate_zone 與 audit_pack 複驗。"}}
 {"jsonrpc": "2.0", "method": "notifications/initialized"}
 {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
 ```
 
 (The notification gets no answer; `tools/list` answers with the eight tools below. `serverInfo.version` is the
-packages' version, `0.1.0`.) Before `initialize` only `ping` works: `tools/list` and
+packages' version, `0.2.0`.) Before `initialize` only `ping` works: `tools/list` and
 `tools/call` answer `-32002`.
 
 ## The eight tools: input schemas from `tools/list`

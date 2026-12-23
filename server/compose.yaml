@@ -24,7 +24,7 @@
 name: the-seed
 services:
   seed-server:
-    image: ${SEED_IMAGE:-the-seed/seed-server:0.1.0}
+    image: ${SEED_IMAGE:-the-seed/seed-server:0.2.0}
     pull_policy: never
     stop_grace_period: 130s
     user: "${SEED_UID:-10001}:${SEED_GID:-10001}"

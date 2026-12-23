@@ -90,7 +90,7 @@ $ErrorActionPreference = "Stop"
 $Name = "run_windows.ps1"
 $Here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Repo = Split-Path -Parent $Here
-$Image = if ($env:SEED_IMAGE) { $env:SEED_IMAGE } else { "the-seed/seed-server:0.1.0" }
+$Image = if ($env:SEED_IMAGE) { $env:SEED_IMAGE } else { "the-seed/seed-server:0.2.0" }
 $Compose = Join-Path $Here "compose.yaml"
 $EnvFile = Join-Path $Here "compose.env"      # the only env file compose reads: never a .env beside compose.yaml
 

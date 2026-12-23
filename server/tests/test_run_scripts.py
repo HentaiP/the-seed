@@ -314,12 +314,12 @@ class ScriptCase(unittest.TestCase):
         self.assertEqual(code, 0, out + err)
         kinds = [" ".join(c["argv"][:1] if c["argv"][0] != "compose" else c["command"]) for c in calls]
         self.assertEqual(kinds, ["image", *(["build"] if built else []), "up", "ps", "inspect"])
-        self.assertEqual(calls[0]["argv"], ["image", "inspect", "the-seed/seed-server:0.1.0"])
+        self.assertEqual(calls[0]["argv"], ["image", "inspect", "the-seed/seed-server:0.2.0"])
         up = calls[-3]
         self.assertEqual(up["argv"], self.compose("up", "-d", erasure=erasure))
         self.assertEqual(calls[-2]["argv"], self.compose("ps", "-q", "seed-server", erasure=erasure))
         self.assertEqual(up["env_file"], str(self.server / "compose.env"))
-        self.assertEqual((up["env"]["SEED_IMAGE"], up["env"]["SEED_PORT"]), ("the-seed/seed-server:0.1.0", "8765"))
+        self.assertEqual((up["env"]["SEED_IMAGE"], up["env"]["SEED_PORT"]), ("the-seed/seed-server:0.2.0", "8765"))
         self.assertIn("seed-server: healthy, MCP at http://127.0.0.1:8765/mcp", out)
         self.assertIn(f"token fingerprint: {hashlib.sha256(TOKEN).hexdigest()[:8]}", out)
         return up

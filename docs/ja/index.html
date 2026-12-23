@@ -85,7 +85,7 @@
         "name": "The Seed",
         "codeRepository": "https://github.com/waterdolphinkiller/the-seed",
         "url": "https://waterdolphinkiller.github.io/the-seed/ja/",
-        "version": "0.1.0",
+        "version": "0.2.0",
         "license": "https://opensource.org/licenses/MIT",
         "programmingLanguage": ["Python", "JavaScript", "GLSL", "YAML", "JSON"],
         "runtimePlatform": ["Python 3.11+", "WebGL2 / Three.js", "Docker", "MCP (Model Context Protocol)"],
@@ -101,7 +101,7 @@
         "name": "The Seed — Virtual World Kernel & SDK",
         "applicationCategory": "DeveloperApplication",
         "operatingSystem": "Linux, macOS, Windows, Web Browser",
-        "softwareVersion": "0.1.0",
+        "softwareVersion": "0.2.0",
         "url": "https://waterdolphinkiller.github.io/the-seed/ja/",
         "downloadUrl": "https://github.com/waterdolphinkiller/the-seed",
         "license": "https://opensource.org/licenses/MIT",
@@ -183,7 +183,7 @@
         <div>
           <div class="telemetry-pill">
             <span class="pulse-dot" aria-hidden="true"></span>
-            <span>AUTONOMOUS WORLD KERNEL v0.1.0</span>
+            <span>AUTONOMOUS WORLD KERNEL v0.2.0</span>
             <span class="sep" aria-hidden="true"></span>
             <!-- BOT:START:PILL_DATE -->
 <span>HEAD <code data-metric="head_sha">d1a7725</code> · 2026-12-22</span>
@@ -295,6 +295,7 @@
                 <li>五感物理バス・予兆アクション戦闘フレームのスキーマ</li>
                 <li>11パッケージ Python SDK（<code>theseed</code>）と不変量テスト群</li>
                 <li>オフライン MCP（<code>seed-mcp</code>）＆ Docker HTTP（<code>seed-server</code>）</li>
+                <li>共有ワールドのプレイヤー API（<code>/play/v1</code>）、<a href="https://github.com/waterdolphinkiller/the-seed/tree/main/server/gm-console" rel="noopener">GM コンソール</a>、<a href="https://github.com/waterdolphinkiller/the-seed/tree/main/clients/web" rel="noopener">Web テキスト版</a>、3D シーン用の<a href="https://github.com/waterdolphinkiller/the-seed/tree/main/clients/shell" rel="noopener">シェルページ</a>と<a href="https://github.com/waterdolphinkiller/the-seed/tree/main/clients/bridge3d" rel="noopener">ブリッジ</a></li>
                 <li>Web3D PBR ランタイムとコア10種＋物語層1種テンプレート</li>
                 <li>9ディレクトリ自動検査の IP ファイアウォール</li>
               </ul>
@@ -334,7 +335,7 @@
             <div class="card-inner">
               <span class="card-kicker">01 · PYTHON SDK (PEP 420)</span>
               <h3>11パッケージ・最小依存 SDK</h3>
-              <p>Python 3.11+、標準ライブラリ＋PyYAML のみ。<code>O_NOFOLLOW</code> / Windows ハンドル固定でシンボリックリンク脱出を防止し、重複キー拒否 JSON デコーダで不正提案を遮断します。</p>
+              <p>Python 3.11+、標準ライブラリ＋PyYAML＋markdown-it-py のみ。<code>O_NOFOLLOW</code> / Windows ハンドル固定でシンボリックリンク脱出を防止し、重複キー拒否 JSON デコーダで不正提案を遮断します。</p>
               <div class="card-foot"><a class="arrow-link" href="https://github.com/waterdolphinkiller/the-seed/blob/main/sdk/python/INVARIANTS.md" rel="noopener">INVARIANTS.md</a></div>
             </div>
           </article>

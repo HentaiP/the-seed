@@ -64,7 +64,7 @@ unset CDPATH     # every cd below goes where it says: a CDPATH would send a rela
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 REPO=$(dirname "$HERE")
 NAME=run_linux.sh
-IMAGE=${SEED_IMAGE:-the-seed/seed-server:0.1.0}
+IMAGE=${SEED_IMAGE:-the-seed/seed-server:0.2.0}
 ENV_FILE="$HERE/compose.env"     # the only env file compose reads: never a .env beside compose.yaml
 USAGE="usage: $NAME [--protect-data] [--after-restore TIME [--restore-only]] [--accept-pack-change] PACKS CONFIG DATA | $NAME down"
 NL='

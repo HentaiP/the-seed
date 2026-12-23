@@ -11,7 +11,7 @@ show, `theseed_gm.actions` the commands and their one-time ids, `theseed_gm.audi
 `theseed_gm.sources` the logs and the read-only records, and `theseed_gm.web` the HTTP server and who it lets in.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 
 def main(argv: list[str] | None = None) -> int:

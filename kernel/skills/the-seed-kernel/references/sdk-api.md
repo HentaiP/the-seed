@@ -7,7 +7,7 @@ overview is [`sdk/python/README.md`](../../../../sdk/python/README.md).
 ## The packages
 
 Eleven distributions share the `theseed` namespace (PEP 420: there is no `src/theseed/__init__.py`), all at version
-`0.1.0`, Python 3.11+, standard library plus PyYAML and markdown-it-py only. The meta package `the-seed` pins every other one with `==`.
+`0.2.0`, Python 3.11+, standard library plus PyYAML and markdown-it-py only. The meta package `the-seed` pins every other one with `==`.
 
 | Distribution | Module | Holds |
 | :--- | :--- | :--- |

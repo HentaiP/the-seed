@@ -310,11 +310,11 @@ class ImportDirectionTests(unittest.TestCase):
     def test_every_version_is_the_same_and_the_meta_package_pins_it(self):
         versions = {d: re.search(r'^version = "([^"]+)"', (SDK / d / "pyproject.toml").read_text(encoding="utf-8"), re.M).group(1)
                     for d in DISTRIBUTIONS.values()}
-        self.assertEqual(set(versions.values()), {"0.1.0"})
+        self.assertEqual(set(versions.values()), {"0.2.0"})
         text = (SDK / "the-seed" / "pyproject.toml").read_text(encoding="utf-8")
         for distribution in DISTRIBUTIONS.values():
             if distribution != "the-seed":
-                self.assertIn(f'"{distribution}==0.1.0"', text)
+                self.assertIn(f'"{distribution}==0.2.0"', text)
         for distribution in DISTRIBUTIONS.values():
             self.assertIn('requires-python = ">=3.11"', (SDK / distribution / "pyproject.toml").read_text(encoding="utf-8"))
 
