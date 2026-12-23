@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-Hant" data-theme="dark" data-build="">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-visual">
+  <!-- The header the site sends is stricter (README: it names the scenes' origin); this is for when it is missing. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; frame-src https: http://localhost:* http://127.0.0.1:*; worker-src 'none'; form-action 'none'; base-uri 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex">
+  <meta name="color-scheme" content="dark">
+  <title>The Seed</title>
+  <link rel="stylesheet" href="fonts.css">
+  <link rel="stylesheet" href="shell.css">
+  <script type="module" src="src/main.js"></script>
+</head>
+<body data-state="door">
+  <noscript><p class="noscript">請啟用 JavaScript。</p></noscript>
+  <a id="boot" class="btn boot" href="/">到文字版</a>
+  <!-- From the bottom up: the scene, walking, the talk, what was said, the menu, the door, a word at the top, the dialog -->
+  <div id="scene-place" class="scene-place"></div>
+  <img id="cover" class="cover" alt="">
+  <div class="shade" aria-hidden="true"></div>
+  <div id="ground" class="ground" hidden></div>
+
+  <div id="arrive" class="arrive" hidden></div>
+  <button type="button" id="btn-menu" class="round" aria-label="選單" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"></path></svg></button>
+  <button type="button" id="cue" class="cue" hidden></button>
+
+  <section id="talk" class="talk" role="region" aria-label="對話" tabindex="-1" hidden>
+    <div class="talk-in">
+      <header class="plate-name"><b id="who"></b><span id="role"></span><span class="btns"><button type="button" id="btn-log" class="quiet">回看</button><button type="button" id="btn-leave" class="quiet">離開</button></span></header>
+      <div id="line" class="line"></div>
+      <div id="foot" class="foot"></div>
+      <div id="reply" class="reply"></div>
+    </div>
+    <p id="live" class="sr" aria-live="polite"></p>
+  </section>
+
+  <section id="log" class="log" aria-label="對話紀錄" hidden></section>
+  <aside id="menu" class="menu" aria-label="選單" hidden></aside>
+  <main id="door" class="door" hidden></main>
+  <button type="button" id="toast" class="toast" role="status" title="關閉" hidden></button>
+
+  <dialog id="consent-dialog" class="consent" aria-labelledby="consent-heading" aria-describedby="consent-lead">
+    <h2 id="consent-heading" tabindex="-1" data-i18n="consent.heading"></h2>
+    <p id="consent-lead"></p>
+    <p id="consent-question" class="consent-question"></p>
+    <h3 id="consent-notice-label" data-i18n="consent.noticeLabel"></h3>
+    <div id="consent-notice" class="notice" tabindex="0" role="region" aria-labelledby="consent-notice-label"></div>
+    <p id="consent-current" class="small" role="status"></p>
+    <p id="consent-error" class="err" role="alert" hidden></p>
+    <div class="pair" role="group" data-i18n-aria-label="consent.choiceLabel">
+      <button type="button" id="btn-consent-agree" class="btn" data-i18n="consent.agree"></button>
+      <button type="button" id="btn-consent-decline" class="btn" data-i18n="consent.decline"></button>
+    </div>
+    <button type="button" id="btn-consent-close" class="quiet" data-i18n="common.close"></button>
+  </dialog>
+</body>
+</html>

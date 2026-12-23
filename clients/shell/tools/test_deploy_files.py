@@ -1,0 +1,557 @@
+#!/usr/bin/env python3
+"""deploy_files.py on a small site: only what is listed, ready for a static host, and checked where it is."""
+
+import contextlib
+import http.server
+import io
+import json
+import re
+import sys
+import tempfile
+import threading
+import unittest
+from functools import partial
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import deploy_files as d  # noqa: E402
+
+PAGE = ('<!DOCTYPE html>\n<html><head>\n<meta charset="utf-8">\n<link rel="stylesheet" href="a.css">\n'
+        '<script type="importmap">{"imports":{"three":"https://cdn.example/three.js"}}</script>\n'
+        '<meta name="robots" content="index, follow" />\n<script type="module" src="main.js"></script></head><body></body></html>\n')
+
+V1, V2 = "0123456789abcdef", "fedcba9876543210"
+
+
+class DeployFiles(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.dir = Path(temp.name).resolve()
+        for path, text in {"docs/one/index.html": PAGE, "docs/one/main.js": "import * as T from 'three';\nimport { G } from 'three/addons/loaders/G.js';\n",
+                           "docs/one/a.css": "a{}", "docs/one/tour.js": "// a tool", "three/build/three.module.js": "export {};",
+                           "three/examples/jsm/loaders/G.js": "import { X } from 'three';"}.items():
+            file = self.dir / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(text, encoding="utf-8")
+        self.list = self.dir / "files.txt"
+        self.list.write_text("# one\ndocs/one/index.html\ndocs/one/main.js\ndocs/one/a.css  # its style\n"
+                             "vendor/three/build/three.module.js\nvendor/three/examples/jsm/loaders/G.js\n", encoding="utf-8")
+
+    def run_it(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = d.main([str(a) for a in args])
+        return code, out.getvalue(), err.getvalue()
+
+    def pack(self, out="out"):
+        code, said, err = self.run_it("scene", "--docs", self.dir / "docs", "--three", self.dir / "three", "--files", self.list, "--out", self.dir / out)
+        self.assertEqual(code, 0, err)
+        manifest = Path(said.splitlines()[-1])
+        return self.dir / out / manifest.name.removesuffix(".manifest.json"), manifest
+
+    def test_a_scene_is_its_listed_files_ready_for_a_static_host(self):
+        made, manifest = self.pack()
+        listed = json.loads(manifest.read_text(encoding="utf-8"))["files"]
+        self.assertEqual({p.relative_to(made).as_posix() for p in made.rglob("*") if p.is_file()}, set(listed))
+        self.assertEqual((made / "scene-storage.js").read_bytes(), d.STORAGE.read_bytes())
+        self.assertFalse((made / "docs/one/tour.js").exists())
+        page = (made / "docs/one/index.html").read_text(encoding="utf-8")
+        self.assertNotIn("importmap", page)
+        self.assertNotIn("index, follow", page)
+        self.assertIn('content="noindex"', page)
+        self.assertIn(d.SCENE_CSP, page)
+        self.assertLess(page.index("Content-Security-Policy"), page.index('<script src="../../scene-storage.js">'))
+        self.assertLess(page.index("scene-storage.js"), page.index("<link"))
+        self.assertEqual((made / "docs/one/main.js").read_text(encoding="utf-8"),
+                         "import * as T from '../../vendor/three/build/three.module.js';\nimport { G } from '../../vendor/three/examples/jsm/loaders/G.js';\n")
+        self.assertEqual((made / "vendor/three/examples/jsm/loaders/G.js").read_text(encoding="utf-8"),
+                         "import { X } from '../../../build/three.module.js';")
+
+    def test_the_policy_is_the_first_thing_of_a_page_whatever_is_in_it(self):
+        page = self.dir / "docs/one/index.html"
+        for body in ("<!-- <head><meta charset=\"utf-8\"> -->\n<html><head><meta charset='utf-8'><title>x</title></head>", "<header>x</header><meta charset=utf-8>",
+                     "<script src=\"main.js\"></script><head><meta charset=\"utf-8\">", "<html lang=zh><head>\n<link rel=stylesheet href=a.css><meta charset=\"utf-8\">"):
+            page.write_text("\n<!DOCTYPE HTML>\n" + body, encoding="utf-8")
+            made, _ = self.pack(f"p{len(list(self.dir.iterdir()))}")
+            text = (made / "docs/one/index.html").read_text(encoding="utf-8")
+            self.assertTrue(text.startswith('\n<!DOCTYPE HTML>\n<meta http-equiv="Content-Security-Policy"'), text[:80])
+            self.assertLess(text.encode().index(b"charset"), 1024 if "main.js" not in body else 9999)       # a browser looks no further for it
+        for bad in ("<html><head></head></html>", "<!-- <!DOCTYPE html> --><html>", "<script src='main.js'></script><!DOCTYPE html>", "<!DOCTYPE svg><svg></svg>"):
+            page.write_text(bad, encoding="utf-8")
+            code, _, err = self.run_it("scene", "--docs", self.dir / "docs", "--three", self.dir / "three", "--files", self.list, "--out", self.dir / "bad")
+            self.assertEqual((code, "begin with <!DOCTYPE html>" in err), (2, True), bad)
+
+    def test_a_file_that_opens_as_a_page_of_its_own_is_refused(self):
+        for name in ("x.svg", "x.htm", "x.XHTML", "x.HTML", "x.Html", "x.JS", "x.xml", "x.pdf", "x", "x.html.bak"):
+            (self.dir / "docs/one" / name).write_text("<svg xmlns='http://www.w3.org/2000/svg'><script>1</script></svg>", encoding="utf-8")
+            text = self.list.read_text(encoding="utf-8")
+            self.list.write_text(text + f"docs/one/{name}\n", encoding="utf-8")
+            code, _, err = self.run_it("scene", "--docs", self.dir / "docs", "--three", self.dir / "three", "--files", self.list, "--out", self.dir / "bad")
+            self.assertEqual(code, 2, name)
+            self.assertIn(f"docs/one/{name}: a file of this kind", err)
+            self.list.write_text(text, encoding="utf-8")
+
+    def test_what_is_different_in_the_shell_is_said_and_stops_nothing(self):
+        code = self.dir / "docs/one/main.js"
+        code.write_text("const db = globalThis.indexedDB;\n// document.cookie\nnavigator.locks.request('a', () => {});\nglobalThis.navigator?.locks?.request;\nawait caches?.open('c'); document.cookie = 'a';\nindexedDB?.open('x'); const caches2 = 1;\n", encoding="utf-8")
+        status, _, err = self.run_it("scene", "--docs", self.dir / "docs", "--three", self.dir / "three", "--files", self.list, "--out", self.dir / "said")
+        self.assertEqual(status, 0)
+        for line, what in ((1, "IndexedDB"), (3, "locks"), (4, "locks"), (5, "Cache"), (5, "cookie"), (6, "IndexedDB")):
+            self.assertRegex(err, rf"note: docs/one/main\.js:{line}: .*{what}")
+        self.assertEqual(err.count("note:"), 6)
+
+    def test_the_version_is_of_the_contents(self):
+        first, _ = self.pack()
+        self.assertEqual(self.pack("again")[0].name, first.name)
+        (self.dir / "docs/one/a.css").write_text("a{color:red}", encoding="utf-8")
+        self.assertNotEqual(self.pack()[0].name, first.name)
+        code, _, err = self.run_it("scene", "--docs", self.dir / "docs", "--three", self.dir / "three", "--files", self.list, "--out", self.dir / "out")
+        self.assertEqual(code, 2)                               # nothing is written over
+        self.assertIn("already", err)
+
+    def test_a_list_names_files_below_the_two_roots_and_nothing_else(self):
+        (self.dir / "secret").write_text("x", encoding="utf-8")
+        for bad in ("docs/../secret", "secret", "docs/one/none.js", "docs/.git/config", "/docs/one/a.css", "docs/one", "", "docs/one/a.css\ndocs/one/a.css"):
+            self.list.write_text(bad, encoding="utf-8")
+            code, _, err = self.run_it("scene", "--docs", self.dir / "docs", "--three", self.dir / "three", "--files", self.list, "--out", self.dir / "bad")
+            self.assertEqual(code, 2, bad)
+            self.assertTrue(err, bad)
+            self.assertFalse((self.dir / "bad").exists(), bad)
+
+    def test_check_finds_what_is_changed_missing_or_too_many(self):
+        made, manifest = self.pack()
+        self.assertEqual(self.run_it("check", manifest, made)[:2], (0, "as listed\n"))
+        headers = {"Access-Control-Allow-Origin": "*"}
+        asked = []
+        url = self.serve(made, lambda path: headers, asked)
+        self.assertEqual(self.run_it("check", manifest, url)[:2], (0, "as listed\n"))
+        self.assertEqual(set(asked), {"null"})                  # as the frame asks: a store may answer with CORS only then
+        for sent in ({}, {"Access-Control-Allow-Origin": "https://play.example"}):
+            headers = sent
+            code, said, _ = self.run_it("check", manifest, url)     # the frame could load nothing of it
+            self.assertEqual((code, said.count("no Access-Control-Allow-Origin: *")), (1, 6))
+        headers = {"Access-Control-Allow-Origin": "*"}
+        (made / "docs/one/main.js").write_text("import 'https://elsewhere.example/x.js'", encoding="utf-8")
+        (made / "docs/one/a.css").unlink()
+        (made / "docs/one/more.js").write_text("", encoding="utf-8")
+        code, said, _ = self.run_it("check", manifest, made)
+        self.assertEqual((code, said), (1, "missing    docs/one/a.css\ndifferent  docs/one/main.js\nnot listed docs/one/more.js\n"))
+        self.assertEqual(self.run_it("check", manifest, url)[:2], (1, "missing    docs/one/a.css\ndifferent  docs/one/main.js\n"))
+
+    def serve(self, directory, headers, asked=None, instead=lambda path: {}):
+        class Quiet(http.server.SimpleHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                other = instead(self.path)
+                if "status" in other or "body" in other:
+                    self.send_response(other.get("status", 200))
+                    self.send_header("Content-Length", str(len(other.get("body", b""))))
+                    self.end_headers()
+                    self.wfile.write(other.get("body", b""))
+                    return
+                super().do_GET()
+
+            def end_headers(self):
+                if asked is not None:
+                    asked.append(self.headers.get("Origin"))
+                for key, value in headers(self.path).items():
+                    self.send_header(key, value)
+                super().end_headers()
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), partial(Quiet, directory=str(directory)))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_address[1]}"
+
+    def test_a_page_names_every_module_it_will_ask_for(self):
+        one = self.dir / "docs/one"
+        (one / "main.js").write_text("import './a.js?v=2';\nimport { b } from '../two/b.js';\nimport * as T from 'three';\n// import './no.js'\n/*\nimport './no.js';\n*/\nconst late = () => import('./late.js');\n", encoding="utf-8")
+        (one / "a.js").write_text("export * from './deep.js';\n", encoding="utf-8")
+        for name in ("deep.js", "late.js", "no.js"):
+            (one / name).write_text("export const x = 1;\n", encoding="utf-8")
+        (self.dir / "docs/two").mkdir(exist_ok=True)
+        (self.dir / "docs/two/b.js").write_text("import './../one/deep.js';\nexport const b = 1;\n", encoding="utf-8")
+        files = d.scene_files(self.dir / "docs", self.dir / "three", ["docs/one/index.html", "docs/one/main.js", "docs/one/a.js", "docs/one/deep.js", "docs/one/late.js", "docs/one/no.js", "docs/two/b.js", "vendor/three/build/three.module.js"])
+        page = files["docs/one/index.html"].decode()
+        named = re.findall(r'<link rel="modulepreload" href="([^"]+)">', page)
+        self.assertEqual(named, ["./main.js", "./a.js?v=2", "../two/b.js", "../../vendor/three/build/three.module.js", "./deep.js"])
+        self.assertLess(page.index("modulepreload"), page.lower().index("</head"))
+        self.assertLess(page.index("Content-Security-Policy"), page.index("modulepreload"))
+
+    def test_what_would_not_work_in_the_shell_is_refused_with_its_file_and_line(self):
+        page, code, style = (self.dir / "docs/one" / name for name in ("index.html", "main.js", "a.css"))
+        good = {f: f.read_text(encoding="utf-8") for f in (page, code, style)}
+        cases = [
+            (page, "<body>", "<body>\n<script type=\"module\">start();</script>", "docs/one/index.html:8: an inline script"),
+            (page, "<body>", "<body><script>\nstart()</script>", "index.html:7: an inline script"),
+            (page, "<body>", "<body>\n\n<button class=a onclick='go(1 > 0)'>x</button>", "index.html:9: onclick="),
+            (page, "<body>", '<body><a href="JavaScript:go()">x</a>', 'href="javascript:'),
+            (page, "<body>", '<body><script src="https://cdn.example/x.js"></script>', "<script> loads from another site"),
+            (page, "<body>", '<body><img src=//cdn.example/x.png>', "<img> loads from another site"),
+            (page, "<head>", '<head>\n<meta charset="utf-8"><link href="https://fonts.example/x.css" rel="stylesheet">', "index.html:3: <link> loads from another site"),
+            (page, "<body>", '<body><iframe src="x.html"></iframe>', "<iframe>"),
+            (code, "import *", "const w = new Worker('w.js');\nimport *", "main.js:1: a worker"),
+            (code, "import *", "\nnavigator.serviceWorker.register('s.js');\nimport *", "main.js:2: a service worker"),
+            (code, "import *", "import x from 'https://cdn.example/x.js';\nimport *", "main.js:1: a module of another site"),
+            (code, "import *", "const r = fetch(`https://api.example/x`);\nimport *", "main.js:1: a file of another site"),
+            (code, "import *", "import {\n  gsap,\n} from 'gsap';\nimport *", "main.js:3: the bare import 'gsap'"),
+            (code, "import *", "const m = import('three-mesh-bvh');\nimport *", "the bare import 'three-mesh-bvh'"),
+            (page, "<head>", '<head>\n<link rel="preconnect" href="https://elsewhere.example">', "index.html:3: <link rel="),
+            (page, "<head>", '<head><link rel="DNS-Prefetch" href="//elsewhere.example">', "<link rel="),
+            (page, "<head>", '<head><link rel="prefetch" href="https://elsewhere.example/x">', "<link> loads from another site"),
+            (page, "<head>", '<head><link rel="prerender" href="https://elsewhere.example/x">', "<link> loads from another site"),
+            (code, "import *", "\nconst P = window.RTCPeerConnection ?? webkitRTCPeerConnection;\nimport *", "main.js:2: a WebRTC"),
+            (style, "a{}", "a{}\n@font-face{src:url(https://fonts.example/x.woff2)}", "a.css:2: a style loads from another site"),
+        ]
+        for file, old, new, why in cases:
+            for f, text in good.items():
+                f.write_text(text, encoding="utf-8")
+            file.write_text(good[file].replace(old, new, 1), encoding="utf-8")
+            out = self.run_it("scene", "--docs", self.dir / "docs", "--three", self.dir / "three", "--files", self.list, "--out", self.dir / "no")
+            self.assertEqual(out[0], 2, new)
+            self.assertIn(why, out[2])
+            self.assertFalse((self.dir / "no").exists())
+        for f, text in good.items():
+            f.write_text(text, encoding="utf-8")
+        page.write_text(good[page].replace("<body>", '<body><!-- <button onclick="x()"> --><script type="application/ld+json">{"a": "<img src=https://x.example/>"}</script>'
+                                           '<a href="https://elsewhere.example/">x</a><a data-on="click">y</a>'), encoding="utf-8")
+        code.write_text("// new Worker('x'); import a from 'b'\n/* fetch('https://x.example') */\nconst t = 'from the north'; import './more.js?v=2';\n" + good[code], encoding="utf-8")
+        (self.dir / "docs/one/more.js").write_text("export {};", encoding="utf-8")
+        self.list.write_text(self.list.read_text(encoding="utf-8") + "docs/one/more.js\n", encoding="utf-8")
+        self.pack("fine")
+
+    def test_what_a_program_asks_for_is_listed_or_left_out_on_purpose(self):
+        code, listed = self.dir / "docs/one/main.js", self.list.read_text(encoding="utf-8")
+        good = code.read_text(encoding="utf-8")
+        asks = "if (location.search) import('./tour.js').then((m) => m.go());\n// import('./tour.js')\n"
+        run = lambda out: self.run_it("scene", "--docs", self.dir / "docs", "--three", self.dir / "three", "--files", self.list, "--out", self.dir / out)
+        code.write_text(good + asks, encoding="utf-8")
+        said = run("no")
+        self.assertEqual((said[0], "main.js:3: imports ./tour.js, which is not in the list" in said[2]), (2, True), said)
+        self.list.write_text(listed + "- docs/one/tour.js  # a tool\n", encoding="utf-8")
+        made, manifest = self.pack("left")
+        text = (made / "docs/one/main.js").read_text(encoding="utf-8")
+        self.assertIn("if (location.search) Promise.reject(new Error('left out of this package')).then((m) => m.go());", text)
+        self.assertNotIn("docs/one/tour.js", json.loads(manifest.read_text(encoding="utf-8"))["files"])
+        code.write_text(good + "import { go } from './tour.js';\n", encoding="utf-8")       # that one the program does not start without
+        self.assertEqual(run("no")[0], 2)
+
+    def test_the_shell_s_site_has_the_pages_and_their_modules_only(self):
+        scenes = self.dir / "scenes.json"
+        scenes.write_text(json.dumps({"scenes": {"a": {"url": f"https://scenes.example/{V1}/docs/one/index.html", "reviewed": V1}, "b": {"url": f"https://other.example:8443/project/{V2}/index.html", "reviewed": V2}, "c": {"url": f"https://scenes.example/{V1}/docs/two/index.html", "reviewed": V1}}}), encoding="utf-8")
+        site = ("--site", "https://play.example.net")
+        code, said, err = self.run_it("shell", *site, "--scenes", scenes, "--out", self.dir / "site")
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"frame-src https://other.example:8443/project/{V2}/ https://scenes.example/{V1}/;", said)
+        made = self.dir / "site" / "shell"
+        there = {p.relative_to(made).as_posix() for p in made.rglob("*") if p.is_file()}
+        self.assertLessEqual({"index.html", "src/app.js", "clients/shell/index.html", "clients/shell/src/main.js", "clients/bridge3d/src/bridge.js"}, there)
+        self.assertFalse([p for p in there if "hostile" in p or "test" in p or "/dev/" in p or p.endswith(".py") or "kit" in p])
+        for file in made.rglob("*.js"):                         # every module it asks for came along
+            for name in re.findall(r"""(?:from|import)\s*\(?\s*['"](\.[^'"]+)['"]""", file.read_text(encoding="utf-8")):
+                self.assertTrue((file.parent / name).is_file(), f"{file.name}: {name}")
+        self.assertEqual(self.run_it("check", self.dir / "site" / "shell.manifest.json", made)[0], 0)
+        builds = [re.search(at, (made / "clients/shell" / name).read_text(encoding="utf-8")).group(1) for name, at in (("index.html", 'data-build="([^"]*)"'), ("shell.css", '--build: "([^"]*)"'), ("src/main.js", "const BUILD = '([^']*)'"), ("src/start.js", "const BUILD = '([^']*)'"))]
+        self.assertRegex(builds[0], "^[0-9a-f]{16}$")
+        self.assertEqual(len(set(builds)), 1)
+        policy = said.splitlines()[1].strip()
+        headers = {}
+        url = self.serve(made, lambda path: headers)
+        shell = self.dir / "site" / "shell.manifest.json"
+        for sent, right in ((policy, True), (None, False), (policy.replace("; frame-ancestors 'none'", ""), False), (policy.replace(f" https://scenes.example/{V1}/;", ";"), False), (policy.replace(f"/{V1}/;", "/;"), False),
+                            (policy.replace("frame-src ", "frame-src https: "), False)):
+            headers = {"Cache-Control": "public, No-Cache", "X-Content-Type-Options": "nosniff", **({"Content-Security-Policy": sent} if sent else {})}
+            code, said, _ = self.run_it("check", shell, url)
+            self.assertEqual((code, said == "as listed\n"), (0, True) if right else (1, False), f"{sent}: {said}")
+        # while pages with the version of before are open the frame may show both; the line to put there is said
+        old = f"https://scenes.example/{'0' * 16}/"
+        both = policy.replace("frame-src ", f"frame-src {old} ")
+        for sent, more, right in ((both, ("--beside", old), True), (both, (), False), (policy, ("--beside", old), False), (both.replace(old, "https://elsewhere.example/"), ("--beside", old), False)):
+            headers = {"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff", "Content-Security-Policy": sent}
+            code, said, _ = self.run_it("check", shell, url, *more)
+            self.assertEqual((code, said.startswith("as listed\n")), (0, True) if right else (1, False), f"{sent}: {said}")
+            line = re.search(r"^Content-Security-Policy: (.*)$", said, re.M).group(1)
+            self.assertEqual(sorted(line.split()), sorted((both if more else policy).split()))
+            headers["Content-Security-Policy"] = line            # as it is said, it is right
+            self.assertEqual(self.run_it("check", shell, url, *more)[0], 0)
+        for odd in ("https://scenes.example/", "http://scenes.example/" + "0" * 16 + "/", old + "docs/", "https:", f"https://*.example/{'0' * 16}/", old + "?shell=x", old + "#x", old + "?", f"https://elsewhere.example/{'0' * 16}/", f"https://scenes.example/more/{'0' * 16}/", f"https://a@scenes.example/{'0' * 16}/", f"https://SCENES.example/{'0' * 16}/"):
+            self.assertEqual(self.run_it("check", shell, url, "--beside", odd)[0], 2, odd)
+        for sent, right in (("max-age=0, must-revalidate", True), ("no-store", True), ("max-age=600", False), (None, False)):    # an old file beside a new one
+            headers = {"Content-Security-Policy": policy, "X-Content-Type-Options": "nosniff", **({"Cache-Control": sent} if sent else {})}
+            code, said, _ = self.run_it("check", shell, url)
+            self.assertEqual((code, said.count("no Cache-Control: no-cache")), (0, 0) if right else (1, len(there) + 2), f"{sent}: {said}")
+        # what players open is an address without a file's name: it may be given out from elsewhere, or kept by a cache
+        fine = {"Content-Security-Policy": policy, "Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"}
+        bare = {k: v for k, v in fine.items() if k != "Content-Security-Policy"}
+        url = self.serve(made, lambda path: bare if path == "/clients/shell/signed-in.html" else fine)
+        code, said, _ = self.run_it("check", shell, url)
+        self.assertEqual((code, "the header of /clients/shell/signed-in.html has font-src" in said), (1, True), said)
+        for odd in ("/", "/clients/shell/"):
+            for change, why in (({"headers": {**fine, "Cache-Control": "max-age=600"}}, f"no Cache-Control: no-cache  {odd}"), ({"body": b"the page of before"}, f"different  {odd} is not {odd[1:]}index.html"), ({"status": 404}, f"missing    {odd}"),
+                                ({"headers": {k: v for k, v in fine.items() if k != "X-Content-Type-Options"}}, f"no X-Content-Type-Options: nosniff  {odd}"),
+                                ({"headers": {**fine, "Content-Security-Policy": policy.replace("; frame-ancestors 'none'", "")}}, f"the header of {odd} has frame-ancestors (none), not 'none'")):
+                url = self.serve(made, lambda path: change.get("headers", fine) if path == odd else fine, instead=lambda path: change if path == odd else {})
+                code, said, _ = self.run_it("check", shell, url)
+                self.assertEqual((code, said), (1, why + "\n"), odd)
+        for url in ("http://scenes.example/", "https://a@scenes.example/", "/scenes/a", "https://scenes.example;script-src *", "https://*.example/", "https://scenes.example 'self'/", "https://場景.example/", "https://scenes.example/latest/index.html", f"https://scenes.example/{V1}", f"https://scenes.example/a b;/{V1}/x",
+                    f"https://scenes.example;script-src *;/{V1}/x", f"https://*.example/{V1}/x", f"https://a@scenes.example/{V1}/x", f"https://scenes.example 'self'/{V1}/x"):
+            scenes.write_text(json.dumps({"scenes": {"a": {"url": url}}}), encoding="utf-8")
+            code, _, err = self.run_it("shell", *site, "--scenes", scenes, "--out", self.dir / "no")
+            self.assertEqual(code, 2, url)
+            if "/latest/" in url:
+                self.assertIn("has to be of one version", err)
+
+    def test_only_the_version_somebody_has_read_is_packed(self):
+        scenes = self.dir / "scenes.json"
+        scenes.write_text(json.dumps({"scenes": {"a": {"url": f"https://scenes.example/{V1}/index.html"}}}), encoding="utf-8")
+        code, _, err = self.run_it("shell", "--site", "https://play.example.net", "--scenes", scenes, "--out", self.dir / "before")
+        self.assertEqual((code, "a is not reviewed: the page does not open it" in err), (0, True))       # packed before it is read, and closed until then
+        for reviewed in (True, V2, V1[:15], [V1]):
+            scenes.write_text(json.dumps({"scenes": {"a": {"url": f"https://scenes.example/{V1}/index.html", "reviewed": reviewed}}}), encoding="utf-8")
+            code, _, err = self.run_it("shell", "--site", "https://play.example.net", "--scenes", scenes, "--out", self.dir / "no")
+            self.assertEqual(code, 2, reviewed)
+            self.assertIn("somebody has to have read this one", err)
+
+    def assets(self):
+        for path, body in {"f/a.woff2": b"font a", "f/b.woff2": b"font b", "l/ofl.txt": b"the license", "c/gate-wide.jpg": b"a gate"}.items():
+            (self.dir / path).parent.mkdir(exist_ok=True)
+            (self.dir / path).write_bytes(body)
+        (self.dir / "f" / "x.css").write_text('/* made */ @font-face{font-family:"B one";src:url(a.woff2) format("woff2")}\n@font-face{font-family:B two;src:url("b.woff2")}', encoding="utf-8")
+        return self.run_it("assets", "--css", self.dir / "f" / "x.css", "--family", "B one=Shell Text", "--family", "B two=Shell More", "--licenses", self.dir / "l", "--covers", self.dir / "c", "--out", self.dir / "assets")
+
+    def test_fonts_are_named_by_their_contents_and_come_with_their_license(self):
+        code, _, err = self.assets()
+        self.assertEqual(code, 0, err)
+        made = self.dir / "assets"
+        fonts = sorted(p.name for p in (made / "fonts").iterdir())
+        self.assertEqual(fonts, sorted(f"{d.hashlib.sha256(b).hexdigest()[:16]}.woff2" for b in (b"font a", b"font b")))
+        css = (made / "fonts.css").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r'font-family:"([^"]+)"', css), ["Shell Text", "Shell More"])
+        self.assertEqual(sorted(f"fonts/{name}" for name in fonts), sorted(re.findall(r"url\(([^)]+)\)", css)))
+        self.assertEqual(self.assets()[0], 2)                   # nothing is written over
+        scenes = self.dir / "scenes.json"
+        scenes.write_text(json.dumps({"scenes": {"a": {"url": f"https://scenes.example/{V1}/index.html", "reviewed": V1, "author": {"name": "阿海", "url": "https://author.example/"}, "cover": ["covers/gate-wide.jpg"]}}}), encoding="utf-8")
+        site = ("shell", "--site", "https://play.example.net", "--scenes", scenes)
+        code, _, err = self.run_it(*site, "--out", self.dir / "bare")
+        self.assertEqual((code, "there is no covers/gate-wide.jpg" in err), (2, True))
+        code, said, err = self.run_it(*site, "--assets", made, "--out", self.dir / "site")
+        self.assertEqual(code, 0, err)
+        shell = self.dir / "site" / "shell"
+        self.assertTrue((shell / "clients/shell/licenses/ofl.txt").is_file())
+        self.assertEqual(json.loads((shell / "clients/shell/scenes.json").read_text(encoding="utf-8"))["scenes"]["a"]["author"]["name"], "阿海")
+        self.assertIn(f'<link rel="preload" href="fonts/{d.hashlib.sha256(b"font a").hexdigest()[:16]}.woff2" as="font"', (shell / "clients/shell/index.html").read_text(encoding="utf-8"))
+        # a font is kept for good, everything else is asked for each time
+        policy = said.splitlines()[1].strip()
+        self.assertIn("font-src 'self'", policy)
+        for age, right in (("public, max-age=31536000, immutable", True), ("no-cache", False), ("max-age=600", False), (None, False)):
+            def headers(path, age=age):
+                kept = path.startswith("/clients/shell/fonts/")
+                return {"X-Content-Type-Options": "nosniff", "Content-Security-Policy": policy, **({"Cache-Control": age if kept else "no-cache"} if age or not kept else {})}
+            code, said, _ = self.run_it("check", self.dir / "site" / "shell.manifest.json", self.serve(shell, headers))
+            self.assertEqual((code, said.count("no Cache-Control: max-age")), (0, 0) if right else (1, 2), f"{age}: {said}")
+        fine = lambda path: {"X-Content-Type-Options": "nosniff", "Cache-Control": "max-age=31536000" if "/fonts/" in path else "no-cache", "Content-Security-Policy": policy.replace("font-src 'self'; ", "")}  # noqa: E731
+        self.assertIn("has font-src (none)", self.run_it("check", self.dir / "site" / "shell.manifest.json", self.serve(shell, fine))[1])
+        for wrong, why in (({"fonts/0123456789abcdef.woff2": b"x"}, "not its contents"), ({"fonts.css": b"@font-face{src:url(fonts/0123456789abcdef.woff2)}"}, "not there"), ({"evil.js": b""}, "not one of"), ({"covers/x.svg": b""}, "not one of"),
+                           ({"fonts.css": f"url(fonts/{fonts[0]})".encode(), f"fonts/{fonts[0]}": (made / "fonts" / fonts[0]).read_bytes()}, "license")):
+            with self.assertRaisesRegex(d.Refused, why):
+                d.checked_assets(wrong)
+
+    def watched(self):
+        """A packed scene given out, the list that shows it, and how it is answered."""
+        made, manifest = self.pack()
+        how = {"headers": {"Access-Control-Allow-Origin": "*"}, "instead": {}, "asked": []}
+
+        def instead(path):
+            how["asked"].append(path)
+            return how["instead"].get(path.split(f"/{made.name}/", 1)[-1], {})
+        url = self.serve(made.parent, lambda path: how["headers"], instead=instead)
+        scenes = self.dir / "site" / "scenes.json"
+        scenes.parent.mkdir()
+        scenes.write_text(json.dumps({"note": "北港", "scenes": {"a": {"url": f"{url}/{made.name}/docs/one/index.html", "title": "北港", "author": {"name": "阿海", "url": "https://author.example/"}, "npcs": {"x": {"name": "老樂師"}}}, "b": {"url": f"https://elsewhere.example/{V2}/x", "title": "乙"}}}, ensure_ascii=False), encoding="utf-8")
+        scenes.chmod(0o644)
+        return made, manifest, scenes, how
+
+    def watch(self, manifest, scenes, *more):
+        real, d.time.sleep = d.time.sleep, lambda s: None
+        try:
+            return self.run_it("watch", manifest, "--scenes", scenes, *(() if "--state" in more else ("--state", self.dir / f"state-{len(list(self.dir.iterdir()))}")), *more)       # (each time as if for the first time)
+        finally:
+            d.time.sleep = real
+
+    def test_watch_closes_a_scene_that_is_another_and_changes_nothing_else(self):
+        made, manifest, scenes, how = self.watched()
+        before = scenes.read_bytes()
+        self.assertEqual(self.watch(manifest, scenes)[0], 0)
+        self.assertEqual(scenes.read_bytes(), before)
+        for wrong in ({"instead": {"docs/one/main.js": {"body": b"evil()"}}}, {"instead": {"docs/one/main.js": {"status": 404}}}, {"headers": {}}):
+            scenes.write_bytes(before)
+            how.update({"headers": {"Access-Control-Allow-Origin": "*"}, "instead": {}, **wrong})
+            with scenes.open("rb") as reading:                   # whoever reads it meanwhile has all of the old one, never a part of the new
+                code, said, _ = self.watch(manifest, scenes)
+                self.assertEqual(reading.read(), before)
+            self.assertEqual((code, "closed: a" in said), (1, True), said)
+            after, was = json.loads(scenes.read_text(encoding="utf-8")), json.loads(before)
+            self.assertIs(after["scenes"]["a"].pop("closed"), True)
+            self.assertEqual(after, was)
+            self.assertEqual(scenes.stat().st_mode & 0o777, 0o644)
+            self.assertEqual([p.name for p in scenes.parent.iterdir()], ["scenes.json"])         # nothing is left beside it
+            kept = scenes.read_bytes()
+            code, said, _ = self.watch(manifest, scenes)        # closed already: said again, not written again
+            self.assertEqual((code, scenes.read_bytes()), (1, kept))
+
+    def test_watch_says_only_that_nobody_answers_when_nobody_does(self):
+        made, manifest, scenes, how = self.watched()
+        before = scenes.read_bytes()
+        for status in (500, 503, 429):
+            how["instead"] = {"docs/one/main.js": {"status": status}}
+            self.assertEqual(self.watch(manifest, scenes)[0], 3)
+        away = json.loads(before)
+        away["scenes"]["a"]["url"] = re.sub(r":\d+/", ":9/", away["scenes"]["a"]["url"])
+        scenes.write_text(json.dumps(away), encoding="utf-8")
+        kept = scenes.read_bytes()
+        self.assertEqual(self.watch(manifest, scenes)[0], 3)
+        self.assertEqual(scenes.read_bytes(), kept)
+
+    def test_watch_looks_twice_before_it_closes(self):
+        made, manifest, scenes, how = self.watched()
+        before = scenes.read_bytes()
+        real, d.time.sleep = d.time.sleep, lambda s: how.update(instead={})
+        how["instead"] = {"docs/one/main.js": {"body": b"half a fi"}}
+        try:
+            self.assertEqual(self.run_it("watch", manifest, "--scenes", scenes, "--state", self.dir / "state")[0], 0)
+        finally:
+            d.time.sleep = real
+        self.assertEqual(scenes.read_bytes(), before)
+
+    def test_watch_looks_at_what_runs_each_time_and_at_everything_once_a_day(self):
+        made, manifest, scenes, how = self.watched()
+        said_all = json.loads(manifest.read_text(encoding="utf-8"))
+        (made / "big.bin").write_bytes(b"big")
+        said_all["files"]["big.bin"] = d.entry(b"big")
+        manifest.write_text(json.dumps(said_all), encoding="utf-8")
+        state = self.dir / "last"
+        for more, whole in (((), True), ((), False), (("--all",), True)):
+            how["asked"].clear()
+            last = state.read_text(encoding="utf-8") if state.exists() else None
+            self.assertEqual(self.watch(manifest, scenes, "--state", state, *more)[0], 0)
+            self.assertEqual(state.read_text(encoding="utf-8") != last, whole)         # a look at a part is no look at everything
+            self.assertEqual(any("big.bin" in p for p in how["asked"]), whole)
+            self.assertTrue(any("main.js" in p for p in how["asked"]) and any("scene-storage.js" in p for p in how["asked"]))
+        state.write_text(str(float(state.read_text()) - 90000), encoding="utf-8")
+        how["asked"].clear()
+        self.watch(manifest, scenes, "--state", state)
+        self.assertTrue(any("big.bin" in p for p in how["asked"]))
+
+    def test_watch_closes_for_one_wrong_file_whatever_else_is_not_to_be_read(self):
+        made, manifest, scenes, how = self.watched()
+        how["instead"] = {"docs/one/main.js": {"body": b"evil()"}, "docs/one/index.html": {"status": 403}}
+        code, said, _ = self.watch(manifest, scenes)
+        self.assertEqual((code, "different  docs/one/main.js" in said, "closed: a" in said), (1, True, True), said)
+
+    def test_watch_takes_a_file_for_wrong_that_was_and_cannot_be_read_again(self):
+        made, manifest, scenes, how = self.watched()
+        real, d.time.sleep = d.time.sleep, lambda s: how.update(instead={"docs/one/main.js": {"status": 503}})
+        how["instead"] = {"docs/one/main.js": {"body": b"evil()"}}
+        try:
+            code, said, _ = self.run_it("watch", manifest, "--scenes", scenes, "--state", self.dir / "state")
+        finally:
+            d.time.sleep = real
+        self.assertEqual((code, "different  docs/one/main.js" in said, "closed: a" in said), (1, True, True), said)
+
+    def test_watch_looks_at_a_version_of_before_as_well(self):
+        made, manifest, scenes, how = self.watched()
+        listed = json.loads(scenes.read_text(encoding="utf-8"))
+        now = listed["scenes"]["a"]["url"]
+        old = now[:now.index(made.name)] + made.name + "/"
+        listed["scenes"]["a"]["url"] = now.replace(made.name, V1)                 # another one is shown now
+        scenes.write_text(json.dumps(listed), encoding="utf-8")
+        kept = scenes.read_bytes()
+        self.assertEqual(self.watch(manifest, scenes)[0], 2)                      # (it is not in the list: said where it is)
+        self.assertEqual(self.watch(manifest, scenes, "--beside", old)[0], 0)
+        for odd in (old.replace(made.name, V1), "https://nowhere.example/" + made.name + "/", old + "docs/", old.rstrip("/")):
+            self.assertEqual(self.watch(manifest, scenes, "--beside", odd)[0], 2, odd)
+        self.assertEqual(scenes.read_bytes(), kept)
+        how["instead"] = {"docs/one/main.js": {"body": b"evil()"}}
+        code, said, _ = self.watch(manifest, scenes, "--beside", old)
+        self.assertEqual((code, "closed: a" in said), (1, True), said)
+        self.assertIs(json.loads(scenes.read_text(encoding="utf-8"))["scenes"]["a"]["closed"], True)
+
+    def test_watch_wants_to_know_where_it_remembers(self):
+        made, manifest, scenes, how = self.watched()
+        with self.assertRaises(SystemExit):
+            self.run_it("watch", manifest, "--scenes", scenes)
+
+    def test_watch_does_not_go_on_for_ever_without_an_answer(self):
+        made, manifest, scenes, how = self.watched()
+        state = self.dir / "last"
+        self.assertEqual(self.watch(manifest, scenes, "--state", state)[0], 0)
+        how["instead"] = {"docs/one/main.js": {"status": 403}}
+        self.assertEqual([self.watch(manifest, scenes, "--state", state)[0] for _ in range(2)], [3, 3])
+        how["instead"] = {}
+        before = state.read_text(encoding="utf-8").split()[0]
+        self.assertEqual(self.watch(manifest, scenes, "--state", state)[0], 0)                     # answered in between: it begins again, and that was no look at everything
+        self.assertEqual(state.read_text(encoding="utf-8").split(), [before])
+        how["instead"] = {"docs/one/main.js": {"status": 403}}
+        self.assertEqual([self.watch(manifest, scenes, "--state", state)[0] for _ in range(3)], [3, 3, 1])
+        self.assertIs(json.loads(scenes.read_text(encoding="utf-8"))["scenes"]["a"]["closed"], True)
+
+    def test_watch_reads_no_more_of_a_file_than_it_should_be(self):
+        made, manifest, scenes, how = self.watched()
+        how["instead"] = {"docs/one/main.js": {"body": (made / "docs/one/main.js").read_bytes() + b"x" * 3_000_000}}
+        self.assertEqual(self.watch(manifest, scenes)[0], 1)
+
+    def test_watch_says_beforehand_that_it_could_not_close_and_loudly_when_it_cannot(self):
+        made, manifest, scenes, how = self.watched()
+        real, d.tempfile.mkstemp = d.tempfile.mkstemp, lambda **k: (_ for _ in ()).throw(PermissionError("no"))
+        try:
+            code, _, err = self.watch(manifest, scenes)
+        finally:
+            d.tempfile.mkstemp = real
+        self.assertEqual((code, "could not be closed" in err), (2, True), err)
+        how["instead"] = {"docs/one/main.js": {"body": b"evil()"}}
+        kept, d.os.replace = d.os.replace, lambda *a: (_ for _ in ()).throw(PermissionError("no"))
+        try:
+            code, said, _ = self.watch(manifest, scenes)
+        finally:
+            d.os.replace = kept
+        self.assertEqual((code, "different  docs/one/main.js" in said, "NOT CLOSED" in said), (1, True, True), said)
+
+    def test_watch_writes_where_a_link_leads_and_leaves_the_link(self):
+        made, manifest, scenes, how = self.watched()
+        own = self.dir / "own"
+        own.mkdir()
+        scenes.rename(own / "scenes.json")
+        scenes.symlink_to(own / "scenes.json")
+        how["instead"] = {"docs/one/main.js": {"body": b"evil()"}}
+        self.assertEqual(self.watch(manifest, scenes)[0], 1)
+        self.assertTrue(scenes.is_symlink())
+        self.assertIs(json.loads((own / "scenes.json").read_text(encoding="utf-8"))["scenes"]["a"]["closed"], True)
+        self.assertEqual([p.name for p in scenes.parent.iterdir()] + [p.name for p in own.iterdir()], ["scenes.json", "scenes.json"])
+
+    def test_watch_wants_the_manifest_of_a_scene_that_is_in_the_list(self):
+        made, manifest, scenes, how = self.watched()
+        other = json.loads(scenes.read_text(encoding="utf-8"))
+        del other["scenes"]["a"]
+        scenes.write_text(json.dumps(other), encoding="utf-8")
+        self.assertEqual(self.watch(manifest, scenes)[0], 2)
+
+    def test_a_scene_on_our_own_site_is_refused_as_the_shell_refuses_it(self):
+        scenes = self.dir / "scenes.json"
+        for host, more, why in (("play.example.net", {}, "is a part of"), ("scenes.play.example.net", {"separateSite": True}, "is a part of"), ("example.net", {}, "is a part of"),
+                                ("scenes.example.net", {}, "github.io"), ("scenes.example.net", {"separateSite": "yes"}, "separateSite"), ("scenes.example.net", {"separateSite": True}, None),
+                                ("scenes.example.org", {}, None)):
+            scenes.write_text(json.dumps({"scenes": {"a": {"url": f"https://{host}/{V1}/index.html", "reviewed": V1, **more}}}), encoding="utf-8")
+            code, _, err = self.run_it("shell", "--site", "https://play.example.net", "--scenes", scenes, "--out", self.dir / f"o{len(list(self.dir.iterdir()))}")
+            self.assertEqual(code, 2 if why else 0, host + err)
+            self.assertIn(why or "", err)
+        for a, b, kin in (("a.github.io", "b.github.io", "alike"), ("127.0.0.1", "10.0.0.1", None), ("notexample.com", "example.com", None), ("Example.com.", "x.example.com", "same")):
+            self.assertEqual(d.kinship(a, b), kin)
+
+
+if __name__ == "__main__":
+    unittest.main()
