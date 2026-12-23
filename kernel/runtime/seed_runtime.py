@@ -37,7 +37,7 @@ Engine owns state, model narrates
   python kernel/runtime/seed_runtime.py --zone kernel/runtime/examples/mistweir/zones/zone-001 --dry-run
   SEED_LLM_API_KEY=... python kernel/runtime/seed_runtime.py --zone <dir> --base-url <url> --model <name>
 
-Requires PyYAML. MIT (see LICENSE).
+Requires PyYAML and markdown-it-py. MIT (see LICENSE).
 """
 
 from __future__ import annotations
@@ -46,15 +46,21 @@ import sys
 from pathlib import Path
 
 try:
+    import markdown_it  # noqa: F401
     import yaml  # noqa: F401
 except ImportError:  # pragma: no cover
-    sys.exit("seed_runtime needs PyYAML: pip install pyyaml")
+    sys.exit("seed_runtime needs PyYAML and markdown-it-py: pip install pyyaml \"markdown-it-py>=4.3,<5\"")
 
 # The SDK packages live in sdk/python/*/src: they are put on the path so this file runs from a checkout as it is.
 _SDK = Path(__file__).resolve().parents[2] / "sdk" / "python"
 for _src in sorted(_SDK.glob("*/src"), reverse=True):
     if str(_src) not in sys.path:
         sys.path.insert(0, str(_src))
+
+try:
+    import theseed.pack.places  # noqa: F401 - an older markdown-it-py is refused by name
+except ImportError as _too_old:
+    sys.exit(f"seed_runtime: {_too_old}")
 
 from theseed.core.errors import BudgetSpent, DuplicateKeyError, MalformedResponse, UnusableResponse, WrappedTooDeep  # noqa: E402,F401
 from theseed.core.ids import FLAG_SET_RE, NAME, NAME_RE  # noqa: E402,F401

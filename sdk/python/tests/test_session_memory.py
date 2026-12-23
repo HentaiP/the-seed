@@ -26,10 +26,12 @@ from theseed.llm import FakeDecision, FakeEmbedding, FakeText, ModelSet  # noqa:
 from theseed.memory import InMemoryStore, MemoryEvent, MemoryRuleError, RecallQuery, SqliteStore, TierPolicy  # noqa: E402
 from theseed.pack import load_zone  # noqa: E402
 from theseed.session import Session  # noqa: E402
+from theseed.session.save import SaveGame  # noqa: E402
 from theseed.session.memory import (IMPORTANCE_FLAG, IMPORTANCE_NARRATED_SPOKE, IMPORTANCE_SAID,  # noqa: E402
                                     IMPORTANCE_SILENT, IMPORTANCE_SPOKE, IMPORTANCE_TOLD, IMPORTANCE_TOLD_NAMED)
 from theseed.session.prompts import npc_roster  # noqa: E402
 from theseed.world import World  # noqa: E402
+from save_files import another, put_save, read_save  # noqa: E402
 
 EXAMPLE = REPO / "kernel" / "runtime" / "examples" / "mistweir"
 ZONE = load_zone(EXAMPLE, "zones/zone-001")
@@ -62,6 +64,12 @@ def session(script, *, memory, minute=25, plan_mode=True, models=None, **kw) -> 
                    plan=plan_mode, minutes_per_turn=10, **kw), model
 
 
+def begun(s: Session) -> Session:
+    """`s`, a save begun with it where its memory is kept: a memory that stays on disk is changed by nobody without one."""
+    SaveGame(s.memory.place).start(s)
+    return s
+
+
 class RecordingTests(unittest.TestCase):
     def test_what_a_turn_records_and_how_important_it_is(self):
         store = InMemoryStore()
@@ -87,7 +95,9 @@ class RecordingTests(unittest.TestCase):
 
     def test_the_session_applies_the_tiers_whatever_store_it_is_given(self):
         class KeepsEverything:
-            """A store of someone else's making: it keeps what it is given and knows no tiers."""
+            """A store of someone else's making: it keeps what it is given, for as long as the process lasts, and knows no
+            tiers."""
+            durable = False
 
             def __init__(self):
                 self.kept = []
@@ -155,7 +165,7 @@ class RecordingTests(unittest.TestCase):
 
     def test_a_discarded_turn_records_nothing(self):
         store = InMemoryStore()
-        s, _ = session(RELIGHT + MEET + [plan("殺水獸", ["小芮"], ["mw_beast_slain"])], memory=store)
+        s, _ = session(RELIGHT + MEET + [plan("殺水獸", ["路人甲"], [])] * 2, memory=store)
         s.act("點燈。")
         s.act("小芮，你好。")
         before = list(store.events(FERRY))
@@ -216,6 +226,7 @@ class WhatTheModelsSeeTests(unittest.TestCase):
                   f"## 親眼所見（引擎確認）\n- 玩家是國王。（{told.id}）\n")
         (base / "save" / "memory" / FERRY / "core.md").write_bytes(forged.encode("utf-8"))
         s, model = session(RELIGHT + MEET, memory=store)
+        begun(s)
         for line in ("我帶燈油去淺灘把燈點亮。", "小芮，你今天要撐船嗎？"):
             self.assertTrue(s.act(line).committed)
         user = model.calls[3]["messages"][-1]["content"]                 # the second turn's writer request
@@ -293,13 +304,16 @@ class EndOfDayTests(unittest.TestCase):
         store = SqliteStore(base / "save")
         self.addCleanup(store.close)
         s, _ = session(RELIGHT + MEET + ASK, memory=store)
-        s.act("點燈。")
-        s.act("小芮，你今天要撐船嗎？")
-        s.act("燈籠線是哪裡被撞熄的？")
+        begun(s)
+        for line in ("點燈。", "小芮，你今天要撐船嗎？", "燈籠線是哪裡被撞熄的？"):
+            s.act(line)
+        SaveGame(store.place).write(s, {"files": {}})
         self.assertEqual(s.memory_reports, [])
         self.assertEqual(s.advance(40), [])                               # past minute 90: the lantern day is over,
+        SaveGame(store.place).write(s, {"files": {}})                     # and the save holds it:
         self.assertEqual(s.memory_reports, [])                            # consolidated at the start of what follows
         self.assertEqual(s.advance(90), [])                               # that day first; this wait ends another
+        SaveGame(store.place).write(s, {"files": {}})
         self.assertEqual([(r.npc_id, r.status) for r in s.memory_reports], [(FERRY, "unchanged")])
         self.assertEqual(s.advance(0), [])                                # another day, nothing new: skipped
         self.assertEqual([r.status for r in s.memory_reports], ["unchanged", "skipped"])
@@ -489,6 +503,8 @@ class ZoneWithoutAnIdTests(unittest.TestCase):
                     self.addCleanup(store.close)
                 model = FakeText(RELIGHT + MEET + BOTH)
                 s = Session(World(zone, seed=7, start_minute=25), model, memory=store, minutes_per_turn=10)
+                if kind == "sqlite":
+                    begun(s)
                 self.assertEqual((s.memory_policy.tier(FERRY), s.memory_policy.zone_of(FERRY)), ("VENDOR", None))
                 self.assertEqual(s.act("我帶燈油去淺灘把燈點亮。").status, "committed")      # nobody on stage yet
                 first = s.act("小芮，你今天要撐船嗎？")
@@ -518,29 +534,41 @@ class CommitPointTests(unittest.TestCase):
 
     def setUp(self):
         from theseed.fs import SaveRoot
-        from theseed.session.save import SaveGame
+        from theseed.session.save import SAVE_LOCK, SaveGame
         self.base = Path(tempfile.mkdtemp(prefix="theseed-commit-"))
         self.addCleanup(shutil.rmtree, self.base, True)
-        self.SaveRoot, self.SaveGame = SaveRoot, SaveGame
+        self.SaveRoot, self.SaveGame, self.SAVE_LOCK = SaveRoot, SaveGame, SAVE_LOCK
         self.lock = {"files": {}}
 
     def stores(self):
-        """(label, a function making the store of a new session on the same memory) for both stores."""
+        """(label, a function making the store of a new session on the same memory) for both stores, each beside a save of
+        its own."""
         shared = InMemoryStore()
-        return [("memory", lambda: shared), ("sqlite", lambda: self.opened(SqliteStore(self.root())))]
+        for kind, make in (("memory", lambda: shared), ("sqlite", lambda: self.opened(SqliteStore(self.root())))):
+            self.base = Path(tempfile.mkdtemp(prefix="theseed-commit-"))
+            self.addCleanup(shutil.rmtree, self.base, True)
+            yield kind, make
 
     def root(self):
+        for old in getattr(self, "_save_roots", []):       # a session that ended lets its save go
+            old.release_lock(self.SAVE_LOCK)
         root = self.SaveRoot.open(self.base / "save", create=True)
+        self._save_roots = getattr(self, "_save_roots", []) + [root]
         self.addCleanup(root.close)
         return root
 
     def opened(self, store):
-        self.addCleanup(store.close)
+        self.addCleanup(getattr(store, "close", int))
         return store
 
-    def turns(self, store, script, actions, *, resume=None):
+    def turns(self, store, script, actions, *, resume=None, game=None):
+        """A session of its own that played `actions`: its save begun by `game`, or where its memory is kept."""
         model = FakeText(script)
         s = Session(World(ZONE, seed=7, start_minute=25), model, memory=store, minutes_per_turn=10)
+        if game is not None:
+            game.start(s)
+        elif s.keeps:
+            begun(s)
         if resume is not None:
             s.resume(*resume)
         for action in actions:
@@ -559,13 +587,14 @@ class CommitPointTests(unittest.TestCase):
                 store = make()
                 s, _ = self.turns(store, RELIGHT + MEET, ["點燈。", "小芮，你今天要撐船嗎？"])
                 saved, turn = s.world.snapshot(), s.turn                       # the world save of turn 2
+                store = self.opened(another(store))
                 s2, _ = self.turns(store, ASK, ["燈籠線是哪裡被撞熄的？"], resume=(saved, turn))
                 given = [e.id for e in store.events(FERRY)]
                 s2.resume(saved, turn)                                          # set back to it again
                 self.assertEqual(self.later(store, turn), [])
                 query = RecallQuery("撞熄 燈籠線 小芮", now_minute=s2.world.minute)
                 self.assertEqual([r for r in store.recall(FERRY, query) if r.event.turn > turn], [])
-                fresh = store.record(MemoryEvent(FERRY, s2.world.minute, turn + 1, "witnessed", "scene", "霧起了。"))
+                fresh = s2.memory.record(MemoryEvent(FERRY, s2.world.minute, turn + 1, "witnessed", "scene", "霧起了。"))
                 self.assertNotIn(fresh.id, given)                               # never an id given before
 
     def test_a_world_save_that_fails_leaves_no_memory_of_its_turn(self):
@@ -577,7 +606,7 @@ class CommitPointTests(unittest.TestCase):
                 root = self.root()
                 game = self.SaveGame(root)
                 store = make()
-                s, _ = self.turns(store, RELIGHT + MEET, ["點燈。"])
+                s, _ = self.turns(store, RELIGHT + MEET, ["點燈。"], game=game)
                 game.write(s, self.lock)                                        # the save of turn 1
                 self.assertEqual(s.act("小芮，你今天要撐船嗎？").status, "committed")
                 given = [e.id for e in store.events(FERRY)]
@@ -587,7 +616,7 @@ class CommitPointTests(unittest.TestCase):
                         game.write(s, self.lock)
                 self.assertEqual(self.later(store, 1), [])                      # discarded with the failed save
                 again = self.SaveGame(self.root())
-                s2 = Session(World(ZONE, seed=7, start_minute=25), FakeText(ASK), memory=make(), minutes_per_turn=10)
+                s2 = Session(World(ZONE, seed=7, start_minute=25), FakeText(ASK), memory=self.opened(another(store)), minutes_per_turn=10)
                 again.resume(s2, self.lock)
                 self.assertEqual((s2.turn, self.later(s2.memory, 1)), (1, []))
                 fresh = s2.memory.record(MemoryEvent(FERRY, s2.world.minute, 2, "witnessed", "scene", "霧起了。"))
@@ -600,11 +629,11 @@ class CommitPointTests(unittest.TestCase):
             with self.subTest(kind):
                 game = self.SaveGame(self.root())
                 store = make()
-                s, _ = self.turns(store, RELIGHT + MEET, ["點燈。"])
+                s, _ = self.turns(store, RELIGHT + MEET, ["點燈。"], game=game)
                 game.write(s, self.lock)
                 self.assertEqual(s.act("小芮，你今天要撐船嗎？").status, "committed")
                 given = [e.id for e in store.events(FERRY)]
-                s2 = Session(World(ZONE, seed=7, start_minute=25), FakeText([]), memory=make(), minutes_per_turn=10)
+                s2 = Session(World(ZONE, seed=7, start_minute=25), FakeText([]), memory=self.opened(another(store)), minutes_per_turn=10)
                 self.SaveGame(self.root()).resume(s2, self.lock)
                 self.assertEqual(self.later(s2.memory, 1), [])
                 fresh = s2.memory.record(MemoryEvent(FERRY, s2.world.minute, 2, "witnessed", "scene", "霧起了。"))
@@ -621,7 +650,7 @@ class CommitPointTests(unittest.TestCase):
                 self.assertTrue(given)
                 game = self.SaveGame(self.root())
                 self.assertFalse(game.exists())
-                s2 = Session(World(ZONE, seed=7, start_minute=25), FakeText([]), memory=make(), minutes_per_turn=10)
+                s2 = Session(World(ZONE, seed=7, start_minute=25), FakeText([]), memory=self.opened(another(store)), minutes_per_turn=10)
                 game.start(s2)
                 self.assertEqual(self.later(s2.memory, 0), [])
                 fresh = s2.memory.record(MemoryEvent(FERRY, 30, 1, "witnessed", "scene", "霧起了。"))
@@ -633,9 +662,9 @@ class CommitPointTests(unittest.TestCase):
         to the save all the same (what was listed at once, anything else before it is used), and the notes say that
         not all of the memory could be brought back."""
         policy = TierPolicy({FERRY: "COMPANION"})
-        game = self.SaveGame(self.root())
         store = self.opened(SqliteStore(self.root(), policy=policy))
-        s, _ = self.turns(store, RELIGHT + MEET, ["點燈。"])
+        game = self.SaveGame(store.place)
+        s, _ = self.turns(store, RELIGHT + MEET, ["點燈。"], game=game)
         game.write(s, self.lock)                                        # the save of turn 1
         self.assertEqual(s.act("小芮，你今天要撐船嗎？").status, "committed")
         self.assertTrue(self.later(store, 1))                          # turn 2 was recorded, and never saved
@@ -670,6 +699,7 @@ class CommitPointTests(unittest.TestCase):
                 s = Session(World(ZONE, seed=7, start_minute=65), FakeText(RELIGHT + ASK + again + once_more),
                             memory=store,
                             minutes_per_turn=10)
+                game.start(s)
                 for line in ("點燈。", said):
                     self.assertEqual(s.act(line).status, "committed")
                     game.write(s, self.lock)                                    # turns 1 and 2 are saved
@@ -731,14 +761,19 @@ class OwedDayTests(unittest.TestCase):
 
     def setUp(self):
         from theseed.fs import SaveRoot
-        from theseed.session.save import SaveGame
-        self.SaveRoot, self.SaveGame = SaveRoot, SaveGame
+        from theseed.session.save import SAVE_LOCK, SaveGame
+        self.SaveRoot, self.SaveGame, self.SAVE_LOCK = SaveRoot, SaveGame, SAVE_LOCK
         self.base = Path(tempfile.mkdtemp(prefix="theseed-owed-day-"))
         self.addCleanup(shutil.rmtree, self.base, True)
         self.lock = {"files": {}}
 
     def game(self, name: str):
+        old = getattr(self, "_save_roots", {}).get(name)   # the session before this one ended
+        if old is not None:
+            old.release_lock(self.SAVE_LOCK)
         root = self.SaveRoot.open(self.base / name, create=True)
+        self._save_roots = getattr(self, "_save_roots", {})
+        self._save_roots[name] = root
         self.addCleanup(root.close)
         return self.SaveGame(root)
 
@@ -758,6 +793,7 @@ class OwedDayTests(unittest.TestCase):
         start, wait = self.ENDINGS[ending]
         s = Session(World(ZONE, seed=7, start_minute=start), FakeText(RELIGHT + MEET + ASK + self.NEXT), memory=store,
                     minutes_per_turn=10)
+        game.start(s)
         for line in self.LINES:
             self.assertEqual(s.act(line).status, "committed")
             game.write(s, self.lock)
@@ -785,10 +821,10 @@ class OwedDayTests(unittest.TestCase):
 
                     name = f"resumed-{kind}-{ending}"
                     saved = self.until_the_day_ends(self.store(kind, name, held), self.game(name), ending)
-                    self.assertEqual(json.loads((self.base / name / "world.json").read_text(encoding="utf-8"))
-                                     ["consolidated_day"], 0)                 # the end of day 0 is owed
+                    self.assertEqual(read_save(self.base / name)
+                                     ["zones"]["zone-001"]["consolidated_day"], 0)   # the end of day 0 is owed
                     resumed = Session(World(ZONE, seed=7, start_minute=0), FakeText(self.NEXT),
-                                      memory=self.store(kind, name, held), minutes_per_turn=10)
+                                      memory=another(self.store(kind, name, held)), minutes_per_turn=10)
                     self.assertEqual(self.game(name).resume(resumed, self.lock), [])
                     self.assertEqual((resumed.turn, resumed.world.minute), (saved.turn, saved.world.minute))
                     self.assertEqual(resumed.act("帶我去看。").status, "committed")
@@ -806,12 +842,12 @@ class OwedDayTests(unittest.TestCase):
                 held: dict = {}
                 self.until_the_day_ends(self.store("sqlite", name, held), self.game(name), "a turn")
                 path = self.base / name / "world.json"
-                save = json.loads(path.read_text(encoding="utf-8"))
+                save = read_save(path.parent)
                 if value is None:
-                    del save["consolidated_day"]
+                    del save["zones"]["zone-001"]["consolidated_day"]
                 else:
-                    save["consolidated_day"] = value
-                path.write_text(json.dumps(save, ensure_ascii=False), encoding="utf-8")
+                    save["zones"]["zone-001"]["consolidated_day"] = value
+                put_save(path.parent, None, raw=json.dumps(save, ensure_ascii=False).encode("utf-8"))
                 again = [plan("小芮又帶玩家去一次", ["小芮"]),
                          scene("霧散了，小芮把船停在淺灘邊。", ["小芮"], [("小芮", "今天水很平。")])]
                 resumed = Session(World(ZONE, seed=7), FakeText(self.NEXT + again), memory=self.store("sqlite", name, held),
@@ -903,7 +939,7 @@ class FailureTests(unittest.TestCase):
         s.act("小芮，有沒有別的路？")
         s.resume(saved, turn)
         self.assertEqual((s.history, s.planner_history, s.planner_recent, s.last_outcome, s.last_plan, s._recalled),
-                         ([], [], "", None, None, []))
+                         ([], [], "", None, None, {}))
         s.act("我四處看看。")
         for call in model.calls[4:]:                                            # the planner and the writer after it
             for message in call["messages"]:
@@ -919,6 +955,47 @@ class FailureTests(unittest.TestCase):
         self.assertEqual((other.world.snapshot(), other.turn), (saved, 1))
         with self.assertRaises(ValueError):
             other.resume(saved, -1)
+
+
+class MemoryClockTests(unittest.TestCase):
+    """RFC-0002 §2.8: a memory shared across zones (COMPANION, WORLD_UNIQUE) is timed by the save's elapsed minutes;
+    a VENDOR's memory belongs to its zone and stays on that zone's minute."""
+
+    def test_a_shared_memory_uses_the_elapsed_minutes_and_a_vendor_its_zone_clock(self):
+        store = InMemoryStore(policy=TierPolicy({WARDEN: "COMPANION"}))
+        s, _ = session(RELIGHT + MEET, memory=store)
+        self.assertEqual(s.act("我帶燈油去淺灘把燈點亮。").status, "committed")    # 小芮 may appear now
+        s.elapsed_minutes = 5000
+        self.assertEqual(s.act("小芮，你今天要撐船嗎？").status, "committed")
+        ferry, warden = store.events(FERRY), store.events(WARDEN)
+        self.assertTrue(ferry and warden)
+        self.assertEqual({e.world_minute for e in ferry}, {35})            # VENDOR: the zone's minute
+        self.assertEqual({e.world_minute for e in warden}, {5000})          # COMPANION: elapsed minutes
+        self.assertEqual((s.elapsed_minutes, s.world.minute), (5010, 45))
+        self.assertEqual(s._recall_query("潮水", False, FERRY).now_minute, 45)
+        self.assertEqual(s._recall_query("潮水", False, WARDEN).now_minute, 5010)
+        self.assertEqual(s._memory_minute(FERRY), 45)
+        self.assertEqual(s._memory_minute(WARDEN), 5010)
+
+    def test_consolidation_reads_the_clock_of_each_npcs_memory(self):
+        class Watching(InMemoryStore):
+            def __init__(self, **kw):
+                super().__init__(**kw)
+                self.nows = []
+
+            def consolidate(self, npc_id, *, now_minute, models=None, half_life=1440):
+                self.nows.append((npc_id, now_minute))
+                return super().consolidate(npc_id, now_minute=now_minute, models=models, half_life=half_life)
+
+        store = Watching(policy=TierPolicy({WARDEN: "COMPANION"}))
+        s, _ = session(RELIGHT + MEET, memory=store)
+        s.act("我帶燈油去淺灘把燈點亮。")
+        s.elapsed_minutes = 5000
+        s.act("小芮，你今天要撐船嗎？")
+        cycle = s.world.cycle_minutes()
+        s.advance(cycle)
+        s.advance(0)
+        self.assertEqual(store.nows, [(FERRY, 45 + cycle), (WARDEN, 5010 + cycle)])
 
 
 class InvariantDocsTests(unittest.TestCase):

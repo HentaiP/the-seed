@@ -27,6 +27,7 @@ for _src in reversed(SOURCES):
     if _src not in sys.path:
         sys.path.insert(0, _src)
 
+import links  # noqa: E402,F401
 from theseed.fs import PackRoot, SaveRoot  # noqa: E402
 from theseed.llm import FakeText  # noqa: E402
 from theseed.pack import load_zone  # noqa: E402
@@ -34,6 +35,7 @@ from theseed.pack.loader import load_zone_at  # noqa: E402
 from theseed.session import Session  # noqa: E402
 from theseed.session.save import SAVE_SCHEMA, PackChanged, SaveError, SaveGame, lock_changes, pack_lock  # noqa: E402
 from theseed.world import World  # noqa: E402
+from save_files import first_write, put_files, put_save, read_save, save_files, stable_files  # noqa: E402
 
 EXAMPLE = REPO / "kernel" / "runtime" / "examples" / "mistweir"
 SEED = "import sys; from theseed.cli import main; sys.exit(main(sys.argv[1:]))"
@@ -116,40 +118,52 @@ class SaveGameTests(TempPack):
         session, lock = self.played()
         game = SaveGame(self.open_save())
         self.assertFalse(game.exists())
-        game.write(session, lock)
+        first_write(game, session, lock)
         self.assertTrue(game.exists())
-        data = json.loads((self.base / "save" / "world.json").read_text(encoding="utf-8"))
-        self.assertEqual(list(data), ["schema", "pack", "world", "turn", "consolidated_day"])
-        self.assertEqual((data["schema"], data["turn"], data["world"], data["consolidated_day"]),
-                         (SAVE_SCHEMA, 2, session.world.snapshot(), 0))
-        self.assertEqual(data["pack"], lock)
+        data = read_save(self.base / "save")
+        index = json.loads((self.base / "save" / "index.json").read_text(encoding="utf-8"))
+        self.assertEqual(list(index), ["schema", "pack", "current_zone", "elapsed_minutes", "shared_flags", "zones"])
+        self.assertEqual(list(index["zones"]["zone-001"]), ["file", "sha256", "turn"])
+        zone_file = json.loads((self.base / "save" / index["zones"]["zone-001"]["file"]).read_text(encoding="utf-8"))
+        self.assertEqual(list(zone_file), ["schema", "zone_id", "pack", "world", "turn", "consolidated_day"])
+        self.assertEqual(sorted(p.name for p in (self.base / "save").iterdir()), [".lock", "index.json", "zones"])
+        entry = data["zones"]["zone-001"]
+        self.assertEqual(list(entry), ["pack", "world", "turn", "consolidated_day"])
+        self.assertEqual((data["schema"], data["current_zone"], data["shared_flags"]),
+                         (SAVE_SCHEMA, "zone-001", []))
+        self.assertEqual((entry["turn"], entry["world"], entry["consolidated_day"]),
+                         (2, session.world.snapshot(), 0))
+        self.assertEqual(data["pack"], {"files": {"world-pack.yaml": lock["files"]["world-pack.yaml"]}})
+        self.assertEqual(entry["pack"], {"files": dict(sorted(lock["files"].items()))})     # the manifest it was saved with too
         if POSIX:
-            self.assertEqual(stat.S_IMODE((self.base / "save" / "world.json").stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE((self.base / "save" / "index.json").stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE((self.base / "save" / index["zones"]["zone-001"]["file"]).stat().st_mode),
+                             0o600)
         zone, now = self.load()
         fresh = Session(World(zone), None)
         self.assertEqual(game.resume(fresh, now), [])
         self.assertEqual((fresh.world.snapshot(), fresh.turn), (session.world.snapshot(), 2))
 
     def test_a_save_that_could_not_be_read_back_is_never_written(self):
-        """A save is at most MAX_SAVE_BYTES: one exactly that big is written and read back; one byte more is refused
-        before anything is replaced, and the last save stays."""
+        """A save's index and each zone file are at most MAX_SAVE_BYTES: a zone file exactly that big is written and
+        read back; one byte more is refused before anything is replaced, and the last save stays."""
         from unittest import mock
         from theseed.session import save as SAVE
         session, lock = self.played()
-        game = SaveGame(self.open_save())
-        game.write(session, lock)
-        size = (self.base / "save" / "world.json").stat().st_size
+        game = first_write(SaveGame(self.open_save()), session, lock)
+        size = max(p.stat().st_size for p in (self.base / "save" / "zones").iterdir())
         with mock.patch.object(SAVE, "MAX_SAVE_BYTES", size):
             game.write(session, lock)                                        # exactly at the limit: written
-            self.assertEqual(game.read()["turn"], 2)                         # and read back
-        before = (self.base / "save" / "world.json").read_bytes()
+            self.assertEqual(game.read()["zones"]["zone-001"]["turn"], 2)    # and read back
+        before = save_files(self.base / "save")
         session.turn = 1000                                                 # one byte longer ("1000" for "2": three)
         with mock.patch.object(SAVE, "MAX_SAVE_BYTES", size + 2):
             with self.assertRaises(SaveError) as caught:
                 game.write(session, lock)
         self.assertIn(str(size + 3), str(caught.exception))
-        self.assertEqual((self.base / "save" / "world.json").read_bytes(), before)   # the last save stays whole
-        self.assertEqual([p.name for p in (self.base / "save").iterdir()], ["world.json"])   # no temporary left
+        self.assertEqual(save_files(self.base / "save"), before)                 # the last save stays whole
+        self.assertEqual(sorted(p.name for p in (self.base / "save").iterdir()), [".lock", "index.json", "zones"])
+        self.assertEqual(len(list((self.base / "save" / "zones").iterdir())), 1)  # no temporary, no new zone file
 
     def test_text_that_is_not_valid_unicode_is_refused_when_restored_and_never_ends_a_save(self):
         """An escaped lone surrogate decodes from JSON without complaint: a save whose last reply holds one is refused
@@ -159,12 +173,10 @@ class SaveGameTests(TempPack):
         import io
         from theseed.cli import runtime
         session, lock = self.played()
-        game = SaveGame(self.open_save())
-        game.write(session, lock)
-        path = self.base / "save" / "world.json"
-        data = json.loads(path.read_text(encoding="utf-8"))
-        data["world"]["last_reply"] = "燈亮了" + chr(0xD800)
-        path.write_text(json.dumps(data), encoding="utf-8")             # written as the escape \ud800
+        game = first_write(SaveGame(self.open_save()), session, lock)
+        data = read_save(self.base / "save")
+        data["zones"]["zone-001"]["world"]["last_reply"] = "燈亮了" + chr(0xD800)
+        put_save(self.base / "save", None, raw=json.dumps(data).encode("utf-8"))   # written as the escape \ud800
         zone, now = self.load()
         fresh = Session(World(zone), None)
         with self.assertRaises(SaveError) as caught:
@@ -172,12 +184,12 @@ class SaveGameTests(TempPack):
         self.assertIn("not valid Unicode", str(caught.exception))
         self.assertEqual(fresh.turn, 0)                                    # nothing was restored
         with self.assertRaises(ValueError):
-            World(zone).restore(data["world"])
-        before = path.read_bytes()
+            World(zone).restore(data["zones"]["zone-001"]["world"])
+        before = save_files(self.base / "save")
         session.world.last_reply = "燈亮了" + chr(0xDC00)                      # past every check: set by hand
         with self.assertRaises(SaveError):
             game.write(session, lock)
-        self.assertEqual(path.read_bytes(), before)                       # the last save stays whole
+        self.assertEqual(save_files(self.base / "save"), before)          # the last save stays whole
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             runtime.save_now(game, session, lock)                          # play says so and goes on
@@ -193,13 +205,12 @@ class SaveGameTests(TempPack):
                 raise SaveError("the save would be 1048577 bytes")
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
-            runtime.save_now(Refusing(), None, None)
+            self.assertTrue(runtime.save_now(Refusing(), self.played()[0], None))
         self.assertIn("（存檔失敗：the save would be 1048577 bytes）", err.getvalue())
 
     def test_a_changed_pack_is_refused_unless_the_change_is_accepted(self):
         session, lock = self.played()
-        game = SaveGame(self.open_save())
-        game.write(session, lock)
+        game = first_write(SaveGame(self.open_save()), session, lock)
         quest = self.zone_dir / "quests" / "quest-shallows-lanterns.md"
         text = quest.read_text(encoding="utf-8")
         quest.write_text(text.replace("mw_shallows_relit", "mw_shallows_lit"), encoding="utf-8")
@@ -221,36 +232,305 @@ class SaveGameTests(TempPack):
     def test_a_save_that_is_not_one_is_refused(self):
         session, lock = self.played()
         root = self.open_save()
-        game = SaveGame(root)
-        game.write(session, lock)
-        good = json.loads((self.base / "save" / "world.json").read_text(encoding="utf-8"))
+        game = first_write(SaveGame(root), session, lock)
+        good = read_save(self.base / "save")
         zone, now = self.load()
+        entry = good["zones"]["zone-001"]
+
+        def top(**over):
+            value = json.loads(json.dumps(good))
+            value.update(over)
+            return json.dumps(value)
+
+        def zone_entry(**over):
+            value = json.loads(json.dumps(good))
+            value["zones"]["zone-001"].update(over)
+            return json.dumps(value)
+
         bad = ['{"schema": 1, "schema": 2}', '{"turn": NaN}', "[]", "not json", json.dumps({**good, "schema": "v0"}),
-               json.dumps({**good, "turn": -1}), json.dumps({**good, "turn": True}), json.dumps({**good, "extra": 1}),
+               top(turn=-1), top(turn=True), top(extra=1), top(current_zone="zone-999"),
+               top(shared_flags=["zone-001/never_set"]), top(shared_flags=["zone-001/a", "zone-001/a"]),
+               top(shared_flags=["not-a-ref"]), top(shared_flags="zone-001/a"), top(zones={}),
                json.dumps({**good, "pack": {"files": {"world-pack.yaml": "md5:x"}}}),
                json.dumps({**good, "pack": {"files": {"../x": "sha256:" + "0" * 64}}}),
-               json.dumps({**good, "world": {**good["world"], "zone_id": "zone-999"}}),
-               json.dumps({**good, "world": []}),
-               *(json.dumps({**good, "consolidated_day": day}) for day in (-1, True, 1.0, "0", None, [0]))]
+               json.dumps({**good, "pack": {"files": {**good["pack"]["files"],
+                                                       "zones/zone-001/README.md": "sha256:" + "0" * 64}}}),
+               zone_entry(turn=-1), zone_entry(turn=True), zone_entry(world=[]),
+               zone_entry(world={**entry["world"], "zone_id": "zone-999"}),
+               *(zone_entry(consolidated_day=day) for day in (-1, True, 1.0, "0", None, [0]))]
         for text in bad:
             with self.subTest(text[:40]):
-                root.write_atomic("world.json", text.encode())
+                put_save(self.base / "save", None, raw=text.encode())       # the single-file layout read
                 with self.assertRaises(SaveError):
                     game.resume(Session(World(zone), None), now)
 
     @unittest.skipUnless(hasattr(os, "symlink"), "needs symbolic links")
-    def test_world_json_is_never_written_through_a_link(self):
+    def test_a_save_is_never_written_through_a_link(self):
         session, lock = self.played()
         outside = self.base / "outside.json"
         outside.write_text("untouched", encoding="utf-8")
+        os.symlink(outside, self.base / "link")
         root = self.open_save()
-        try:
-            os.symlink(outside, self.base / "save" / "world.json")
-        except OSError:
-            self.skipTest("this process may not make symbolic links (Windows: Developer Mode or an elevated session)")
-        with self.assertRaises(OSError):
-            SaveGame(root).write(session, lock)
-        self.assertEqual(outside.read_text(encoding="utf-8"), "untouched")
+        game = SaveGame(root)
+        game.start(session)
+        for name in ("index.json", "world.json"):
+            with self.subTest(name):
+                for left in ("index.json", "world.json"):
+                    if os.path.lexists(self.base / "save" / left):
+                        os.unlink(self.base / "save" / left)
+                os.symlink(outside, self.base / "save" / name)
+                if name == "index.json":
+                    with self.assertRaises((OSError, SaveError)):
+                        game.write(session, lock)
+                else:                                    # a link at world.json is no save: the write makes the index
+                    game.write(session, lock)
+                    self.assertTrue(os.path.islink(self.base / "save" / "world.json"))
+                self.assertEqual(outside.read_text(encoding="utf-8"), "untouched")
+        os.unlink(self.base / "save" / "index.json")
+        with self.assertRaisesRegex(SaveError, "already there"):         # nor does another begin one over it
+            game.start(self.played()[0])
+
+
+class ZoneWithoutIdSaveTests(TempPack):
+    """RFC-0002 §2.6: a save keyed "" is a zone that states no zone_id; the zone directory its lock names says which
+    zone it is, and another zone without an id never resumes or writes it."""
+
+    def setUp(self):
+        super().setUp()
+        shutil.copytree(self.zone_dir, self.pack / "zones" / "zone-002")
+        for zone in ("zone-001", "zone-002"):
+            for path in (self.pack / "zones" / zone).rglob("*"):
+                if path.is_file():
+                    text = path.read_text(encoding="utf-8")
+                    if "zone_id" in text:
+                        path.write_text("\n".join(line for line in text.split("\n") if "zone_id" not in line),
+                                        encoding="utf-8")
+
+    def load_named(self, name: str):
+        with PackRoot.open(self.pack) as root:
+            root.record_reads()
+            loaded = load_zone_at(self.pack / "zones" / name, root)
+            return loaded, pack_lock(root.reads)
+
+    def test_another_zone_without_an_id_does_not_resume_or_write_the_save(self):
+        root = SaveRoot.open(self.base / "save", create=True)
+        self.addCleanup(root.close)
+        zone_1, lock_1 = self.load_named("zone-001")
+        s = Session(World(zone_1, seed=5, start_minute=25), FakeText([{"reply": r} for r in SCRIPT[:2]]),
+                    minutes_per_turn=10)
+        self.assertEqual(s.act("點燈。").status, "committed")
+        game = first_write(SaveGame(root), s, lock_1)
+        before = read_save(self.base / "save")
+        self.assertEqual((list(before["zones"]), before["current_zone"]), ([""], ""))
+        zone_2, lock_2 = self.load_named("zone-002")
+        other = Session(World(zone_2, seed=5), FakeText([]), minutes_per_turn=10)
+        with self.assertRaises(SaveError) as caught:
+            game.resume(other, lock_2)
+        self.assertIn("zones/zone-001", str(caught.exception))
+        self.assertIn("zones/zone-002", str(caught.exception))
+        self.assertEqual((other.turn, other.world.flags), (0, set()))     # nothing was restored
+        with self.assertRaises(SaveError):
+            SaveGame(root).write(other, lock_2)
+        with self.assertRaises(SaveError):
+            SaveGame(root).start(other)
+        self.assertEqual(read_save(self.base / "save"), before)            # not one byte written
+        fresh = Session(World(zone_1, seed=5), None)
+        self.assertEqual(game.resume(fresh, lock_1), [])
+        self.assertEqual((fresh.turn, fresh.world.flags), (1, {"mw_shallows_relit"}))
+
+
+class CommitUnknownSaveTests(TempPack):
+    """RFC-0002 §2.6: an index replacement that raised (the commit's outcome unknown) is never taken as written; the
+    command line reads the save back from disk and rebuilds the session from what it holds, and ends play when the
+    save cannot be read back."""
+
+    def session(self, zone, replies):
+        return Session(World(zone, seed=5, start_minute=25), FakeText([{"reply": r} for r in replies]),
+                       minutes_per_turn=10)
+
+    def save_to(self):
+        root = SaveRoot.open(self.base / "save", create=True)
+        self.addCleanup(root.close)
+        zone, lock = self.load()
+        first = self.session(zone, SCRIPT[:2])
+        game = SaveGame(root)
+        game.start(first)
+        self.assertEqual(first.act("點燈。").status, "committed")
+        game.write(first, lock)                          # turn 1 on disk
+        s = self.session(zone, SCRIPT[2:4])
+        again = SaveGame(root)
+        again.resume(s, lock)
+        self.assertEqual(s.act("小芮你好。").status, "committed")      # turn 2 in memory, not yet saved
+        return root, again, s, lock, zone
+
+    def test_a_replace_that_happened_before_the_error_is_a_committed_save(self):
+        import contextlib
+        import io
+        from unittest import mock
+        from theseed.cli import runtime
+        root, game, s, lock, zone = self.save_to()
+        real = SaveRoot.write_atomic
+
+        def replaced_then_error(owner, rel, data):
+            real(owner, rel, data)
+            if rel == "index.json":
+                raise OSError(5, "I/O error")
+
+        err = io.StringIO()
+        with mock.patch.object(SaveRoot, "write_atomic", replaced_then_error), contextlib.redirect_stderr(err):
+            self.assertTrue(runtime.save_now(game, s, lock))
+        self.assertEqual(err.getvalue(), "")                        # the index on disk is this write: committed
+        data = read_save(self.base / "save")
+        self.assertEqual((data["zones"]["zone-001"]["turn"], s.turn, game.turn), (2, 2, 2))
+        self.assertIn("小芮撐著船靠岸", s.world.last_reply)
+
+    def test_an_unknown_commit_is_read_back_and_play_goes_on_from_the_save(self):
+        import contextlib
+        import io
+        from unittest import mock
+        from theseed.cli import runtime
+        root, game, s, lock, zone = self.save_to()
+        real, real_read = SaveRoot.write_atomic, SaveRoot.read_bytes
+        state = {"wrote": False, "failed": False}
+
+        def replaced_then_error(owner, rel, data):
+            real(owner, rel, data)
+            if rel == "index.json":
+                state["wrote"] = True
+                raise OSError(5, "I/O error")
+
+        def flaky_read(owner, rel, *args, **kw):
+            if rel == "index.json" and state["wrote"] and not state["failed"]:
+                state["failed"] = True                              # the reading back that would tell fails once
+                raise OSError(5, "I/O error")
+            return real_read(owner, rel, *args, **kw)
+
+        err = io.StringIO()
+        with mock.patch.object(SaveRoot, "write_atomic", replaced_then_error), \
+                mock.patch.object(SaveRoot, "read_bytes", flaky_read), contextlib.redirect_stderr(err):
+            self.assertTrue(runtime.save_now(game, s, lock))
+        self.assertIn("存檔寫入結果未知", err.getvalue())
+        self.assertIn("第 2 回合", err.getvalue())
+        data = read_save(self.base / "save")
+        self.assertEqual((data["zones"]["zone-001"]["turn"], s.turn), (2, 2))
+        self.assertIn("小芮撐著船靠岸", s.world.last_reply)          # the session is the save on disk
+        nxt = self.session(zone, SCRIPT[4:6])
+        again = SaveGame(root)
+        again.resume(nxt, lock)
+        self.assertEqual(nxt.act("燈桿在哪？").status, "committed")
+        again.write(nxt, lock)
+        data = read_save(self.base / "save")
+        self.assertEqual(data["zones"]["zone-001"]["turn"], 3)
+        self.assertIn("mw_shallows_relit", data["zones"]["zone-001"]["world"]["flags"])   # turn 1's progress kept
+
+    def test_an_unknown_commit_that_did_not_replace_returns_to_the_last_save(self):
+        import contextlib
+        import io
+        from unittest import mock
+        from theseed.cli import runtime
+        root, game, s, lock, zone = self.save_to()
+        real, real_read = SaveRoot.write_atomic, SaveRoot.read_bytes
+        state = {"tried": False, "failed": False}
+
+        def no_index(owner, rel, data):
+            if rel == "index.json":
+                state["tried"] = True
+                raise OSError(28, "No space left on device")
+            return real(owner, rel, data)
+
+        def flaky_read(owner, rel, *args, **kw):
+            if rel == "index.json" and state["tried"] and not state["failed"]:
+                state["failed"] = True                              # the reading back that would tell fails once
+                raise OSError(5, "I/O error")
+            return real_read(owner, rel, *args, **kw)
+
+        err = io.StringIO()
+        with mock.patch.object(SaveRoot, "write_atomic", no_index), \
+                mock.patch.object(SaveRoot, "read_bytes", flaky_read), contextlib.redirect_stderr(err):
+            self.assertTrue(runtime.save_now(game, s, lock))
+        self.assertIn("存檔寫入結果未知", err.getvalue())
+        self.assertIn("第 1 回合", err.getvalue())
+        data = read_save(self.base / "save")
+        self.assertEqual((data["zones"]["zone-001"]["turn"], s.turn), (1, 1))
+        self.assertIn("mw_shallows_relit", s.world.flags)
+        nxt = self.session(zone, SCRIPT[4:6])
+        again = SaveGame(root)
+        again.resume(nxt, lock)
+        self.assertEqual(nxt.act("燈桿在哪？").status, "committed")
+        again.write(nxt, lock)
+        self.assertEqual(read_save(self.base / "save")["zones"]["zone-001"]["turn"], 2)
+
+    def test_when_the_save_cannot_be_read_back_play_ends(self):
+        import contextlib
+        import io
+        from unittest import mock
+        from theseed.cli import runtime
+        root, game, s, lock, zone = self.save_to()
+        real = SaveRoot.write_atomic
+        real_read = SaveRoot.read_bytes
+
+        broken = {"on": False}
+
+        def no_index(owner, rel, data):
+            if rel == "index.json":
+                broken["on"] = True              # from here the index cannot be read back
+                raise OSError(28, "No space left on device")
+            return real(owner, rel, data)
+
+        def unreadable(owner, rel, *args, **kw):
+            if rel == "index.json" and broken["on"]:
+                raise OSError(5, "I/O error")
+            return real_read(owner, rel, *args, **kw)
+
+        err = io.StringIO()
+        with mock.patch.object(SaveRoot, "write_atomic", no_index), \
+                mock.patch.object(SaveRoot, "read_bytes", unreadable), contextlib.redirect_stderr(err):
+            self.assertFalse(runtime.save_now(game, s, lock))
+        self.assertIn("讀不回", err.getvalue())
+        self.assertIn("遊玩結束", err.getvalue())
+
+    def test_the_play_loop_ends_when_the_save_cannot_be_read_back(self):
+        import contextlib
+        import io
+        from types import SimpleNamespace
+        from unittest import mock
+        from theseed.cli import runtime
+        root = SaveRoot.open(self.base / "save", create=True)
+        self.addCleanup(root.close)
+        zone, lock = self.load()
+        first = self.session(zone, SCRIPT[:2])
+        game = SaveGame(root)
+        game.start(first)
+        first.act("點燈。")
+        game.write(first, lock)
+        model = FakeText([{"reply": r} for r in SCRIPT[2:]])
+        s = Session(World(zone, seed=5, start_minute=25), model, minutes_per_turn=10)
+        game.resume(s, lock)
+        real, real_read = SaveRoot.write_atomic, SaveRoot.read_bytes
+
+        broken = {"on": False}
+
+        def no_index(owner, rel, data):
+            if rel == "index.json":
+                broken["on"] = True              # from here the index cannot be read back
+                raise OSError(28, "No space left on device")
+            return real(owner, rel, data)
+
+        def unreadable(owner, rel, *args, **kw):
+            if rel == "index.json" and broken["on"]:
+                raise OSError(5, "I/O error")
+            return real_read(owner, rel, *args, **kw)
+
+        args = SimpleNamespace(dry_run=False, minutes_per_turn=10, accept_pack_change=False)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(SaveRoot, "write_atomic", no_index), \
+                mock.patch.object(SaveRoot, "read_bytes", unreadable), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = runtime.play(args, s, zone, game=game, lock=lock, resumed=True,
+                                lines=["小芮你好。", "小芮指著下游。"])
+        self.assertEqual(code, 2)
+        self.assertIn("遊玩結束", err.getvalue())
+        self.assertEqual(len(model.calls), 2)             # only the first line was played: no turn after the unknown
 
 
 class StubChat:
@@ -313,14 +593,106 @@ class CommandHarness(TempPack):
                          "--script", str(script), "--start-minute", "25", "--minutes-per-turn", "10", *extra)
 
 
+class TiersOfThePackTests(CommandHarness):
+    """An NPC of the zone played who has a persona in another zone of the pack alone: `seed play --memory` gives them its
+    tier here too, as a shared world does (RFC-0003 §2.3), so they remember in one zone what they were told in the other.
+    What cannot be decided is said, and stops nothing."""
+
+    NPC = "npc-harbor-keeper"
+
+    def setUp(self):
+        super().setUp()
+        shutil.rmtree(self.pack)
+        shutil.copytree(HERE / "fixtures" / "shared_world", self.pack)
+        self.a, self.b = (self.pack / "zones" / z for z in ("zone-a", "zone-b"))
+        self.persona = self.a / "personas" / f"{self.NPC}.md"
+        shutil.copytree(self.a / "npcs", self.b / "npcs")
+        self.saved = self.base / "save"
+
+    def talk(self, zone: Path, *lines: str):
+        """One run of `seed play --memory` in `zone`, one line at most: (exit code, stderr, every request sent)."""
+        self.zone_dir = zone
+        replies = []
+        for at in range(len(lines) + 1):               # (the opening turn, then the lines)
+            replies += [{"player_intent": "說話", "beat": "兩人說話", "progress": "推進劇情", "on_stage": ["老船家"], "set_flags": []},
+                        {"narration": ("海風從堤上吹過來，帶著鹽味。", "老船家點點頭，把纜繩繞回木樁。")[at], "present": ["老船家"],
+                         "dialogue": [], "choices": ["往前走", "回頭"]}]
+        stub = StubChat(self, replies)
+        code, _, err = self.play(stub, list(lines), "--memory", str(self.saved))
+        return code, err, json.dumps(stub.requests, ensure_ascii=False)
+
+    def set_tier(self, tier: str, there: Path | None = None) -> None:
+        text = self.persona.read_text("utf-8").replace('"COMPANION"', f'"{tier}"')
+        where = there / "personas" if there is not None else self.persona.parent
+        where.mkdir(exist_ok=True)
+        (where / self.persona.name).write_text(text, "utf-8")
+
+    def test_the_npc_remembers_in_the_zone_without_the_persona_too(self):
+        self.assertEqual(self.talk(self.a, "鑰匙藏在井邊的陶罐裡。")[:2], (0, ""))
+        code, err, asked = self.talk(self.b, "你還記得鑰匙在哪嗎？")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("陶罐", asked)
+        self.assertTrue((self.saved / "memory" / self.NPC / "events.jsonl").read_text("utf-8").count("還記得鑰匙"))
+        code, out, err = self.seed("preview", str(self.b), "--pack-root", str(self.pack), "--memory", str(self.saved))
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn(f"===== memory: {self.NPC} =====", out)
+
+    def test_a_save_begun_where_there_is_no_persona_opens_in_both(self):
+        self.assertEqual(self.talk(self.b, "鑰匙藏在井邊的陶罐裡。")[:2], (0, ""))
+        code, err, asked = self.talk(self.a, "你還記得鑰匙在哪嗎？")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("陶罐", asked)
+
+    def test_tiers_that_do_not_fit_are_said_and_the_npc_remembers_nothing_there(self):
+        third = self.pack / "zones" / "zone-c"
+        cases = {"a vendor": ("VENDOR", None), "two that differ": ("COMPANION", "WORLD_UNIQUE")}
+        for label, (tier, other) in cases.items():
+            with self.subTest(label):
+                shutil.rmtree(self.saved, True)
+                self.set_tier(tier)
+                if other is not None:
+                    shutil.copytree(self.a, third)
+                    environment = third / "environment.yaml"
+                    environment.write_text(environment.read_text("utf-8").replace("zone-a", "zone-c"), "utf-8")
+                    readme = third / "README.md"
+                    readme.write_text(readme.read_text("utf-8").replace("zone-a", "zone-c"), "utf-8")
+                    shutil.rmtree(third / "quests")
+                    self.persona.write_text(self.persona.read_text("utf-8").replace('"VENDOR"', '"COMPANION"'), "utf-8")
+                    self.set_tier(other, third)
+                code, err, _ = self.talk(self.b, "鑰匙藏在井邊的陶罐裡。")
+                self.assertEqual(code, 0, err)
+                self.assertEqual(err.count("warning:"), 1, err)
+                self.assertIn(f"{self.NPC} has no persona in this zone", err)
+                self.assertFalse((self.saved / "memory" / self.NPC).exists())
+
+    def test_a_zone_that_does_not_load_is_said_and_stops_nothing(self):
+        from types import SimpleNamespace
+        from theseed.cli.runtime import tiers_elsewhere
+        zone = load_zone(self.pack, "zones/zone-b")
+        self.assertEqual(tiers_elsewhere(zone, []), {self.NPC: "COMPANION"})
+        self.assertEqual(tiers_elsewhere(load_zone(self.pack, "zones/zone-a"), []), {})      # nobody without a persona
+        (self.a / "environment.yaml").write_text("zone_id: [", "utf-8")
+        said: list[str] = []
+        self.assertEqual(tiers_elsewhere(zone, said), {})
+        self.assertEqual(len(said), 1)
+        self.assertIn("zone-a", said[0])
+        self.assertNotIn(str(self.base), said[0])
+        shutil.rmtree(self.pack)
+        said.clear()
+        self.assertEqual(tiers_elsewhere(zone, said), {})
+        self.assertEqual(len(said), 1)
+        self.assertEqual(tiers_elsewhere(SimpleNamespace(npcs=[], personas=[], root=self.pack), said), {})
+
+
 class PlayCommandTests(CommandHarness):
     def test_play_saves_remembers_and_resumes(self):
         stub = StubChat(self, SCRIPT[:4])
         save = self.base / "save"
         code, out, err = self.play(stub, ["小芮你好。"], "--memory", str(save))
         self.assertEqual((code, err), (0, ""))
-        world = json.loads((save / "world.json").read_text(encoding="utf-8"))
-        self.assertEqual((world["turn"], world["world"]["flags"]), (2, ["mw_shallows_relit"]))
+        world = read_save(save)
+        self.assertEqual((world["zones"]["zone-001"]["turn"], world["zones"]["zone-001"]["world"]["flags"]),
+                         (2, ["mw_shallows_relit"]))
         vendor = save / "memory" / "zones" / "zone-001" / "npc-mw-ferry-girl"     # a VENDOR: under her zone
         ledger = (vendor / "events.jsonl").read_text(encoding="utf-8").splitlines()
         self.assertEqual([(json.loads(l)["origin"], json.loads(l)["kind"]) for l in ledger],
@@ -338,7 +710,7 @@ class PlayCommandTests(CommandHarness):
         self.assertIn('{"來源": "親眼所見", "時間": "第 1 輪・白晝", "內容": "第 1 輪・白晝，霧堰村與燈守塔：在場的有玩家、小芮。"}',
                       writer)
         self.assertIn('{"來源": "有人說過", "時間": "第 1 輪・白晝", "內容": "玩家說：「小芮你好。」"}', writer)
-        self.assertEqual(json.loads((save / "world.json").read_text(encoding="utf-8"))["turn"], 3)
+        self.assertEqual(read_save(save)["zones"]["zone-001"]["turn"], 3)
 
     def test_a_changed_pack_stops_the_resume_until_it_is_accepted(self):
         save = self.base / "save"
@@ -389,9 +761,9 @@ class RefusedPlayTests(CommandHarness):
     def test_a_refused_play_makes_writes_and_rewinds_nothing(self):
         save = self.base / "save"
         self.assertEqual(self.play(StubChat(self, SCRIPT[:4]), ["\u5c0f\u82ae\u4f60\u597d\u3002"], "--memory", str(save))[0], 0)
-        older = (save / "world.json").read_bytes()
+        older = save_files(save)
         self.assertEqual(self.play(StubChat(self, SCRIPT[4:]), ["\u71c8\u687f\u5728\u54ea\uff1f"], "--memory", str(save))[0], 0)
-        (save / "world.json").write_bytes(older)              # its memory now holds a turn the save does not
+        put_files(save, older)                                # its memory now holds a turn the save does not
         before = PreviewCommandTests.snapshot(save)
         actions = self.base / "actions.txt"
         actions.write_text("\u5c0f\u82ae\u4f60\u597d\u3002\n", encoding="utf-8")
@@ -431,11 +803,11 @@ class CommitPointCommandTests(CommandHarness):
     def test_an_older_save_resumed_remembers_nothing_after_it(self):
         save = self.base / "save"
         self.assertEqual(self.play(StubChat(self, SCRIPT[:4]), ["小芮你好。"], "--memory", str(save))[0], 0)
-        older = (save / "world.json").read_bytes()                              # the save of turn 2
+        older = save_files(save)                                                # the save of turn 2
         self.assertEqual(self.play(StubChat(self, SCRIPT[4:]), ["燈桿在哪？"], "--memory", str(save))[0], 0)
         given = [e["id"] for e in self.ledger(save)]
         self.assertEqual(sorted({e["turn"] for e in self.ledger(save)}), [2, 3])
-        (save / "world.json").write_bytes(older)                               # turn 3's world save never came
+        put_files(save, older)                                                 # turn 3's world save never came
         before = PreviewCommandTests.snapshot(save)
         code, shown, err = self.seed("preview", str(self.zone_dir), "--pack-root", str(self.pack), "--start-minute", "25",
                                      "--minutes-per-turn", "10", "--memory", str(save))
@@ -467,7 +839,7 @@ class CommitPointCommandTests(CommandHarness):
         save = self.base / "save"
         self.assertEqual(self.play(StubChat(self, SCRIPT[:4]), ["小芮你好。"], "--memory", str(save))[0], 0)
         given = [e["id"] for e in self.ledger(save)]
-        (save / "world.json").unlink()                                          # its world was never saved
+        put_files(save, {})                                                     # its world was never saved
         before = PreviewCommandTests.snapshot(save)
         code, shown, err = self.seed("preview", str(self.zone_dir), "--pack-root", str(self.pack), "--start-minute", "25",
                                      "--minutes-per-turn", "10", "--memory", str(save))
@@ -543,10 +915,10 @@ class OwedDayCommandTests(CommandHarness):
                 core = went_on / "memory" / "npc-mw-ferry-girl" / "core.md"
                 self.assertIn("對人物的印象", core.read_text(encoding="utf-8"))       # the day was consolidated
                 self.run_lines(stopped, start, lines, replies)                     # stopped right after the day ended
-                saved = json.loads((stopped / "world.json").read_text(encoding="utf-8"))
+                saved = read_save(stopped)
                 self.run_lines(stopped, start, ["帶我去看。"], self.NEXT)          # and run again
-                self.assertEqual(self.files(stopped), self.files(went_on))
-                self.assertEqual(saved.get("consolidated_day"), 0)                 # the end of day 0 was owed
+                self.assertEqual(stable_files(stopped), stable_files(went_on))
+                self.assertEqual(saved["zones"]["zone-001"].get("consolidated_day"), 0)   # the end of day 0 was owed
 
 
 class FailedDayEndSaveCommandTests(CommandHarness):
@@ -581,8 +953,8 @@ class FailedDayEndSaveCommandTests(CommandHarness):
         save = self.base / "save"
         code, out, err = self.play(StubChat(self, SCRIPT[:4] + self.AGAIN), self.FIRST, "--memory", str(save))
         self.assertEqual((code, err), (0, ""))
-        world = json.loads((save / "world.json").read_text(encoding="utf-8"))
-        self.assertEqual((world["turn"], world["world"]["minute"]), (3, 85))
+        world = read_save(save)
+        self.assertEqual((world["zones"]["zone-001"]["turn"], world["zones"]["zone-001"]["world"]["minute"]), (3, 85))
         before = self.memory(save)
         os.chmod(save, 0o500)                                                   # world.json cannot be replaced now
         try:
@@ -593,7 +965,7 @@ class FailedDayEndSaveCommandTests(CommandHarness):
         self.assertIn("（存檔失敗：PermissionError）", err)
         code, out, err = self.play(StubChat(self, []), [], "--memory", str(save))   # resume the save of minute 85
         self.assertEqual((code, err), (0, ""))
-        self.assertEqual(json.loads((save / "world.json").read_text(encoding="utf-8"))["world"]["minute"], 85)
+        self.assertEqual(read_save(save)["zones"]["zone-001"]["world"]["minute"], 85)
         self.assertEqual(self.memory(save), before)
 
     def test_with_successful_saves_the_day_is_still_consolidated_as_one_play(self):
@@ -605,10 +977,10 @@ class FailedDayEndSaveCommandTests(CommandHarness):
         self.assertEqual((code, err), (0, ""))
         code, out, err = self.play(StubChat(self, []), ["/wait 10", "/wait 1"], "--memory", str(stopped))
         self.assertEqual((code, err), (0, ""))
-        self.assertEqual(self.files(stopped), self.files(on))                  # byte for byte as one play leaves it
+        self.assertEqual(stable_files(stopped), stable_files(on))              # byte for byte as one play leaves it
         self.assertIn("世界時間第 95 分", (stopped / "memory" / "npc-mw-ferry-girl" / "consolidation.md")
                       .read_text(encoding="utf-8"))
-        self.assertEqual(json.loads((stopped / "world.json").read_text(encoding="utf-8"))["world"]["minute"], 96)
+        self.assertEqual(read_save(stopped)["zones"]["zone-001"]["world"]["minute"], 96)
 
 
 class PreviewCommandTests(CommandHarness):

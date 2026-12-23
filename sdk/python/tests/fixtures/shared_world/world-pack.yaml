@@ -1,0 +1,35 @@
+schema: "the-seed/world-pack/v1"
+world_id: "shared-harbors-example"
+display_name: "共用雙港範例（多人共用世界）"
+version: "0.1.0"
+license_content: "CC-BY-SA-4.0"
+license_code: "MIT"
+non_commercial: false
+
+topology:
+  type: "archipelago"
+  total_zones: 2
+  scale_unit: "meters"
+
+ruleset:
+  combat_model: "melee_skill_frames"
+  magic_system: "none"
+  permadeath_mode: "optional_ironman"
+  currency_name: "Shell"
+  skill_proficiency_cap: 1000
+
+nexus_compatibility:
+  accepts_inbound_avatars: false
+  exports_outbound_avatars: false
+  conversion_profile: "standard_melee_v1"
+  strip_world_exclusive_items: true
+  preserve_skill_proficiency_ratio: 0.85
+
+# Flags that travel between zones. Each is still declared by its owner zone's quests; only the owner may make it
+# hold, and any zone may read it as "<owner zone>/<flag>". Its scope is its owner's rule: relic_found says world (every
+# player reads it), keepsake_received says nothing (player: only the player who received it reads it).
+shared_flags:
+  relic_found:
+    owner: "zone-a"
+  keepsake_received:
+    owner: "zone-a"

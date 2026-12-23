@@ -1,0 +1,22 @@
+{
+ "schema": "the-seed/player-save/v1",
+ "player_id": "bob",
+ "name": "小滿",
+ "zone": "zone-b",
+ "visited": [
+  "zone-b"
+ ],
+ "opening": "zone-b",
+ "state_version": 0,
+ "met_npcs": {},
+ "personal_flags": {},
+ "shared_flags": [],
+ "turns": 0,
+ "cursor": 0,
+ "world_version": 0,
+ "commit": null,
+ "last_replies": {},
+ "zones": {},
+ "removing": false,
+ "previous": null
+}

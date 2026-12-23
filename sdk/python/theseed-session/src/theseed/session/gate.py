@@ -5,16 +5,27 @@ from __future__ import annotations
 
 import difflib
 import re
+import unicodedata
+from dataclasses import dataclass
 
-from theseed.core.text import _text, has_visible_text
+from theseed.core.text import _text, has_visible_text, visible_form
 from theseed.world.state import World, canonical_speaker, speakable
 
-MAGIC_RE = re.compile(r"魔法|法術|施法|咒語|火球|治癒術|治療術|\bspells?\b|\bmagic\b|\bfireball\b", re.I)
+from .speech import clean_line, of_no_pair, unquoted  # noqa: F401
+
+#: (an English word ends where its own characters do, and a Han character beside it is none of them, as it is to `\b`)
+MAGIC_RE = re.compile(r"魔法|法術|施法|咒語|火球|治癒術|治療術|(?<![a-z0-9_])(?:spells?|magic|fireball)(?![a-z0-9_])", re.I)
+#: ... and before it is known what the characters beside an English word were (`_whole_word`)
+_MAGIC_TERM_RE = re.compile(r"魔法|法術|施法|咒語|火球|治癒術|治療術|(?P<word>spells?|magic|fireball)", re.I)
 CLAUSE_SPLIT_RE = re.compile(r"[，,；;。！？!?\n]|\.\s")
-NEG_BEFORE_RE = re.compile(r"(沒有|沒|無|不是|並非|不存在|不用|不靠|禁止|不能|無法|不會)(施放|使用|發動|召喚|念出)?(任何|半點|一絲|什麼)?$"
-                           r"|\b(no|not|without|never|cannot)\s+(any\s+|a\s+)?$", re.I)
-ATTEMPT_BEFORE_RE = re.compile(r"(試圖|嘗試|想要|假裝)(要)?$|\b(tries|try|tried|attempts?|attempted)\s+to\s+(cast\s+)?(a\s+)?$", re.I)
-SCHEMA_LEAK_RE = re.compile(r"^\W*(narration|dialogue|choices|set_flags|speaker|line)\b|:\s*\[", re.I)
+NEG_BEFORE_RE = re.compile(r"(沒有|沒|無|不是|並非|不存在|不用|不靠|禁止|不能|無法|不會)(施放|使用|發動|召喚|念出)?(任何|半點|一絲|什麼)?\s*$"
+                           r"|(?<![a-z])(no|not|without|never|cannot)\s+(any\s+|a\s+)?$", re.I)
+ATTEMPT_BEFORE_RE = re.compile(r"(試圖|嘗試|想要|假裝)(要)?\s*$|(?<![a-z])(tries|try|tried|attempts?|attempted)\s+to\s+(cast\s+)?(a\s+)?$", re.I)
+#: a field's name where text should be; `line` before another word is an action ("Line the boat up")
+SCHEMA_LEAK_RE = re.compile(r"^\W*(?:(?:narration|dialogue|choices|set_flags|speaker)\b|line\b(?!\s+[a-z]))|:\s*\[", re.I)
+
+#: the free words of a plan that may not be passed on (`Session._told_plan`): the writer goes by what the player does
+OWN_INTENT, OWN_BEAT = "見玩家行動", "照玩家這回合的行動，寫出合理的發展。"
 
 PROGRESS_VALUES = ["推進劇情", "揭露資訊", "引入阻礙或代價", "日常互動"]
 
@@ -77,10 +88,6 @@ def _str_list(v) -> bool:
     return isinstance(v, list) and all(isinstance(x, str) for x in v)
 
 
-def clean_line(s: str) -> str:
-    return s.strip().strip("「」『』\"'“”").strip()
-
-
 def clean_choices(choices: list) -> list[str]:
     return [c.strip() for c in choices
             if isinstance(c, str) and has_visible_text(c) and not SCHEMA_LEAK_RE.search(c)][:3]
@@ -88,11 +95,13 @@ def clean_choices(choices: list) -> list[str]:
 
 def shape_schema(schema: dict) -> dict:
     """Local shape check: same as `schema` but `set_flags` items are plain strings, so an ineligible
-    flag proposal is judged by the gatekeeper (which discards the turn) rather than as a format error."""
-    if "set_flags" not in schema.get("properties", {}):
-        return schema
-    props = dict(schema["properties"])
-    props["set_flags"] = {"type": "array", "maxItems": 1, "items": {"type": "string"}}
+    flag proposal is judged by the gatekeeper (which discards the turn) rather than as a format error, and `choices` may
+    hold too few, which is judged with the unusable ones (`quality`) and never voids a good narration."""
+    props = dict(schema.get("properties", {}))
+    if "set_flags" in props:
+        props["set_flags"] = {"type": "array", "maxItems": 1, "items": {"type": "string"}}
+    if "choices" in props:
+        props["choices"] = {**props["choices"], "minItems": 0}
     return {**schema, "properties": props}
 
 
@@ -144,8 +153,12 @@ def normalize_names(world: World, obj, fields: tuple[str, ...]):
     return out
 
 
-def valid_turn(obj, schema: dict) -> bool:
-    if not matches_schema(obj, schema) or not _text(obj["narration"]) or len(clean_choices(obj["choices"])) < 2:
+def valid_turn(obj, schema: dict, min_choices: int = 2) -> bool:
+    """A writer's reply of the right shape: its narration has text, every speaker is in `present`, and at least
+    `min_choices` of its choices are shown (`clean_choices`). The engine takes 0: it judges the choices apart
+    (`quality.usable_choices`), so that one bad choice is dropped and the reply is not a format problem."""
+    if not matches_schema(obj, schema) or not _text(obj["narration"]) \
+            or len(clean_choices(obj["choices"])) < min_choices:
         return False
     present = obj.get("present", [])
     return len(set(present)) == len(present) and all(d["speaker"] in present for d in obj.get("dialogue", []))
@@ -156,21 +169,122 @@ def valid_plan(obj, schema: dict) -> bool:
             and len(set(obj.get("on_stage", []))) == len(obj.get("on_stage", [])))
 
 
+def shape_fault(obj, schema: dict) -> str:
+    """Which part of a reply that `valid_turn` or `valid_plan` refuses is out of shape, as a code: "missing" (a field is
+    not there), "unknown" (one that is no field), else the first field, in the schema's order, that is not as asked
+    ("speaker" for a line of someone `present` leaves out). A field's name, never what it holds."""
+    props = schema.get("properties", {})
+    if any(key not in obj for key in schema.get("required", [])):
+        return "missing"
+    if set(obj) - set(props):
+        return "unknown"
+    for key, part in props.items():
+        if not matches_schema(obj[key], part) or key in ("narration", "player_intent", "beat") and not _text(obj[key]) \
+                or key in ("present", "on_stage") and len(set(obj[key])) != len(obj[key]):
+            return key
+    return "speaker"
+
+
+CHOICES_HEAD = "你可以："
+
+
+@dataclass(frozen=True)
+class Passage:
+    """One piece of a turn's text: `kind` is "narration", or "line" (what `name`, the speaker's display name, says),
+    and `start` and `end` say where its words are in the text, in characters (code points). A line's words are without
+    the speaker and the quotation marks around them."""
+
+    kind: str
+    start: int
+    end: int
+    name: str | None = None
+
+
+def body_passages(obj: dict) -> tuple[str, tuple[Passage, ...]]:
+    """(the body of a turn's text, its passages): the narration, then each line as a paragraph `name：「words」`. The one
+    place the text is put together, so where each passage stands is known as it is written, never read off the text (a
+    narration may quote the very same form)."""
+    text = obj["narration"].strip()
+    passages = [Passage("narration", 0, len(text))]
+    for d in obj.get("dialogue") or []:
+        words = clean_line(d["line"])
+        text += f"\n\n{d['speaker']}：「"
+        passages.append(Passage("line", len(text), len(text) + len(words), d["speaker"]))
+        text += words + "」"
+    return text, tuple(passages)
+
+
+def render_body(obj: dict) -> str:
+    """A turn's narration and its lines, as `render_turn` shows them, without the offered actions: what the gate
+    judges as a whole (magic, a repeat, other players)."""
+    return body_passages(obj)[0]
+
+
 def render_turn(obj: dict) -> str:
-    parts = [obj["narration"].strip()]
-    parts += [f"{d['speaker']}：「{clean_line(d['line'])}」" for d in obj.get("dialogue") or []]
     choices = clean_choices(obj.get("choices") or [])
-    if choices:
-        parts.append("你可以：" + "／".join(choices))
-    return "\n\n".join(parts)
+    body = render_body(obj)
+    return body + "\n\n" + CHOICES_HEAD + "／".join(choices) if choices else body
+
+
+def body_of(text: str) -> str:
+    """A turn's text as `render_turn` gave it, without its offered actions (the last paragraph, `CHOICES_HEAD` and the
+    choices): the body `render_body` gave. Judged by the text alone, for a history message that does not say where its
+    body ends (`BODY_CHARS`, which `message_body` reads first)."""
+    head, sep, tail = text.rpartition("\n\n" + CHOICES_HEAD)
+    return head if sep and "\n\n" not in tail else text
+
+
+#: the key of a writer's history message (the engine's reply) that says how many characters of its text are the body
+#: (`render_body`); the rest is the offered actions. A message written before it was kept has none.
+BODY_CHARS = "body_chars"
+#: ... and that says who had a line in it, of the NPCs who may leave for good (`engine.Session._there`): id -> name
+THERE = "there"
+#: ... of how many at most, and how long a name
+THERE_MOST, THERE_CHARS = 64, 200
+
+
+def message_body(message: dict) -> str:
+    """The body of a writer's history message: its first `BODY_CHARS` characters, as the engine recorded them (a
+    choice that holds a blank line, or a body whose last paragraph begins as `CHOICES_HEAD` does, cut where it was
+    rendered); a message without that count is cut by its text (`body_of`)."""
+    text = message.get("content") or ""
+    count = message.get(BODY_CHARS)
+    if isinstance(count, int) and not isinstance(count, bool) and 0 <= count <= len(text):
+        return text[:count]
+    return body_of(text)
+
+
+def _folded(text: str) -> tuple[str, list[int]]:
+    """`text` as a reader sees it, its letters in their plain form (NFKC: `ＭＡＧＩＣ`, `ⓜagic`), and for each character what
+    it was: 0 a letter or a sign of its own, 1 a symbol that shows one letter (`ⓜ`), 2 one that stands for several (`™`)."""
+    out, kinds = [], []
+    for ch in visible_form(text):
+        plain = unicodedata.normalize("NFKC", ch)
+        out.append(plain)
+        kinds += [0 if ch.isalnum() or not any(map(str.isalnum, plain)) else min(len(plain), 2)] * len(plain)
+    return "".join(out), kinds
+
+
+def _whole_word(text: str, kinds: list[int], start: int, end: int) -> bool:
+    """Whether the English word at `text[start:end]` is one: it ends where its own characters do. A Han character beside it
+    is none of them, and neither is a symbol (`magic™`, `magicⓡ`), unless the word goes on in the same symbols."""
+    def goes_on(inside: int, beside: int) -> bool:
+        return 0 <= beside < len(text) and (text[beside].isascii() and text[beside].isalnum() or text[beside] == "_") \
+            and (kinds[beside] == 0 or kinds[beside] == kinds[inside] == 1)
+    return not goes_on(start, start - 1) and not goes_on(end - 1, end)
 
 
 def magic_violations(text: str) -> list[str]:
-    """Magic terms asserted in a clause. Excused only by an explicit negation or attempt that ends
-    right before the term (「沒有任何魔法」「你試圖施法」「without magic」)."""
+    """Magic terms asserted in a clause, as a reader sees the text (`_folded`). Excused only by an explicit negation or
+    attempt that ends right before the term (「沒有任何魔法」「你試圖施法」「without magic」)."""
     hits = []
-    for clause in CLAUSE_SPLIT_RE.split(text):
-        for m in MAGIC_RE.finditer(clause):
+    text, kinds = _folded(text)
+    ends = [(m.start(), m.end()) for m in CLAUSE_SPLIT_RE.finditer(text)] + [(len(text), len(text))]
+    for at, (end, _) in zip([0, *(after for _, after in ends)], ends):
+        clause = text[at:end]
+        for m in _MAGIC_TERM_RE.finditer(clause):
+            if m["word"] and not _whole_word(clause, kinds[at:end], *m.span()):
+                continue
             before = clause[max(0, m.start() - 24):m.start()]
             if NEG_BEFORE_RE.search(before) or ATTEMPT_BEFORE_RE.search(before):
                 continue

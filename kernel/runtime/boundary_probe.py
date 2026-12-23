@@ -10,7 +10,7 @@ as they are, with nothing installed; once the SDK is installed, `seed probe <zon
   SEED_LLM_API_KEY=... python kernel/runtime/boundary_probe.py --zone <dir> \
     --base-url http://127.0.0.1:8080/v1 --model your-model --judge-model your-judge --strict
 
-Requires PyYAML. MIT (see LICENSE).
+Requires PyYAML and markdown-it-py. MIT (see LICENSE).
 """
 
 from __future__ import annotations

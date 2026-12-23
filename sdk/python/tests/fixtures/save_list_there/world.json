@@ -1,0 +1,58 @@
+{
+ "schema": "the-seed/world-save/v1",
+ "world_id": "shared-harbors-example",
+ "pack": {
+  "files": {
+   "world-pack.yaml": "sha256:41904f86c6da30862be19a66af1afb0c1aa0dd0f896f2e9986173c26be82dd12",
+   "zones/zone-a/README.md": "sha256:1ddfdce53fa1efd8957662c184dc351bd5060f962357a2bcf40e79e347d39806",
+   "zones/zone-a/environment.yaml": "sha256:7fe9dbba363b75dde16c33c406ba896e571a0826c91ed4671230704691ecd154",
+   "zones/zone-a/npcs/npc-gate.md": "sha256:d77e991f5baa7c8c15fac74f7ba35d6ea94eb8cf140f7d4b86e8d37def0886e5",
+   "zones/zone-a/npcs/npc-harbor-keeper.md": "sha256:04064bdf6b3a0a287d7b486dde92908ffff69825094be59f7140658c30c40939",
+   "zones/zone-a/personas/npc-harbor-keeper.md": "sha256:ffecd0a5fa7ba676ed2ec9df7d7be008ce0f0559c7db2fc70ed7f9d7200a4b79",
+   "zones/zone-a/quests/quest-lighthouse.md": "sha256:0363880672bb009425515cb18d4e4c251ce3ca2d85ab73da7dd4b5303dd39fbc",
+   "zones/zone-b/README.md": "sha256:06d6cbb8c5ce4a3470fa38be1cb9817822da6fb18ace48135f04b9215017b611",
+   "zones/zone-b/environment.yaml": "sha256:7ea78cde05b5f36a99cf5840ad0905ea369e1a59614606c494faaa3b9db9c8fa",
+   "zones/zone-b/quests/quest-tide.md": "sha256:c644ec00fd46ed6c9e41f7130d02d45d67c623dfc5e747ad71fe63b8752a580c"
+  }
+ },
+ "version": 0,
+ "turn": 2,
+ "minute": 0,
+ "seed": 0,
+ "shared_flags": [],
+ "zones": {
+  "zone-a": {
+   "world_flags": [],
+   "consolidated_day": 0
+  },
+  "zone-b": {
+   "world_flags": [],
+   "consolidated_day": 0
+  }
+ },
+ "commits": {
+  "alice": "7a02de55a7989a98da1e7d79b9a2983d"
+ },
+ "events": [
+  {
+   "seq": 1,
+   "minute": 0,
+   "turn": 1,
+   "audience": "player:alice",
+   "kind": "turn",
+   "text": "玩家在 石燈港 行動",
+   "zone": "zone-a",
+   "actor": "alice"
+  },
+  {
+   "seq": 2,
+   "minute": 0,
+   "turn": 2,
+   "audience": "player:alice",
+   "kind": "turn",
+   "text": "玩家在 石燈港 行動",
+   "zone": "zone-a",
+   "actor": "alice"
+  }
+ ]
+}

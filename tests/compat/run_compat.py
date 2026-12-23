@@ -111,6 +111,119 @@ def service_failure_said_as_such(expected: tuple[bytes, bytes, int]) -> tuple[by
     return "\n".join(lines).encode("utf-8"), err, code
 
 
+MAIN_MAGIC_NOTE_RE = re.compile(r"^（引擎退回：上一段出現了魔法描寫（.*），本世界沒有魔法）$", re.M)
+
+
+def refused_text_not_quoted(expected: tuple[bytes, bytes, int]) -> tuple[bytes, bytes, int]:
+    """What main printed, the note of a narration written again for magic without the places it quoted."""
+    out, err, code = expected
+    text, changed = MAIN_MAGIC_NOTE_RE.subn("（引擎退回：上一段出現了魔法描寫，本世界沒有魔法）", out.decode("utf-8"))
+    if not changed:
+        raise Different("refused-text-not-quoted changes nothing of what main printed: the exception is stale")
+    return text.encode("utf-8"), err, code
+
+
+MAIN_PLAN_FLAG_NOTE_RE = re.compile(r"^⛔ 守門拒絕規劃（(mw_beast_slain（條件不符）)），本回合作廢$", re.M)
+
+
+def refused_plan_flag_planned_again(expected: tuple[bytes, bytes, int]) -> tuple[bytes, bytes, int]:
+    """What main printed, where it voided a turn for a flag its planner proposed: the note that the flag cannot be
+    established, the refusal of the plan made again, for which the first goes on, and that of what the writer made of it
+    (`cases.PLAY_ASKED_NOW`)."""
+    out, err, code = expected
+    text, changed = MAIN_PLAN_FLAG_NOTE_RE.subn(
+        r"（規劃提出的旗標不能成立（\1），本回合不成立任何旗標）\n⛔ 守門拒絕規劃（安排了不得登場的人物），採用前一份規劃\n"
+        r"⛔ 守門拒絕（敘事者安排了不得登場的人物），本回合作廢", out.decode("utf-8"))
+    if changed != 1:
+        raise Different("refused-plan-flag-planned-again changes nothing of what main printed: the exception is stale")
+    return text.encode("utf-8"), err, code
+
+
+def refused_cast_asked_again(expected: tuple[bytes, bytes, int]) -> tuple[bytes, bytes, int]:
+    """What the exception above printed, with the note of the first of the two replies the writer brought someone in."""
+    out, err, code = expected
+    note = "⛔ 守門拒絕（敘事者安排了不得登場的人物），"
+    text = out.decode("utf-8")
+    if text.count(note + "本回合作廢") != 1:
+        raise Different("refused-cast-asked-again changes nothing of what main printed: the exception is stale")
+    return text.replace(note, f"{note}要求重寫\n{note}").encode("utf-8"), err, code
+
+
+MAIN_NOT_YET_RE = re.compile(r"^- .*：—（未登場）\n", re.M)
+
+
+def nobody_named_before_they_appear(expected: tuple[bytes, bytes, int]) -> tuple[bytes, bytes, int]:
+    """What main printed, without the lines of `/npcs` that name who does not appear yet."""
+    out, err, code = expected
+    text, changed = MAIN_NOT_YET_RE.subn("", out.decode("utf-8"))
+    if not changed:
+        raise Different("nobody-named-before-they-appear changes nothing of what main printed: the exception is stale")
+    return text.encode("utf-8"), err, code
+
+
+MAIN_RULE_2 = "2. 五感優先：每段敘事都要寫到溫度、腳下觸感與聲音、空氣裡的氣味。"
+MAIN_RULE_4_START = "4. NPC 只說自己知道的事（knows）"
+MAIN_CHOICES = "- choices：2–3 個玩家此刻能做的事"
+MAIN_PLANNER = "原則：回應玩家的具體行動；讓場面往前走（新資訊、新人物、新阻礙或代價），不要原地重複；"
+
+
+def narration_rules_rewritten(expected: tuple[bytes, bytes, int]) -> tuple[bytes, bytes, int]:
+    """What main printed, with the writer's and the planner's rules as this tree has them: rule 2 (five senses) as
+    rewritten, rules 5 and on after rule 4, the line on choices, and the planner's principle line. The new lines are read
+    from this tree's prompts, so only main's lines are spelled out here."""
+    from theseed.session.prompts import PLANNER_PROMPT, SYSTEM_RULES
+    rules = SYSTEM_RULES.split("\n")
+    rule_2 = next(line for line in rules if line.startswith("2. "))
+    added = [line for line in rules if re.match(r"(\d+)\. ", line) and int(line.split(".")[0]) >= 5]
+    choices = next(line for line in rules if line.startswith("- choices："))
+    planner = next(line for line in PLANNER_PROMPT.split("\n") if line.startswith("原則："))
+    out, err, code = expected
+    lines, changed = [], 0
+    for line in out.decode("utf-8").split("\n"):
+        if line == MAIN_RULE_2:
+            lines.append(rule_2)
+        elif line.startswith(MAIN_RULE_4_START):
+            lines += [line, *added]
+        elif line == MAIN_CHOICES:
+            lines.append(choices)
+        elif line == MAIN_PLANNER:
+            lines.append(planner)
+        else:
+            lines.append(line)
+            continue
+        changed += 1
+    if not changed:
+        raise Different("narration-rules-rewritten changes nothing of what main printed: the exception is stale")
+    return "\n".join(lines).encode("utf-8"), err, code
+
+
+MAIN_TIME_RE = re.compile(r' "時間": "第 (\d+) 輪・(.+)（([a-z_]+)）第 (\d+) 分／共 (\d+) 分",')
+
+
+def time_said_in_words(expected: tuple[bytes, bytes, int]) -> tuple[bytes, bytes, int]:
+    """What main printed, with the clock of the engine state (the phase's name, the minutes into it and its length) told
+    in words, as this tree's requests tell it: the words are this tree's own for main's pack at the minute main said."""
+    from theseed.pack.loader import load_zone
+    from theseed.session.daytime import time_text
+    from theseed.world.state import World
+    zone = load_zone(cases.PACK, "zones/zone-001")
+
+    def words(found) -> str:
+        cycle, name, pid, into, length = found.groups()
+        world = World(zone)
+        before = [p.minutes for p in world.phases[:[p.id for p in world.phases].index(pid)]]
+        world.minute = (int(cycle) - 1) * world.cycle_minutes() + sum(before) + int(into)
+        phase, at, _ = world.phase()
+        if (phase.name, at, phase.minutes) != (name, int(into), int(length)):
+            raise Different(f"main's clock does not read as {found.group(0)!r}")
+        return f' "時間": {dump_json(time_text(world))},'
+    out, err, code = expected
+    text, changed = MAIN_TIME_RE.subn(words, out.decode("utf-8"))
+    if not changed:
+        raise Different("time-said-in-words changes nothing of what main printed: the exception is stale")
+    return text.encode("utf-8"), err, code
+
+
 def refused_at_start(case: cases.Case, expected, actual) -> None:
     """This tree refuses the command before it starts: exit 2, nothing on standard output, and on standard error the
     case's line (`case.says`), alone, or after the usage when it is a usage error (`seed_runtime.py: error: ...`), as
@@ -148,7 +261,12 @@ def usage_lists_new_options(case: cases.Case, expected, actual) -> None:
         raise Different("the usage is what main printed: the exception is stale")
 
 
-TRANSFORMS = {"author-text-as-json": author_text_as_json, "service-failure-said-as-such": service_failure_said_as_such}
+TRANSFORMS = {"author-text-as-json": author_text_as_json, "service-failure-said-as-such": service_failure_said_as_such,
+              "refused-text-not-quoted": refused_text_not_quoted,
+              "refused-plan-flag-planned-again": refused_plan_flag_planned_again,
+              "refused-cast-asked-again": refused_cast_asked_again,
+              "nobody-named-before-they-appear": nobody_named_before_they_appear,
+              "narration-rules-rewritten": narration_rules_rewritten, "time-said-in-words": time_said_in_words}
 CHECKS = {"negative-start-minute": refused_at_start, "negative-minutes-per-turn": refused_at_start,
           "finite-temperature": refused_at_start, "extra-body-checked-at-start": refused_at_start,
           "base-url-checked-at-start": refused_at_start, "no-text-model": refused_at_start,
@@ -174,7 +292,7 @@ def compare(case: cases.Case, places: dict) -> None:
     expected = ((cases.FIXTURES / f"{name}.stdout").read_bytes(), (cases.FIXTURES / f"{name}.stderr").read_bytes(),
                 int((cases.FIXTURES / f"{name}.exit").read_text(encoding="utf-8")))
     try:
-        actual = cases.run(REPO, case, places)
+        actual = cases.run(REPO, case.of_this_tree(), places)
     except cases.AskedOtherwise as otherwise:      # main was asked for exactly these replies when it was captured
         raise Different(str(otherwise)) from None
     checks = [CHECKS[e] for e in case.exceptions if e in CHECKS]

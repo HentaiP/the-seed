@@ -1,0 +1,146 @@
+{
+ "schema": "the-seed/player-save/v1",
+ "player_id": "alice",
+ "name": "阿石",
+ "zone": "zone-a",
+ "visited": [
+  "zone-a"
+ ],
+ "opening": null,
+ "state_version": 2,
+ "met_npcs": {
+  "zone-a": {
+   "npc-gate": "守門人"
+  }
+ },
+ "personal_flags": {},
+ "shared_flags": [],
+ "turns": 2,
+ "cursor": 1,
+ "world_version": 0,
+ "commit": "7a02de55a7989a98da1e7d79b9a2983d",
+ "last_replies": {
+  "zone-a": "他指了指霧裡的路。\n\n守門人：「往北。」\n\n你可以：往前走／回頭"
+ },
+ "zones": {
+  "zone-a": {
+   "history": [
+    {
+     "role": "user",
+     "content": "我做一件事。"
+    },
+    {
+     "role": "assistant",
+     "content": "他點點頭。\n\n守門人：「路上小心。」\n\n你可以：往前走／回頭",
+     "body_chars": 18,
+     "there": [
+      "npc-gate"
+     ],
+     "commit": "6c14dfbb2ce5d000361434cad55cf7f0"
+    },
+    {
+     "role": "user",
+     "content": "我做一件事。"
+    },
+    {
+     "role": "assistant",
+     "content": "他指了指霧裡的路。\n\n守門人：「往北。」\n\n你可以：往前走／回頭",
+     "body_chars": 20,
+     "there": [
+      "npc-gate"
+     ],
+     "commit": "7a02de55a7989a98da1e7d79b9a2983d"
+    }
+   ],
+   "planner_history": [
+    {
+     "role": "user",
+     "content": "我做一件事。"
+    },
+    {
+     "role": "assistant",
+     "content": "{\"player_intent\": \"和守門人說話\", \"beat\": \"和守門人說話\", \"progress\": \"推進劇情\", \"on_stage\": [\"守門人\"], \"set_flags\": []}"
+    },
+    {
+     "role": "user",
+     "content": "我做一件事。"
+    },
+    {
+     "role": "assistant",
+     "content": "{\"player_intent\": \"再和守門人說話\", \"beat\": \"再和守門人說話\", \"progress\": \"推進劇情\", \"on_stage\": [\"守門人\"], \"set_flags\": []}"
+    }
+   ],
+   "planner_recent": "再和守門人說話 再和守門人說話",
+   "last_outcome": {
+    "成立旗標": [],
+    "實際在場": [
+     "守門人"
+    ]
+   }
+  }
+ },
+ "removing": false,
+ "previous": {
+  "schema": "the-seed/player-save/v1",
+  "player_id": "alice",
+  "name": "阿石",
+  "zone": "zone-a",
+  "visited": [
+   "zone-a"
+  ],
+  "opening": null,
+  "state_version": 1,
+  "met_npcs": {
+   "zone-a": {
+    "npc-gate": "守門人"
+   }
+  },
+  "personal_flags": {},
+  "shared_flags": [],
+  "turns": 1,
+  "cursor": 0,
+  "world_version": 0,
+  "commit": "6c14dfbb2ce5d000361434cad55cf7f0",
+  "last_replies": {
+   "zone-a": "他點點頭。\n\n守門人：「路上小心。」\n\n你可以：往前走／回頭"
+  },
+  "zones": {
+   "zone-a": {
+    "history": [
+     {
+      "role": "user",
+      "content": "我做一件事。"
+     },
+     {
+      "role": "assistant",
+      "content": "他點點頭。\n\n守門人：「路上小心。」\n\n你可以：往前走／回頭",
+      "body_chars": 18,
+      "there": [
+       "npc-gate"
+      ],
+      "commit": "6c14dfbb2ce5d000361434cad55cf7f0"
+     }
+    ],
+    "planner_history": [
+     {
+      "role": "user",
+      "content": "我做一件事。"
+     },
+     {
+      "role": "assistant",
+      "content": "{\"player_intent\": \"和守門人說話\", \"beat\": \"和守門人說話\", \"progress\": \"推進劇情\", \"on_stage\": [\"守門人\"], \"set_flags\": []}"
+     }
+    ],
+    "planner_recent": "和守門人說話 和守門人說話",
+    "last_outcome": {
+     "成立旗標": [],
+     "實際在場": [
+      "守門人"
+     ]
+    }
+   }
+  },
+  "removing": false,
+  "previous": null
+ }
+}

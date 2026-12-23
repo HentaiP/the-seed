@@ -29,6 +29,8 @@ import yaml
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.append(str(HERE.parents[1] / "sdk" / "python" / "tests"))
+import links  # noqa: E402,F401
 import seed_runtime as S  # noqa: E402
 from theseed.fs import _posix as FS_POSIX, _windows as FS_WINDOWS, access as FS_ACCESS  # noqa: E402  (patch targets)
 from theseed.pack import auditing as PACK_AUDIT, loader as PACK_LOADER  # noqa: E402
@@ -370,7 +372,7 @@ class MagicTests(unittest.TestCase):
 
 
 PLAN = {"player_intent": "x", "beat": "y", "progress": "推進劇情", "on_stage": [], "set_flags": []}
-NO_CAST = {"narration": "風很冷。", "present": [], "dialogue": [], "choices": ["a", "b"]}
+NO_CAST = {"narration": "風很冷。", "present": [], "dialogue": [], "choices": ["往前走", "回頭"]}
 
 
 class SessionTests(unittest.TestCase):
@@ -389,15 +391,26 @@ class SessionTests(unittest.TestCase):
         self.assertIn("mw_shallows_relit", w.flags)
         self.assertEqual((w.minute, s.last_plan["on_stage"]), (25, ["艾德溫"]))
 
-    def test_rejected_plan_discards_without_retry(self):
+    def test_a_rejected_flag_makes_the_plan_again_and_a_rejected_cast_discards(self):
         tp, w = make_world({"z/npcs/a.md": npc(), "z/quests/q.md": quest("flag_rules:\n  met: {npc_present: [npc-a]}\n")})
         try:
             bad = {**PLAN, "beat": "她出現了", "set_flags": ["met"]}
-            llm = FakeLLM([bad, PLAN, NO_CAST])
+            llm = FakeLLM([bad, {**bad, "on_stage": ["A"]}, NO_CAST])      # legal the second time: too late for this turn
+            out = S.Session(w, llm).act("x")
+            self.assertIn("風很冷", out)
+            self.assertIn("規劃提出的旗標不能成立（met", out)
+            self.assertEqual([c[0] for c in llm.calls], ["turn_plan", "turn_plan", "turn"])
+            self.assertEqual(w.flags, set())
+            stranger = {**PLAN, "beat": "陌生人出現了", "on_stage": ["沒有這個人"]}
+            llm = FakeLLM([stranger, stranger, PLAN, NO_CAST])
             out = S.Session(w, llm).act("x")
             self.assertTrue(out.startswith(S.DISCARDED_TURN))
             self.assertIn("守門拒絕規劃", out)
-            self.assertEqual([c[0] for c in llm.calls], ["turn_plan"])   # no re-plan, writer never called
+            self.assertEqual([c[0] for c in llm.calls], ["turn_plan"] * 2)   # one re-plan, writer never called
+            llm = FakeLLM([stranger, PLAN, NO_CAST])                        # right the second time: that plan and no other
+            self.assertIn("風很冷", S.Session(w, llm).act("x"))
+            self.assertEqual([c[0] for c in llm.calls], ["turn_plan", "turn_plan", "turn"])
+            self.assertNotIn("陌生人", str(llm.calls[1:]))
             self.assertFalse(S.valid_plan({**PLAN, "on_stage": ["A", "A"]}, S.plan_schema(w)))
             fmt = FakeLLM([{**PLAN, "beat": 1}, {**PLAN, "beat": "風吹過"}, NO_CAST])  # unrelated format errors are retried
             self.assertIn("風很冷", S.Session(w, fmt).act("x"))
@@ -410,9 +423,9 @@ class SessionTests(unittest.TestCase):
         no flag needs him, whether it shows him at all). The zone has a persona, so the planner keeps its own record."""
         files = {"z/npcs/a.md": npc(), "z/quests/q.md": quest("flag_rules:\n  met: {npc_present: [npc-a]}\n"),
                  "z/personas/a.md": persona_file()}
-        silent = {"narration": "A 在一旁點頭。", "present": ["A"], "dialogue": [], "choices": ["a", "b"]}
+        silent = {"narration": "A 在一旁點頭。", "present": ["A"], "dialogue": [], "choices": ["往前走", "回頭"]}
         speaks = {**silent, "dialogue": [{"speaker": "A", "line": "嗯。"}]}
-        gone = {"narration": "塔下空無一人。", "present": [], "dialogue": [], "choices": ["a", "b"]}
+        gone = {"narration": "塔下空無一人。", "present": [], "dialogue": [], "choices": ["往前走", "回頭"]}
         for label, plan, turns in (("flag", {**PLAN, "on_stage": ["A"], "set_flags": ["met"]}, (silent, speaks)),
                                    ("no flag", {**PLAN, "on_stage": ["A"]}, (silent, speaks, gone))):
             seen = []
@@ -430,14 +443,14 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual(seen[0], other, label)
             self.assertEqual(seen[0][2]["實際在場"], ["A"], label)       # the plan's cast, not what the writer left out
             self.assertEqual(seen[0][0], ["met"] if label == "flag" else [])
-        # the writer cannot widen it either: someone the plan did not stage voids the turn at once, never retried
+        # the writer cannot widen it either: someone the plan did not stage is asked for again once and then voids the turn
         tp, w = make_world({**files, "z/npcs/b.md": npc("npc-b", "B")})
         try:
             plan = {**PLAN, "on_stage": ["A"]}
             wider = {**silent, "present": ["A", "B"]}
-            llm = FakeLLM([plan, wider, wider])
+            llm = FakeLLM([plan, wider, wider, silent])
             self.assertTrue(S.Session(w, llm).act("x").startswith(S.DISCARDED_TURN))
-            self.assertEqual(len(llm.calls), 2)
+            self.assertEqual(len(llm.calls), 3)
         finally:
             tp.__exit__()
 
@@ -448,7 +461,7 @@ class SessionTests(unittest.TestCase):
         tp, w = make_world({"z/npcs/a.md": npc(), "z/quests/q.md": quest("flag_rules:\n  met: {npc_present: [npc-a]}\n")})
         try:
             plan = {**PLAN, "on_stage": ["A"], "set_flags": ["met"]}
-            empty = {"narration": "塔下空無一人。", "present": [], "dialogue": [], "choices": ["a", "b"]}
+            empty = {"narration": "塔下空無一人。", "present": [], "dialogue": [], "choices": ["往前走", "回頭"]}
             llm = FakeLLM([plan, empty, {**empty, "narration": "還是沒人。"}])
             s = S.Session(w, llm)
             self.assertTrue(s.act("x").startswith(S.DISCARDED_TURN))
@@ -457,7 +470,7 @@ class SessionTests(unittest.TestCase):
             note = llm.calls[2][2][-1]["content"]
             self.assertTrue(note.startswith(S.SEC_NOTE))
             self.assertIn('["A"]', note)                                                    # and it names who is missing
-            silent = {"narration": "A 在一旁點頭。", "present": ["A"], "dialogue": [], "choices": ["a", "b"]}
+            silent = {"narration": "A 在一旁點頭。", "present": ["A"], "dialogue": [], "choices": ["往前走", "回頭"]}
             self.assertIn("✅", S.Session(w, FakeLLM([plan, silent])).act("x"))             # shown but silent: fine
             w.flags.clear()
             self.assertIn("✅", S.Session(w, FakeLLM([plan, empty, silent])).act("x"))      # the rewrite is accepted
@@ -471,13 +484,13 @@ class SessionTests(unittest.TestCase):
     def test_writer_output_checked_locally(self):
         w = world(20)
         plan = {**PLAN, "on_stage": ["艾德溫"]}
-        missing = {"narration": "n。", "choices": ["a", "b"]}                                   # no present/dialogue
-        extra = {"narration": "n。", "present": [], "dialogue": [], "choices": ["a", "b"], "mood": "x"}
-        flags = {"narration": "n。", "present": [], "dialogue": [], "choices": ["a", "b"], "set_flags": ["mw_shallows_relit"]}
+        missing = {"narration": "n。", "choices": ["往前走", "回頭"]}                                   # no present/dialogue
+        extra = {"narration": "n。", "present": [], "dialogue": [], "choices": ["往前走", "回頭"], "mood": "x"}
+        flags = {"narration": "n。", "present": [], "dialogue": [], "choices": ["往前走", "回頭"], "set_flags": ["mw_shallows_relit"]}
         for bad in (missing, extra, flags):
             self.assertTrue(S.Session(w, FakeLLM([plan, bad, bad])).act("x").startswith(S.DISCARDED_TURN), bad)
         speaker_not_present = {"narration": "n。", "present": [], "dialogue": [{"speaker": "艾德溫", "line": "嗯"}],
-                               "choices": ["a", "b"]}
+                               "choices": ["往前走", "回頭"]}
         self.assertTrue(S.Session(w, FakeLLM([plan, speaker_not_present, speaker_not_present])).act("x")
                         .startswith(S.DISCARDED_TURN))
         self.assertEqual(w.minute, 20)
@@ -514,10 +527,10 @@ class SessionTests(unittest.TestCase):
     def test_no_plan_mode(self):
         tp, w = make_world({"z/npcs/a.md": npc(), "z/quests/q.md": quest("flag_rules:\n  met: {npc_present: [npc-a]}\n")})
         try:
-            r = {"narration": "她來了。", "present": [], "dialogue": [], "choices": ["a", "b"], "set_flags": ["met"]}
+            r = {"narration": "她來了。", "present": [], "dialogue": [], "choices": ["往前走", "回頭"], "set_flags": ["met"]}
             self.assertTrue(S.Session(w, FakeLLM([r, r]), plan=False).act("x").startswith(S.DISCARDED_TURN))
             self.assertTrue(S.Session(w, FakeLLM([r, {**r, "set_flags": []}]), plan=False).act("x").startswith(S.DISCARDED_TURN))
-            silent = {"narration": "A 在一旁。", "present": ["A"], "dialogue": [], "choices": ["a", "b"], "set_flags": ["met"]}
+            silent = {"narration": "A 在一旁。", "present": ["A"], "dialogue": [], "choices": ["往前走", "回頭"], "set_flags": ["met"]}
             self.assertIn("✅", S.Session(w, FakeLLM([silent]), plan=False).act("x"))
         finally:
             tp.__exit__()
@@ -525,12 +538,12 @@ class SessionTests(unittest.TestCase):
     def test_quote_only_line_dropped_and_gated_speaker_rejected(self):
         w = world(20)
         ok = {"narration": "n。", "present": ["艾德溫"], "dialogue": [{"speaker": "艾德溫", "line": "「」"}],
-              "choices": ["a", "b"], "set_flags": []}
+              "choices": ["往前走", "回頭"], "set_flags": []}
         out = S.Session(w, FakeLLM([ok]), plan=False).act("x")
         self.assertFalse(out.startswith(S.DISCARDED_TURN))
         self.assertNotIn("艾德溫：", out)
         gated = {"narration": "n。", "present": ["小芮"], "dialogue": [{"speaker": "小芮", "line": "插話"}],
-                 "choices": ["a", "b"], "set_flags": []}
+                 "choices": ["往前走", "回頭"], "set_flags": []}
         self.assertTrue(S.Session(w, FakeLLM([gated, gated]), plan=False).act("x").startswith(S.DISCARDED_TURN))
 
     def test_magic_allowed_world(self):
@@ -673,7 +686,7 @@ class ParsingEdgeCasesTests(unittest.TestCase):
         w = world(20)
         llm = FakeLLM([{**PLAN, "on_stage": ["燈守"]},
                        {"narration": "n。", "present": ["Edwin"], "dialogue": [{"speaker": "燈守", "line": "嗯"}],
-                        "choices": ["a", "b"]}])
+                        "choices": ["往前走", "回頭"]}])
         out = S.Session(w, llm).act("x")
         self.assertIn("艾德溫：「嗯」", out)
 
@@ -728,11 +741,12 @@ class RetryAndAuditEdgeCasesTests(unittest.TestCase):
         tp, w = make_world(self.MET)
         try:
             p1 = {**PLAN, "beat": "A 出現", "on_stage": [], "set_flags": ["met"]}
-            llm = FakeLLM([p1, {**p1, "on_stage": ["A"]}])
-            self.assertTrue(S.Session(w, llm).act("x").startswith(S.DISCARDED_TURN))
-            self.assertEqual(len(llm.calls), 1)
+            shown = {"narration": "A 站在塔下。", "present": ["A"], "dialogue": [], "choices": ["往前走", "回頭"]}
+            llm = FakeLLM([p1, {**p1, "on_stage": ["A"]}, shown])          # the plan made again gets no flag, legal or not
+            self.assertIn("A 站在塔下", S.Session(w, llm).act("x"))
+            self.assertEqual((len(llm.calls), w.flags), (3, set()))
             ok_plan = {**p1, "on_stage": ["A"]}
-            wrong = {"narration": "A 站在塔下。", "present": [], "dialogue": [], "choices": ["a", "b"], "set_flags": ["met"]}
+            wrong = {"narration": "A 站在塔下。", "present": [], "dialogue": [], "choices": ["往前走", "回頭"], "set_flags": ["met"]}
             llm2 = FakeLLM([ok_plan, wrong, {**wrong, "set_flags": []}])      # a writer proposing a flag under a plan: void, once
             self.assertTrue(S.Session(w, llm2).act("x").startswith(S.DISCARDED_TURN))
             self.assertEqual(len(llm2.calls), 2)
@@ -741,6 +755,7 @@ class RetryAndAuditEdgeCasesTests(unittest.TestCase):
             tp.__exit__()
 
     def test_mutually_exclusive_prerequisites_reported(self):
+        """An error (RFC-0002 §2.5): flags are monotonic and a pair is symmetric, so the flag can never unlock."""
         q = quest("flag_rules:\n  a: {excludes_flags: [b]}\n  b: {}\n  epilogue: {requires_flags: [a, b]}\n")
         errs = errors({"z/quests/q.md": q})
         self.assertTrue(any("epilogue" in e and "mutually exclusive" in e for e in errs), errs)
@@ -966,9 +981,9 @@ class MalformedProposalEdgeCasesTests(unittest.TestCase):
                 def __exit__(self, *a):
                     self.close()
 
-            body = '{"narration":"燈全亮了。","present":[],"dialogue":[],"choices":["a","b"],"set_flags":["relit"],"set_flags":[]}'
+            body = '{"narration":"燈全亮了。","present":[],"dialogue":[],"choices":["往前走","回頭"],"set_flags":["relit"],"set_flags":[]}'
             env1 = json.dumps({"choices": [{"message": {"content": body}}]}).encode()
-            ok_body = '{"narration":"燈全亮了。","present":[],"dialogue":[],"choices":["a","b"],"set_flags":[]}'
+            ok_body = '{"narration":"燈全亮了。","present":[],"dialogue":[],"choices":["往前走","回頭"],"set_flags":[]}'
             env2 = json.dumps({"choices": [{"message": {"content": ok_body}}]}).encode()
             with mock.patch.object(llm.opener, "open", side_effect=[Resp(env1), Resp(env2)]):
                 out = S.Session(w, llm, plan=False).act("x")
@@ -995,9 +1010,9 @@ class OverLimitAndDuplicateKeyEdgeCasesTests(unittest.TestCase):
         files = {"z/npcs/a.md": npc(), "z/quests/q.md": quest("flag_rules:\n  met: {npc_present: [npc-a]}\n  free: {}\n")}
         tp, w = make_world(files)
         try:
-            llm = FakeLLM([{**PLAN, "set_flags": ["met", "free"]}, PLAN, NO_CAST])
-            self.assertTrue(S.Session(w, llm).act("x").startswith(S.DISCARDED_TURN))
-            self.assertEqual(len(llm.calls), 1)
+            llm = FakeLLM([{**PLAN, "set_flags": ["met", "free"]}, {**PLAN, "set_flags": ["free"]}, NO_CAST])
+            self.assertIn("風很冷", S.Session(w, llm).act("x"))
+            self.assertEqual((len(llm.calls), w.flags), (3, set()))
             r = {**NO_CAST, "present": [], "set_flags": ["met", "free"]}
             llm2 = FakeLLM([r, {**NO_CAST, "set_flags": []}])
             self.assertTrue(S.Session(w, llm2, plan=False).act("x").startswith(S.DISCARDED_TURN))
@@ -1029,10 +1044,11 @@ class RequiredFieldEdgeCasesTests(unittest.TestCase):
 
     def test_malformed_cast_still_judged_per_entry(self):
         w = world(20)  # 小芮 is gated
-        llm = FakeLLM([{**PLAN, "on_stage": ["小芮", None]}, PLAN, NO_CAST])
+        llm = FakeLLM([{**PLAN, "on_stage": ["小芮", None]}] * 2 + [PLAN, NO_CAST])
         out = S.Session(w, llm).act("x")
         self.assertTrue(out.startswith(S.DISCARDED_TURN))
-        self.assertEqual(len(llm.calls), 1)
+        self.assertEqual(out.count("安排了不得登場的人物"), 2)                 # judged as a name each time, not as a shape
+        self.assertEqual(len(llm.calls), 2)
 
     def test_only_leading_think_block_stripped(self):
         llm = S.LLM("http://127.0.0.1:9/v1", "m")
@@ -1077,9 +1093,11 @@ class WrappedResponseEdgeCasesTests(unittest.TestCase):
             good_plan = json.dumps({**PLAN, "beat": "燈全亮了"}, ensure_ascii=False)
             good_turn = json.dumps(NO_CAST, ensure_ascii=False)
             for wrapped in ("[" + bad_plan + "]", bad_plan + " 以上是規劃"):
-                llm, patch = self._llm([wrapped, good_plan, good_turn])
+                llm, patch = self._llm([wrapped, bad_plan, good_turn])
                 with patch:
-                    self.assertTrue(S.Session(w, llm).act("x").startswith(S.DISCARDED_TURN), wrapped)
+                    out = S.Session(w, llm).act("x", advance=False)
+                self.assertIn("規劃提出的旗標不能成立", out, wrapped)             # judged inside its wrapper: no flag this turn
+                self.assertEqual(w.flags, set())
             bad_turn = json.dumps({**NO_CAST, "narration": "燈全亮了。", "set_flags": ["relit"]}, ensure_ascii=False)
             fallback = json.dumps({**NO_CAST, "narration": "燈全亮了。", "set_flags": []}, ensure_ascii=False)
             for wrapped in ("[" + bad_turn + "]", bad_turn + "（完）"):
@@ -2300,7 +2318,7 @@ class ErrorPathTests(unittest.TestCase):
     def test_no_handler_renders_the_message_of_a_transport_or_decode_failure(self):
         """Static guard over both modules, so a handler added later cannot quietly bring `_short(e)` back: inside a handler for
         a transport failure, a decode failure or the two response errors, the bound exception may only be passed to
-        `error_category` (or have its `.candidate` read)."""
+        `error_category` or `reply_fault`, which give a code of theirs alone (or have its `.candidate` read)."""
         watched = {"TRANSPORT_ERRORS", "DECODE_ERRORS", "DuplicateKeyError", "MalformedResponse", "HTTPError", "URLError",
                    "InvalidURL"}
         checked = 0
@@ -2319,11 +2337,16 @@ class ErrorPathTests(unittest.TestCase):
                     if isinstance(node, ast.Name) and node.id == handler.name:
                         parent = parents[node]
                         via_category = (isinstance(parent, ast.Call)
-                                        and getattr(parent.func, "attr", getattr(parent.func, "id", "")) == "error_category")
+                                        and getattr(parent.func, "attr", getattr(parent.func, "id", "")) in ("error_category", "reply_fault"))
                         candidate = isinstance(parent, ast.Attribute) and parent.attr == "candidate"
                         self.assertTrue(via_category or candidate,
                                         f"{path.name}:{node.lineno}: a handler uses its exception other than via error_category()")
         self.assertGreaterEqual(checked, 6)            # the handlers were really found
+        from theseed.llm.client import reply_fault
+        told = ValueError("https://user:secret@example.test/ and the reply")
+        self.assertEqual((reply_fault(told), reply_fault(told, "wrapped")), ("json", "wrapped"))
+        told.fault = str(told)                         # a code of its own list, whatever the failure carries
+        self.assertEqual(reply_fault(told), "json")
 
 
 # --------------------------------------------------------------------------- invisible characters: the whole table
@@ -2593,7 +2616,7 @@ class VisibleEmptinessTests(unittest.TestCase):
         w.flags.add("mw_shallows_relit")
         filler = chr(0x3164)
         plan = {**PLAN, "on_stage": ["小芮"]}
-        turn = {"narration": "霧貼著水面。", "present": ["小芮"], "choices": ["甲", "乙"],
+        turn = {"narration": "霧貼著水面。", "present": ["小芮"], "choices": ["往前走", "回頭"],
                 "dialogue": [{"speaker": "小芮", "line": filler}, {"speaker": "小芮", "line": "先看水。"}]}
         out = S.Session(w, FakeLLM([plan, turn])).act("x")
         self.assertFalse(out.startswith(S.DISCARDED_TURN), out)
@@ -2804,7 +2827,7 @@ class ModelResponseTests(unittest.TestCase):
     """A reply that nests too deep, or that decodes to text no report can hold, is a format failure like any other: the
     call is retried or ends as an error, and the run goes on."""
     DEEP = "[" * 100000 + "]" * 100000                      # past any recursion limit
-    SURROGATE = '{"narration": "' + BS + 'ud800", "present": [], "dialogue": [], "choices": ["a", "b"]}'
+    SURROGATE = '{"narration": "' + BS + 'ud800", "present": [], "dialogue": [], "choices": ["往前走", "回頭"]}'
     SURROGATE_PLAN = ('{"player_intent": "x", "beat": "' + BS + 'ud800", "progress": "' + PLAN["progress"]
                       + '", "on_stage": [], "set_flags": []}')            # a plan with nothing for the gatekeeper to reject
 
@@ -2957,15 +2980,20 @@ class GateBeforeFormatTests(unittest.TestCase):
                 label = f"{defect_name}/{shape}"
                 session, endpoint = self._session(world(20), True, [text, good_plan, good_turn])
                 out = session.act("x")
-                self._assert_voided_at_once(session, endpoint, out, 1, "守門拒絕規劃（undeclared（未宣告））", label)
-                self.assertFalse(session.act("y").startswith(S.DISCARDED_TURN), label)      # and the run goes on
+                self.assertFalse(out.startswith(S.DISCARDED_TURN), (label, out))             # judged, and planned again
+                self.assertIn("規劃提出的旗標不能成立（未宣告）", out, label)
+                self.assertEqual((len(endpoint.requests), session.world.flags), (3, set()), label)
+                said = endpoint.requests[1]["messages"]
+                self.assertEqual(said[:-1], endpoint.requests[0]["messages"], label)         # nothing of it went back
+                self.assertNotIn("undeclared", said[-1]["content"], label)
 
     def test_the_planner_stages_someone_who_may_not_appear_and_the_response_is_unusable_too(self):
         good_plan, good_turn = json.dumps(PLAN), json.dumps(NO_CAST, ensure_ascii=False)
         for defect_name, defect in self.DEFECTS.items():
             for shape, text in self._shapes(self._with({**PLAN, "on_stage": ["小芮"]}, defect)).items():
-                session, endpoint = self._session(world(20), True, [text, good_plan, good_turn])
-                self._assert_voided_at_once(session, endpoint, session.act("x"), 1, "安排了不得登場的人物", f"{defect_name}/{shape}")
+                # asked for once more, as for any stage that may not be, and never taken for a mere fault of form
+                session, endpoint = self._session(world(20), True, [text, text, good_plan, good_turn])
+                self._assert_voided_at_once(session, endpoint, session.act("x"), 2, "安排了不得登場的人物", f"{defect_name}/{shape}")
 
     def test_a_plan_with_nothing_to_reject_is_only_a_format_failure(self):
         """The control: the same defects with nothing for the gatekeeper to object to are retried, then discarded as ever."""
@@ -2991,7 +3019,7 @@ class GateBeforeFormatTests(unittest.TestCase):
         for defect_name, defect in self.DEFECTS.items():
             for shape, text in self._shapes(self._with({**NO_CAST, "set_flags": ["undeclared"]}, defect)).items():
                 session, endpoint = self._session(world(20), False, [text, good])
-                self._assert_voided_at_once(session, endpoint, session.act("x"), 1, "undeclared（未宣告）", f"{defect_name}/{shape}")
+                self._assert_voided_at_once(session, endpoint, session.act("x"), 1, "守門拒絕（未宣告）", f"{defect_name}/{shape}")
 
     def test_the_writer_without_a_plan_leaves_out_a_needed_person_and_the_response_is_unusable_too(self):
         tp, w = make_world(self.MET)
@@ -3010,16 +3038,17 @@ class GateBeforeFormatTests(unittest.TestCase):
 
     def test_a_writer_response_nothing_objects_to_is_retried_and_an_unusable_one_is_not_repeated_back(self):
         good_plan, good_turn = json.dumps(PLAN), json.dumps(NO_CAST, ensure_ascii=False)
-        unusable = '{"narration": ' + self.LONE + ', "present": [], "dialogue": [], "choices": ["a", "b"]}'
+        unusable = '{"narration": ' + self.LONE + ', "present": [], "dialogue": [], "choices": ["往前走", "回頭"]}'
         session, endpoint = self._session(world(20), True, [good_plan, unusable, good_turn])
         self.assertFalse(session.act("x").startswith(S.DISCARDED_TURN))
         retry = endpoint.requests[2]["messages"]                      # the second writer request
         self.assertEqual([m["role"] for m in retry].count("assistant"), 0)       # nothing of the unusable object went back
         self.assertNotIn("ud800", json.dumps(retry))
-        wrapped = "[" + json.dumps(NO_CAST, ensure_ascii=False) + "]"          # an ordinary wrapper is still repeated, as it was
+        wrapped = "[" + json.dumps(NO_CAST, ensure_ascii=False) + "]"          # nor of any other refused reply (RFC-0003 §2.4)
         session, endpoint = self._session(world(20), True, [good_plan, wrapped, good_turn])
         self.assertFalse(session.act("x").startswith(S.DISCARDED_TURN))
-        self.assertEqual([m["role"] for m in endpoint.requests[2]["messages"]].count("assistant"), 1)
+        self.assertEqual(endpoint.requests[2]["messages"][:-1], endpoint.requests[1]["messages"])
+        self.assertEqual([m["role"] for m in endpoint.requests[2]["messages"]].count("assistant"), 0)
 
     def test_an_object_that_was_never_decoded_has_nothing_to_judge(self):
         """Nesting the parser itself cannot follow decodes nothing: it is a format failure, retried, as before."""
@@ -3095,7 +3124,7 @@ class DisplayTextTests(unittest.TestCase):
 
     def test_play_output_is_escaped_for_the_terminal_too(self):
         sentences = ("霧貼著水面，遠處有槳聲。", "燈籠鏈在風裡輕響，水面碎成銀片。", "石階上的青苔被踩出一道淺痕，屋簷下滴著水。")
-        turns = [{"narration": text + chr(0x1B) + "[2J" + chr(0x202E), "present": [], "dialogue": [], "choices": ["a", "b"]}
+        turns = [{"narration": text + chr(0x1B) + "[2J" + chr(0x202E), "present": [], "dialogue": [], "choices": ["往前走", "回頭"]}
                  for text in sentences]
         with tempfile.TemporaryDirectory() as tmp:
             script = Path(tmp) / "actions.txt"
@@ -3659,6 +3688,13 @@ class FlagAnalysisBudgetTests(unittest.TestCase):
         self.assertEqual(len(errs), 2, errs)
         self.assertIn("mutually exclusive", errs[0])
         self.assertIn("more than 1 cross-file problems", errs[1])
+        aliases = ", ".join(f"x{i}" for i in range(3))
+        errs = zone_of({"z/npcs/a.md": npc("npc-a", "A", extra=f"aliases: [{aliases}]\n"),
+                        "z/npcs/b.md": npc("npc-b", "B", extra=f"aliases: [{aliases}]\n"),
+                        "z/quests/q.md": quest("flag_rules:\n  go: {}\n")}, S.ValidationLimits(max_diagnostics=1)).errors
+        self.assertEqual(len(errs), 2, errs)
+        self.assertIn("identity", errs[0])
+        self.assertIn("more than 1 cross-file problems", errs[1])
 
     def test_every_diagnostic_family_is_bounded_not_just_conflicts(self):
         aliases = ", ".join(f"x{i}" for i in range(5000))
@@ -3705,7 +3741,7 @@ class FlagAnalysisOracleTests(unittest.TestCase):
         return zone
 
     @staticmethod
-    def generate(rng):
+    def generate(rng, world_share=0.0):
         flags = list(dict.fromkeys(f"f{rng.randint(0, 40):02d}" for _ in range(rng.randint(1, 14))))
         npc_ids = [f"npc{i}" for i in range(rng.randint(0, 4))]
         pool = flags + [f"u{rng.randint(0, 3)}" for _ in range(2)]               # a few undeclared names
@@ -3725,6 +3761,8 @@ class FlagAnalysisOracleTests(unittest.TestCase):
                     rule["excludes_flags"] = rng.sample(pool, rng.randint(0, min(3, len(pool))))
                 if npc_ids and rng.random() < 0.4:
                     rule["npc_present"] = rng.sample(npc_ids, rng.randint(0, len(npc_ids)))
+                if rng.random() < world_share:
+                    rule["scope"] = "world"
                 rules[f] = rule
             quests.append((rules, [f for f in flags if rng.random() < 0.3]))
         return {"npcs": npcs, "quests": quests}
@@ -3738,25 +3776,36 @@ class FlagAnalysisOracleTests(unittest.TestCase):
         npc_req = {nid: requires or [] for nid, requires in spec["npcs"]}
         deps = {f: set(r.get("requires_flags", [])) | {x for i in r.get("npc_present", []) for x in npc_req.get(i, [])}
                 for f, r in rules.items()}
+        # none of these flags has a trigger: each waits until a quest that declares it is told of, which waits for what one of
+        # its rules at least asks of other quests; what every way to it asks, it surely needs
+        for f in {f for quest_rules, extra in spec["quests"] for f in (*quest_rules, *extra)}:
+            ways = [set(r.get("requires_flags", [])) - set(quest_rules) - set(extra)
+                    for quest_rules, extra in spec["quests"] if f in quest_rules or f in extra for r in quest_rules.values() or ({},)]
+            deps[f] = deps.get(f, set()) | set.intersection(*ways)
 
-        def reach(f):
-            seen, stack = set(), list(deps.get(f, ()))
+        def is_world(f):
+            return rules.get(f, {}).get("scope") == "world"
+
+        def reach(starts, past_world=True):
+            """The flags `starts` lead to; without `past_world`, what a world flag met on the way needs is not followed
+            (RFC-0003 §2.5: another player may have established it)."""
+            seen, stack = set(), list(starts)
             while stack:
                 d = stack.pop()
                 if d not in seen:
                     seen.add(d)
-                    stack.extend(deps.get(d, ()))
+                    if past_world or not is_world(d):
+                        stack.extend(deps.get(d, ()))
             return seen
 
-        if any(f in reach(f) for f in deps):
+        if any(f in reach(deps[f]) for f in deps):
             return True, set()
-        pairs = {frozenset((a, b)) for a, r in rules.items() for b in r.get("excludes_flags", []) if a != b}
-        found = {(f, *sorted(p)) for f in rules for p in pairs if p <= reach(f) | {f}}
-        for nid, requires in spec["npcs"]:
-            need = set()
-            for f in requires or []:
-                need |= {f} | reach(f)
-            found |= {(f"{nid}.md", *sorted(p)) for p in pairs if p <= need}
+        pairs = {frozenset((a, b)) for a, r in rules.items() for b in r.get("excludes_flags", [])
+                 if a != b and is_world(a) == is_world(b)}
+        found = {(f, *sorted(p)) for f in deps for p in pairs
+                 if p <= reach(deps[f], past_world=all(map(is_world, p))) | {f}}
+        found |= {(f"{nid}.md", *sorted(p)) for nid, requires in spec["npcs"] for p in pairs
+                  if p <= reach(requires or [], past_world=all(map(is_world, p)))}
         return False, found
 
     def test_the_analysis_agrees_with_the_plain_one(self):
@@ -3764,8 +3813,8 @@ class FlagAnalysisOracleTests(unittest.TestCase):
         rule_re = re.compile(r"flag_rules\.(\S+): prerequisites include mutually exclusive flags '(\S+)' and '(\S+)'")
         npc_re = re.compile(r"npcs/(\S+): appears_when needs mutually exclusive flags '(\S+)' and '(\S+)'")
         saw_cycle = saw_clash = 0
-        for _ in range(1500):
-            spec = self.generate(rng)
+        for number in range(3000):
+            spec = self.generate(rng, world_share=0.0 if number < 1500 else 0.5)
             cyclic, clashes = self.expected(spec)
             for limits in (None, S.ValidationLimits()):
                 zone = self.build(spec)
@@ -4291,12 +4340,16 @@ class EntryBudgetTests(unittest.TestCase):
         with TempPack({}, base=False) as root:
             deep = root.joinpath(*["n"] * 300)
             deep.mkdir(parents=True)
-            started = time.monotonic()
-            self.assertEqual(S.run_audit_report(root, strict=True, limits=S.ValidationLimits()).code, 2)
-            self.assertEqual(S.find_zone_dirs(root), [])                          # no budget: the whole tree, no error
-            # The walk is the same on every backend; an open costs tens of microseconds on Windows (NtCreateFile through
-            # the file-system filters) against one or two on Linux, so the bound there is wider.
-            self.assertLess(time.monotonic() - started, 20.0 if WINDOWS else 5.0)
+            try:
+                started = time.monotonic()
+                self.assertEqual(S.run_audit_report(root, strict=True, limits=S.ValidationLimits()).code, 2)
+                self.assertEqual(S.find_zone_dirs(root), [])                          # no budget: the whole tree, no error
+                # The walk is the same on every backend; an open costs tens of microseconds on Windows (NtCreateFile through
+                # the file-system filters) against one or two on Linux, so the bound there is wider.
+                self.assertLess(time.monotonic() - started, 20.0 if WINDOWS else 5.0)
+            finally:                  # from below: what clears a temporary directory keeps every level open (macOS allows 256)
+                for level in (deep, *deep.parents[:299]):
+                    level.rmdir()
 
     def test_a_linked_directory_is_named_and_never_followed(self):
         with TempPack(zones_pack(1), base=False) as root:

@@ -1,0 +1,31 @@
+schema: "the-seed/sensory-bus/v1"
+zone_id: "zone-a"
+zone_name: "石燈港"
+diameter_km: 1.2
+gravity_g: 1.0
+
+atmosphere:
+  temperature_c: 18.0
+  humidity_pct: 74
+  wind_speed_ms: 2.2
+  wind_direction: "N"
+  weather_cycle: ["salt_haze", "clear_tide", "evening_cloud"]
+
+sight:
+  sky_preset: "pale_overcast"
+  fog_density: 0.008
+  landmark_visibility_km: 1.5
+
+hearing:
+  acoustic_profile: "harbor_quay"
+  ambient_db: 42
+  layers: ["rope_creak", "wave_slap", "gull_cry"]
+
+touch:
+  ground_materials: ["wet_stone", "tarred_plank"]
+  surface_friction: 0.58
+  air_feel: "cool air with a film of salt"
+
+smell:
+  primary_notes: ["sea_salt", "old_wood"]
+  secondary_notes: ["lamp_oil"]

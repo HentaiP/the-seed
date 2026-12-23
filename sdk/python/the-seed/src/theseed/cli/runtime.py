@@ -3,7 +3,7 @@
 
 A zone is validated before anything runs (under the default budgets, `ValidationLimits()`); a zone with any error is
 listed and nothing runs. Play reads actions from the terminal or a script; the dry run prints the requests a first turn
-would send and calls no model. `seed play` alone also saves and remembers: `--save DIR` keeps `world.json` there (a new
+would send and calls no model. `seed play` alone also saves and remembers: `--save DIR` keeps the save there (`index.json` and its zone files; a new
 save, or the one it resumes), `--memory DIR` keeps NPC memory there as well (and saves there too), and the models beyond
 the text model come from `--models FILE` and the per-capability options. `seed preview` takes the same `--save` and
 `--memory` and only reads them: it shows the request the next turn of that save would send, memory blocks included, and
@@ -20,7 +20,8 @@ import os
 import sys
 from pathlib import Path
 
-from theseed.core.limits import ValidationLimits
+from theseed.core.errors import BudgetSpent
+from theseed.core.limits import Meter, ValidationLimits
 from theseed.core.text import display_text, safe_line
 from theseed.fs.access import PackRoot, read_named
 from theseed.fs.saves import SaveRoot
@@ -29,15 +30,17 @@ from theseed.llm.client import (BAD_KEY_VARIABLE, KEY_VARIABLE, KEY_VARIABLE_RE,
                                 error_category, parse_extra_body, parse_header_options, resolve_api_key)
 from theseed.llm.contracts import is_configured
 from theseed.llm.models import CAPABILITIES, MAX_CONFIG_BYTES, ModelSet, parse_config
-from theseed.memory import InMemoryStore, SqliteStore
-from theseed.pack.auditing import run_audit
-from theseed.pack.loader import load_zone_at
+from theseed.memory import TIER_RULES, InMemoryStore, MemoryRuleError, SqliteStore, TierPolicy
+from theseed.pack.analysis import warnings_note
+from theseed.pack.auditing import find_zone_dirs, run_audit
+from theseed.pack.loader import ValidationSession, load_zone_at
 from theseed.session.engine import Session
-from theseed.session.prompts import quest_board
-from theseed.session.save import PackChanged, SaveError, SaveGame, pack_lock
-from theseed.world.state import World, npc_gates, routine_now
+from theseed.session.prompts import flags_withheld, quests_told
+from theseed.session.save import PackChanged, SaveCommitUnknown, SaveError, SaveGame, pack_lock
+from theseed.world.pack import pack_of_zone
+from theseed.world.state import World, routine_now, speakable
 
-from . import streams
+from . import signals, streams
 
 HELP = "指令：/look（不耗時） /wait 分鐘 /time /flags /npcs /quests /quit；其他輸入都是行動，每回合推進 {m} 分鐘。"
 FIRST_ACTION = "我剛抵達這裡，先看看四周。"
@@ -68,6 +71,8 @@ def whole_minutes(text: str) -> int:
 
 
 def handle_command(s: Session, line: str) -> str | None:
+    """What a command says, None when it is none. It tells a player no more than a turn may: no quest that is not to be told of
+    yet, no flag of one, and nobody who does not appear yet."""
     w = s.world
     cmd, _, arg = line.partition(" ")
     if cmd == "/time":
@@ -83,13 +88,13 @@ def handle_command(s: Session, line: str) -> str | None:
         return f"……時間流逝。{w.clock_text()}｜天氣 {w.weather() or '—'}" + "".join("\n" + note for note in notes)
     if cmd == "/flags":
         return ("已成立：" + (", ".join(sorted(w.flags)) or "（無）")
-                + "\n目前可成立：" + (", ".join(sorted(w.settable_flags())) or "（無）"))
+                + "\n目前可成立：" + (", ".join(sorted(set(w.settable_flags()) - flags_withheld(w))) or "（無）"))
     if cmd == "/npcs":
         ph = w.active_phases()
         return "\n".join(f"- {safe_line(n.name)}（{safe_line(n.role)}）：{safe_line(routine_now(n, ph) or '—')}"
-                         + ("（未登場）" if npc_gates(n, w) else "") for n in w.npcs) or "（無 NPC）"
+                         for n in speakable(w)) or "（無 NPC）"
     if cmd == "/quests":
-        return "\n".join(f"- {safe_line(q['任務'])}" for q in quest_board(w)) or "（無任務）"
+        return "\n".join(f"- {safe_line(q['任務'])}" for q in quests_told(w, ())[0]) or "（無任務）"
     if cmd == "/help":
         return HELP.format(m=s.minutes_per_turn)
     return None
@@ -157,7 +162,7 @@ def add_capability_options(ap: argparse.ArgumentParser) -> None:
 
 def add_save_options(ap: argparse.ArgumentParser) -> None:
     """Where `seed play` saves and remembers."""
-    ap.add_argument("--save", type=Path, metavar="DIR", help="save the world to DIR/world.json (resumed when it exists)")
+    ap.add_argument("--save", type=Path, metavar="DIR", help="save the world to DIR (index.json and a file per zone; resumed when it exists)")
     ap.add_argument("--memory", type=Path, metavar="DIR",
                     help="keep NPC memory in DIR/memory/ (and save there too: --memory implies --save DIR)")
     ap.add_argument("--accept-pack-change", action="store_true",
@@ -167,7 +172,7 @@ def add_save_options(ap: argparse.ArgumentParser) -> None:
 def add_preview_save_options(ap: argparse.ArgumentParser) -> None:
     """What `seed preview` reads (and never writes): the save it would resume and the memory it would recall from."""
     ap.add_argument("--save", type=Path, metavar="DIR",
-                    help="preview the next turn of the save in DIR (its world.json is resumed; nothing is written)")
+                    help="preview the next turn of the save in DIR (its save is resumed; nothing is written)")
     ap.add_argument("--memory", type=Path, metavar="DIR",
                     help="show what the NPCs would recall from DIR/memory/ (and resume DIR's save); read only")
     ap.add_argument("--accept-pack-change", action="store_true",
@@ -471,6 +476,123 @@ def _same_directory(a: Path, b: Path) -> bool:
     return os.path.realpath(a) == os.path.realpath(b)
 
 
+def saved_place(save_dir: Path) -> tuple[str, str | None] | None:
+    """(the `current_zone` of the save in `save_dir`, the path below the pack root of the manifest it was played with:
+    the one its top-level lock holds, else the one the current zone's lock holds, else None: `SaveGame.place`, which looks
+    at no other zone's file); None when there is no save there, or that cannot be read."""
+    try:
+        root = SaveRoot.open(save_dir)
+    except OSError:
+        return None
+    try:
+        try:
+            return SaveGame(root).place() if SaveGame(root).exists() else None
+        except SaveError:
+            return None
+    finally:
+        root.close()
+
+
+def saved_current_zone(save_dir: Path) -> str | None:
+    """The `current_zone` of the save in `save_dir` (None when there is no save there, or it cannot be read)."""
+    place = saved_place(save_dir)
+    return place[0] if place is not None else None
+
+
+def zone_dirs_by_id(pack_root, zone_id: str, manifest: str | None = None) -> list[Path]:
+    """The zone directories below `pack_root` whose zone id is `zone_id` (the zone a save's `current_zone` names; ""
+    is the key of a zone that states no id, as the save keeps it): every zone below the root is read to find its id.
+    With `manifest` (the path below the root of the world-pack.yaml the save was played with, `saved_place`) only the
+    zones read with that manifest count, so a root above several packs does not count a zone of another pack that
+    states the same id; when none of them is read with it (the root moved since the save), every zone counts, and the
+    save's own lock check says what changed. None found, or more than one, and the caller cannot tell which zone the
+    save means."""
+    try:
+        pack = PackRoot.open(pack_root if pack_root is not None else os.getcwd())
+    except OSError:
+        return []
+    found, within = [], []
+    home = None
+    if manifest is not None:
+        head = manifest.rpartition("/")[0]
+        home = os.path.normpath(os.path.join(pack.path, *head.split("/")) if head else pack.path)
+    with pack:
+        for directory in find_zone_dirs(pack.path, pack=pack):
+            zone = load_zone_at(directory, pack, limits=ValidationLimits())
+            stated = zone.env.get("zone_id") if isinstance(zone.env, dict) else None
+            stated = stated or zone.readme_meta.get("zone_id")
+            if (stated if isinstance(stated, str) else "") == zone_id:
+                found.append(directory)
+                if home is not None and os.path.normpath(zone.root) == home:
+                    within.append(directory)
+    return within or found
+
+
+def zone_dir_by_id(pack_root, zone_id: str) -> Path | None:
+    """The one zone directory below `pack_root` whose zone id is `zone_id` (`zone_dirs_by_id`); None when there is none
+    or more than one."""
+    found = zone_dirs_by_id(pack_root, zone_id)
+    return found[0] if len(found) == 1 else None
+
+
+def join_the_pack(world: World, zone, warnings: list[str] | None = None) -> bool:
+    """Let `world` know the pairs of the whole pack its zone belongs to (`World.join_pack`) when the pack declares
+    `shared_flags`, so a turn in this zone refuses a flag that a pair another zone declares excludes, in either order,
+    as a shared world does: a save never holds what `SharedWorld.import_save` would refuse. True when it joined.
+    ValueError (`PackZonesError`) when the pack cannot be loaded whole: with a zone missing, a pair could be missed, so
+    the zone is not played without it (RFC-0002 §2.4). False for a pack without `shared_flags`: its pairs are each of
+    one zone, no other zone of it is loaded, and one that does not validate stops nothing here. What the validation of
+    the zones that were loaded warns of is added to `warnings`."""
+    warnings = warnings if warnings is not None else []
+    if not world.shared_declared:
+        warnings += zone.warnings
+        return False
+    world.join_pack(pack_of_zone(zone, warnings))
+    return True
+
+
+def tiers_elsewhere(zone, warnings: list[str]) -> dict[str, str]:
+    """The memory tier of each NPC of `zone` who has a persona in other zones of its pack alone: they remember here as
+    they do there, as in a shared world (`TierPolicy`). The other zones are read for it only when there is an NPC without
+    a persona here. Nothing of this stops a play, for a zone is played without the others (`join_the_pack` asks for all
+    of them when the pack shares flags): personas that do not agree, a VENDOR (whose memory belongs to the persona's
+    zone) and a zone that does not load leave the NPC without a tier here, AMBIENT, and `warnings` says so."""
+    without = {npc.id for npc in zone.npcs} - {persona.npc_id for persona in zone.personas}
+    if not without:
+        return {}
+    stated: dict[str, set[str]] = {}
+    try:
+        with PackRoot.open(zone.root) as pack:
+            meter, session = Meter(ValidationLimits()), ValidationSession(ValidationLimits())
+            for directory in sorted(find_zone_dirs(pack.path, meter=meter, pack=pack)):
+                other = load_zone_at(directory, pack, limits=ValidationLimits(), session=session)
+                if os.path.normpath(other.root) != os.path.normpath(zone.root):
+                    continue                          # a zone of a pack inside this one
+                if not other.valid:
+                    warnings.append(f"zone {directory.name} does not match the Seed formats: whether an NPC of this zone "
+                                    "has a persona there is not known")
+                    continue
+                for persona in other.personas:
+                    if persona.npc_id in without:
+                        stated.setdefault(persona.npc_id, set()).add(persona.tier)
+    except (OSError, SystemExit, BudgetSpent) as failure:
+        warnings.append("the other zones of the pack cannot be read, so whether an NPC of this zone has a persona there "
+                        f"is not known ({type(failure).__name__})")
+        return {}
+    tiers = {}
+    for npc_id in sorted(stated):
+        if len(stated[npc_id]) > 1:
+            why = f"those of other zones do not agree on a tier ({', '.join(sorted(stated[npc_id]))})"
+        elif TIER_RULES[min(stated[npc_id])].zone_scoped:
+            why = f"another zone has one of the tier {min(stated[npc_id])}, whose memory belongs to that zone"
+        else:
+            tiers[npc_id] = min(stated[npc_id])
+            continue
+        warnings.append(f"{npc_id} has no persona in this zone, and {why}: they remember nothing here, and a shared world "
+                        "refuses the pack")
+    return tiers
+
+
 def run(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
     """The runtime command on parsed arguments (see `build_parser`); `ap.error` reports a usage error."""
     if args.audit:
@@ -478,12 +600,29 @@ def run(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
         report, code = run_audit(args.audit, args.strict, limits=ValidationLimits(), profile_check=audit_problem)
         print(report, file=sys.stderr if code == 2 else sys.stdout)
         return code
-    if not args.zone:
-        ap.error("--zone or --audit is required")
     memory_dir, save_dir = getattr(args, "memory", None), getattr(args, "save", None)
     if memory_dir is not None and save_dir is not None and not _same_directory(memory_dir, save_dir):
         ap.error("--memory keeps memory and the save in one directory: give it alone, or --save the same directory")
     save_dir = memory_dir if memory_dir is not None else save_dir
+    if not args.zone:
+        if save_dir is None:
+            ap.error("--zone or --audit is required")
+        # `seed play --save DIR` without a zone continues from the zone the save was last in (`current_zone`)
+        # the candidates are the zones of the pack the save was played with (the manifest its lock holds)
+        place = saved_place(save_dir)
+        if place is None:
+            print(f"seed play: --zone was not given and {safe_line(save_dir)} holds no saved current zone",
+                  file=sys.stderr)
+            return 2
+        current, manifest = place
+        candidates = zone_dirs_by_id(args.pack_root, current, manifest)
+        if len(candidates) != 1:
+            what = ("no zone of the pack states" if not candidates else
+                    f"{len(candidates)} zones of the pack state")
+            print(f"seed play: {what} zone_id {safe_line(repr(current))}: give the zone", file=sys.stderr)
+            return 2
+        found = candidates[0]
+        args.zone = found
     lock = None
     if save_dir is None:
         zone = load_zone_at(args.zone, args.pack_root, limits=ValidationLimits())
@@ -516,6 +655,15 @@ def run(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
     except ValueError as e:         # nor does this one quote a name or a value
         ap.error(f"--header: {e}")
     world = World(zone, seed=args.seed, start_minute=args.start_minute)
+    unfinished: list[str] = []
+    try:                                # with or without a save: a pack that shares flags is played whole or not at all
+        join_the_pack(world, zone, unfinished)
+    except ValueError as e:
+        print(f"the zone cannot be played: {safe_line(e)}", file=sys.stderr)
+        return 2
+    tiers = tiers_elsewhere(zone, unfinished) if memory_dir is not None else {}
+    for warning in unfinished:          # an analysis that passed its work budget: play goes on, and the author is told
+        print(f"warning: {safe_line(warning)}", file=sys.stderr)
     config = capability_config(args, ap, extra, headers)
     try:
         if config is None:
@@ -537,25 +685,33 @@ def run(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
         session = Session(world, models, plan=not args.no_plan, minutes_per_turn=args.minutes_per_turn)
         return play(args, session, zone, lines=lines)
     if args.dry_run:
-        return preview_save(args, world, models, save_dir, lock, memory=memory_dir is not None)
+        return preview_save(args, world, models, save_dir, lock, memory=memory_dir is not None, tiers=tiers)
     try:
         root = SaveRoot.open(save_dir, create=True)
     except OSError as e:
         print(f"the save directory cannot be used ({e.strerror or type(e).__name__})", file=sys.stderr)
         return 2
     with root:
-        store = SqliteStore(root) if memory_dir is not None else None
+        try:
+            store = SqliteStore(root, policy=TierPolicy(tiers)) if memory_dir is not None else None
+        except MemoryRuleError as e:
+            print(f"the save's memory cannot be used: {safe_line(e)}", file=sys.stderr)
+            return 2
         try:
             session = Session(world, models, memory=store, plan=not args.no_plan, minutes_per_turn=args.minutes_per_turn)
             game = SaveGame(root)
             resumed = False
-            if game.exists():
-                if not resume_or_report(game, session, lock, args.accept_pack_change):
-                    return 2
-                resumed = True
-            else:                       # a new save: what its memory holds of a turn its world never saved goes
-                for note in game.start(session):
-                    print(f"warning: {safe_line(note)}", file=sys.stderr)
+            try:                        # held before it is asked whether there is a save: another play may end just now
+                game.hold()
+                resumed = game.exists()
+                if not resumed:         # a new save: what its memory holds of a turn its world never saved goes
+                    for note in game.start(session):
+                        print(f"warning: {safe_line(note)}", file=sys.stderr)
+            except SaveError as e:
+                print(f"the save cannot be resumed: {safe_line(e)}", file=sys.stderr)
+                return 2
+            if resumed and not resume_or_report(game, session, lock, args.accept_pack_change):
+                return 2
             return play(args, session, zone, game=game, lock=lock, resumed=resumed, lines=lines)
         finally:
             if store is not None:
@@ -581,11 +737,11 @@ def resume_or_report(game: SaveGame, session: Session, lock: dict | None, accept
 
 
 def preview_save(args: argparse.Namespace, world: World, models, save_dir: Path, lock: dict | None, *,
-                 memory: bool) -> int:
+                 memory: bool, tiers: dict[str, str]) -> int:
     """`seed preview --save DIR | --memory DIR`: the requests the next turn of that save would send, read only. The save
-    is resumed as `seed play` resumes it (a changed pack stops it the same way), the memory is recalled through a
+    is resumed as `seed play` resumes it (a changed pack stops it the same way), the memory (`tiers`: `tiers_elsewhere`) is recalled through a
     read-only store (its index built in memory) as the resumed play holds it, nothing of a turn later than the save
-    (or than turn 0, without world.json) shown, and nothing in DIR is made, written, recorded or consolidated; a DIR
+    (or than turn 0, without a save) shown, and nothing in DIR is made, written, recorded or consolidated; a DIR
     that is not there is a new save, with nothing to resume and nothing remembered yet."""
     try:
         root = SaveRoot.open(save_dir)
@@ -597,10 +753,11 @@ def preview_save(args: argparse.Namespace, world: World, models, save_dir: Path,
     store = None
     try:
         if memory:
-            store = SqliteStore(root, read_only=True) if root is not None else InMemoryStore()
+            policy = TierPolicy(tiers)
+            store = SqliteStore(root, policy=policy, read_only=True) if root is not None else InMemoryStore(policy=policy)
         session = Session(world, models, memory=store, plan=not args.no_plan, minutes_per_turn=args.minutes_per_turn)
         if root is not None:
-            game = SaveGame(root)
+            game = SaveGame(root, lock_save=False)     # a preview reads the save and makes no lock file
             if game.exists():
                 if not resume_or_report(game, session, lock, args.accept_pack_change):
                     return 2
@@ -615,13 +772,22 @@ def preview_save(args: argparse.Namespace, world: World, models, save_dir: Path,
             root.close()
 
 
-def save_now(game: SaveGame | None, session: Session, lock: dict | None) -> None:
-    """Write the save after a turn or a command; a failure is said and play goes on (the last save stays whole, and the
-    memory of the turns it does not hold is discarded: `SaveGame.write`, whose notes are said too)."""
+def save_now(game: SaveGame | None, session: Session, lock: dict | None, *, accept_pack_change: bool = False) -> bool:
+    """Write the save after a turn or a command; True when play may go on, False when it must end. A SaveError that is
+    not a commit of unknown outcome is said and play goes on (the last save stays whole, and the memory of the turns
+    it does not hold is discarded: `SaveGame.write`, whose notes are said too). When the outcome is unknown
+    (`SaveCommitUnknown`: the index replacement raised, so it cannot tell whether it happened) the write is never
+    taken as written: no more turns are accepted, the save is read back from disk and the session rebuilt from what
+    it holds (`SaveGame.resume`, the same checks as a resume); when the save cannot be read back play ends (False,
+    the reason said)."""
     if game is None:
-        return
+        return True
     try:
         game.write(session, lock)
+    except SaveCommitUnknown as e:
+        print(f"（存檔寫入結果未知：{safe_line(e)}）", file=sys.stderr)
+        for note in getattr(e, "__notes__", ()):
+            print(safe_line(note), file=sys.stderr)
     except SaveError as e:          # a save that could not be read back: its own words, which quote no content
         print(f"（存檔失敗：{safe_line(e)}）", file=sys.stderr)
         for note in getattr(e, "__notes__", ()):
@@ -630,6 +796,17 @@ def save_now(game: SaveGame | None, session: Session, lock: dict | None) -> None
         print(f"（存檔失敗：{error_category(e)}）", file=sys.stderr)
         for note in getattr(e, "__notes__", ()):
             print(safe_line(note), file=sys.stderr)
+    if session.standing() != "over":
+        return True
+    try:
+        warnings = game.resume(session, lock, accept_pack_change=accept_pack_change)
+    except Exception as unread:
+        print(f"（磁碟上的存檔讀不回（{safe_line(unread)}）：遊玩結束）", file=sys.stderr)
+        return False
+    for warning in warnings or ():
+        print(f"warning: {safe_line(warning)}", file=sys.stderr)
+    print(f"（已重新讀取磁碟上的存檔並重建工作階段：第 {session.turn} 回合｜{session.world.clock_text()}）", file=sys.stderr)
+    return True
 
 
 def ready_to_play(args: argparse.Namespace, models) -> tuple[int | None, list[str] | None]:
@@ -682,21 +859,26 @@ def play(args: argparse.Namespace, session: Session, zone, *, game: SaveGame | N
             if not line:
                 continue
         else:
-            try:
-                line = input("\n> ").strip()
-            except EOFError:
+            print("\n> ", end="", flush=True)         # (not by `input`: it loses what a signal raises while it writes that)
+            signals.check()
+            line = sys.stdin.readline()
+            signals.check()
+            if not line:
                 break
+            line = line.strip()
         if lines is not None or line == first:
             print(f"\n> {display_text(line)}")
         if line in ("/quit", "/exit"):
             break
         if line == "/look":
             print("\n" + display_text(session.act("我停下來，仔細觀察周圍的環境。", advance=False).render()))
-            save_now(game, session, lock)
+            if not save_now(game, session, lock, accept_pack_change=getattr(args, "accept_pack_change", False)):
+                return 2
             continue
         out = handle_command(session, line) if line.startswith("/") else None
         print(display_text(out) if out is not None else "\n" + display_text(session.act(line).render()))
-        save_now(game, session, lock)
+        if not save_now(game, session, lock, accept_pack_change=getattr(args, "accept_pack_change", False)):
+            return 2
     return 0
 
 
@@ -712,4 +894,8 @@ def validate(args: argparse.Namespace) -> int:
     except ValueError:
         label = zone.path.name
     print(f"✓ {safe_line(zone.name)}（{safe_line(label)}）: matches the Seed formats")
+    for note in zone.warnings:
+        print(f"  warning: {safe_line(note)}")
+    if zone.warnings:
+        print(f"  note: {warnings_note(zone.warnings)}")
     return 0

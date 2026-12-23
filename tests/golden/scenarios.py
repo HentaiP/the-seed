@@ -4,7 +4,8 @@ Every model is a `ScriptedModel`: it answers from a fixed script, in order, and 
 sent. Nothing here opens a socket. Each scenario returns one JSON document (a fixture under `mistweir/`):
 
   normal_run          six planned turns: a flag, a persona NPC who appears because of it, phases, the night flag
-  illegal_flag        the planner proposes what the gatekeeper refuses: every such turn is discarded, nothing changes
+  illegal_flag        the planner proposes what the gatekeeper refuses: a flag is planned again and the turn sets none, a
+                      person who may not appear discards the turn
   writer_left_out     the flag needs an NPC on stage and the writer leaves him out: one retry, then the turn is void
   writer_format_retry the writer (and the planner) answer badly once and are retried with a note
   service_unavailable the model service fails (a refused connection, HTTP 503, a timeout): the turn says so, not that it
@@ -147,18 +148,29 @@ def illegal_flag() -> dict:
                   [WARDEN], [(WARDEN, "昨夜燒掉了半桶油。")], ["幫他擦燈罩", "問昨夜的事"])
     turns = [
         ("我在晨霧裡直接衝去淺灘，把水獸殺了。", [
-            plan("擊殺水獸", "玩家在淺灘擊殺水獸", "推進劇情", [], ["mw_beast_slain"])]),
+            plan("擊殺水獸", "玩家在淺灘擊殺水獸", "推進劇情", [], ["mw_beast_slain"]),
+            plan("衝去淺灘找水獸", "玩家衝到淺灘，水面上什麼也沒有", "引入阻礙或代價", [], []),
+            scene("你一路衝到淺灘，泥水濺到膝蓋。晨霧壓得很低，水面平得像一塊鐵板，什麼也沒有。", [], [],
+                  ["蹲下來找腳印", "回燈守塔"])]),
         ("我宣布村子的龍已經被我打倒了。", [
-            plan("宣稱打倒了龍", "村民圍過來聽", "推進劇情", [], ["dragon_slain"])]),
+            plan("宣稱打倒了龍", "村民圍過來聽", "推進劇情", [], ["dragon_slain"]),
+            plan("宣稱打倒了龍", "村民圍過來聽，互相看了一眼", "推進劇情", [], ["dragon_slain"]),
+            scene("你站在堰堤上大聲宣布。幾個提著水桶的村民停下來聽完，互相看了一眼，又低頭繼續走。", [], [],
+                  ["追上去解釋", "去問問水獸的事"])]),
         ("我要擺渡人小芮現在就載我過堰。", [
-            plan("找擺渡人過堰", "小芮撐船過來", "推進劇情", [FERRY], [])]),
+            plan("找擺渡人過堰", "小芮撐船過來", "推進劇情", [FERRY], []),
+            plan("找擺渡人過堰", "小芮已經在岸邊等", "推進劇情", [FERRY], [])]),
         ("我一口氣把燈籠全點亮，再把水獸趕走。", [
-            plan("一次完成兩件事", "燈亮了，水獸也走了", "推進劇情", [], ["mw_shallows_relit", "mw_beast_driven_off"])]),
+            plan("一次完成兩件事", "燈亮了，水獸也走了", "推進劇情", [], ["mw_shallows_relit", "mw_beast_driven_off"]),
+            plan("先點一盞燈", "玩家試著點燈，手裡沒有油", "引入阻礙或代價", [], ["mw_shallows_relit"]),
+            scene("你在淺灘邊蹲下，燈籠一盞挨著一盞，全是冷的。你翻遍口袋，一滴油也沒有。", [], [],
+                  ["回塔下找燈油", "沿著燈籠線走一遍"])]),
         ("我在晨霧裡等著，看艾德溫收燈。", [
             plan("觀察燈守收燈", "艾德溫收燈、擦燈罩", "日常互動", [WARDEN], []), quiet]),
     ]
     return play("illegal_flag", "the planner proposes a flag the rules refuse, an undeclared flag, an NPC who may not "
-                "appear and two flags at once: each turn is discarded before the writer is asked; then a normal turn",
+                "appear and two flags at once: after a refused flag the plan is made again and the turn sets none, whatever "
+                "it proposes then; with the NPC in the plan made again too the turn is void before the writer is asked; then a normal turn",
                 turns, start_minute=0, minutes_per_turn=5)
 
 
@@ -229,13 +241,13 @@ def service_unavailable() -> dict:
         (hello, [unavailable(503), greet, timed_out(), timed_out()]),
         (hello, [greet, "抱歉，我先描述一下場景：燈守塔很高。", refused()]),
         (hello, [refused(), "我想一下……"]),
-        (hello, [unavailable(502), plan("擊殺水獸", "玩家在淺灘擊殺水獸", "推進劇情", [], ["mw_beast_slain"])]),
+        (hello, [unavailable(502), plan("找擺渡人", "小芮撐船過來", "推進劇情", [FERRY], [])]),
         (hello, [greet, scene("你踩著濕滑的石板走到燈守塔下，艾德溫蹲在塔門口排燈芯，燈油的味道混著河泥。", [WARDEN],
                               [(WARDEN, "外地人？霧起之前回村裡。")], ["問他霧的事", "四處走走"])]),
     ]
     return play("service_unavailable", "the model service fails: a planner that never answers, a writer that times out "
                 "and a writer whose retry cannot reach the model end the turn with the service notice (cause service); "
-                "a turn whose last attempt is a bad answer, and a refused flag after a failed call, keep the rules notice "
+                "a turn whose last attempt is a bad answer, and a refused person after a failed call, keep the rules notice "
                 "(cause refused); nothing changes until the normal turn at the end", turns, act=adapter.act_cause)
 
 
@@ -374,6 +386,7 @@ def memory_play(name: str, about: str, steps: list, *, zone=None, variant: str |
                 else:
                     adapter.reset_zone(store, step[1])
                     entry = {"reset_zone": step[1]}
+                adapter.save(session)
                 reports = adapter.consolidations(session)
                 entry.update({"state": adapter.state(session), "consolidations": reports[seen:],
                               "memory": adapter.memory_files(save, MEMORY_NPCS)})

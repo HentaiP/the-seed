@@ -21,7 +21,7 @@ import os
 import subprocess
 import sys
 import sysconfig
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from scripted_model import ScriptedModel
@@ -46,6 +46,15 @@ class Case:
     says: str = ""                     # for a command this tree refuses at start: the last line of its standard error
     script: tuple[str, ...] = ()       # a play: the lines of its --script ({script})
     replies: tuple[tuple[str, tuple], ...] = ()     # a play: the replies of its model ({base}), by response format
+    #: a play this tree asks more for than main did, for an exception of its own: (format, how many replies before it, reply)
+    asked_now: tuple[tuple[str, int, dict], ...] = ()
+
+    def of_this_tree(self) -> "Case":
+        """The case with the replies this tree asks for (`asked_now`), where main asked for `replies`."""
+        replies = {name: list(given) for name, given in self.replies}
+        for name, before, reply in self.asked_now:
+            replies[name].insert(before, reply)
+        return replace(self, replies=tuple((name, tuple(given)) for name, given in replies.items()), asked_now=())
 
 
 class AskedOtherwise(Exception):
@@ -83,7 +92,7 @@ PLAY_REPLIES = (
     ("turn_plan", (
         _plan("四處看看", "晨霧裡的堰堤", [EDWIN]),
         _plan("點亮淺灘的燈籠", "燈籠重新亮起", [], ["mw_shallows_relit"]),
-        _plan("砍水面", "擊殺水獸", [], ["mw_beast_slain"]),                  # not now: refused, the turn void
+        _plan("砍水面", "擊殺水獸", [], ["mw_beast_slain"]),       # not now: refused, on main the turn void (PLAY_ASKED_NOW)
         _plan("觀察", "停下來看", [EDWIN]),
         _plan("打招呼", "擺渡人回應", ["擺渡人"]),                             # an alias
         _plan("請燈守點燈", "燈守爬上塔", [EDWIN]),
@@ -101,6 +110,13 @@ PLAY_REPLIES = (
         _turn("霧從堰堤上漫過來，燈守塔的大燈籠還沒點。", [EDWIN], [(EDWIN, "再等一刻。")], ("留在塔下", "回村裡")),
     )),
 )
+#: What this tree asks for besides (`refused-plan-flag-planned-again`): the refused flag is planned again, and that plan
+#: brings someone who may not appear, so the turn goes on with the first one, without its flag. Then the writer brings them
+#: too, both times it is asked (`refused-cast-asked-again`), so the turn is void here as it was on main and everything after
+#: it is the same.
+PLAY_ASKED_NOW = (("turn_plan", 3, _plan("砍水面", "擺渡人在水裡攔住你", ["霧裡的人"])),
+                  ("turn", 2, _turn("水面裂開，霧裡有人攔住你。", ["霧裡的人"])),
+                  ("turn", 3, _turn("水面裂開，霧裡有人攔住你。", ["霧裡的人"])))
 #: A play without the planner (`--no-plan --minutes-per-turn 7 --seed 3`): the writer's flags set, refused for the
 #: hour or for being left out, a reply retried for magic in a world without it and one for repeating the last turn.
 PLAY_NO_PLAN = (
@@ -131,15 +147,16 @@ PLAY_NO_PLAN_REPLIES = (
 RUNTIME = "kernel/runtime/seed_runtime.py"
 ZONE = "{pack}/zones/zone-001"
 AS_JSON = ("author-text-as-json",)
+DRY_RUN = (*AS_JSON, "narration-rules-rewritten", "time-said-in-words")   # a dry run prints whole requests
 USAGE_ERROR = "seed_runtime.py: error: "
 NOT_NEGATIVE = "must be a whole number that is not negative"
 CASES = (
-    Case("dry_run", (RUNTIME, "--zone", ZONE, "--pack-root", "{pack}", "--dry-run"), AS_JSON),
-    Case("dry_run_no_plan", (RUNTIME, "--zone", ZONE, "--pack-root", "{pack}", "--dry-run", "--no-plan"), AS_JSON),
+    Case("dry_run", (RUNTIME, "--zone", ZONE, "--pack-root", "{pack}", "--dry-run"), DRY_RUN),
+    Case("dry_run_no_plan", (RUNTIME, "--zone", ZONE, "--pack-root", "{pack}", "--dry-run", "--no-plan"), DRY_RUN),
     Case("dry_run_options", (RUNTIME, "--zone", ZONE, "--pack-root", "{pack}", "--dry-run", "--start-minute", "47",
-                             "--minutes-per-turn", "7", "--seed", "3"), AS_JSON),
+                             "--minutes-per-turn", "7", "--seed", "3"), DRY_RUN),
     Case("dry_run_late_no_plan", (RUNTIME, "--zone", ZONE, "--pack-root", "{pack}", "--dry-run", "--start-minute", "1000",
-                                  "--seed", "11", "--no-plan"), AS_JSON),
+                                  "--seed", "11", "--no-plan"), DRY_RUN),
     Case("audit", (RUNTIME, "--audit", "{pack}")),
     Case("audit_strict", (RUNTIME, "--audit", "{pack}", "--strict")),
     Case("audit_no_zone", (RUNTIME, "--audit", "{empty}")),
@@ -175,10 +192,12 @@ CASES = (
     Case("no_command", (RUNTIME,), ("usage-lists-new-options",)),
     Case("help", (RUNTIME, "--help"), ("usage-lists-new-options",)),
     Case("play", (RUNTIME, "--zone", ZONE, "--pack-root", "{pack}", "--script", "{script}", "--base-url", "{base}",
-                  "--model", "compat"), ("service-failure-said-as-such",), script=PLAY, replies=PLAY_REPLIES),
+                  "--model", "compat"), ("service-failure-said-as-such", "refused-plan-flag-planned-again",
+                                                        "refused-cast-asked-again", "nobody-named-before-they-appear"),
+         script=PLAY, replies=PLAY_REPLIES, asked_now=PLAY_ASKED_NOW),
     Case("play_no_plan", (RUNTIME, "--zone", ZONE, "--pack-root", "{pack}", "--script", "{script}", "--base-url", "{base}",
                           "--model", "compat", "--no-plan", "--minutes-per-turn", "7", "--seed", "3"),
-         script=PLAY_NO_PLAN, replies=PLAY_NO_PLAN_REPLIES),
+         ("refused-text-not-quoted",), script=PLAY_NO_PLAN, replies=PLAY_NO_PLAN_REPLIES),
     Case("nexus_test", ("scripts/nexus_convert.py", "--test")),
     Case("nexus_demo", ("scripts/nexus_convert.py", "--demo")),
 )
