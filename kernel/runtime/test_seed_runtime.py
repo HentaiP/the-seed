@@ -1222,10 +1222,22 @@ class BoundedIngestionTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 1.5)
 
     def test_place_extraction_is_linear(self):
-        body = "## 空間\n" + "".join(f"- **地點{i}**\n" for i in range(60000))
-        started = time.monotonic()
-        self.assertEqual(len(S.extract_places(body)), 60000)
-        self.assertLess(time.monotonic() - started, 1.5)
+        """Four times the text is about four times the work, and what is past the measure is none: beside one another, so that how
+        fast the machine is makes no difference."""
+        from theseed.pack import places
+        body = "## 空間\n" + "".join(f"- **地點{i:05}**\n" for i in range(60000))
+
+        def work(text: str, found: int) -> float:
+            took = []
+            for _ in range(3):
+                places._reading.cache_clear()                                           # (a reading is kept)
+                started = time.process_time()
+                self.assertEqual(len(S.extract_places(text)), found)
+                took.append(time.process_time() - started)
+            return min(took)
+        quarter, most, more = work(body[:32_750], 2338), work(body[:131_000], 9356), work(body, 9361)      # (14 characters each)
+        self.assertLess(most, quarter * 10)                                             # (were it the square of it: 16)
+        self.assertLess(more, most * 3)                                                 # (six times the text)
         nested = "## 空間\n- **甲地**\n  - 說明一\n  - 說明二\n- **乙地**\n"
         self.assertEqual(S.extract_places(nested), {"甲地": "- **甲地**\n- 說明一\n- 說明二", "乙地": "- **乙地**"})
 

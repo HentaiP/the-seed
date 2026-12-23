@@ -12,8 +12,13 @@ routines and the places the zone names. `snapshot()` holds only what the engine 
 and the zone, so a restored world shows the same phase, weather, temperature and cast.
 """
 
-from .state import (LAST_REPLY_CHARS, SNAPSHOT_KEYS, SNAPSHOT_VERSION, WEATHER_SLOT_MIN, World, canonical_speaker,
-                    extract_places, npc_gates, phase_at, routine_now, speakable, weather_for_slot)
+from .pack import PackZonesError, pack_of_zone, pack_world_id, zone_id_of, zones_of_pack
+from .state import (LAST_REPLY_CHARS, OPENING_CHARS, SNAPSHOT_KEYS, SNAPSHOT_VERSION, WEATHER_SLOT_MIN, World,
+                    canonical_speaker, extract_places, npc_gates, opening_paragraph, opening_text, phase_at, places_named,
+                    routine_now, speakable, weather_for_slot, world_key, world_layer_pairs, player_layer_pairs,
+                    ref_scopes_of, zones_meant)
 
-__all__ = ["LAST_REPLY_CHARS", "SNAPSHOT_KEYS", "SNAPSHOT_VERSION", "WEATHER_SLOT_MIN", "World", "canonical_speaker",
-           "extract_places", "npc_gates", "phase_at", "routine_now", "speakable", "weather_for_slot"]
+__all__ = ["LAST_REPLY_CHARS", "OPENING_CHARS", "SNAPSHOT_KEYS", "SNAPSHOT_VERSION", "WEATHER_SLOT_MIN", "PackZonesError", "World",
+           "canonical_speaker", "extract_places", "npc_gates", "opening_paragraph", "opening_text", "pack_of_zone", "pack_world_id",
+           "phase_at", "places_named", "routine_now", "speakable", "weather_for_slot", "world_key", "world_layer_pairs",
+           "player_layer_pairs", "ref_scopes_of", "zone_id_of", "zones_meant", "zones_of_pack"]
