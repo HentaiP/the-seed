@@ -1,0 +1,725 @@
+{
+ "about": "a data directory (<data>/play/) as the server of commit f53b1fc left it when it stopped, and what that server showed of it once started again (`seen`: each player's /me and turns, and the history each model request of a next turn held). Made by that commit's own code; the names in `players` are the test's.",
+ "players": {
+  "1001": "p_1276c8854777e51d9bd5",
+  "1002": "p_e0aac7ffc2cb50662482",
+  "1003": "p_086bc641770803d7d2ba",
+  "1004": "p_b0c4b7158f2c559f9953",
+  "1005": "p_30ddb1602ea0064ae5ef",
+  "1006": "p_7e32466834195dba61be",
+  "1007": "p_65387ce4f38fd8965b10",
+  "1008": "p_e9451bd1872574242621"
+ },
+ "files": {
+  "play/players.json": "{\"players\":{\"p_1276c8854777e51d9bd5\":{\"discord_id\":\"1001\",\"display_name\":\"旅人\",\"member\":true,\"next_check\":1800021600.0,\"character\":{\"name\":\"阿石\",\"appearance\":\"\",\"created_at\":1800000000.0},\"actions_deleted_at\":null,\"created_at\":1800000000.0,\"recheck_failures\":0,\"visited\":[\"zone-a\",\"zone-b\"],\"opening\":\"zone-a\",\"moves\":2},\"p_e0aac7ffc2cb50662482\":{\"discord_id\":\"1002\",\"display_name\":\"旅人\",\"member\":true,\"next_check\":1800021600.0,\"character\":{\"name\":\"小滿\",\"appearance\":\"\",\"created_at\":1800000000.0},\"actions_deleted_at\":null,\"created_at\":1800000000.0,\"recheck_failures\":0,\"visited\":[\"zone-a\"],\"opening\":null},\"p_086bc641770803d7d2ba\":{\"discord_id\":\"1003\",\"display_name\":\"旅人\",\"member\":true,\"next_check\":1800021600.0,\"character\":{\"name\":\"青禾\",\"appearance\":\"\",\"created_at\":1800000000.0},\"actions_deleted_at\":null,\"created_at\":1800000000.0,\"recheck_failures\":0,\"visited\":[\"zone-a\"],\"opening\":\"zone-a\"},\"p_b0c4b7158f2c559f9953\":{\"discord_id\":\"1004\",\"display_name\":\"旅人\",\"member\":true,\"next_check\":1800021600.0,\"character\":{\"name\":\"阿岳\",\"appearance\":\"\",\"created_at\":1800000000.0},\"actions_deleted_at\":null,\"created_at\":1800000000.0,\"recheck_failures\":0,\"visited\":[\"zone-a\",\"zone-b\"],\"opening\":\"zone-b\",\"moves\":1},\"p_30ddb1602ea0064ae5ef\":{\"discord_id\":\"1005\",\"display_name\":\"旅人\",\"member\":true,\"next_check\":1800021600.0,\"character\":{\"name\":\"白鷺\",\"appearance\":\"\",\"created_at\":1800000000.0},\"actions_deleted_at\":null,\"created_at\":1800000000.0,\"recheck_failures\":0,\"visited\":[\"zone-a\",\"zone-b\"],\"opening\":\"zone-b\",\"moving\":{\"to\":\"zone-b\",\"visited\":[\"zone-a\"],\"opening\":null,\"moves\":0},\"moves\":1},\"p_7e32466834195dba61be\":{\"discord_id\":\"1006\",\"display_name\":\"旅人\",\"member\":true,\"next_check\":1800021600.0,\"character\":{\"name\":\"老柯\",\"appearance\":\"\",\"created_at\":1800000000.0},\"actions_deleted_at\":null,\"created_at\":1800000000.0,\"recheck_failures\":0,\"visited\":[\"zone-a\",\"zone-b\"],\"opening\":\"zone-b\",\"moving\":{\"to\":\"zone-b\",\"visited\":[\"zone-a\"],\"opening\":null,\"moves\":0},\"moves\":1},\"p_65387ce4f38fd8965b10\":{\"discord_id\":\"1007\",\"display_name\":\"旅人\",\"member\":true,\"next_check\":1800021600.0,\"character\":{\"name\":\"南星\",\"appearance\":\"\",\"created_at\":1800000000.0},\"actions_deleted_at\":null,\"created_at\":1800000000.0,\"recheck_failures\":0,\"visited\":[\"zone-a\"],\"opening\":\"zone-a\"},\"p_e9451bd1872574242621\":{\"discord_id\":\"1008\",\"display_name\":\"旅人\",\"member\":true,\"next_check\":1800021600.0,\"character\":{\"name\":\"北辰\",\"appearance\":\"\",\"created_at\":1800000000.0},\"actions_deleted_at\":null,\"created_at\":1800000000.0,\"recheck_failures\":0,\"visited\":[\"zone-a\",\"zone-b\"],\"opening\":\"zone-b\",\"moves\":1}}}\n",
+  "play/turns/p_1276c8854777e51d9bd5.json": "{\"seq\":6,\"turns\":[{\"id\":\"t_32ba32075b252db3770eb04e\",\"player_id\":\"p_1276c8854777e51d9bd5\",\"seq\":1,\"client_turn_id\":\"a2dff32e-04d9-4021-8a55-10121d3861af\",\"action\":\"#a1 我告訴船家：鑰匙藏在第三塊石板下\",\"action_hash\":\"9b82173703a5d16faff3ea161f961431ce62282d16bf576b590965c01b9266bb\",\"status\":\"committed\",\"zone\":\"zone-a\",\"created_at\":1800000000.0,\"started_at\":1800000000.0,\"finished_at\":1800000000.0,\"narration\":\"午後的日頭曬得石板發燙，幾隻海鷗停在桅杆上不肯飛走。說起鑰匙藏在第三塊石板下，風把話吹散了一半。\\n\\n老船家：「說起鑰匙藏在第三塊石板下？我記得。」\\n\\n你可以：往前走／回頭\",\"state\":{\"state_version\":1,\"location\":{\"zone\":\"zone-a\",\"label\":\"石燈港\"},\"quests\":[],\"flags\":[]},\"suggestions\":[\"往前走\",\"回頭\"],\"error\":null,\"request_id\":\"r_dc23d7a9053ec667\",\"quota\":null,\"planner_added\":2,\"commit_mark\":\"b0a6235422e908d2eb570327d40900c9\"},{\"id\":\"t_3bc5dfbb8361b726a1c76846\",\"player_id\":\"p_1276c8854777e51d9bd5\",\"seq\":2,\"client_turn_id\":\"90061d8d-1b49-4988-9b74-0e1e7736a90f\",\"action\":\"#lit 我點燈\",\"action_hash\":\"b1793b2ae71cbc6a0f159fa0cb935d0b006da5e2237388fd155bf375412aeabc\",\"status\":\"committed\",\"zone\":\"zone-a\",\"created_at\":1800000000.0,\"started_at\":1800000000.0,\"finished_at\":1800000000.0,\"narration\":\"傍晚的風從北邊吹來，帶著魚市收攤後的腥味和柴煙。燈籠亮起，暖光落在石階上。\\n\\n你可以：往前走／回頭\",\"state\":{\"state_version\":2,\"location\":{\"zone\":\"zone-a\",\"label\":\"石燈港\"},\"quests\":[],\"flags\":[{\"id\":\"lantern_lit\",\"zone\":\"zone-a\"}]},\"suggestions\":[\"往前走\",\"回頭\"],\"error\":null,\"request_id\":\"r_080c94e79a3dc858\",\"quota\":null,\"planner_added\":2,\"commit_mark\":\"54311b3e3e37a12c8f11960c0b793310\"},{\"id\":\"t_489b5131e33fcd843126d706\",\"player_id\":\"p_1276c8854777e51d9bd5\",\"seq\":3,\"client_turn_id\":\"28f513be-9fb5-4aaf-b2d9-efd5b4d1706b\",\"action\":\"#a2 我問燈塔的銅盤\",\"action_hash\":\"2fed362484543e7652569facde0b44da6203555fe2b49c6f47c000a1a4c4f20a\",\"status\":\"committed\",\"zone\":\"zone-a\",\"created_at\":1800000000.0,\"started_at\":1800000000.0,\"finished_at\":1800000000.0,\"narration\":\"夜裡的潮聲比白天沉，遠處燈塔的光一圈一圈掃過水面。說起鑰匙藏在第三塊石板下，風把話吹散了一半。\\n\\n老船家：「說起鑰匙藏在第三塊石板下？我記得。」\\n\\n你可以：往前走／回頭\",\"state\":{\"state_version\":3,\"location\":{\"zone\":\"zone-a\",\"label\":\"石燈港\"},\"quests\":[],\"flags\":[{\"id\":\"lantern_lit\",\"zone\":\"zone-a\"}]},\"suggestions\":[\"往前走\",\"回頭\"],\"error\":null,\"request_id\":\"r_e5ba27f94243e438\",\"quota\":null,\"planner_added\":2,\"commit_mark\":\"2f8f420119720d1ea1c6e703c73136eb\"},{\"id\":\"t_aaf8d826b60778a691447ffa\",\"player_id\":\"p_1276c8854777e51d9bd5\",\"seq\":4,\"client_turn_id\":\"860ff76d-8b52-4b3e-8b0a-da4b31488ef1\",\"action\":\"#relic 我找銅盤\",\"action_hash\":\"bca7cbfa072c6cf2113903d9c2de21deb2e2c7e06c0fae2e6f94ccf200f0c25a\",\"status\":\"committed\",\"zone\":\"zone-a\",\"created_at\":1800000000.0,\"started_at\":1800000000.0,\"finished_at\":1800000000.0,\"narration\":\"雨點打在帆布上噼啪作響，屋簷下站著兩個賣貝殼的孩子。落灰的木箱裡躺著一只銅盤，邊緣刻著潮時的記號。\\n\\n你可以：往前走／回頭\",\"state\":{\"state_version\":4,\"location\":{\"zone\":\"zone-a\",\"label\":\"石燈港\"},\"quests\":[],\"flags\":[{\"id\":\"lantern_lit\",\"zone\":\"zone-a\"}]},\"suggestions\":[\"往前走\",\"回頭\"],\"error\":null,\"request_id\":\"r_df6c27398f8e1176\",\"quota\":null,\"planner_added\":2,\"commit_mark\":\"d4f8bd11d5e8225e98c95984292c09ba\"},{\"id\":\"t_359b4da9101545dcf642a493\",\"player_id\":\"p_1276c8854777e51d9bd5\",\"seq\":5,\"client_turn_id\":\"864c0d55-f8b5-4f38-93e9-b1f7e55317b3\",\"action\":\"#b1 我看石頭\",\"action_hash\":\"506aab8b7c3cbc91f84c440092d819967bd7c6e8b3486a3c9f6ca18f09cd37ab\",\"status\":\"committed\",\"zone\":\"zone-b\",\"created_at\":1800000000.0,\"started_at\":1800000000.0,\"finished_at\":1800000000.0,\"narration\":\"退潮後的灘地露出一片黑石，螃蟹在石縫間橫著走。看著潮時石上的刻痕，風把話吹散了一半。\\n\\n你可以：往前走／回頭\",\"state\":{\"state_version\":6,\"location\":{\"zone\":\"zone-b\",\"label\":\"望潮集\"},\"quests\":[],\"flags\":[{\"id\":\"lantern_lit\",\"zone\":\"zone-a\"}]},\"suggestions\":[\"往前走\",\"回頭\"],\"error\":null,\"request_id\":\"r_669e44a702d35c9f\",\"quota\":null,\"planner_added\":0,\"commit_mark\":\"2c8e02a7c1c53d176da51fcbfbef9b80\"},{\"id\":\"t_f8685a0ef195b17f4f41bad8\",\"player_id\":\"p_1276c8854777e51d9bd5\",\"seq\":6,\"client_turn_id\":\"cbda1599-6490-4c9f-9d9f-c2a07e8992f7\",\"action\":\"#deliver 我對上銅盤\",\"action_hash\":\"79bdf273dc0cde3dc723dab59c8d0f45224b8d058a95ac55e6e3e50c618649af\",\"status\":\"committed\",\"zone\":\"zone-b\",\"created_at\":1800000000.0,\"started_at\":1800000000.0,\"finished_at\":1800000000.0,\"narration\":\"市集的鼓聲隔著兩條街傳來，有人在吆喝今天的漁獲。銅盤上的刻痕和石上的記號一條一條對上了。\\n\\n你可以：往前走／回頭\",\"state\":{\"state_version\":7,\"location\":{\"zone\":\"zone-b\",\"label\":\"望潮集\"},\"quests\":[],\"flags\":[{\"id\":\"lantern_lit\",\"zone\":\"zone-a\"},{\"id\":\"tide_message_delivered\",\"zone\":\"zone-b\"}]},\"suggestions\":[\"往前走\",\"回頭\"],\"error\":null,\"request_id\":\"r_f47eb3f48329c469\",\"quota\":null,\"planner_added\":0,\"commit_mark\":\"12b4b55a9fa7f85c971462abc35c00e7\"}]}\n",
+  "play/turns/p_30ddb1602ea0064ae5ef.json": "{\"seq\":1,\"turns\":[{\"id\":\"t_fcea0e2a7ffde5993865a3c7\",\"player_id\":\"p_30ddb1602ea0064ae5ef\",\"seq\":1,\"client_turn_id\":\"45fdea7b-1108-487f-9f5d-c8475a3dd817\",\"action\":\"#a3 我也聊昨夜的霧\",\"action_hash\":\"fb7b53a4d7bac3e3c1108df557d265c9b14530f5371ab4ea456faa5e299a473b\",\"status\":\"committed\",\"zone\":\"zone-a\",\"created_at\":1800000000.0,\"started_at\":1800000000.0,\"finished_at\":1800000000.0,\"narration\":\"夜裡的潮聲比白天沉，遠處燈塔的光一圈一圈掃過水面。聊到昨夜的霧，風把話吹散了一半。\\n\\n老船家：「聊到昨夜的霧？我記得。」\\n\\n你可以：往前走／回頭\",\"state\":{\"state_version\":1,\"location\":{\"zone\":\"zone-a\",\"label\":\"石燈港\"},\"quests\":[],\"flags\":[]},\"suggestions\":[\"往前走\",\"回頭\"],\"error\":null,\"request_id\":\"r_ff9642b43a366686\",\"quota\":null,\"planner_added\":2,\"commit_mark\":\"4f7158907b041bd16cad444b92eb4806\"}]}\n",
+  "play/turns/p_65387ce4f38fd8965b10.json": "{\"seq\":1,\"turns\":[{\"id\":\"t_b70d26c26fe4e6b718e13d8c\",\"player_id\":\"p_65387ce4f38fd8965b10\",\"seq\":1,\"client_turn_id\":\"752e41c1-bf88-4a7e-9847-ea21cd009484\",\"action\":\"#g1 我第一次開口\",\"action_hash\":\"b40ae58236ba86361476f87316de0370d0f0ab25f89686bad449cefae4afcb53\",\"status\":\"running\",\"zone\":\"zone-a\",\"created_at\":1800000000.0,\"started_at\":1800000000.0,\"finished_at\":null,\"narration\":null,\"state\":null,\"suggestions\":null,\"error\":null,\"request_id\":\"r_5c71f89143793294\",\"quota\":null,\"planner_added\":0,\"commit_mark\":\"b11b647b18ddc0220909bbee1781594c\"}]}\n",
+  "play/turns/p_7e32466834195dba61be.json": "{\"seq\":1,\"turns\":[{\"id\":\"t_3fa15eb6afd7d0e358fdcee3\",\"player_id\":\"p_7e32466834195dba61be\",\"seq\":1,\"client_turn_id\":\"1594cb2d-00c8-41db-98f2-6bf91e5d606d\",\"action\":\"#a3 我聽人聊昨夜的霧\",\"action_hash\":\"3b2ca31806fb166f4f9ffc658376408157bd268f546d9eed89dc2757499b5516\",\"status\":\"committed\",\"zone\":\"zone-a\",\"created_at\":1800000000.0,\"started_at\":1800000000.0,\"finished_at\":1800000000.0,\"narration\":\"雨點打在帆布上噼啪作響，屋簷下站著兩個賣貝殼的孩子。聊到昨夜的霧，風把話吹散了一半。\\n\\n老船家：「聊到昨夜的霧？我記得。」\\n\\n你可以：往前走／回頭\",\"state\":{\"state_version\":1,\"location\":{\"zone\":\"zone-a\",\"label\":\"石燈港\"},\"quests\":[],\"flags\":[]},\"suggestions\":[\"往前走\",\"回頭\"],\"error\":null,\"request_id\":\"r_a118e0418392340d\",\"quota\":null,\"planner_added\":2,\"commit_mark\":\"32a36cc7b7f010853ee38d291a2f3aaa\"}]}\n",
+  "play/turns/p_b0c4b7158f2c559f9953.json": "{\"seq\":1,\"turns\":[{\"id\":\"t_2c8c9dc50ee1f4847c0029ec\",\"player_id\":\"p_b0c4b7158f2c559f9953\",\"seq\":1,\"client_turn_id\":\"3c2f38ee-b739-47a7-9cbe-6623c4893a53\",\"action\":\"#a3 我聊昨夜的霧\",\"action_hash\":\"c2449ce2d85833b1675a154d40155c3bb0252a3dc608901de74d52ac60bd9a4b\",\"status\":\"committed\",\"zone\":\"zone-a\",\"created_at\":1800000000.0,\"started_at\":1800000000.0,\"finished_at\":1800000000.0,\"narration\":\"傍晚的風從北邊吹來，帶著魚市收攤後的腥味和柴煙。聊到昨夜的霧，風把話吹散了一半。\\n\\n老船家：「聊到昨夜的霧？我記得。」\\n\\n你可以：往前走／回頭\",\"state\":{\"state_version\":1,\"location\":{\"zone\":\"zone-a\",\"label\":\"石燈港\"},\"quests\":[],\"flags\":[]},\"suggestions\":[\"往前走\",\"回頭\"],\"error\":null,\"request_id\":\"r_112bfdf9b12398c4\",\"quota\":null,\"planner_added\":2,\"commit_mark\":\"3beb6ed3d6280b4043d77e8d75523b83\"}]}\n",
+  "play/turns/p_e0aac7ffc2cb50662482.json": "{\"seq\":3,\"turns\":[{\"id\":\"t_282152e902c7502198f6605d\",\"player_id\":\"p_e0aac7ffc2cb50662482\",\"seq\":1,\"client_turn_id\":\"c889d0be-6562-4517-90ed-0e657a798f92\",\"action\":\"#c1 我說老家的銀杏樹\",\"action_hash\":\"b7e3fcf88a4d380b4f5ff60ca4dc83a721472f81bc44c9af92df065f2f98c43e\",\"status\":\"committed\",\"zone\":\"zone-a\",\"created_at\":1800000000.0,\"started_at\":1800000000.0,\"finished_at\":1800000000.0,\"narration\":\"一艘補過三次的舊船靠了岸，船頭的漆已經剝落大半。說起老家的銀杏，風把話吹散了一半。\\n\\n老船家：「說起老家的銀杏？我記得。」\\n\\n你可以：往前走／回頭\",\"state\":{\"state_version\":1,\"location\":{\"zone\":\"zone-a\",\"label\":\"石燈港\"},\"quests\":[],\"flags\":[]},\"suggestions\":[\"往前走\",\"回頭\"],\"error\":null,\"request_id\":\"r_d196a2897b4cbfef\",\"quota\":null,\"planner_added\":2,\"commit_mark\":\"d43b49c754bed11e3203ef1db37273da\"},{\"id\":\"t_f4a38ced738147a28ef80d33\",\"player_id\":\"p_e0aac7ffc2cb50662482\",\"seq\":2,\"client_turn_id\":\"82789ea8-069c-48f9-9d94-b9e7b48a160f\",\"action\":\"#bell 我敲鐘\",\"action_hash\":\"cc98510ca8699918ebbfa46bbf1327e444ec310b59b011c751ee4a1cdf4e89d8\",\"status\":\"committed\",\"zone\":\"zone-a\",\"created_at\":1800000000.0,\"started_at\":1800000000.0,\"finished_at\":1800000000.0,\"narration\":\"清晨的霧還沒散，碼頭邊的繩索結著一層細鹽，踩上去有點滑。你用力拉動鐘繩，銅鐘低低地響了，聲音越過堤面散開。\\n\\n你可以：往前走／回頭\",\"state\":{\"state_version\":2,\"location\":{\"zone\":\"zone-a\",\"label\":\"石燈港\"},\"quests\":[],\"flags\":[]},\"suggestions\":[\"往前走\",\"回頭\"],\"error\":null,\"request_id\":\"r_138742506a6a4450\",\"quota\":null,\"planner_added\":2,\"commit_mark\":\"c3889a92c615366809305a51265951eb\"},{\"id\":\"t_311797e6adea1298e102c6ae\",\"player_id\":\"p_e0aac7ffc2cb50662482\",\"seq\":3,\"client_turn_id\":\"bac3a17e-3504-4b03-ac59-56732f4c4329\",\"action\":\"#c2 我問明天會不會起霧\",\"action_hash\":\"90e89ea2c8f8dff2169e79f1d63e298d931364392d94a9d4a0f00cb5226d193a\",\"status\":\"committed\",\"zone\":\"zone-a\",\"created_at\":1800000000.0,\"started_at\":1800000000.0,\"finished_at\":1800000000.0,\"narration\":\"午後的日頭曬得石板發燙，幾隻海鷗停在桅杆上不肯飛走。說起老家的銀杏，風把話吹散了一半。\\n\\n老船家：「說起老家的銀杏？我記得。」\\n\\n你可以：往前走／回頭\",\"state\":{\"state_version\":3,\"location\":{\"zone\":\"zone-a\",\"label\":\"石燈港\"},\"quests\":[],\"flags\":[]},\"suggestions\":[\"往前走\",\"回頭\"],\"error\":null,\"request_id\":\"r_81d68a5bf650109a\",\"quota\":null,\"planner_added\":2,\"commit_mark\":\"c334323a6fa74836c1c2da9f3fe7668d\"}]}\n",
+  "play/turns/p_e9451bd1872574242621.json": "{\"seq\":2,\"turns\":[{\"id\":\"t_6184ec5da03d466fc142fc30\",\"player_id\":\"p_e9451bd1872574242621\",\"seq\":1,\"client_turn_id\":\"adf7da09-ec9a-4a0d-85bd-c11b48a72064\",\"action\":\"#a3 我第一次聊霧\",\"action_hash\":\"96b68c08e88db7bcc57f06ebbaa281f72ee031e2433b42f812d7a99fae3f4b70\",\"status\":\"committed\",\"zone\":\"zone-a\",\"created_at\":1800000000.0,\"started_at\":1800000000.0,\"finished_at\":1800000000.0,\"narration\":\"退潮後的灘地露出一片黑石，螃蟹在石縫間橫著走。聊到昨夜的霧，風把話吹散了一半。\\n\\n老船家：「聊到昨夜的霧？我記得。」\\n\\n你可以：往前走／回頭\",\"state\":{\"state_version\":1,\"location\":{\"zone\":\"zone-a\",\"label\":\"石燈港\"},\"quests\":[],\"flags\":[]},\"suggestions\":[\"往前走\",\"回頭\"],\"error\":null,\"request_id\":\"r_0750d623751e6b70\",\"quota\":null,\"planner_added\":2,\"commit_mark\":\"1010ccead343fa73190bd0e304d673f8\"},{\"id\":\"t_9aaf68bcbd7891328e2df949\",\"player_id\":\"p_e9451bd1872574242621\",\"seq\":2,\"client_turn_id\":\"35d0a369-e0cb-4349-92af-ab94759451ea\",\"action\":\"#h1 我坐在石頭旁\",\"action_hash\":\"2391c10096bea4f957b80a7e76432a38a470cd6e7814e5f6bdb365e24634e62c\",\"status\":\"running\",\"zone\":\"zone-b\",\"created_at\":1800000000.0,\"started_at\":1800000000.0,\"finished_at\":null,\"narration\":null,\"state\":null,\"suggestions\":null,\"error\":null,\"request_id\":\"r_a104eb1edcee9138\",\"quota\":null,\"planner_added\":0,\"commit_mark\":\"bc74f6a2e4d737e4a495a64bd41fc89e\"}]}\n",
+  "play/world/memory/npc-harbor-keeper/consolidation.md": "## 整理：世界時間第 1500 分\n\n- 事件：4 筆 → 4 筆（重複 0、被取代 0、截去 0、回音 0）\n- 核心印象：已更新\n- 方式：規則（模型版：not used）\n\n## 整理：世界時間第 1500 分\n\n- 事件：8 筆 → 7 筆（重複 0、被取代 0、截去 0、回音 1）\n- 核心印象：已更新\n- 方式：規則（模型版：not used）\n\n### 改前備份：core.md\n```markdown\n# 核心印象\n\n## 對人物的印象（他們說過的話，不是事實）\n- 玩家說：「#a1 我告訴船家：鑰匙藏在第三塊石板下」（e-000004）\n```\n\n### 改前備份：移除的事件\n```jsonl\n{\"id\":\"e-000007\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":1500,\"turn\":3,\"origin\":\"narrated\",\"kind\":\"said\",\"text\":\"我說：「說起鑰匙藏在第三塊石板下？我記得。」\",\"actors\":[\"npc-harbor-keeper\"],\"flags\":[],\"importance\":3,\"supersedes\":null,\"recalled\":true,\"audience\":\"player:p_1276c8854777e51d9bd5\"}\n```\n\n## 整理：世界時間第 2940 分\n\n- 事件：11 筆 → 10 筆（重複 1、被取代 0、截去 0、回音 0）\n- 核心印象：已更新\n- 方式：規則（模型版：not used）\n\n### 改前備份：core.md\n```markdown\n# 核心印象\n\n## 對人物的印象（他們說過的話，不是事實）\n- 玩家說：「#a1 我告訴船家：鑰匙藏在第三塊石板下」（e-000004）\n- 玩家說：「#a2 我問燈塔的銅盤」（e-000008）\n```\n\n### 改前備份：移除的事件\n```jsonl\n{\"id\":\"e-000005\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":1500,\"turn\":3,\"origin\":\"witnessed\",\"kind\":\"scene\",\"text\":\"第 2 輪・上午，石燈港：在場的有玩家、老船家。\",\"actors\":[\"player\",\"npc-harbor-keeper\"],\"flags\":[],\"importance\":4,\"supersedes\":null,\"recalled\":false,\"audience\":\"world\"}\n```\n\n## 整理：世界時間第 2940 分\n\n- 事件：14 筆 → 13 筆（重複 1、被取代 0、截去 0、回音 0）\n- 核心印象：已更新\n- 方式：規則（模型版：not used）\n\n### 改前備份：core.md\n```markdown\n# 核心印象\n\n## 對人物的印象（他們說過的話，不是事實）\n- 玩家說：「#a1 我告訴船家：鑰匙藏在第三塊石板下」（e-000004）\n- 玩家說：「#a2 我問燈塔的銅盤」（e-000008）\n- 玩家說：「#c1 我說老家的銀杏樹」（e-000012）\n```\n\n### 改前備份：移除的事件\n```jsonl\n{\"id\":\"e-000011\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":1500,\"turn\":7,\"origin\":\"narrated\",\"kind\":\"said\",\"text\":\"我說：「說起老家的銀杏？我記得。」\",\"actors\":[\"npc-harbor-keeper\"],\"flags\":[],\"importance\":3,\"supersedes\":null,\"recalled\":false,\"audience\":\"player:p_e0aac7ffc2cb50662482\"}\n```\n\n## 整理：世界時間第 2940 分\n\n- 事件：17 筆 → 16 筆（重複 1、被取代 0、截去 0、回音 0）\n- 核心印象：已更新\n- 方式：規則（模型版：not used）\n\n### 改前備份：core.md\n```markdown\n# 核心印象\n\n## 對人物的印象（他們說過的話，不是事實）\n- 玩家說：「#a1 我告訴船家：鑰匙藏在第三塊石板下」（e-000004）\n- 玩家說：「#a2 我問燈塔的銅盤」（e-000008）\n- 玩家說：「#c1 我說老家的銀杏樹」（e-000012）\n- 玩家說：「#c2 我問明天會不會起霧」（e-000016）\n```\n\n### 改前備份：移除的事件\n```jsonl\n{\"id\":\"e-000013\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":2940,\"turn\":9,\"origin\":\"witnessed\",\"kind\":\"scene\",\"text\":\"第 3 輪・上午，石燈港：在場的有玩家、老船家。\",\"actors\":[\"player\",\"npc-harbor-keeper\"],\"flags\":[],\"importance\":4,\"supersedes\":null,\"recalled\":false,\"audience\":\"world\"}\n```\n\n## 整理：世界時間第 2940 分\n\n- 事件：20 筆 → 19 筆（重複 1、被取代 0、截去 0、回音 0）\n- 核心印象：已更新\n- 方式：規則（模型版：not used）\n\n### 改前備份：core.md\n```markdown\n# 核心印象\n\n## 對人物的印象（他們說過的話，不是事實）\n- 玩家說：「#a1 我告訴船家：鑰匙藏在第三塊石板下」（e-000004）\n- 玩家說：「#a2 我問燈塔的銅盤」（e-000008）\n- 玩家說：「#c1 我說老家的銀杏樹」（e-000012）\n- 玩家說：「#c2 我問明天會不會起霧」（e-000016）\n- 玩家說：「#a3 我聊昨夜的霧」（e-000020）\n```\n\n### 改前備份：移除的事件\n```jsonl\n{\"id\":\"e-000017\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":2940,\"turn\":10,\"origin\":\"witnessed\",\"kind\":\"scene\",\"text\":\"第 3 輪・上午，石燈港：在場的有玩家、老船家。\",\"actors\":[\"player\",\"npc-harbor-keeper\"],\"flags\":[],\"importance\":4,\"supersedes\":null,\"recalled\":false,\"audience\":\"world\"}\n```\n\n## 整理：世界時間第 2940 分\n\n- 事件：23 筆 → 22 筆（重複 1、被取代 0、截去 0、回音 0）\n- 核心印象：已更新\n- 方式：規則（模型版：not used）\n\n### 改前備份：core.md\n```markdown\n# 核心印象\n\n## 對人物的印象（他們說過的話，不是事實）\n- 玩家說：「#a1 我告訴船家：鑰匙藏在第三塊石板下」（e-000004）\n- 玩家說：「#a2 我問燈塔的銅盤」（e-000008）\n- 玩家說：「#c1 我說老家的銀杏樹」（e-000012）\n- 玩家說：「#c2 我問明天會不會起霧」（e-000016）\n- 玩家說：「#a3 我聊昨夜的霧」（e-000020）\n- 玩家說：「#a3 我也聊昨夜的霧」（e-000024）\n```\n\n### 改前備份：移除的事件\n```jsonl\n{\"id\":\"e-000021\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":2940,\"turn\":11,\"origin\":\"witnessed\",\"kind\":\"scene\",\"text\":\"第 3 輪・上午，石燈港：在場的有玩家、老船家。\",\"actors\":[\"player\",\"npc-harbor-keeper\"],\"flags\":[],\"importance\":4,\"supersedes\":null,\"recalled\":false,\"audience\":\"world\"}\n```\n\n## 整理：世界時間第 2940 分\n\n- 事件：26 筆 → 25 筆（重複 1、被取代 0、截去 0、回音 0）\n- 核心印象：已更新\n- 方式：規則（模型版：not used）\n\n### 改前備份：core.md\n```markdown\n# 核心印象\n\n## 對人物的印象（他們說過的話，不是事實）\n- 玩家說：「#a1 我告訴船家：鑰匙藏在第三塊石板下」（e-000004）\n- 玩家說：「#a2 我問燈塔的銅盤」（e-000008）\n- 玩家說：「#c1 我說老家的銀杏樹」（e-000012）\n- 玩家說：「#c2 我問明天會不會起霧」（e-000016）\n- 玩家說：「#a3 我聊昨夜的霧」（e-000020）\n- 玩家說：「#a3 我也聊昨夜的霧」（e-000024）\n- 玩家說：「#a3 我聽人聊昨夜的霧」（e-000028）\n```\n\n### 改前備份：移除的事件\n```jsonl\n{\"id\":\"e-000025\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":2940,\"turn\":12,\"origin\":\"witnessed\",\"kind\":\"scene\",\"text\":\"第 3 輪・上午，石燈港：在場的有玩家、老船家。\",\"actors\":[\"player\",\"npc-harbor-keeper\"],\"flags\":[],\"importance\":4,\"supersedes\":null,\"recalled\":false,\"audience\":\"world\"}\n```\n\n",
+  "play/world/memory/npc-harbor-keeper/core.md": "# 核心印象\n\n## 對人物的印象（他們說過的話，不是事實）\n- 玩家說：「#a1 我告訴船家：鑰匙藏在第三塊石板下」（e-000004）\n- 玩家說：「#a2 我問燈塔的銅盤」（e-000008）\n- 玩家說：「#c1 我說老家的銀杏樹」（e-000012）\n- 玩家說：「#c2 我問明天會不會起霧」（e-000016）\n- 玩家說：「#a3 我聊昨夜的霧」（e-000020）\n- 玩家說：「#a3 我也聊昨夜的霧」（e-000024）\n- 玩家說：「#a3 我聽人聊昨夜的霧」（e-000028）\n- 玩家說：「#a3 我第一次聊霧」（e-000032）\n",
+  "play/world/memory/npc-harbor-keeper/events.jsonl": "{\"id\":\"e-000001\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":0,\"turn\":1,\"origin\":\"witnessed\",\"kind\":\"scene\",\"text\":\"第 1 輪・上午，石燈港：在場的有玩家、老船家。\",\"actors\":[\"player\",\"npc-harbor-keeper\"],\"flags\":[],\"importance\":4,\"supersedes\":null,\"recalled\":false,\"audience\":\"world\"}\n{\"id\":\"e-000002\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":0,\"turn\":1,\"origin\":\"narrated\",\"kind\":\"scene\",\"text\":\"說起鑰匙藏在第三塊石板下的打算\",\"actors\":[\"player\",\"npc-harbor-keeper\"],\"flags\":[],\"importance\":3,\"supersedes\":null,\"recalled\":false,\"audience\":\"player:p_1276c8854777e51d9bd5\"}\n{\"id\":\"e-000003\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":0,\"turn\":1,\"origin\":\"narrated\",\"kind\":\"said\",\"text\":\"我說：「說起鑰匙藏在第三塊石板下？我記得。」\",\"actors\":[\"npc-harbor-keeper\"],\"flags\":[],\"importance\":3,\"supersedes\":null,\"recalled\":false,\"audience\":\"player:p_1276c8854777e51d9bd5\"}\n{\"id\":\"e-000004\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":0,\"turn\":1,\"origin\":\"told\",\"kind\":\"utterance\",\"text\":\"玩家說：「#a1 我告訴船家：鑰匙藏在第三塊石板下」\",\"actors\":[\"player\",\"npc-harbor-keeper\"],\"flags\":[],\"importance\":4,\"supersedes\":null,\"recalled\":false,\"audience\":\"player:p_1276c8854777e51d9bd5\"}\n{\"id\":\"e-000006\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":1500,\"turn\":3,\"origin\":\"narrated\",\"kind\":\"scene\",\"text\":\"問起燈塔的銅盤的打算\",\"actors\":[\"player\",\"npc-harbor-keeper\"],\"flags\":[],\"importance\":3,\"supersedes\":null,\"recalled\":false,\"audience\":\"player:p_1276c8854777e51d9bd5\"}\n{\"id\":\"e-000008\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":1500,\"turn\":3,\"origin\":\"told\",\"kind\":\"utterance\",\"text\":\"玩家說：「#a2 我問燈塔的銅盤」\",\"actors\":[\"player\",\"npc-harbor-keeper\"],\"flags\":[],\"importance\":3,\"supersedes\":null,\"recalled\":false,\"audience\":\"player:p_1276c8854777e51d9bd5\"}\n{\"id\":\"e-000009\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":1500,\"turn\":7,\"origin\":\"witnessed\",\"kind\":\"scene\",\"text\":\"第 2 輪・上午，石燈港：在場的有玩家、老船家。\",\"actors\":[\"player\",\"npc-harbor-keeper\"],\"flags\":[],\"importance\":4,\"supersedes\":null,\"recalled\":false,\"audience\":\"world\"}\n{\"id\":\"e-000010\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":1500,\"turn\":7,\"origin\":\"narrated\",\"kind\":\"scene\",\"text\":\"說起老家的銀杏的打算\",\"actors\":[\"player\",\"npc-harbor-keeper\"],\"flags\":[],\"importance\":3,\"supersedes\":null,\"recalled\":false,\"audience\":\"player:p_e0aac7ffc2cb50662482\"}\n{\"id\":\"e-000012\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":1500,\"turn\":7,\"origin\":\"told\",\"kind\":\"utterance\",\"text\":\"玩家說：「#c1 我說老家的銀杏樹」\",\"actors\":[\"player\",\"npc-harbor-keeper\"],\"flags\":[],\"importance\":3,\"supersedes\":null,\"recalled\":false,\"audience\":\"player:p_e0aac7ffc2cb50662482\"}\n{\"id\":\"e-000014\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":2940,\"turn\":9,\"origin\":\"narrated\",\"kind\":\"scene\",\"text\":\"問明天的天氣的打算\",\"actors\":[\"player\",\"npc-harbor-keeper\"],\"flags\":[],\"importance\":3,\"supersedes\":null,\"recalled\":false,\"audience\":\"player:p_e0aac7ffc2cb50662482\"}\n{\"id\":\"e-000015\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":2940,\"turn\":9,\"origin\":\"narrated\",\"kind\":\"said\",\"text\":\"我說：「說起老家的銀杏？我記得。」\",\"actors\":[\"npc-harbor-keeper\"],\"flags\":[],\"importance\":3,\"supersedes\":null,\"recalled\":false,\"audience\":\"player:p_e0aac7ffc2cb50662482\"}\n{\"id\":\"e-000016\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":2940,\"turn\":9,\"origin\":\"told\",\"kind\":\"utterance\",\"text\":\"玩家說：「#c2 我問明天會不會起霧」\",\"actors\":[\"player\",\"npc-harbor-keeper\"],\"flags\":[],\"importance\":3,\"supersedes\":null,\"recalled\":false,\"audience\":\"player:p_e0aac7ffc2cb50662482\"}\n{\"id\":\"e-000018\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":2940,\"turn\":10,\"origin\":\"narrated\",\"kind\":\"scene\",\"text\":\"聊到昨夜的霧的打算\",\"actors\":[\"player\",\"npc-harbor-keeper\"],\"flags\":[],\"importance\":3,\"supersedes\":null,\"recalled\":false,\"audience\":\"player:p_b0c4b7158f2c559f9953\"}\n{\"id\":\"e-000019\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":2940,\"turn\":10,\"origin\":\"narrated\",\"kind\":\"said\",\"text\":\"我說：「聊到昨夜的霧？我記得。」\",\"actors\":[\"npc-harbor-keeper\"],\"flags\":[],\"importance\":3,\"supersedes\":null,\"recalled\":false,\"audience\":\"player:p_b0c4b7158f2c559f9953\"}\n{\"id\":\"e-000020\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":2940,\"turn\":10,\"origin\":\"told\",\"kind\":\"utterance\",\"text\":\"玩家說：「#a3 我聊昨夜的霧」\",\"actors\":[\"player\",\"npc-harbor-keeper\"],\"flags\":[],\"importance\":3,\"supersedes\":null,\"recalled\":false,\"audience\":\"player:p_b0c4b7158f2c559f9953\"}\n{\"id\":\"e-000022\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":2940,\"turn\":11,\"origin\":\"narrated\",\"kind\":\"scene\",\"text\":\"聊到昨夜的霧的打算\",\"actors\":[\"player\",\"npc-harbor-keeper\"],\"flags\":[],\"importance\":3,\"supersedes\":null,\"recalled\":false,\"audience\":\"player:p_30ddb1602ea0064ae5ef\"}\n{\"id\":\"e-000023\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":2940,\"turn\":11,\"origin\":\"narrated\",\"kind\":\"said\",\"text\":\"我說：「聊到昨夜的霧？我記得。」\",\"actors\":[\"npc-harbor-keeper\"],\"flags\":[],\"importance\":3,\"supersedes\":null,\"recalled\":false,\"audience\":\"player:p_30ddb1602ea0064ae5ef\"}\n{\"id\":\"e-000024\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":2940,\"turn\":11,\"origin\":\"told\",\"kind\":\"utterance\",\"text\":\"玩家說：「#a3 我也聊昨夜的霧」\",\"actors\":[\"player\",\"npc-harbor-keeper\"],\"flags\":[],\"importance\":3,\"supersedes\":null,\"recalled\":false,\"audience\":\"player:p_30ddb1602ea0064ae5ef\"}\n{\"id\":\"e-000026\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":2940,\"turn\":12,\"origin\":\"narrated\",\"kind\":\"scene\",\"text\":\"聊到昨夜的霧的打算\",\"actors\":[\"player\",\"npc-harbor-keeper\"],\"flags\":[],\"importance\":3,\"supersedes\":null,\"recalled\":false,\"audience\":\"player:p_7e32466834195dba61be\"}\n{\"id\":\"e-000027\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":2940,\"turn\":12,\"origin\":\"narrated\",\"kind\":\"said\",\"text\":\"我說：「聊到昨夜的霧？我記得。」\",\"actors\":[\"npc-harbor-keeper\"],\"flags\":[],\"importance\":3,\"supersedes\":null,\"recalled\":false,\"audience\":\"player:p_7e32466834195dba61be\"}\n{\"id\":\"e-000028\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":2940,\"turn\":12,\"origin\":\"told\",\"kind\":\"utterance\",\"text\":\"玩家說：「#a3 我聽人聊昨夜的霧」\",\"actors\":[\"player\",\"npc-harbor-keeper\"],\"flags\":[],\"importance\":3,\"supersedes\":null,\"recalled\":false,\"audience\":\"player:p_7e32466834195dba61be\"}\n{\"id\":\"e-000029\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":2940,\"turn\":13,\"origin\":\"witnessed\",\"kind\":\"scene\",\"text\":\"第 3 輪・上午，石燈港：在場的有玩家、老船家。\",\"actors\":[\"player\",\"npc-harbor-keeper\"],\"flags\":[],\"importance\":4,\"supersedes\":null,\"recalled\":false,\"audience\":\"world\"}\n{\"id\":\"e-000030\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":2940,\"turn\":13,\"origin\":\"narrated\",\"kind\":\"scene\",\"text\":\"聊到昨夜的霧的打算\",\"actors\":[\"player\",\"npc-harbor-keeper\"],\"flags\":[],\"importance\":3,\"supersedes\":null,\"recalled\":false,\"audience\":\"player:p_e9451bd1872574242621\"}\n{\"id\":\"e-000031\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":2940,\"turn\":13,\"origin\":\"narrated\",\"kind\":\"said\",\"text\":\"我說：「聊到昨夜的霧？我記得。」\",\"actors\":[\"npc-harbor-keeper\"],\"flags\":[],\"importance\":3,\"supersedes\":null,\"recalled\":false,\"audience\":\"player:p_e9451bd1872574242621\"}\n{\"id\":\"e-000032\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":2940,\"turn\":13,\"origin\":\"told\",\"kind\":\"utterance\",\"text\":\"玩家說：「#a3 我第一次聊霧」\",\"actors\":[\"player\",\"npc-harbor-keeper\"],\"flags\":[],\"importance\":3,\"supersedes\":null,\"recalled\":false,\"audience\":\"player:p_e9451bd1872574242621\"}\n{\"id\":\"e-000033\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":2940,\"turn\":14,\"origin\":\"witnessed\",\"kind\":\"scene\",\"text\":\"第 3 輪・上午，石燈港：在場的有玩家、老船家。\",\"actors\":[\"player\",\"npc-harbor-keeper\"],\"flags\":[],\"importance\":4,\"supersedes\":null,\"recalled\":false,\"audience\":\"world\"}\n{\"id\":\"e-000034\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":2940,\"turn\":14,\"origin\":\"narrated\",\"kind\":\"scene\",\"text\":\"第一次和船家說話的打算\",\"actors\":[\"player\",\"npc-harbor-keeper\"],\"flags\":[],\"importance\":3,\"supersedes\":null,\"recalled\":false,\"audience\":\"player:p_65387ce4f38fd8965b10\"}\n{\"id\":\"e-000035\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":2940,\"turn\":14,\"origin\":\"narrated\",\"kind\":\"said\",\"text\":\"我說：「第一次和船家說話？我記得。」\",\"actors\":[\"npc-harbor-keeper\"],\"flags\":[],\"importance\":3,\"supersedes\":null,\"recalled\":false,\"audience\":\"player:p_65387ce4f38fd8965b10\"}\n{\"id\":\"e-000036\",\"npc_id\":\"npc-harbor-keeper\",\"world_minute\":2940,\"turn\":14,\"origin\":\"told\",\"kind\":\"utterance\",\"text\":\"玩家說：「#g1 我第一次開口」\",\"actors\":[\"player\",\"npc-harbor-keeper\"],\"flags\":[],\"importance\":3,\"supersedes\":null,\"recalled\":false,\"audience\":\"player:p_65387ce4f38fd8965b10\"}\n",
+  "play/world/memory/npc-harbor-keeper/intents.jsonl": "",
+  "play/world/memory/npc-harbor-keeper/next_id": "37\n",
+  "play/world/players/p_086bc641770803d7d2ba.json": "{\n \"schema\": \"the-seed/player-save/v1\",\n \"player_id\": \"p_086bc641770803d7d2ba\",\n \"name\": \"青禾\",\n \"zone\": \"zone-a\",\n \"personal_flags\": {},\n \"shared_flags\": [],\n \"turns\": 0,\n \"cursor\": 0,\n \"world_version\": 0,\n \"commit\": null,\n \"history\": [],\n \"planner_history\": [],\n \"planner_recent\": \"\",\n \"last_outcome\": null,\n \"last_replies\": {},\n \"zones\": {\n  \"zone-a\": {\n   \"consolidated_day\": 0\n  }\n },\n \"previous\": null\n}\n",
+  "play/world/players/p_1276c8854777e51d9bd5.json": "{\n \"schema\": \"the-seed/player-save/v1\",\n \"player_id\": \"p_1276c8854777e51d9bd5\",\n \"name\": \"阿石\",\n \"zone\": \"zone-a\",\n \"personal_flags\": {\n  \"zone-a\": [\n   \"lantern_lit\"\n  ],\n  \"zone-b\": [\n   \"tide_message_delivered\"\n  ]\n },\n \"shared_flags\": [],\n \"turns\": 6,\n \"cursor\": 9,\n \"world_version\": 2,\n \"commit\": \"12b4b55a9fa7f85c971462abc35c00e7\",\n \"history\": [],\n \"planner_history\": [],\n \"planner_recent\": \"\",\n \"last_outcome\": null,\n \"last_replies\": {\n  \"zone-a\": \"雨點打在帆布上噼啪作響，屋簷下站著兩個賣貝殼的孩子。落灰的木箱裡躺著一只銅盤，邊緣刻著潮時的記號。\\n\\n你可以：往前走／回頭\",\n  \"zone-b\": \"市集的鼓聲隔著兩條街傳來，有人在吆喝今天的漁獲。銅盤上的刻痕和石上的記號一條一條對上了。\\n\\n你可以：往前走／回頭\"\n },\n \"zones\": {\n  \"zone-a\": {\n   \"consolidated_day\": 1\n  },\n  \"zone-b\": {\n   \"consolidated_day\": 1\n  }\n },\n \"previous\": {\n  \"schema\": \"the-seed/player-save/v1\",\n  \"player_id\": \"p_1276c8854777e51d9bd5\",\n  \"name\": \"阿石\",\n  \"zone\": \"zone-b\",\n  \"personal_flags\": {\n   \"zone-a\": [\n    \"lantern_lit\"\n   ]\n  },\n  \"shared_flags\": [],\n  \"turns\": 5,\n  \"cursor\": 7,\n  \"world_version\": 2,\n  \"commit\": \"2c8e02a7c1c53d176da51fcbfbef9b80\",\n  \"history\": [\n   {\n    \"role\": \"user\",\n    \"content\": \"#b1 我看石頭\"\n   },\n   {\n    \"role\": \"assistant\",\n    \"content\": \"退潮後的灘地露出一片黑石，螃蟹在石縫間橫著走。看著潮時石上的刻痕，風把話吹散了一半。\\n\\n你可以：往前走／回頭\",\n    \"body_chars\": 42\n   }\n  ],\n  \"planner_history\": [],\n  \"planner_recent\": \"\",\n  \"last_outcome\": null,\n  \"last_replies\": {\n   \"zone-a\": \"雨點打在帆布上噼啪作響，屋簷下站著兩個賣貝殼的孩子。落灰的木箱裡躺著一只銅盤，邊緣刻著潮時的記號。\\n\\n你可以：往前走／回頭\",\n   \"zone-b\": \"退潮後的灘地露出一片黑石，螃蟹在石縫間橫著走。看著潮時石上的刻痕，風把話吹散了一半。\\n\\n你可以：往前走／回頭\"\n  },\n  \"zones\": {\n   \"zone-a\": {\n    \"consolidated_day\": 1\n   },\n   \"zone-b\": {\n    \"consolidated_day\": 1\n   }\n  },\n  \"previous\": null\n }\n}\n",
+  "play/world/players/p_30ddb1602ea0064ae5ef.json": "{\n \"schema\": \"the-seed/player-save/v1\",\n \"player_id\": \"p_30ddb1602ea0064ae5ef\",\n \"name\": \"白鷺\",\n \"zone\": \"zone-a\",\n \"personal_flags\": {},\n \"shared_flags\": [],\n \"turns\": 1,\n \"cursor\": 15,\n \"world_version\": 4,\n \"commit\": \"4f7158907b041bd16cad444b92eb4806\",\n \"history\": [\n  {\n   \"role\": \"user\",\n   \"content\": \"#a3 我也聊昨夜的霧\"\n  },\n  {\n   \"role\": \"assistant\",\n   \"content\": \"夜裡的潮聲比白天沉，遠處燈塔的光一圈一圈掃過水面。聊到昨夜的霧，風把話吹散了一半。\\n\\n老船家：「聊到昨夜的霧？我記得。」\\n\\n你可以：往前走／回頭\",\n   \"body_chars\": 60\n  }\n ],\n \"planner_history\": [\n  {\n   \"role\": \"user\",\n   \"content\": \"#a3 我也聊昨夜的霧\"\n  },\n  {\n   \"role\": \"assistant\",\n   \"content\": \"{\\\"player_intent\\\": \\\"聊到昨夜的霧的打算\\\", \\\"beat\\\": \\\"聊到昨夜的霧的打算\\\", \\\"progress\\\": \\\"推進劇情\\\", \\\"on_stage\\\": [\\\"老船家\\\"], \\\"set_flags\\\": []}\"\n  }\n ],\n \"planner_recent\": \"聊到昨夜的霧的打算 聊到昨夜的霧的打算\",\n \"last_outcome\": {\n  \"成立旗標\": [],\n  \"實際在場\": [\n   \"老船家\"\n  ]\n },\n \"last_replies\": {\n  \"zone-a\": \"夜裡的潮聲比白天沉，遠處燈塔的光一圈一圈掃過水面。聊到昨夜的霧，風把話吹散了一半。\\n\\n老船家：「聊到昨夜的霧？我記得。」\\n\\n你可以：往前走／回頭\"\n },\n \"zones\": {\n  \"zone-a\": {\n   \"consolidated_day\": 2\n  }\n },\n \"previous\": {\n  \"schema\": \"the-seed/player-save/v1\",\n  \"player_id\": \"p_30ddb1602ea0064ae5ef\",\n  \"name\": \"白鷺\",\n  \"zone\": \"zone-a\",\n  \"personal_flags\": {},\n  \"shared_flags\": [],\n  \"turns\": 0,\n  \"cursor\": 0,\n  \"world_version\": 0,\n  \"commit\": null,\n  \"history\": [],\n  \"planner_history\": [],\n  \"planner_recent\": \"\",\n  \"last_outcome\": null,\n  \"last_replies\": {},\n  \"zones\": {\n   \"zone-a\": {\n    \"consolidated_day\": 0\n   }\n  },\n  \"previous\": null\n }\n}\n",
+  "play/world/players/p_65387ce4f38fd8965b10.json": "{\n \"schema\": \"the-seed/player-save/v1\",\n \"player_id\": \"p_65387ce4f38fd8965b10\",\n \"name\": \"南星\",\n \"zone\": \"zone-a\",\n \"personal_flags\": {},\n \"shared_flags\": [],\n \"turns\": 1,\n \"cursor\": 18,\n \"world_version\": 4,\n \"commit\": \"b11b647b18ddc0220909bbee1781594c\",\n \"history\": [\n  {\n   \"role\": \"user\",\n   \"content\": \"#g1 我第一次開口\"\n  },\n  {\n   \"role\": \"assistant\",\n   \"content\": \"市集的鼓聲隔著兩條街傳來，有人在吆喝今天的漁獲。第一次和船家說話，風把話吹散了一半。\\n\\n老船家：「第一次和船家說話？我記得。」\\n\\n你可以：往前走／回頭\",\n   \"body_chars\": 63\n  }\n ],\n \"planner_history\": [\n  {\n   \"role\": \"user\",\n   \"content\": \"#g1 我第一次開口\"\n  },\n  {\n   \"role\": \"assistant\",\n   \"content\": \"{\\\"player_intent\\\": \\\"第一次和船家說話的打算\\\", \\\"beat\\\": \\\"第一次和船家說話的打算\\\", \\\"progress\\\": \\\"推進劇情\\\", \\\"on_stage\\\": [\\\"老船家\\\"], \\\"set_flags\\\": []}\"\n  }\n ],\n \"planner_recent\": \"第一次和船家說話的打算 第一次和船家說話的打算\",\n \"last_outcome\": {\n  \"成立旗標\": [],\n  \"實際在場\": [\n   \"老船家\"\n  ]\n },\n \"last_replies\": {\n  \"zone-a\": \"市集的鼓聲隔著兩條街傳來，有人在吆喝今天的漁獲。第一次和船家說話，風把話吹散了一半。\\n\\n老船家：「第一次和船家說話？我記得。」\\n\\n你可以：往前走／回頭\"\n },\n \"zones\": {\n  \"zone-a\": {\n   \"consolidated_day\": 2\n  }\n },\n \"previous\": {\n  \"schema\": \"the-seed/player-save/v1\",\n  \"player_id\": \"p_65387ce4f38fd8965b10\",\n  \"name\": \"南星\",\n  \"zone\": \"zone-a\",\n  \"personal_flags\": {},\n  \"shared_flags\": [],\n  \"turns\": 0,\n  \"cursor\": 0,\n  \"world_version\": 0,\n  \"commit\": null,\n  \"history\": [],\n  \"planner_history\": [],\n  \"planner_recent\": \"\",\n  \"last_outcome\": null,\n  \"last_replies\": {},\n  \"zones\": {\n   \"zone-a\": {\n    \"consolidated_day\": 0\n   }\n  },\n  \"previous\": null\n }\n}\n",
+  "play/world/players/p_7e32466834195dba61be.json": "{\n \"schema\": \"the-seed/player-save/v1\",\n \"player_id\": \"p_7e32466834195dba61be\",\n \"name\": \"老柯\",\n \"zone\": \"zone-b\",\n \"personal_flags\": {},\n \"shared_flags\": [],\n \"turns\": 1,\n \"cursor\": 16,\n \"world_version\": 4,\n \"commit\": \"32a36cc7b7f010853ee38d291a2f3aaa\",\n \"history\": [],\n \"planner_history\": [],\n \"planner_recent\": \"\",\n \"last_outcome\": null,\n \"last_replies\": {\n  \"zone-a\": \"雨點打在帆布上噼啪作響，屋簷下站著兩個賣貝殼的孩子。聊到昨夜的霧，風把話吹散了一半。\\n\\n老船家：「聊到昨夜的霧？我記得。」\\n\\n你可以：往前走／回頭\"\n },\n \"zones\": {\n  \"zone-a\": {\n   \"consolidated_day\": 2\n  }\n },\n \"previous\": {\n  \"schema\": \"the-seed/player-save/v1\",\n  \"player_id\": \"p_7e32466834195dba61be\",\n  \"name\": \"老柯\",\n  \"zone\": \"zone-a\",\n  \"personal_flags\": {},\n  \"shared_flags\": [],\n  \"turns\": 0,\n  \"cursor\": 0,\n  \"world_version\": 0,\n  \"commit\": null,\n  \"history\": [],\n  \"planner_history\": [],\n  \"planner_recent\": \"\",\n  \"last_outcome\": null,\n  \"last_replies\": {},\n  \"zones\": {\n   \"zone-a\": {\n    \"consolidated_day\": 0\n   }\n  },\n  \"previous\": null\n }\n}\n",
+  "play/world/players/p_b0c4b7158f2c559f9953.json": "{\n \"schema\": \"the-seed/player-save/v1\",\n \"player_id\": \"p_b0c4b7158f2c559f9953\",\n \"name\": \"阿岳\",\n \"zone\": \"zone-b\",\n \"personal_flags\": {},\n \"shared_flags\": [],\n \"turns\": 1,\n \"cursor\": 14,\n \"world_version\": 4,\n \"commit\": \"3beb6ed3d6280b4043d77e8d75523b83\",\n \"history\": [],\n \"planner_history\": [],\n \"planner_recent\": \"\",\n \"last_outcome\": null,\n \"last_replies\": {\n  \"zone-a\": \"傍晚的風從北邊吹來，帶著魚市收攤後的腥味和柴煙。聊到昨夜的霧，風把話吹散了一半。\\n\\n老船家：「聊到昨夜的霧？我記得。」\\n\\n你可以：往前走／回頭\"\n },\n \"zones\": {\n  \"zone-a\": {\n   \"consolidated_day\": 2\n  }\n },\n \"previous\": {\n  \"schema\": \"the-seed/player-save/v1\",\n  \"player_id\": \"p_b0c4b7158f2c559f9953\",\n  \"name\": \"阿岳\",\n  \"zone\": \"zone-a\",\n  \"personal_flags\": {},\n  \"shared_flags\": [],\n  \"turns\": 0,\n  \"cursor\": 0,\n  \"world_version\": 0,\n  \"commit\": null,\n  \"history\": [],\n  \"planner_history\": [],\n  \"planner_recent\": \"\",\n  \"last_outcome\": null,\n  \"last_replies\": {},\n  \"zones\": {\n   \"zone-a\": {\n    \"consolidated_day\": 0\n   }\n  },\n  \"previous\": null\n }\n}\n",
+  "play/world/players/p_e0aac7ffc2cb50662482.json": "{\n \"schema\": \"the-seed/player-save/v1\",\n \"player_id\": \"p_e0aac7ffc2cb50662482\",\n \"name\": \"小滿\",\n \"zone\": \"zone-a\",\n \"personal_flags\": {},\n \"shared_flags\": [],\n \"turns\": 3,\n \"cursor\": 13,\n \"world_version\": 4,\n \"commit\": \"c334323a6fa74836c1c2da9f3fe7668d\",\n \"history\": [\n  {\n   \"role\": \"user\",\n   \"content\": \"#c1 我說老家的銀杏樹\"\n  },\n  {\n   \"role\": \"assistant\",\n   \"content\": \"一艘補過三次的舊船靠了岸，船頭的漆已經剝落大半。說起老家的銀杏，風把話吹散了一半。\\n\\n老船家：「說起老家的銀杏？我記得。」\\n\\n你可以：往前走／回頭\",\n   \"body_chars\": 61\n  },\n  {\n   \"role\": \"user\",\n   \"content\": \"#bell 我敲鐘\"\n  },\n  {\n   \"role\": \"assistant\",\n   \"content\": \"清晨的霧還沒散，碼頭邊的繩索結著一層細鹽，踩上去有點滑。你用力拉動鐘繩，銅鐘低低地響了，聲音越過堤面散開。\\n\\n你可以：往前走／回頭\",\n   \"body_chars\": 53\n  },\n  {\n   \"role\": \"user\",\n   \"content\": \"#c2 我問明天會不會起霧\"\n  },\n  {\n   \"role\": \"assistant\",\n   \"content\": \"午後的日頭曬得石板發燙，幾隻海鷗停在桅杆上不肯飛走。說起老家的銀杏，風把話吹散了一半。\\n\\n老船家：「說起老家的銀杏？我記得。」\\n\\n你可以：往前走／回頭\",\n   \"body_chars\": 63\n  }\n ],\n \"planner_history\": [\n  {\n   \"role\": \"user\",\n   \"content\": \"#c1 我說老家的銀杏樹\"\n  },\n  {\n   \"role\": \"assistant\",\n   \"content\": \"{\\\"player_intent\\\": \\\"說起老家的銀杏的打算\\\", \\\"beat\\\": \\\"說起老家的銀杏的打算\\\", \\\"progress\\\": \\\"推進劇情\\\", \\\"on_stage\\\": [\\\"老船家\\\"], \\\"set_flags\\\": []}\"\n  },\n  {\n   \"role\": \"user\",\n   \"content\": \"#bell 我敲鐘\"\n  },\n  {\n   \"role\": \"assistant\",\n   \"content\": \"{\\\"player_intent\\\": \\\"敲響港邊那座久沒響過的銅鐘\\\", \\\"beat\\\": \\\"敲響港邊那座久沒響過的銅鐘\\\", \\\"progress\\\": \\\"推進劇情\\\", \\\"on_stage\\\": [], \\\"set_flags\\\": [\\\"harbor_bell_rung\\\"]}\"\n  },\n  {\n   \"role\": \"user\",\n   \"content\": \"#c2 我問明天會不會起霧\"\n  },\n  {\n   \"role\": \"assistant\",\n   \"content\": \"{\\\"player_intent\\\": \\\"問明天的天氣的打算\\\", \\\"beat\\\": \\\"問明天的天氣的打算\\\", \\\"progress\\\": \\\"推進劇情\\\", \\\"on_stage\\\": [\\\"老船家\\\"], \\\"set_flags\\\": []}\"\n  }\n ],\n \"planner_recent\": \"問明天的天氣的打算 問明天的天氣的打算\",\n \"last_outcome\": {\n  \"成立旗標\": [],\n  \"實際在場\": [\n   \"老船家\"\n  ]\n },\n \"last_replies\": {\n  \"zone-a\": \"午後的日頭曬得石板發燙，幾隻海鷗停在桅杆上不肯飛走。說起老家的銀杏，風把話吹散了一半。\\n\\n老船家：「說起老家的銀杏？我記得。」\\n\\n你可以：往前走／回頭\"\n },\n \"zones\": {\n  \"zone-a\": {\n   \"consolidated_day\": 2\n  }\n },\n \"previous\": {\n  \"schema\": \"the-seed/player-save/v1\",\n  \"player_id\": \"p_e0aac7ffc2cb50662482\",\n  \"name\": \"小滿\",\n  \"zone\": \"zone-a\",\n  \"personal_flags\": {},\n  \"shared_flags\": [],\n  \"turns\": 2,\n  \"cursor\": 12,\n  \"world_version\": 3,\n  \"commit\": \"c3889a92c615366809305a51265951eb\",\n  \"history\": [\n   {\n    \"role\": \"user\",\n    \"content\": \"#c1 我說老家的銀杏樹\"\n   },\n   {\n    \"role\": \"assistant\",\n    \"content\": \"一艘補過三次的舊船靠了岸，船頭的漆已經剝落大半。說起老家的銀杏，風把話吹散了一半。\\n\\n老船家：「說起老家的銀杏？我記得。」\\n\\n你可以：往前走／回頭\",\n    \"body_chars\": 61\n   },\n   {\n    \"role\": \"user\",\n    \"content\": \"#bell 我敲鐘\"\n   },\n   {\n    \"role\": \"assistant\",\n    \"content\": \"清晨的霧還沒散，碼頭邊的繩索結著一層細鹽，踩上去有點滑。你用力拉動鐘繩，銅鐘低低地響了，聲音越過堤面散開。\\n\\n你可以：往前走／回頭\",\n    \"body_chars\": 53\n   }\n  ],\n  \"planner_history\": [\n   {\n    \"role\": \"user\",\n    \"content\": \"#c1 我說老家的銀杏樹\"\n   },\n   {\n    \"role\": \"assistant\",\n    \"content\": \"{\\\"player_intent\\\": \\\"說起老家的銀杏的打算\\\", \\\"beat\\\": \\\"說起老家的銀杏的打算\\\", \\\"progress\\\": \\\"推進劇情\\\", \\\"on_stage\\\": [\\\"老船家\\\"], \\\"set_flags\\\": []}\"\n   },\n   {\n    \"role\": \"user\",\n    \"content\": \"#bell 我敲鐘\"\n   },\n   {\n    \"role\": \"assistant\",\n    \"content\": \"{\\\"player_intent\\\": \\\"敲響港邊那座久沒響過的銅鐘\\\", \\\"beat\\\": \\\"敲響港邊那座久沒響過的銅鐘\\\", \\\"progress\\\": \\\"推進劇情\\\", \\\"on_stage\\\": [], \\\"set_flags\\\": [\\\"harbor_bell_rung\\\"]}\"\n   }\n  ],\n  \"planner_recent\": \"敲響港邊那座久沒響過的銅鐘 敲響港邊那座久沒響過的銅鐘\",\n  \"last_outcome\": {\n   \"成立旗標\": [\n    \"harbor_bell_rung\"\n   ],\n   \"實際在場\": []\n  },\n  \"last_replies\": {\n   \"zone-a\": \"清晨的霧還沒散，碼頭邊的繩索結著一層細鹽，踩上去有點滑。你用力拉動鐘繩，銅鐘低低地響了，聲音越過堤面散開。\\n\\n你可以：往前走／回頭\"\n  },\n  \"zones\": {\n   \"zone-a\": {\n    \"consolidated_day\": 1\n   }\n  },\n  \"previous\": null\n }\n}\n",
+  "play/world/players/p_e9451bd1872574242621.json": "{\n \"schema\": \"the-seed/player-save/v1\",\n \"player_id\": \"p_e9451bd1872574242621\",\n \"name\": \"北辰\",\n \"zone\": \"zone-b\",\n \"personal_flags\": {},\n \"shared_flags\": [],\n \"turns\": 2,\n \"cursor\": 19,\n \"world_version\": 4,\n \"commit\": \"bc74f6a2e4d737e4a495a64bd41fc89e\",\n \"history\": [\n  {\n   \"role\": \"user\",\n   \"content\": \"#h1 我坐在石頭旁\"\n  },\n  {\n   \"role\": \"assistant\",\n   \"content\": \"一艘補過三次的舊船靠了岸，船頭的漆已經剝落大半。在潮時石旁坐下，風把話吹散了一半。\\n\\n你可以：往前走／回頭\",\n   \"body_chars\": 41\n  }\n ],\n \"planner_history\": [],\n \"planner_recent\": \"\",\n \"last_outcome\": null,\n \"last_replies\": {\n  \"zone-a\": \"退潮後的灘地露出一片黑石，螃蟹在石縫間橫著走。聊到昨夜的霧，風把話吹散了一半。\\n\\n老船家：「聊到昨夜的霧？我記得。」\\n\\n你可以：往前走／回頭\",\n  \"zone-b\": \"一艘補過三次的舊船靠了岸，船頭的漆已經剝落大半。在潮時石旁坐下，風把話吹散了一半。\\n\\n你可以：往前走／回頭\"\n },\n \"zones\": {\n  \"zone-a\": {\n   \"consolidated_day\": 2\n  },\n  \"zone-b\": {\n   \"consolidated_day\": 2\n  }\n },\n \"previous\": {\n  \"schema\": \"the-seed/player-save/v1\",\n  \"player_id\": \"p_e9451bd1872574242621\",\n  \"name\": \"北辰\",\n  \"zone\": \"zone-b\",\n  \"personal_flags\": {},\n  \"shared_flags\": [],\n  \"turns\": 1,\n  \"cursor\": 17,\n  \"world_version\": 4,\n  \"commit\": \"1010ccead343fa73190bd0e304d673f8\",\n  \"history\": [],\n  \"planner_history\": [],\n  \"planner_recent\": \"\",\n  \"last_outcome\": null,\n  \"last_replies\": {\n   \"zone-a\": \"退潮後的灘地露出一片黑石，螃蟹在石縫間橫著走。聊到昨夜的霧，風把話吹散了一半。\\n\\n老船家：「聊到昨夜的霧？我記得。」\\n\\n你可以：往前走／回頭\"\n  },\n  \"zones\": {\n   \"zone-a\": {\n    \"consolidated_day\": 2\n   }\n  },\n  \"previous\": null\n }\n}\n",
+  "play/world/world.json": "{\n \"schema\": \"the-seed/world-save/v1\",\n \"world_id\": \"shared-harbors-example\",\n \"pack\": {\n  \"files\": {\n   \"world-pack.yaml\": \"sha256:41904f86c6da30862be19a66af1afb0c1aa0dd0f896f2e9986173c26be82dd12\",\n   \"zones/zone-a/README.md\": \"sha256:1ddfdce53fa1efd8957662c184dc351bd5060f962357a2bcf40e79e347d39806\",\n   \"zones/zone-a/environment.yaml\": \"sha256:7fe9dbba363b75dde16c33c406ba896e571a0826c91ed4671230704691ecd154\",\n   \"zones/zone-a/npcs/npc-harbor-keeper.md\": \"sha256:04064bdf6b3a0a287d7b486dde92908ffff69825094be59f7140658c30c40939\",\n   \"zones/zone-a/personas/npc-harbor-keeper.md\": \"sha256:ffecd0a5fa7ba676ed2ec9df7d7be008ce0f0559c7db2fc70ed7f9d7200a4b79\",\n   \"zones/zone-a/quests/quest-lighthouse.md\": \"sha256:0363880672bb009425515cb18d4e4c251ce3ca2d85ab73da7dd4b5303dd39fbc\",\n   \"zones/zone-b/README.md\": \"sha256:06d6cbb8c5ce4a3470fa38be1cb9817822da6fb18ace48135f04b9215017b611\",\n   \"zones/zone-b/environment.yaml\": \"sha256:7ea78cde05b5f36a99cf5840ad0905ea369e1a59614606c494faaa3b9db9c8fa\",\n   \"zones/zone-b/quests/quest-tide.md\": \"sha256:c644ec00fd46ed6c9e41f7130d02d45d67c623dfc5e747ad71fe63b8752a580c\"\n  }\n },\n \"version\": 4,\n \"turn\": 14,\n \"minute\": 2940,\n \"seed\": 0,\n \"shared_flags\": [\n  \"zone-a/relic_found\"\n ],\n \"zones\": {\n  \"zone-a\": {\n   \"world_flags\": [\n    \"harbor_bell_rung\",\n    \"relic_found\"\n   ]\n  },\n  \"zone-b\": {\n   \"world_flags\": []\n  }\n },\n \"commits\": {\n  \"p_1276c8854777e51d9bd5\": \"12b4b55a9fa7f85c971462abc35c00e7\",\n  \"p_30ddb1602ea0064ae5ef\": \"4f7158907b041bd16cad444b92eb4806\",\n  \"p_65387ce4f38fd8965b10\": \"b11b647b18ddc0220909bbee1781594c\",\n  \"p_7e32466834195dba61be\": \"32a36cc7b7f010853ee38d291a2f3aaa\",\n  \"p_b0c4b7158f2c559f9953\": \"3beb6ed3d6280b4043d77e8d75523b83\",\n  \"p_e0aac7ffc2cb50662482\": \"c334323a6fa74836c1c2da9f3fe7668d\",\n  \"p_e9451bd1872574242621\": \"1010ccead343fa73190bd0e304d673f8\"\n },\n \"events\": [\n  {\n   \"seq\": 1,\n   \"minute\": 0,\n   \"turn\": 1,\n   \"audience\": \"player:p_1276c8854777e51d9bd5\",\n   \"kind\": \"turn\",\n   \"text\": \"玩家在 石燈港 行動\",\n   \"zone\": \"zone-a\",\n   \"actor\": \"p_1276c8854777e51d9bd5\"\n  },\n  {\n   \"seq\": 2,\n   \"minute\": 0,\n   \"turn\": 2,\n   \"audience\": \"player:p_1276c8854777e51d9bd5\",\n   \"kind\": \"turn\",\n   \"text\": \"玩家在 石燈港 行動\",\n   \"zone\": \"zone-a\",\n   \"actor\": \"p_1276c8854777e51d9bd5\"\n  },\n  {\n   \"seq\": 3,\n   \"minute\": 0,\n   \"turn\": 2,\n   \"audience\": \"player:p_1276c8854777e51d9bd5\",\n   \"kind\": \"flag\",\n   \"text\": \"玩家在 石燈港 使旗標 lantern_lit 成立\",\n   \"zone\": \"zone-a\",\n   \"actor\": \"p_1276c8854777e51d9bd5\"\n  },\n  {\n   \"seq\": 4,\n   \"minute\": 1500,\n   \"turn\": 3,\n   \"audience\": \"player:p_1276c8854777e51d9bd5\",\n   \"kind\": \"turn\",\n   \"text\": \"玩家在 石燈港 行動\",\n   \"zone\": \"zone-a\",\n   \"actor\": \"p_1276c8854777e51d9bd5\"\n  },\n  {\n   \"seq\": 5,\n   \"minute\": 1500,\n   \"turn\": 4,\n   \"audience\": \"player:p_1276c8854777e51d9bd5\",\n   \"kind\": \"turn\",\n   \"text\": \"玩家在 石燈港 行動\",\n   \"zone\": \"zone-a\",\n   \"actor\": \"p_1276c8854777e51d9bd5\"\n  },\n  {\n   \"seq\": 6,\n   \"minute\": 1500,\n   \"turn\": 4,\n   \"audience\": \"world\",\n   \"kind\": \"flag\",\n   \"text\": \"一位玩家在 石燈港 使世界旗標 relic_found 成立\"\n  },\n  {\n   \"seq\": 7,\n   \"minute\": 1500,\n   \"turn\": 5,\n   \"audience\": \"player:p_1276c8854777e51d9bd5\",\n   \"kind\": \"turn\",\n   \"text\": \"玩家在 望潮集 行動\",\n   \"zone\": \"zone-b\",\n   \"actor\": \"p_1276c8854777e51d9bd5\"\n  },\n  {\n   \"seq\": 8,\n   \"minute\": 1500,\n   \"turn\": 6,\n   \"audience\": \"player:p_1276c8854777e51d9bd5\",\n   \"kind\": \"turn\",\n   \"text\": \"玩家在 望潮集 行動\",\n   \"zone\": \"zone-b\",\n   \"actor\": \"p_1276c8854777e51d9bd5\"\n  },\n  {\n   \"seq\": 9,\n   \"minute\": 1500,\n   \"turn\": 6,\n   \"audience\": \"player:p_1276c8854777e51d9bd5\",\n   \"kind\": \"flag\",\n   \"text\": \"玩家在 望潮集 使旗標 tide_message_delivered 成立\",\n   \"zone\": \"zone-b\",\n   \"actor\": \"p_1276c8854777e51d9bd5\"\n  },\n  {\n   \"seq\": 10,\n   \"minute\": 1500,\n   \"turn\": 7,\n   \"audience\": \"player:p_e0aac7ffc2cb50662482\",\n   \"kind\": \"turn\",\n   \"text\": \"玩家在 石燈港 行動\",\n   \"zone\": \"zone-a\",\n   \"actor\": \"p_e0aac7ffc2cb50662482\"\n  },\n  {\n   \"seq\": 11,\n   \"minute\": 1500,\n   \"turn\": 8,\n   \"audience\": \"player:p_e0aac7ffc2cb50662482\",\n   \"kind\": \"turn\",\n   \"text\": \"玩家在 石燈港 行動\",\n   \"zone\": \"zone-a\",\n   \"actor\": \"p_e0aac7ffc2cb50662482\"\n  },\n  {\n   \"seq\": 12,\n   \"minute\": 1500,\n   \"turn\": 8,\n   \"audience\": \"world\",\n   \"kind\": \"flag\",\n   \"text\": \"一位玩家在 石燈港 使世界旗標 harbor_bell_rung 成立\"\n  },\n  {\n   \"seq\": 13,\n   \"minute\": 2940,\n   \"turn\": 9,\n   \"audience\": \"player:p_e0aac7ffc2cb50662482\",\n   \"kind\": \"turn\",\n   \"text\": \"玩家在 石燈港 行動\",\n   \"zone\": \"zone-a\",\n   \"actor\": \"p_e0aac7ffc2cb50662482\"\n  },\n  {\n   \"seq\": 14,\n   \"minute\": 2940,\n   \"turn\": 10,\n   \"audience\": \"player:p_b0c4b7158f2c559f9953\",\n   \"kind\": \"turn\",\n   \"text\": \"玩家在 石燈港 行動\",\n   \"zone\": \"zone-a\",\n   \"actor\": \"p_b0c4b7158f2c559f9953\"\n  },\n  {\n   \"seq\": 15,\n   \"minute\": 2940,\n   \"turn\": 11,\n   \"audience\": \"player:p_30ddb1602ea0064ae5ef\",\n   \"kind\": \"turn\",\n   \"text\": \"玩家在 石燈港 行動\",\n   \"zone\": \"zone-a\",\n   \"actor\": \"p_30ddb1602ea0064ae5ef\"\n  },\n  {\n   \"seq\": 16,\n   \"minute\": 2940,\n   \"turn\": 12,\n   \"audience\": \"player:p_7e32466834195dba61be\",\n   \"kind\": \"turn\",\n   \"text\": \"玩家在 石燈港 行動\",\n   \"zone\": \"zone-a\",\n   \"actor\": \"p_7e32466834195dba61be\"\n  },\n  {\n   \"seq\": 17,\n   \"minute\": 2940,\n   \"turn\": 13,\n   \"audience\": \"player:p_e9451bd1872574242621\",\n   \"kind\": \"turn\",\n   \"text\": \"玩家在 石燈港 行動\",\n   \"zone\": \"zone-a\",\n   \"actor\": \"p_e9451bd1872574242621\"\n  },\n  {\n   \"seq\": 18,\n   \"minute\": 2940,\n   \"turn\": 14,\n   \"audience\": \"player:p_65387ce4f38fd8965b10\",\n   \"kind\": \"turn\",\n   \"text\": \"玩家在 石燈港 行動\",\n   \"zone\": \"zone-a\",\n   \"actor\": \"p_65387ce4f38fd8965b10\"\n  }\n ]\n}\n"
+ },
+ "seen": {
+  "1001": {
+   "me": {
+    "player_id": "p_1276c8854777e51d9bd5",
+    "character": {
+     "name": "阿石",
+     "appearance": ""
+    },
+    "location": {
+     "zone": "zone-a",
+     "label": "石燈港"
+    },
+    "quests": [],
+    "flags": [
+     {
+      "id": "lantern_lit",
+      "zone": "zone-a"
+     },
+     {
+      "id": "tide_message_delivered",
+      "zone": "zone-b"
+     }
+    ],
+    "state_version": 8,
+    "active_turn": null,
+    "opening": {
+     "zone_name": "石燈港",
+     "intro": "港口的舊燈塔旁有一座半埋在石階下的工具間，裡面放著一只記著潮時刻度的銅盤。",
+     "quests": [
+      "燈塔下的銅盤"
+     ],
+     "suggestions": [
+      "打聽「燈塔下的銅盤」的事",
+      "四處看看",
+      "找附近的人說說話"
+     ]
+    },
+    "travel": {
+     "current": "zone-a",
+     "destinations": [
+      {
+       "zone_id": "zone-b",
+       "name": "望潮集",
+       "visited": true
+      }
+     ]
+    }
+   },
+   "turns": [
+    {
+     "seq": 6,
+     "status": "committed",
+     "action": "#deliver 我對上銅盤",
+     "narration": "市集的鼓聲隔著兩條街傳來，有人在吆喝今天的漁獲。銅盤上的刻痕和石上的記號一條一條對上了。\n\n你可以：往前走／回頭",
+     "state": {
+      "state_version": 7,
+      "location": {
+       "zone": "zone-b",
+       "label": "望潮集"
+      },
+      "quests": [],
+      "flags": [
+       {
+        "id": "lantern_lit",
+        "zone": "zone-a"
+       },
+       {
+        "id": "tide_message_delivered",
+        "zone": "zone-b"
+       }
+      ]
+     },
+     "error": null
+    },
+    {
+     "seq": 5,
+     "status": "committed",
+     "action": "#b1 我看石頭",
+     "narration": "退潮後的灘地露出一片黑石，螃蟹在石縫間橫著走。看著潮時石上的刻痕，風把話吹散了一半。\n\n你可以：往前走／回頭",
+     "state": {
+      "state_version": 6,
+      "location": {
+       "zone": "zone-b",
+       "label": "望潮集"
+      },
+      "quests": [],
+      "flags": [
+       {
+        "id": "lantern_lit",
+        "zone": "zone-a"
+       }
+      ]
+     },
+     "error": null
+    },
+    {
+     "seq": 4,
+     "status": "committed",
+     "action": "#relic 我找銅盤",
+     "narration": "雨點打在帆布上噼啪作響，屋簷下站著兩個賣貝殼的孩子。落灰的木箱裡躺著一只銅盤，邊緣刻著潮時的記號。\n\n你可以：往前走／回頭",
+     "state": {
+      "state_version": 4,
+      "location": {
+       "zone": "zone-a",
+       "label": "石燈港"
+      },
+      "quests": [],
+      "flags": [
+       {
+        "id": "lantern_lit",
+        "zone": "zone-a"
+       }
+      ]
+     },
+     "error": null
+    },
+    {
+     "seq": 3,
+     "status": "committed",
+     "action": "#a2 我問燈塔的銅盤",
+     "narration": "夜裡的潮聲比白天沉，遠處燈塔的光一圈一圈掃過水面。說起鑰匙藏在第三塊石板下，風把話吹散了一半。\n\n老船家：「說起鑰匙藏在第三塊石板下？我記得。」\n\n你可以：往前走／回頭",
+     "state": {
+      "state_version": 3,
+      "location": {
+       "zone": "zone-a",
+       "label": "石燈港"
+      },
+      "quests": [],
+      "flags": [
+       {
+        "id": "lantern_lit",
+        "zone": "zone-a"
+       }
+      ]
+     },
+     "error": null
+    },
+    {
+     "seq": 2,
+     "status": "committed",
+     "action": "#lit 我點燈",
+     "narration": "傍晚的風從北邊吹來，帶著魚市收攤後的腥味和柴煙。燈籠亮起，暖光落在石階上。\n\n你可以：往前走／回頭",
+     "state": {
+      "state_version": 2,
+      "location": {
+       "zone": "zone-a",
+       "label": "石燈港"
+      },
+      "quests": [],
+      "flags": [
+       {
+        "id": "lantern_lit",
+        "zone": "zone-a"
+       }
+      ]
+     },
+     "error": null
+    },
+    {
+     "seq": 1,
+     "status": "committed",
+     "action": "#a1 我告訴船家：鑰匙藏在第三塊石板下",
+     "narration": "午後的日頭曬得石板發燙，幾隻海鷗停在桅杆上不肯飛走。說起鑰匙藏在第三塊石板下，風把話吹散了一半。\n\n老船家：「說起鑰匙藏在第三塊石板下？我記得。」\n\n你可以：往前走／回頭",
+     "state": {
+      "state_version": 1,
+      "location": {
+       "zone": "zone-a",
+       "label": "石燈港"
+      },
+      "quests": [],
+      "flags": []
+     },
+     "error": null
+    }
+   ],
+   "next": {
+    "turn_plan": [],
+    "turn": []
+   }
+  },
+  "1002": {
+   "me": {
+    "player_id": "p_e0aac7ffc2cb50662482",
+    "character": {
+     "name": "小滿",
+     "appearance": ""
+    },
+    "location": {
+     "zone": "zone-a",
+     "label": "石燈港"
+    },
+    "quests": [],
+    "flags": [],
+    "state_version": 3,
+    "active_turn": null,
+    "opening": null,
+    "travel": {
+     "current": "zone-a",
+     "destinations": [
+      {
+       "zone_id": "zone-b",
+       "name": "望潮集",
+       "visited": false
+      }
+     ]
+    }
+   },
+   "turns": [
+    {
+     "seq": 3,
+     "status": "committed",
+     "action": "#c2 我問明天會不會起霧",
+     "narration": "午後的日頭曬得石板發燙，幾隻海鷗停在桅杆上不肯飛走。說起老家的銀杏，風把話吹散了一半。\n\n老船家：「說起老家的銀杏？我記得。」\n\n你可以：往前走／回頭",
+     "state": {
+      "state_version": 3,
+      "location": {
+       "zone": "zone-a",
+       "label": "石燈港"
+      },
+      "quests": [],
+      "flags": []
+     },
+     "error": null
+    },
+    {
+     "seq": 2,
+     "status": "committed",
+     "action": "#bell 我敲鐘",
+     "narration": "清晨的霧還沒散，碼頭邊的繩索結著一層細鹽，踩上去有點滑。你用力拉動鐘繩，銅鐘低低地響了，聲音越過堤面散開。\n\n你可以：往前走／回頭",
+     "state": {
+      "state_version": 2,
+      "location": {
+       "zone": "zone-a",
+       "label": "石燈港"
+      },
+      "quests": [],
+      "flags": []
+     },
+     "error": null
+    },
+    {
+     "seq": 1,
+     "status": "committed",
+     "action": "#c1 我說老家的銀杏樹",
+     "narration": "一艘補過三次的舊船靠了岸，船頭的漆已經剝落大半。說起老家的銀杏，風把話吹散了一半。\n\n老船家：「說起老家的銀杏？我記得。」\n\n你可以：往前走／回頭",
+     "state": {
+      "state_version": 1,
+      "location": {
+       "zone": "zone-a",
+       "label": "石燈港"
+      },
+      "quests": [],
+      "flags": []
+     },
+     "error": null
+    }
+   ],
+   "next": {
+    "turn_plan": [
+     {
+      "role": "user",
+      "content": "#c1 我說老家的銀杏樹"
+     },
+     {
+      "role": "assistant",
+      "content": "{\"player_intent\": \"說起老家的銀杏的打算\", \"beat\": \"說起老家的銀杏的打算\", \"progress\": \"推進劇情\", \"on_stage\": [\"老船家\"], \"set_flags\": []}"
+     },
+     {
+      "role": "user",
+      "content": "#bell 我敲鐘"
+     },
+     {
+      "role": "assistant",
+      "content": "{\"player_intent\": \"敲響港邊那座久沒響過的銅鐘\", \"beat\": \"敲響港邊那座久沒響過的銅鐘\", \"progress\": \"推進劇情\", \"on_stage\": [], \"set_flags\": [\"harbor_bell_rung\"]}"
+     },
+     {
+      "role": "user",
+      "content": "#c2 我問明天會不會起霧"
+     },
+     {
+      "role": "assistant",
+      "content": "{\"player_intent\": \"問明天的天氣的打算\", \"beat\": \"問明天的天氣的打算\", \"progress\": \"推進劇情\", \"on_stage\": [\"老船家\"], \"set_flags\": []}"
+     }
+    ],
+    "turn": [
+     {
+      "role": "user",
+      "content": "#c1 我說老家的銀杏樹"
+     },
+     {
+      "role": "assistant",
+      "content": "一艘補過三次的舊船靠了岸，船頭的漆已經剝落大半。說起老家的銀杏，風把話吹散了一半。\n\n老船家：「說起老家的銀杏？我記得。」\n\n你可以：往前走／回頭"
+     },
+     {
+      "role": "user",
+      "content": "#bell 我敲鐘"
+     },
+     {
+      "role": "assistant",
+      "content": "清晨的霧還沒散，碼頭邊的繩索結著一層細鹽，踩上去有點滑。你用力拉動鐘繩，銅鐘低低地響了，聲音越過堤面散開。\n\n你可以：往前走／回頭"
+     },
+     {
+      "role": "user",
+      "content": "#c2 我問明天會不會起霧"
+     },
+     {
+      "role": "assistant",
+      "content": "午後的日頭曬得石板發燙，幾隻海鷗停在桅杆上不肯飛走。說起老家的銀杏，風把話吹散了一半。\n\n老船家：「說起老家的銀杏？我記得。」\n\n你可以：往前走／回頭"
+     }
+    ]
+   }
+  },
+  "1003": {
+   "me": {
+    "player_id": "p_086bc641770803d7d2ba",
+    "character": {
+     "name": "青禾",
+     "appearance": ""
+    },
+    "location": {
+     "zone": "zone-a",
+     "label": "石燈港"
+    },
+    "quests": [],
+    "flags": [],
+    "state_version": 0,
+    "active_turn": null,
+    "opening": {
+     "zone_name": "石燈港",
+     "intro": "港口的舊燈塔旁有一座半埋在石階下的工具間，裡面放著一只記著潮時刻度的銅盤。",
+     "quests": [
+      "燈塔下的銅盤"
+     ],
+     "suggestions": [
+      "打聽「燈塔下的銅盤」的事",
+      "四處看看",
+      "找附近的人說說話"
+     ]
+    },
+    "travel": {
+     "current": "zone-a",
+     "destinations": [
+      {
+       "zone_id": "zone-b",
+       "name": "望潮集",
+       "visited": false
+      }
+     ]
+    }
+   },
+   "turns": [],
+   "next": {
+    "turn_plan": [],
+    "turn": []
+   }
+  },
+  "1004": {
+   "me": {
+    "player_id": "p_b0c4b7158f2c559f9953",
+    "character": {
+     "name": "阿岳",
+     "appearance": ""
+    },
+    "location": {
+     "zone": "zone-b",
+     "label": "望潮集"
+    },
+    "quests": [],
+    "flags": [],
+    "state_version": 2,
+    "active_turn": null,
+    "opening": {
+     "zone_name": "望潮集",
+     "intro": "隔著海峽的市集不大，攤位沿著石堤排開；這裡的人只認潮時，不認人。",
+     "quests": [
+      "潮時石的刻痕"
+     ],
+     "suggestions": [
+      "打聽「潮時石的刻痕」的事",
+      "四處看看",
+      "找附近的人說說話"
+     ]
+    },
+    "travel": {
+     "current": "zone-b",
+     "destinations": [
+      {
+       "zone_id": "zone-a",
+       "name": "石燈港",
+       "visited": true
+      }
+     ]
+    }
+   },
+   "turns": [
+    {
+     "seq": 1,
+     "status": "committed",
+     "action": "#a3 我聊昨夜的霧",
+     "narration": "傍晚的風從北邊吹來，帶著魚市收攤後的腥味和柴煙。聊到昨夜的霧，風把話吹散了一半。\n\n老船家：「聊到昨夜的霧？我記得。」\n\n你可以：往前走／回頭",
+     "state": {
+      "state_version": 1,
+      "location": {
+       "zone": "zone-a",
+       "label": "石燈港"
+      },
+      "quests": [],
+      "flags": []
+     },
+     "error": null
+    }
+   ],
+   "next": {
+    "turn_plan": [],
+    "turn": []
+   }
+  },
+  "1005": {
+   "me": {
+    "player_id": "p_30ddb1602ea0064ae5ef",
+    "character": {
+     "name": "白鷺",
+     "appearance": ""
+    },
+    "location": {
+     "zone": "zone-a",
+     "label": "石燈港"
+    },
+    "quests": [],
+    "flags": [],
+    "state_version": 1,
+    "active_turn": null,
+    "opening": null,
+    "travel": {
+     "current": "zone-a",
+     "destinations": [
+      {
+       "zone_id": "zone-b",
+       "name": "望潮集",
+       "visited": false
+      }
+     ]
+    }
+   },
+   "turns": [
+    {
+     "seq": 1,
+     "status": "committed",
+     "action": "#a3 我也聊昨夜的霧",
+     "narration": "夜裡的潮聲比白天沉，遠處燈塔的光一圈一圈掃過水面。聊到昨夜的霧，風把話吹散了一半。\n\n老船家：「聊到昨夜的霧？我記得。」\n\n你可以：往前走／回頭",
+     "state": {
+      "state_version": 1,
+      "location": {
+       "zone": "zone-a",
+       "label": "石燈港"
+      },
+      "quests": [],
+      "flags": []
+     },
+     "error": null
+    }
+   ],
+   "next": {
+    "turn_plan": [
+     {
+      "role": "user",
+      "content": "#a3 我也聊昨夜的霧"
+     },
+     {
+      "role": "assistant",
+      "content": "{\"player_intent\": \"聊到昨夜的霧的打算\", \"beat\": \"聊到昨夜的霧的打算\", \"progress\": \"推進劇情\", \"on_stage\": [\"老船家\"], \"set_flags\": []}"
+     }
+    ],
+    "turn": [
+     {
+      "role": "user",
+      "content": "#a3 我也聊昨夜的霧"
+     },
+     {
+      "role": "assistant",
+      "content": "夜裡的潮聲比白天沉，遠處燈塔的光一圈一圈掃過水面。聊到昨夜的霧，風把話吹散了一半。\n\n老船家：「聊到昨夜的霧？我記得。」\n\n你可以：往前走／回頭"
+     }
+    ]
+   }
+  },
+  "1006": {
+   "me": {
+    "player_id": "p_7e32466834195dba61be",
+    "character": {
+     "name": "老柯",
+     "appearance": ""
+    },
+    "location": {
+     "zone": "zone-b",
+     "label": "望潮集"
+    },
+    "quests": [],
+    "flags": [],
+    "state_version": 2,
+    "active_turn": null,
+    "opening": {
+     "zone_name": "望潮集",
+     "intro": "隔著海峽的市集不大，攤位沿著石堤排開；這裡的人只認潮時，不認人。",
+     "quests": [
+      "潮時石的刻痕"
+     ],
+     "suggestions": [
+      "打聽「潮時石的刻痕」的事",
+      "四處看看",
+      "找附近的人說說話"
+     ]
+    },
+    "travel": {
+     "current": "zone-b",
+     "destinations": [
+      {
+       "zone_id": "zone-a",
+       "name": "石燈港",
+       "visited": true
+      }
+     ]
+    }
+   },
+   "turns": [
+    {
+     "seq": 1,
+     "status": "committed",
+     "action": "#a3 我聽人聊昨夜的霧",
+     "narration": "雨點打在帆布上噼啪作響，屋簷下站著兩個賣貝殼的孩子。聊到昨夜的霧，風把話吹散了一半。\n\n老船家：「聊到昨夜的霧？我記得。」\n\n你可以：往前走／回頭",
+     "state": {
+      "state_version": 1,
+      "location": {
+       "zone": "zone-a",
+       "label": "石燈港"
+      },
+      "quests": [],
+      "flags": []
+     },
+     "error": null
+    }
+   ],
+   "next": {
+    "turn_plan": [],
+    "turn": []
+   }
+  },
+  "1007": {
+   "me": {
+    "player_id": "p_65387ce4f38fd8965b10",
+    "character": {
+     "name": "南星",
+     "appearance": ""
+    },
+    "location": {
+     "zone": "zone-a",
+     "label": "石燈港"
+    },
+    "quests": [],
+    "flags": [],
+    "state_version": 1,
+    "active_turn": null,
+    "opening": null,
+    "travel": {
+     "current": "zone-a",
+     "destinations": [
+      {
+       "zone_id": "zone-b",
+       "name": "望潮集",
+       "visited": false
+      }
+     ]
+    }
+   },
+   "turns": [
+    {
+     "seq": 1,
+     "status": "committed",
+     "action": "#g1 我第一次開口",
+     "narration": "市集的鼓聲隔著兩條街傳來，有人在吆喝今天的漁獲。第一次和船家說話，風把話吹散了一半。\n\n老船家：「第一次和船家說話？我記得。」\n\n你可以：往前走／回頭",
+     "state": {
+      "state_version": 1,
+      "location": {
+       "zone": "zone-a",
+       "label": "石燈港"
+      },
+      "quests": [],
+      "flags": []
+     },
+     "error": null
+    }
+   ],
+   "next": {
+    "turn_plan": [
+     {
+      "role": "user",
+      "content": "#g1 我第一次開口"
+     },
+     {
+      "role": "assistant",
+      "content": "{\"player_intent\": \"第一次和船家說話的打算\", \"beat\": \"第一次和船家說話的打算\", \"progress\": \"推進劇情\", \"on_stage\": [\"老船家\"], \"set_flags\": []}"
+     }
+    ],
+    "turn": [
+     {
+      "role": "user",
+      "content": "#g1 我第一次開口"
+     },
+     {
+      "role": "assistant",
+      "content": "市集的鼓聲隔著兩條街傳來，有人在吆喝今天的漁獲。第一次和船家說話，風把話吹散了一半。\n\n老船家：「第一次和船家說話？我記得。」\n\n你可以：往前走／回頭"
+     }
+    ]
+   }
+  },
+  "1008": {
+   "me": {
+    "player_id": "p_e9451bd1872574242621",
+    "character": {
+     "name": "北辰",
+     "appearance": ""
+    },
+    "location": {
+     "zone": "zone-b",
+     "label": "望潮集"
+    },
+    "quests": [],
+    "flags": [],
+    "state_version": 2,
+    "active_turn": null,
+    "opening": {
+     "zone_name": "望潮集",
+     "intro": "隔著海峽的市集不大，攤位沿著石堤排開；這裡的人只認潮時，不認人。",
+     "quests": [
+      "潮時石的刻痕"
+     ],
+     "suggestions": [
+      "打聽「潮時石的刻痕」的事",
+      "四處看看",
+      "找附近的人說說話"
+     ]
+    },
+    "travel": {
+     "current": "zone-b",
+     "destinations": [
+      {
+       "zone_id": "zone-a",
+       "name": "石燈港",
+       "visited": true
+      }
+     ]
+    }
+   },
+   "turns": [
+    {
+     "seq": 2,
+     "status": "voided",
+     "action": "#h1 我坐在石頭旁",
+     "narration": null,
+     "state": null,
+     "error": {
+      "code": "internal",
+      "message": "伺服器內部錯誤，回合已作廢，請重新送出。",
+      "request_id": "r_a104eb1edcee9138"
+     }
+    },
+    {
+     "seq": 1,
+     "status": "committed",
+     "action": "#a3 我第一次聊霧",
+     "narration": "退潮後的灘地露出一片黑石，螃蟹在石縫間橫著走。聊到昨夜的霧，風把話吹散了一半。\n\n老船家：「聊到昨夜的霧？我記得。」\n\n你可以：往前走／回頭",
+     "state": {
+      "state_version": 1,
+      "location": {
+       "zone": "zone-a",
+       "label": "石燈港"
+      },
+      "quests": [],
+      "flags": []
+     },
+     "error": null
+    }
+   ],
+   "next": {
+    "turn_plan": [],
+    "turn": []
+   }
+  }
+ }
+}

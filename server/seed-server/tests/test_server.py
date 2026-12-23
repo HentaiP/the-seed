@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import http.client
 import io
+import itertools
 import json
 import os
 import shutil
@@ -1449,9 +1450,10 @@ class CheckServerTests(unittest.TestCase):
         outside.mkdir()
         (outside / "token").write_bytes(b"e" * 40)                # token-shaped: it would be sent, were it read
         cases = {}                                                  # label -> the token file given
+        places = (base / f"data-{n}" for n in itertools.count())    # each its own, one that could not be made too
 
         def case(label: str, make) -> None:
-            data = base / f"data-{len(cases)}"
+            data = next(places)
             (data / "secrets").mkdir(parents=True)
             try:
                 make(data / "secrets")

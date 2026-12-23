@@ -4,7 +4,14 @@
 #   powershell -ExecutionPolicy Bypass -File server\run_windows.ps1 ... -ProtectData   (first make Data yours alone)
 #   powershell -ExecutionPolicy Bypass -File server\run_windows.ps1 ... -Uid 1000 -Gid 1000   (the container's user)
 #   powershell -ExecutionPolicy Bypass -File server\run_windows.ps1 -Down              (stop and remove the container)
+#   powershell -ExecutionPolicy Bypass -File server\run_windows.ps1 ... -AfterRestore TIME | -AcceptPackChange
 #   (or SEED_PACKS, SEED_CONFIG, SEED_DATA; the parameters win)
+#
+# -AfterRestore TIME (a manual rollback: when the backup put back began, RFC 3339) and -AcceptPackChange (the world pack
+# changed since the world was saved) hand the server --after-restore and --accept-pack-change for this one start, through
+# compose.options.yaml; once the container is healthy, so that what they ask is done, it is started again without them: a
+# container left with one would carry it out once more at every restart. One that does not become healthy is left as it
+# is for its log to be read; when that is put right, give the same command again.
 #
 # Packs is the world-pack root (read only at /packs), Config a directory that may hold server.json (read only at
 # /config), Data the one writable directory (/data: the token, later the saves). Each is given as an absolute path on
@@ -37,7 +44,8 @@
 # junctions, 8.3 names and the trailing dots and spaces Windows drops all resolved), never as given, in its /c/...
 # form; a final path that holds a control character, that is not on a drive, or that holds a name ending with a dot
 # or a space (Windows and Docker Desktop read such a name differently), is refused. The image is built from this
-# checkout when it is not there yet (SEED_IMAGE names it), the container is published on 127.0.0.1:SEED_PORT
+# checkout when it is not there yet (SEED_IMAGE names it; the tag is the version: an update
+# to another version is built, one that is there is not built again), the container is published on 127.0.0.1:SEED_PORT
 # (default 8765; 1 to 65535 in ASCII digits
 # without a leading zero, anything else is refused before anything is looked at); once it is healthy the token's
 # fingerprint is printed with where to read the token itself, and otherwise where its log is, nothing of the token (it
@@ -49,6 +57,17 @@
 # secrets directory, is the script's failure, and nothing it leads to is read. -Down runs docker compose down --remove-orphans: it needs none of the three directories, which
 # may be gone.
 #
+# -Erasure (or SEED_ERASURE), when it is given, is the directory of the erasure log (play.erasure_log: the record of
+# every deletion and character reset, which must lie outside Data and its backups, RFC-0004 §2.5), mounted writable at
+# /erasure through compose.erasure.yaml, which the start then hands compose after compose.yaml; not given, nothing of
+# it is looked at and the start is what it is without it. It is checked as Data is: an existing directory given as an
+# absolute path on a drive without a .. component or a control character, listed with the other mounts when it is
+# missing or refused, handed on as its final path. It may neither lie inside Data nor hold it (the same directory
+# counts), nor overlap Packs or Config, compared by volume and file id as above. It must be a directory of its own (a
+# junction or a link there is refused), owned by you, SYSTEM or Administrators, and nobody else may read or change it:
+# one that lets anyone else in is refused with the icacls command that fixes it, and -ProtectData runs that command
+# (after Data's), only while it is the directory that was looked at, with the same care as for Data.
+#
 # Windows PowerShell 5.1 turns what a native command writes to stderr into error records once its output is redirected,
 # and under $ErrorActionPreference = "Stop" the first of them ends the script: docker writes its progress there, and "No
 # such image". So every native command runs through Invoke-Native or Get-NativeOutput, with "Continue" for that call
@@ -59,9 +78,12 @@ param(
     [string]$Packs = $env:SEED_PACKS,
     [string]$Config = $env:SEED_CONFIG,
     [string]$Data = $env:SEED_DATA,
+    [string]$Erasure = $env:SEED_ERASURE,
     [string]$Uid,
     [string]$Gid,
     [switch]$ProtectData,
+    [string]$AfterRestore,
+    [switch]$AcceptPackChange,
     [switch]$Down
 )
 $ErrorActionPreference = "Stop"
@@ -124,6 +146,7 @@ function Assert-Docker {
 
 if ($Down) {
     if ($ProtectData) { Stop-Script "-ProtectData is for starting; -Down only stops" }
+    if ($PSBoundParameters.ContainsKey("AfterRestore") -or $AcceptPackChange) { Stop-Script "-AfterRestore and -AcceptPackChange are for starting; -Down only stops" }
     Assert-Docker
     # compose reads the whole file, and its three mounts are required variables; down mounts nothing, so any absolute
     # path satisfies them (the directories may be gone by now)
@@ -137,6 +160,17 @@ if ($Down) {
     Write-Output "seed-server: stopped and removed (docker compose down)"
     exit 0
 }
+
+# The server's options for this one start. The time is held to the characters of an RFC 3339 one (it becomes a word of a
+# command); whether it is one, the server says.
+$Once = @()
+if ($PSBoundParameters.ContainsKey("AfterRestore")) {
+    if ($AfterRestore -cnotmatch '\A[0-9TtZz:.+-]+\z') {
+        Stop-Script "-AfterRestore needs the time the backup began (RFC 3339, as 2026-12-20T03:00:00Z); nothing was started"
+    }
+    $Once += "--after-restore $AfterRestore"
+}
+if ($AcceptPackChange) { $Once += "--accept-pack-change" }
 
 # The port the server is published on, 127.0.0.1:PORT: 1 to 65535 in ASCII digits without a leading zero, 8765 when
 # SEED_PORT is unset or empty. Anything else is refused before anything is looked at or changed: compose would refuse
@@ -171,7 +205,9 @@ $env:SEED_GID = $ids["SEED_GID"]
 
 $missing = @()
 $refused = @()
-foreach ($mount in @(@("packs", $Packs, "SEED_PACKS"), @("config", $Config, "SEED_CONFIG"), @("data", $Data, "SEED_DATA"))) {
+$mounts = @(@("packs", $Packs, "SEED_PACKS"), @("config", $Config, "SEED_CONFIG"), @("data", $Data, "SEED_DATA"))
+if ($Erasure) { $mounts += ,@("erasure", $Erasure, "SEED_ERASURE") }      # optional: only when it is given
+foreach ($mount in $mounts) {
     $label, $value, $variable = $mount
     if (-not $value) {
         $missing += "  ${label}: not given (-$label or $variable)"
@@ -291,7 +327,7 @@ function Resolve-Mount([string]$Path) {
 # Each mount as the final path of what it names (`Resolve-Mount`), and the identity chain of that path.
 $finals = @{}
 $chains = @{}
-foreach ($mount in @(@("packs", $Packs), @("config", $Config), @("data", $Data))) {
+foreach ($mount in $mounts) {
     $finals[$mount[0]] = Resolve-Mount (Resolve-Path -LiteralPath $mount[1]).ProviderPath
     $chains[$mount[0]] = Get-Chain $finals[$mount[0]]
 }
@@ -301,6 +337,21 @@ foreach ($mount in @(@("packs", $Packs), @("config", $Config))) {
     if (($chains["data"] -contains $chains[$label][0]) -or ($chains[$label] -contains $chains["data"][0])) {
         [Console]::Error.WriteLine("${Name}: the data directory $Data and the $label directory $value overlap: the writable mount may neither lie inside a read-only one nor hold one; nothing was started.")
         $overlap = $true
+    }
+}
+# The erasure log's directory is writable too, and it must lie outside Data and its backups (RFC-0004 §2.5): it may
+# neither lie inside Data nor hold it, nor lie inside a read-only mount or hold one, compared the same way.
+if ($Erasure) {
+    if (($chains["erasure"] -contains $chains["data"][0]) -or ($chains["data"] -contains $chains["erasure"][0])) {
+        [Console]::Error.WriteLine("${Name}: the erasure-log directory $Erasure and the data directory $Data overlap: the erasure log must lie outside the data directory and its backups, so neither may hold the other; nothing was started.")
+        $overlap = $true
+    }
+    foreach ($mount in @(@("packs", $Packs), @("config", $Config))) {
+        $label, $value = $mount
+        if (($chains["erasure"] -contains $chains[$label][0]) -or ($chains[$label] -contains $chains["erasure"][0])) {
+            [Console]::Error.WriteLine("${Name}: the erasure-log directory $Erasure and the $label directory $value overlap: a writable mount may neither lie inside a read-only one nor hold one; nothing was started.")
+            $overlap = $true
+        }
     }
 }
 if ($overlap) { exit 2 }
@@ -450,6 +501,66 @@ if ($known.Count -gt 0) {
     [Console]::Error.WriteLine("  Remove-Item -LiteralPath `"$SecretsPath`" -Recurse -Force")
     exit 2
 }
+
+# The erasure log's directory, when it is given, is held to what Data is, and looked at before anything is changed: a
+# directory of its own (a junction or a link there, or at the path as given, is refused: it could send the look, or the
+# repair, anywhere), still the one compared with the other mounts, owned by you, SYSTEM or Administrators, and nobody
+# else may read or change it (refused with the icacls command that fixes it, which -ProtectData runs after Data's).
+function Assert-ErasureItself {
+    foreach ($path in @($ErasureGiven, $ErasurePath)) {
+        $attributes = Get-Attributes $path
+        if ($null -ne $attributes -and ($attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+            Stop-Script "$path is a junction or a link (a reparse point): what it leads to is neither looked at nor changed. Give the erasure log's directory as a directory of its own; nothing was started"
+        }
+    }
+}
+
+function Assert-ErasureOwner {
+    try {
+        $owner = (Get-Acl -LiteralPath $ErasurePath).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    } catch {
+        Stop-Script "the owner of $ErasurePath cannot be read ($($_.Exception.GetType().Name)); nothing was started"
+    }
+    if ($Trusted -notcontains $owner) {
+        Stop-Script "$ErasurePath is owned by $(Get-AccountName $owner) ($owner), who can let anyone in whatever its access list says: make it yours (takeown /F `"$ErasurePath`") and run again; nothing was started"
+    }
+}
+
+function Get-ErasureExposure {
+    # $null when nobody else may read or change the erasure log's directory; otherwise who may, and the icacls
+    # arguments that make it yours alone (as Data's).
+    try {
+        $others = Get-Others $ErasurePath
+    } catch {
+        Stop-Script "the access list of $ErasurePath cannot be read ($($_.Exception.GetType().Name)); nothing was started"
+    }
+    if ($others.Count -eq 0) { return $null }
+    $removals = @($others | Where-Object { $_.Explicit } | ForEach-Object { "*$($_.Sid)" })
+    $arguments = @($ErasurePath, "/inheritance:r")
+    if ($removals.Count -gt 0) { $arguments += @("/remove:g") + $removals }
+    $arguments += @("/grant:r") + $Grants
+    return [pscustomobject]@{ Path = $ErasurePath; Others = $others; Arguments = $arguments }
+}
+
+$erasureExposed = $null
+if ($Erasure) {
+    $ErasureGiven = (Resolve-Path -LiteralPath $Erasure).ProviderPath
+    $ErasurePath = $finals["erasure"]
+    $ErasureInspected = Get-Identity $ErasurePath
+    Assert-ErasureItself
+    if (-not $ErasureInspected -or $ErasureInspected -ne $chains["erasure"][0]) {
+        Stop-Script "$ErasurePath changed after it was compared with the other mounts (it was $($chains["erasure"][0]), it is now $ErasureInspected); nothing was started"
+    }
+    Assert-ErasureOwner
+    $erasureExposed = Get-ErasureExposure
+    if ($null -ne $erasureExposed -and -not $ProtectData) {
+        $who = ($erasureExposed.Others | ForEach-Object { "$(Get-AccountName $_.Sid) ($($_.Sid))" }) -join ", "
+        [Console]::Error.WriteLine("${Name}: $ErasurePath lets others read or change it ($who), and the erasure log is kept there; nothing was started.")
+        [Console]::Error.WriteLine("Make it yours alone (you, SYSTEM and Administrators) with this one command, or run again with -ProtectData:")
+        [Console]::Error.WriteLine("  $(Format-Command $erasureExposed.Arguments)")
+        exit 2
+    }
+}
 if ($exposed.Count -gt 0) {               # only the data directory can be here now
     $exposedData = @($exposed | Where-Object { $_.Path -eq $DataPath })[0]
     $who = ($exposedData.Others | ForEach-Object { "$(Get-AccountName $_.Sid) ($($_.Sid))" }) -join ", "
@@ -479,6 +590,22 @@ if ($exposed.Count -gt 0) {               # only the data directory can be here 
     if ($left.Count -gt 0) { Stop-Script "$($left[0].Path) still lets others read or change it after icacls; nothing was started" }
     Write-Output "${Name}: made $DataPath yours alone: $(Format-Command $exposedData.Arguments)"
 }
+if ($null -ne $erasureExposed) {          # -ProtectData: the erasure log's directory, with the same care as Data
+    Assert-ErasureItself
+    $before = Get-Identity $ErasurePath
+    if ($before -ne $ErasureInspected) {
+        Stop-Script "$ErasurePath changed after it was looked at (it was $ErasureInspected, it is now $before): the repair would be given to another directory; nothing was started"
+    }
+    Assert-ErasureOwner
+    $code = Invoke-Native icacls $erasureExposed.Arguments -Quiet
+    if ($code -ne 0) { Stop-Script "icacls could not change the access list of $ErasurePath (exit code $code); nothing was started" }
+    $after = Get-Identity $ErasurePath
+    if ($after -ne $ErasureInspected) {
+        Stop-Script "$ErasurePath changed while its access list was being repaired (it was $ErasureInspected, it is now $after): the repair may have been given to another directory; nothing was started"
+    }
+    if ($null -ne (Get-ErasureExposure)) { Stop-Script "$ErasurePath still lets others read or change it after icacls; nothing was started" }
+    Write-Output "${Name}: made $ErasurePath yours alone: $(Format-Command $erasureExposed.Arguments)"
+}
 Assert-Docker
 
 function ConvertTo-DockerPath([string]$Path) {
@@ -492,22 +619,46 @@ $env:SEED_CONFIG = ConvertTo-DockerPath $finals["config"]
 $env:SEED_DATA = ConvertTo-DockerPath $finals["data"]
 $env:SEED_PORT = $Port
 $env:SEED_IMAGE = $Image
+# The compose files: compose.yaml, and compose.erasure.yaml after it only when the erasure log's directory is given (it
+# adds the /erasure mount); without it the start is what it is without the erasure log's mount.
+$ComposeFiles = @("-f", $Compose)
+if ($Erasure) {
+    $env:SEED_ERASURE = ConvertTo-DockerPath $finals["erasure"]
+    $ComposeFiles += @("-f", (Join-Path $Here "compose.erasure.yaml"))
+}
 
 if ((Invoke-Native docker @("image", "inspect", $Image) -Quiet) -ne 0) {
     $code = Invoke-Native docker @("build", "-f", (Join-Path $Here "Dockerfile"), "-t", $Image, $Repo)
     if ($code -ne 0) { Stop-Script "docker build failed (exit code $code)" $code }
 }
-$code = Invoke-Native docker @("compose", "-f", $Compose, "--env-file", $EnvFile, "up", "-d")
-if ($code -ne 0) { Stop-Script "docker compose up failed (exit code $code)" $code }
-$found = Get-NativeOutput docker @("compose", "-f", $Compose, "--env-file", $EnvFile, "ps", "-q", "seed-server")
-$container = $found.Lines | Select-Object -First 1
-if ($found.Code -ne 0 -or -not $container) { Stop-Script "no seed-server container after docker compose up (exit code $($found.Code))" 1 }
-$status = "starting"
-for ($try = 0; $try -lt 90; $try++) {
-    $health = Get-NativeOutput docker @("inspect", "--format", "{{.State.Health.Status}}", "$container")
-    $status = if ($health.Code -eq 0 -and $health.Lines.Count -gt 0) { ([string]$health.Lines[0]).Trim() } else { "gone" }
-    if ($status -in @("healthy", "unhealthy", "gone")) { break }
-    Start-Sleep -Seconds 1
+$starts = @(, $ComposeFiles)
+if ($Once.Count -gt 0) {
+    $env:SEED_SERVER_OPTIONS = $Once -join " "
+    $starts = @(($ComposeFiles + @("-f", (Join-Path $Here "compose.options.yaml"))), $ComposeFiles)
+}
+for ($start = 0; $start -lt $starts.Count; $start++) {
+    $files = $starts[$start]
+    $code = Invoke-Native docker (@("compose") + $files + @("--env-file", $EnvFile, "up", "-d"))
+    if ($code -ne 0) { Stop-Script "docker compose up failed (exit code $code)" $code }
+    $found = Get-NativeOutput docker (@("compose") + $files + @("--env-file", $EnvFile, "ps", "-q", "seed-server"))
+    $container = $found.Lines | Select-Object -First 1
+    if ($found.Code -ne 0 -or -not $container) { Stop-Script "no seed-server container after docker compose up (exit code $($found.Code))" 1 }
+    $status = "starting"
+    for ($try = 0; $try -lt 90; $try++) {
+        $health = Get-NativeOutput docker @("inspect", "--format", "{{.State.Health.Status}}", "$container")
+        $status = if ($health.Code -eq 0 -and $health.Lines.Count -gt 0) { ([string]$health.Lines[0]).Trim() } else { "gone" }
+        if ($status -in @("healthy", "unhealthy", "gone")) { break }
+        Start-Sleep -Seconds 1
+    }
+    if ($start + 1 -lt $starts.Count) {
+        if ($status -ne "healthy") {
+            [Console]::Error.WriteLine("seed-server: $status, started with $env:SEED_SERVER_OPTIONS")
+            [Console]::Error.WriteLine("the server did not become healthy, so it was not started without the option; see its log: docker compose -f $Compose --env-file $EnvFile logs; then give the same command again")
+            exit 1
+        }
+        Write-Output "seed-server: healthy, what $env:SEED_SERVER_OPTIONS asks is done; starting it again without"
+        Write-Output "seed-server: should this be interrupted now, the container left still has $($env:SEED_SERVER_OPTIONS): never restart that one by hand (it would do it once more), run this command again without the option"
+    }
 }
 function Stop-Token([string]$Why) {
     Stop-Script "$TokenPath $Why, so nothing of it is read or shown: remove the secrets directory ($SecretsPath), then stop the server (-Down) and start it again, and it makes a new token" 1

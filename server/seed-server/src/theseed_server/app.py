@@ -7,11 +7,14 @@ Routes:
     GET    /mcp        405: this server opens no event stream
     GET    /health     200 "ok" when the pack root audits cleanly (strict), else 503 "fail"; nothing else is said but the
                        answer's Age (seconds since that audit) when there is one
-    /play, /assets     501: reserved for APIs that are still open RFCs
+    /play, /assets     501: reserved for APIs that are still open RFCs; with `play.enabled`, /play is the play API of
+                       RFC-0004 (`theseed_server.play_http`: /play/v1/*, its own cookie sessions, never the token)
 
-Everything but /health needs `Authorization: Bearer <token>` (401 otherwise, compared in constant time), and a request
+Everything but /health (and, when the play API is enabled, /play, which takes the players' session cookies and never
+the token) needs `Authorization: Bearer <token>` (401 otherwise, compared in constant time), and a request
 that carries an Origin header is refused (403) unless that origin was allowed, on every route and before anything else
-is looked at: a page in a browser cannot reach the server through a rebound host name. The JSON-RPC itself is `theseed.mcp`'s, the same code the stdio transport runs: one
+is looked at (one exception: a single `Origin: null` on GET /play/v1/auth/login and /play/v1/auth/callback, which a
+browser may send after a cross-site redirect, counts as none there, RFC-0004 §2.3): a page in a browser cannot reach the server through a rebound host name. The JSON-RPC itself is `theseed.mcp`'s, the same code the stdio transport runs: one
 `SeedTools` (the roots opened and pinned once, at startup) serves every session, and each session (Mcp-Session-Id,
 handed out with the result of initialize) is a `SeedServer.over(tools)` of its own (`RpcSession`, which answers a
 call that fails unexpectedly as stdio does, without the traceback stdio writes to stderr), so for the same requests
@@ -77,7 +80,12 @@ from theseed.pack import audit
 from . import token as tokens
 from .settings import Settings, build_parser, from_args
 
+PLAY_PREFIX = "/play"
+
 MCP_PATH = "/mcp"
+#: the two sign-in GETs (RFC-0004 §2.3): a browser coming back from a cross-site redirect may send `Origin: null`, taken
+#: there as no Origin (each is judged by its state, the state's cookie binding and PKCE); nowhere else
+SIGN_IN_PATHS = ("/play/v1/auth/login", "/play/v1/auth/callback")
 HEALTH_PATH = "/health"
 RESERVED = {"/play": "the play API (sessions, turns, cancelling) is an open RFC; see rfcs/",
             "/assets": "the asset catalogue and its sources are an open RFC; see rfcs/"}
@@ -92,9 +100,11 @@ JSON = "application/json"
 
 
 class Health:
-    """Whether the pack root audits cleanly (strict). An answer older than `ttl` is refreshed by an audit that takes a
-    worker like any request (none free: the last answer stands), one audit at a time; a caller waits for it at most
-    `timeout` seconds, and otherwise gets the last answer, or "fail" when there is none yet."""
+    """Whether the pack root audits cleanly: strict, as `seed audit` and `audit_pack` judge it, and with the play API on as a pack
+    that is being run (`audit(serving=True)`). An answer older
+    than `ttl` is refreshed by an audit that takes a worker like any request (none free: the last answer stands), one
+    audit at a time; a caller waits for it at most `timeout` seconds, and otherwise gets the last answer, or "fail" when
+    there is none yet."""
 
     def __init__(self, app: "App", ttl: float, timeout: float):
         self.app, self.ttl, self.timeout = app, ttl, timeout
@@ -133,7 +143,7 @@ class Health:
         this answer, never a stale failure."""
         try:
             # the profile checked as `seed audit --strict` and MCP `audit_pack` check it: one verdict for the pack
-            ok = audit(self.app.tools.pack, strict=True,
+            ok = audit(self.app.tools.pack, strict=True, serving=self.app.settings.play.enabled,
                        profile_check=self.app.tools.profile_catalog.audit_problem).code == 0
         except Exception:             # whatever the pack provokes, the answer is "fail", never a traceback
             ok = False
@@ -178,6 +188,8 @@ class App:
 
     def __init__(self, settings: Settings, tools: SeedTools, token: str, log=None):
         self.settings, self.tools, self.token = settings, tools, token
+        self.play = None                       # the play API's service and routes, when it is enabled (`start`)
+        self.play_routes = None
         self.log_stream = log if log is not None else sys.stderr
         self.sessions: dict[str, Session] = {}
         self.sessions_lock = threading.Lock()
@@ -219,6 +231,8 @@ class App:
             del self.sessions[sid]
 
     def close(self) -> None:
+        if self.play is not None:
+            self.play.close()
         self.work.shutdown(wait=True)
         self.tools.close()
 
@@ -429,6 +443,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def handle_one_request(self) -> None:
         self.rfile.begin()                      # the whole next request, line to body, within read_timeout_seconds
         self.answered = False
+        self.request_id = None                  # a /play request's X-Request-Id (RFC-0004 §2.1), set by `route`
+        self.view_checked = False               # a /play request's X-Seed-View was compared: its answer says so
+        # the client a /play request names (behind a proxy), read before its framing and its Origin are judged (so a
+        # refusal of either logs the client): never the last request's on this connection, which a proxy may share
+        # among clients (a request that is not /play, or one refused before its request line, logs the peer)
+        self.log_address = None
         # what a failure before the request line is parsed answers and logs with, never the last request's
         self.command, self.path, self.request_version, self.requestline = None, "", "", ""
         try:
@@ -443,16 +463,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.close_connection = True
         method = getattr(self, "command", None)
         method = method if method in self.METHODS else "-"
-        self.app.log(f"{self.client_address[0]} {method} {self.route_name()} failed: {type(failure).__name__}")
+        rid = f" {self.request_id}" if self.request_id else ""
+        address = getattr(self, "log_address", None) or self.client_address[0]      # /play: the client, as logged
+        self.app.log(f"{address} {method} {self.route_name()} failed: {type(failure).__name__}{rid}")
         if self.answered:
             return
         try:
+            if self.request_id:                # the play API's error format, which says nothing but the request id
+                self.reply(500, json.dumps({"error": {"code": "internal", "message": "伺服器內部錯誤。",
+                                                      "request_id": self.request_id}},
+                                           ensure_ascii=False).encode("utf-8"),
+                           content_type="application/json; charset=utf-8")
+                return
             self.reply(500, b"500 internal error: the request could not be answered\n")
         except Exception:                     # noqa: BLE001 - the connection may be gone: it is closed all the same
             pass
 
     def send_response(self, code, message=None) -> None:
         self.answered = True                   # a final answer was begun: a failure from here on only closes
+        self.status_sent = code
         super().send_response(code, message)
 
     # ------------------------------------------------------------------ the header block, taken whole or refused
@@ -527,7 +556,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_request(self, code="-", size="-") -> None:
         method = getattr(self, "command", None)
         method = method if method in self.METHODS else "-"
-        self.app.log(f"{self.client_address[0]} {method} {self.route_name()} {int(code)}")
+        rid = f" {self.request_id}" if getattr(self, "request_id", None) else ""
+        address = getattr(self, "log_address", None) or self.client_address[0]      # /play: the client behind a proxy
+        self.app.log(f"{address} {method} {self.route_name()} {int(code)}{rid}")
 
     def log_error(self, format: str, *args) -> None:        # noqa: A002 - the base class quotes the request line in them
         if format.startswith("Request timed out"):
@@ -538,16 +569,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     # ------------------------------------------------------------------ answers
 
-    def reply(self, code: int, body: bytes = b"", *, content_type: str = TEXT, headers: dict | None = None,
+    def reply(self, code: int, body: bytes = b"", *, content_type: str = TEXT, headers=None,
               head: bool = False) -> None:
+        """One whole answer. `headers` is a dict, or a list of (name, value) pairs when a name comes more than once
+        (Set-Cookie). A /play request's answer carries its X-Request-Id, and whether its view was compared."""
         self.connection.settimeout(self.app.settings.read_timeout_seconds)     # what writing the answer may take
         self.send_response(code)
         if body:
             self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
+        if code != 204:                        # a 204 has no body, and says no length
+            self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        for key, value in (headers or {}).items():
+        if getattr(self, "request_id", None):
+            self.send_header("X-Request-Id", self.request_id)
+        if getattr(self, "view_checked", False):
+            self.send_header("X-Seed-View-Checked", "1")
+        for key, value in (headers.items() if isinstance(headers, dict) else headers or ()):
             self.send_header(key, value)
         if code >= 400:                       # a body that was not read must not be taken for the next request
             self.close_connection = True
@@ -602,12 +640,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def route(self, method: str) -> None:
         path = self.path.split("?", 1)[0]
+        play = self.app.play_routes is not None and (path == PLAY_PREFIX or path.startswith(PLAY_PREFIX + "/"))
+        if play:
+            self.request_id = "r_" + secrets.token_hex(8)        # random: nothing of the request is in it
+            self.app.play_routes.address_of(self)               # the client, for the log of whatever answers it
         size = self.framing(method, path)
         if size is None:
             return
         origins = self.headers.get_all("Origin") or []
+        if play and method == "GET" and origins == ["null"] and path in SIGN_IN_PATHS:
+            origins = []        # RFC-0004 §2.3: a cross-site redirect's `Origin: null`; state, its cookie and PKCE judge
         if origins and (len(origins) > 1 or origins[0] not in self.app.settings.allowed_origins):
             return self.reply(403, b"403 requests from this origin are not allowed\n")     # every route, before all else
+        if play:                               # the play API: its own credentials (a session cookie), never the token
+            return self.app.play_routes.handle(self, method, path, size)
         if path == HEALTH_PATH:
             if method not in ("GET", "HEAD"):
                 return self.reply(405, b"405 method not allowed\n", headers={"Allow": "GET, HEAD"})
@@ -733,32 +779,125 @@ class Server(http.server.ThreadingHTTPServer):
         self.app.log(f"{address} the connection failed: {type(failure).__name__}")
 
 
-def start(settings: Settings, log=None) -> tuple[Server, App, bool]:
+def open_play(settings: Settings, app: App, play: dict | None = None):
+    """The play API's service (RFC-0004) for an app whose settings enable it. `play` may give what a deployment does
+    not (tests): `discord`, `models`, `support`, `now`, `background`. Otherwise Discord is discord.com with the secrets
+    from the environment or `<data>/secrets/`, and the models come from the models file (none: every turn is voided
+    `model_unavailable`). Raises ValueError (a secret or a file that is missing or unusable) or OSError."""
+    from .play import PlayService
+    from .play_discord import HttpDiscord, load_secrets
+    from .play_http import PlayRoutes
+    given = dict(play or {})
+    data = SaveRoot.open(settings.data, create=True)
+    try:
+        discord = given.get("discord")
+        if discord is None:
+            client_secret, bot_token = load_secrets(data)
+            discord = HttpDiscord(settings.play.auth.discord_client_id, settings.play.auth.discord_guild_id,
+                                  client_secret, bot_token)
+        if "models" in given:
+            models = given["models"]
+        elif settings.models is not None:
+            from theseed.llm import ModelSet, parse_config
+            with open(settings.models, "rb") as f:
+                raw = f.read(64 * 1024 + 1)
+            try:
+                models = ModelSet.from_config(parse_config(raw.decode("utf-8")))
+            except UnicodeDecodeError:
+                raise ValueError("the models file is not UTF-8") from None
+        else:
+            models = None
+        if "support" in given:
+            support = given["support"]
+        else:
+            support = None
+            persona_file = settings.play.support.persona_file
+            text_model = models.text if hasattr(models, "text") else models
+            if persona_file is not None:
+                from theseed.llm import is_configured
+                from .play_support import ModelSupport, load_persona
+                persona = load_persona(data, persona_file)
+                if is_configured(text_model):
+                    support = ModelSupport(text_model, persona)
+                else:
+                    app.log("support is not offered: play.support.persona_file is given but no text model is")
+        service = PlayService(settings, data, discord=discord, models=models, support=support,
+                              now=given.get("now", time.time), background=given.get("background", True), log=app.log)
+    except BaseException:
+        data.close()
+        raise
+    app.play, app.play_routes = service, PlayRoutes(service)
+    return service
+
+
+def start(settings: Settings, log=None, *, play: dict | None = None) -> tuple[Server, App, bool]:
     """Open the roots and the token, and bind the server (not serving yet): (server, app, whether a token was made).
-    The log says where the token is and its fingerprint, never the token. Raises StartupError, OSError or TokenError."""
+    The log says where the token is and its fingerprint, never the token. With `play.enabled` the play API is opened
+    too (`open_play`; `play` gives what tests replace). Raises StartupError, OSError, TokenError or ValueError."""
     tools = SeedTools(settings.root, settings.checkout)
+    app = None
     try:
         with SaveRoot.open(settings.data, create=True) as data:
             token, made = tokens.load_or_create(data)
         app = App(settings, tools, token, log)
+        if settings.play.enabled:
+            open_play(settings, app, play)
         server = Server(app)
     except BaseException:
+        if app is not None and app.play is not None:
+            app.play.close()
         tools.close()
         raise
     host, port = server.server_address[:2]
     app.log(f"{'made a new token' if made else 'using the token'} in <data>/{tokens.TOKEN_FILE} "
             f"(fingerprint {tokens.fingerprint(token)})")
     app.log(f"serving MCP at http://{host}:{port}{MCP_PATH} for the pack root {settings.root}")
+    if app.play is not None:
+        app.log(f"serving the play API at http://{host}:{port}/play/v1 ({len(app.play.zones)} zones, the world "
+                f"saved below <data>/play/world)")
+        if app.play.unchecked_players:
+            app.log(f"{app.play.unchecked_players} player(s) not checked against the world save at this start: their "
+                    "turn records could not be read (RFC-0004 §2.5)")
     return server, app, made
 
 
+def restore_only(settings: Settings, log=None, *, play: dict | None = None) -> None:
+    """What `--after-restore` asks and nothing else: the play API is opened, which does all of it before it is ready
+    (`PlayService._after_restore`), and closed again. Nothing is bound, so no player and no client gets in before the
+    operator has looked the data over. Raises what `start` does; then it is not done, and the same command goes on."""
+    tools, app = SeedTools(settings.root, settings.checkout), None
+    try:
+        with SaveRoot.open(settings.data, create=True) as data:
+            token, _ = tokens.load_or_create(data)
+        app = App(settings, tools, token, log)
+        given = dict(play or {})
+        given["background"] = False               # no periodic work: nothing is asked of anybody, no command is taken
+        open_play(settings, app, given)
+    except BaseException:
+        if app is not None and app.play is not None:
+            app.play.close()
+        tools.close()
+        raise
+    app.close()
+    app.log("the restore is done, and nothing was served; start the server without --after-restore and --restore-only when "
+            "players may come in")
+
+
 def main(argv: list[str] | None = None) -> int:
-    """`seed-server`: serve until a stop signal arrives (exit 128 + it); 2 when it cannot start."""
+    """`seed-server`: serve until a stop signal arrives (exit 128 + it); 2 when it cannot start. `seed-server play admin
+    ...` operates the play API instead (`theseed_server.play_admin`)."""
+    given = sys.argv[1:] if argv is None else list(argv)
+    if given[:2] == ["play", "admin"]:
+        from .play_admin import main as admin
+        return admin(given[2:])
     args = build_parser().parse_args(argv)
     try:
         settings = from_args(args)
+        if settings.restore_only:
+            restore_only(settings)
+            return 0
         server, app, made = start(settings)
-    except (StartupError, tokens.TokenError, ValueError, OSError) as exc:
+    except (StartupError, tokens.TokenError, ValueError, OSError) as exc:      # play's StoreError is a ValueError
         detail = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
         print(f"seed-server: cannot start: {safe_line(detail)}", file=sys.stderr)
         return 2

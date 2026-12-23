@@ -5,6 +5,10 @@
 !sdk/python/theseed-core
 !sdk/python/theseed-fs
 !sdk/python/theseed-pack
+!sdk/python/theseed-world
+!sdk/python/theseed-llm
+!sdk/python/theseed-memory
+!sdk/python/theseed-session
 !sdk/python/theseed-nexus
 !sdk/python/theseed-mcp
 !server/seed-server

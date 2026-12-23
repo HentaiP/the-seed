@@ -1,0 +1,16 @@
+# The optional mount of the erasure log's directory (play.erasure_log, RFC-0004 §2.5): the record of every deletion and
+# character reset, which must lie outside <data> and its backups, so it cannot live in /data. The run scripts add this
+# file to compose.yaml (-f compose.yaml -f compose.erasure.yaml) only when SEED_ERASURE is set, after the same checks as
+# the data directory (an existing absolute directory without .., yours alone, and neither inside the data directory nor
+# holding it, nor overlapping the packs or the configuration); without it nothing here is read and the container is
+# exactly what compose.yaml alone makes. server.json then names a file in it: "erasure_log": "/erasure/erasure.log".
+#
+#   SEED_ERASURE  the erasure log's directory -> /erasure  (writable; outside the data directory and its backups)
+services:
+  seed-server:
+    volumes:
+      - type: bind
+        source: ${SEED_ERASURE:?set SEED_ERASURE to the absolute path of the erasure log's directory}
+        target: /erasure
+        bind:
+          create_host_path: false
