@@ -12,7 +12,9 @@ A file that is changed in place (appended to, or locked) must have no other name
 to the file behind it, another NPC's ledger or something outside the save, so one with other links is refused (EMLINK)
 before a byte is written. A replace never changes the file it replaces, so it needs no such check. `lock(rel)` holds an
 exclusive lock on a lock file while a block runs, across processes (flock on POSIX, a locked byte on Windows): what
-`theseed.memory` takes around every change of one NPC's files.
+`theseed.memory` takes around every change of one NPC's files; `hold_lock(rel)` takes the same lock and holds it until
+the root closes (a play session's hold on its save), and `take_lease(rel)` says which of the users of the root may write
+(`theseed.fs.lease`).
 
 `mkdir(rel)` makes a directory that must be new (a scaffolded zone): an existing entry of that name, a link included,
 is FileExistsError. `publish(rel, data)` makes a file that must not be replaced once it is there (the server's token,
@@ -42,18 +44,23 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import functools
 import os
 import stat
+import threading
 import time
 from pathlib import Path
 
 from . import _posix, _windows
 from ._posix import NOCTTY, check_spelling, open_beneath, stat_kind
 from .access import Entry, PackRoot, _plain_parts, backend_name, single_root
+from .lease import FORKED, Lease, LeaseEnded, LeaseHeld
 
 DIR_MODE = 0o700
 FILE_MODE = 0o600
 TEMP_PREFIX = ".seed-save-"
+#: why a lease is over once its root let go of the lock
+GIVEN_BACK = "the save was closed here: it is opened again before anything more of it is changed"
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _NONBLOCK = getattr(os, "O_NONBLOCK", 0)
@@ -164,10 +171,17 @@ class SaveRoot(PackRoot):
     """A writable directory, opened once; everything below it is reached from it (see the module docstring).
 
     It reads like a PackRoot (`read_bytes`, `listdir`, `exists`, `kind`, `is_dir`) and adds the writes: `makedirs`,
-    `mkdir` (exclusive), `write_atomic`, `append`, `remove`, `lock` and `publish`, and the guarded read
+    `mkdir` (exclusive), `write_atomic`, `append`, `remove`, `rmdir`, `lock` and `publish`, and the guarded read
     `read_private`. Paths are `/`-separated
     and relative to the root; `..`, `.`, empty components and separators are refused (OSError EINVAL). Close it when done
     (it is a context manager)."""
+
+    def __init__(self, path: Path, given: Path, fd: int | None, backend: str, handle=None):
+        super().__init__(path, given, fd, backend, handle)
+        self._held_locks: dict = {}                   # lock file -> the lock held on it (`hold_lock`)
+        self._lockers: dict[str, int] = {}            # and the process that took it
+        self._leases: dict[str, Lease] = {}           # lock file -> who may write what it guards (`take_lease`)
+        self._giving = threading.Lock()
 
     @classmethod
     def open(cls, path, *, create: bool = False) -> "SaveRoot":
@@ -437,8 +451,10 @@ class SaveRoot(PackRoot):
         """Hold an exclusive lock on the file `rel` (made, empty and 0600, with its directories, when missing) while the
         block runs. Another process, or another root in this one, that locks the same file waits for it, at most
         `timeout` seconds (then TimeoutError: nothing waits forever). The file is reached and checked as `append`
-        reaches and checks one (no link, no special file, no other names) and is never written. Not reentrant: the same
-        root locking the file again inside the block waits for itself."""
+        reaches and checks one (no link, no special file, no other names) and is never written. A file that was removed
+        before its lock was given (its holder took it away with its directory) keeps nobody out any more: that is
+        FileNotFoundError, never a lock held (posix backend). Not reentrant: the same root locking the file again inside
+        the block waits for itself."""
         self._live()
         parts = _plain_parts(rel)
         if not parts:
@@ -467,6 +483,7 @@ class SaveRoot(PackRoot):
                     raise
             finally:
                 os.close(dfd)
+        pid = os.getpid()
         try:
             _single(fd, name)
             deadline = time.monotonic() + timeout
@@ -475,11 +492,131 @@ class SaveRoot(PackRoot):
                     raise TimeoutError(errno.ETIMEDOUT, f"the lock was not given within {timeout:g} seconds", name)
                 time.sleep(_LOCK_POLL)
             try:
+                if self.fd is not None and os.fstat(fd).st_nlink == 0:
+                    raise FileNotFoundError(errno.ENOENT, "the lock file was removed before its lock was given", name)
                 yield
             finally:
-                _unlock(fd)
+                if os.getpid() == pid:                        # (a forked process lets go of its copy, never of the lock)
+                    _unlock(fd)
         finally:
             os.close(fd)
+
+    def hold_lock(self, rel, *, timeout: float = LOCK_TIMEOUT) -> None:
+        """Take the exclusive lock on the file `rel` (as `lock` makes, reaches and checks it) and hold it until this
+        root is closed (or `release_lock(rel)`): another root that asks for it meanwhile waits at most its own
+        timeout. (LeaseEnded in a process that was forked since: the lock is the parent's, and so is this root.) A root that already holds `rel` keeps it (the lock is not reentrant: a second `lock` of the same root would
+        wait for itself). Of the users of one root, `take_lease` says who may write."""
+        self._live()
+        self._not_inherited(rel)
+        if rel not in self._held_locks:
+            context = self.lock(rel, timeout=timeout)
+            context.__enter__()
+            self._held_locks[rel], self._lockers[rel] = context, os.getpid()
+
+    def _not_inherited(self, rel) -> None:
+        """LeaseEnded when another process took the lock this root holds."""
+        if self._lockers.get(rel, os.getpid()) != os.getpid():
+            raise LeaseEnded(FORKED)
+
+    def holds_lock(self, rel) -> bool:
+        """Whether this root holds the lock `hold_lock(rel)` takes."""
+        return rel in self._held_locks
+
+    def take_lease(self, rel, *, timeout: float = LOCK_TIMEOUT, instead: str | None = None) -> Lease:
+        """A new `Lease` of what the lock file `rel` guards, its lock held from now on (`hold_lock`). There is one at a time:
+        the one given before is ended with the reason `instead`, or, without one, stays, and this is LeaseHeld. Whoever is
+        still inside a change under it, though somebody else ended it a moment ago, is waited for (`Lease.end`). Asking and
+        giving are one step: of two that ask at once, the second finds the first."""
+        return self.hand_over(rel, lambda _before: None, timeout=timeout, instead=instead)[0]
+
+    def hand_over(self, rel, ask, *, timeout: float = LOCK_TIMEOUT, instead: str | None = None, mine: Lease | None = None,
+                  idle: bool = False) -> tuple[Lease, object]:
+        """`take_lease`, once `ask` has looked at what the lease guards: (the lease, what `ask` said). It is given the lease that
+        is held (None when none is), whose holder is waited for and changes nothing meanwhile (`Lease.paused`); when it raises,
+        everything is as it was, that holder too. `mine`: the lease whoever asks had last: when that is the one that is held, once the asking is this one's turn, it is let go of and
+        not taken (`Lease.closed`). `idle`: it is held for
+        nobody yet (`Lease.idle`), and one that is held so already is given as it is; whoever plays may have an idle one, without
+        an `instead` too."""
+        with self._giving:
+            self._not_inherited(rel)
+            before = self._leases.get(rel)
+            held = before is not None and before.open
+            if held and before.idle and idle:
+                return before, None
+            if held and instead is None and not before.idle:
+                raise LeaseHeld(f"{rel} is held")
+            if before is not None and not held:
+                before.end(GIVEN_BACK)                         # somebody may be inside still
+            ours = rel in self._held_locks
+            self.hold_lock(rel, timeout=timeout)
+            try:
+                with before.paused() if held else contextlib.nullcontext():
+                    said = ask(before if held else None)
+                    if held:
+                        before.end(GIVEN_BACK if before is mine else instead or GIVEN_BACK, closed=before is mine)
+            except BaseException:
+                if not ours:
+                    self._unhold(rel)
+                raise
+            self._leases[rel] = lease = Lease(idle=idle)
+            return lease, said
+
+    @property
+    def base(self) -> "SaveRoot":
+        """This root as whoever opened it has it: itself, or, of one as the holder of a lease has it (`leased`), what that was
+        made of."""
+        return self
+
+    def leased(self, lease: Lease) -> "SaveRoot":
+        """This root as the holder of `lease` has it: it reads as this one does, and every change is made inside
+        `lease.using()`, so it is none once the lease was ended (`LeaseEnded`)."""
+        return _LeasedRoot(self, lease)
+
+    def release_lock(self, rel) -> None:
+        """Let go of a lock `hold_lock` took (nothing when this root does not hold it), the lease under it ended first, and nobody
+        inside a change under it any more."""
+        with self._giving:
+            self._let_go(rel)
+
+    def give_back(self, rel, lease: Lease) -> None:
+        """`release_lock` by the holder of `lease`: nothing of another's by now."""
+        with self._giving:
+            if self._leases.get(rel) is lease:
+                self._let_go(rel)
+
+    def _let_go(self, rel) -> None:
+        if rel in self._leases:
+            self._leases[rel].end(GIVEN_BACK, closed=True)     # waited for before anybody is told that it is free
+            del self._leases[rel]
+        self._unhold(rel)
+
+    def _unhold(self, rel) -> None:
+        self._lockers.pop(rel, None)
+        context = self._held_locks.pop(rel, None)
+        if context is not None:
+            context.__exit__(None, None, None)
+
+    def close(self) -> None:
+        """End every lease and let go of every lock `hold_lock` holds, then give the descriptor (or handle) back, as
+        `PackRoot.close`."""
+        with self._giving:
+            for lease in self._leases.values():            # before any lock goes: nobody is inside a change by then
+                lease.end(GIVEN_BACK, closed=True)
+            self._leases.clear()
+            while self._held_locks:
+                _rel, context = self._held_locks.popitem()
+                try:
+                    context.__exit__(None, None, None)
+                except Exception:
+                    pass
+            super().close()
+
+    def kind(self, rel) -> str | None:
+        """`look`: of a save, what cannot be looked at is never taken for what is not there."""
+        return self.look(rel)
+
+    def exists(self, rel) -> bool:
+        return self.look(rel) is not None
 
     def publish(self, rel, data: bytes) -> None:
         """Create the file `rel` holding `data`, exclusively and whole: `data` goes to a new private temporary file
@@ -667,14 +804,118 @@ class SaveRoot(PackRoot):
         finally:
             os.close(dfd)
 
-    def listdir(self, rel=".", *, limit: int | None = None, meter=None) -> list[Entry]:
-        """The entries of the directory `rel`, sorted by name (see PackRoot.listdir); none when it is not there."""
+    def same_directory(self, other: "SaveRoot") -> bool:
+        """Whether the two roots are one directory, whatever paths they were opened by (the directories themselves are
+        compared, as they are held)."""
+        if self.fd is not None and other.fd is not None:
+            return os.path.samestat(os.fstat(self.fd), os.fstat(other.fd))
+        return os.path.samefile(self.path, other.path)
+
+    def rmdir(self, rel) -> None:
+        """Remove the empty directory `rel`: OSError when it is not empty, not a directory (a link is never followed) or
+        not there, and ENOTSUP on the windows backend, where a directory something still holds open would stay."""
         self._live()
         parts = _plain_parts(rel)
-        if not self.exists(rel) and parts:
+        if not parts:
+            raise OSError(errno.EINVAL, "a directory name is needed")
+        if self.handle is not None:
+            raise OSError(errno.ENOTSUP, "a directory is not removed on this backend", parts[-1])
+        if self.fd is None:
+            os.rmdir(self._fallback_dirs(parts, False))
+            return
+        dfd = self._dir(parts[:-1], False)
+        try:
+            os.rmdir(parts[-1], dir_fd=dfd)
+        finally:
+            os.close(dfd)
+
+    def listdir(self, rel=".", *, limit: int | None = None, meter=None) -> list[Entry]:
+        """The entries of the directory `rel`, sorted by name (see PackRoot.listdir); none when it is not there. One that
+        cannot be looked at is an OSError, never an empty one."""
+        self._live()
+        parts = _plain_parts(rel)
+        if parts and self.look(rel) is None:
             return []
         return super().listdir(rel, limit=limit, meter=meter)
 
     def __repr__(self) -> str:
         state = "closed" if self.closed else "open" if self.fd is not None or self.handle is not None else "no descriptor"
         return f"SaveRoot({str(self.path)!r}, backend={self.backend!r}, {state})"
+
+
+class _LeasedRoot(SaveRoot):
+    """A SaveRoot as the holder of one lease has it (`SaveRoot.leased`): the root it was made of, shared, not another one. What
+    is made of it, a directory below it, is of the same lease; and it gives away nothing but its own: it takes no lease, and
+    neither lets go of nor closes a root that is another's by now."""
+
+    def __init__(self, root: SaveRoot, lease: Lease):     # nothing of the root is copied: what it is, it is there
+        self.__dict__["_root"], self.__dict__["lease"] = root, lease
+
+    def __getattr__(self, name):                          # (what the class does not define: its descriptor, closed, ...)
+        return getattr(self.__dict__["_root"], name)
+
+    def __setattr__(self, name, value) -> None:
+        if name in CHANGES:
+            raise AttributeError(f"{name} is made under the lease, and by nothing else")
+        setattr(self._root, name, value)
+
+    def __repr__(self) -> str:
+        return repr(self._root)
+
+    def close(self) -> None:
+        if not any(lease is not self.lease and lease.open for lease in self._root._leases.values()):
+            self._root.close()
+
+    def sub(self, rel, *, create: bool = False) -> SaveRoot:
+        if not create:
+            return self._root.sub(rel).leased(self.lease)
+        with self.lease.using():
+            return self._root.sub(rel, create=True).leased(self.lease)
+
+    def __del__(self) -> None:
+        """(the root is closed by whoever opened it, never by a writer that is forgotten)"""
+
+    @property
+    def base(self) -> SaveRoot:
+        return self._root
+
+    def hand_over(self, rel, ask, **options) -> tuple[Lease, object]:
+        return self.take_lease(rel)
+
+    def take_lease(self, rel, **options) -> Lease:
+        raise LeaseHeld(f"{rel} is held: a lease is taken of the root itself, not by the holder of another")
+
+    def release_lock(self, rel) -> None:
+        self._root.give_back(rel, self.lease)
+
+    def leased(self, lease: Lease) -> SaveRoot:
+        return self._root.leased(lease)
+
+    def give_back(self, rel, lease: Lease) -> None:
+        self._root.give_back(rel, lease)
+
+    @contextlib.contextmanager
+    def lock(self, rel, *, timeout: float = LOCK_TIMEOUT):
+        """Held for a change: the lease is not ended before the block is left."""
+        with self.lease.using(), self._root.lock(rel, timeout=timeout):
+            yield
+
+    def hold_lock(self, rel, *, timeout: float = LOCK_TIMEOUT) -> None:
+        with self.lease.using():                          # (and held past this change: the root's own from then on)
+            self._root.hold_lock(rel, timeout=timeout)
+
+
+def _under_the_lease(name: str):
+    plain = getattr(SaveRoot, name)
+
+    @functools.wraps(plain)
+    def change(self, *args, **options):
+        with self.lease.using():
+            return getattr(self._root, name)(*args, **options)
+    return change
+
+
+#: every method of a SaveRoot that changes the disk (`lock` makes its file)
+CHANGES = ("makedirs", "mkdir", "write_atomic", "append", "publish", "remove", "rmdir")
+for _name in CHANGES:
+    setattr(_LeasedRoot, _name, _under_the_lease(_name))

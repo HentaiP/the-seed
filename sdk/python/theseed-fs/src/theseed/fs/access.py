@@ -199,6 +199,15 @@ class PackRoot:
         except OSError:
             return None
 
+    def look(self, rel) -> str | None:
+        """`kind`, for whoever goes on as if nothing were there when this says None: only what is not there (or below a
+        directory that is not there) is None, and what cannot be looked at raises OSError."""
+        self._live()
+        try:
+            return kind_beneath(self, _plain_parts(rel))
+        except FileNotFoundError:
+            return None
+
     def is_dir(self, rel=".") -> bool:
         """Whether `rel` is a directory itself, reached without following a link: a link is never one, whatever it
         points to (`is_dir_beneath`)."""

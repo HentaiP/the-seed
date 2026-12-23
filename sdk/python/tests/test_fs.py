@@ -471,6 +471,7 @@ class UnspellableNameTests(TempTree):
             "SaveRoot.makedirs": lambda n: save.makedirs(n), "SaveRoot.publish": lambda n: save.publish(n, b"x"),
             "SaveRoot.read_private": lambda n: save.read_private(n, limit=10),
             "SaveRoot.read_text": lambda n: save.read_text(n, limit=10), "SaveRoot.remove": lambda n: save.remove(n),
+            "SaveRoot.rmdir": lambda n: save.rmdir(n),
             "SaveRoot.lock": locked, "SaveRoot.sub": lambda n: save.sub(n, create=True).close(),
             "SaveRoot.listdir": lambda n: save.listdir(n),
         }

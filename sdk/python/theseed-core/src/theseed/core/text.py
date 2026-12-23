@@ -273,3 +273,71 @@ def report_text(value) -> str:
     quote must be a piece of the reply as the model wrote it)."""
     flat = replace_surrogates(" ".join(str(value).split()))
     return " ".join(visible_form(flat).split())
+
+
+# --------------------------------------------------------------------------- names, as they are compared
+
+
+def fold_name(text: str) -> str:
+    """`text` as names are compared: its compatibility form (NFKC: full-width and other variants are
+    their plain letters), without what a reader does not see as a letter of its own (`visible_form`: format characters
+    such as zero-width spaces, joiners and bidi marks, variation selectors, the combining grapheme joiner, the Hangul
+    fillers and the other ignorable code points; and every combining mark left once NFKC composed what it could, so
+    a stray accent does not hide a name), folded for case, its runs of whitespace made one space and its ends
+    stripped. A mark that is part of a letter in its script (one NFKC does not compose) is set aside too: the
+    comparison then matches a little more than it must, never less."""
+    folded = visible_form(unicodedata.normalize("NFKC", text))
+    bare = "".join(ch for ch in folded if unicodedata.category(ch) not in ("Mn", "Me"))
+    return " ".join(bare.casefold().split())
+
+
+def _latin_or_digit(ch: str) -> bool:
+    """Whether a character is a Latin letter or a digit: two of them side by side are one word."""
+    return ch.isdigit() or unicodedata.name(ch, "").startswith("LATIN ")
+
+
+def names_of(npc) -> list[str]:
+    """What an NPC is called where an author's words may give them away (a name of one character counts wherever it stands: rather too
+    little told than too much; whether a player calls somebody is `called_in`), folded, each once: the id, the name and the aliases; but
+    no alias that is one Latin letter or digit alone (`A walk` says nobody's name). Looked for with `name_in`."""
+    names = map(fold_name, (npc.id, npc.name, *(a for a in npc.aliases if len(fold_name(a)) != 1 or not _latin_or_digit(fold_name(a)))))
+    return [name for name in dict.fromkeys(names) if name]
+
+
+def tells_of(names, text: str) -> bool:
+    """Whether a text says one of these folded names (`name_in`)."""
+    said = fold_name(text)
+    return any(name_in(name, said) for name in names)
+
+
+def called_in(name: str, text: str) -> bool:
+    """Whether what a player writes calls somebody by a name (neither folded yet; whether an author's words tell of them is `tells_of`):
+    as `name_in`, and for a name of one character, which is in
+    many a word, only where it stands like a name: with no other letter before it but a word that leads to one, and after it
+    nothing or a word that follows one (`霜的`; not 「霜降」)."""
+    name, text = fold_name(name), fold_name(text)
+    if len(name) != 1:
+        return name_in(name, text)
+    return re.search(rf"(?:^|[^\w]|[的是在和與跟找給叫由被向對問]){re.escape(name)}(?=$|[^\w]|[的是在和與跟住說會要去呢])", text) is not None
+
+
+def name_in(folded_name: str, folded_text: str) -> bool:
+    """Whether a folded name is said in a folded text (RFC-0003 §2.3: the audit of world flag ids). An
+    end of the name that is a Latin letter or a digit is held to a word boundary: no Latin letter or digit
+    right beside it (`Ann` is not in `Annual`, nor `20` in `2026`, nor `小明2` in `小明23`). An end that is neither (Han,
+    kana) may stand beside anything: `VIP小明2` says `小明2`."""
+    if not folded_name:
+        return False
+    bound_before, bound_after = _latin_or_digit(folded_name[0]), _latin_or_digit(folded_name[-1])
+    if not (bound_before or bound_after):
+        return folded_name in folded_text
+    start = folded_text.find(folded_name)
+    while start != -1:
+        end = start + len(folded_name)
+        before = folded_text[start - 1] if start else ""
+        after = folded_text[end] if end < len(folded_text) else ""
+        if not (bound_before and before and _latin_or_digit(before)) \
+                and not (bound_after and after and _latin_or_digit(after)):
+            return True
+        start = folded_text.find(folded_name, start + 1)
+    return False
