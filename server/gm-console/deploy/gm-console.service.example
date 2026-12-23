@@ -1,0 +1,69 @@
+# The GM console as a systemd *system* unit, run as the user the seed-server's data belongs to.
+#   sudo cp gm-console.service.example /etc/systemd/system/gm-console.service       (then change the lines marked <- )
+#   sudo systemctl daemon-reload && sudo systemctl enable --now gm-console
+# Not a user unit (systemctl --user): there the limits below need user namespaces, and a host that keeps those from
+# ordinary users starts the program WITHOUT the limits and without a word (measured: Ubuntu 24.04, systemd 255). The
+# console looks for itself when it starts; with `"confinement": "refuse"` it does not run unconfined. See the README.
+# <data>/play/admin/inbox and done must exist before the first start: see the README, "安裝".
+
+[Unit]
+Description=The Seed GM console (127.0.0.1 only)
+After=network.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=exec
+# <- the server's user: never root
+User=seed
+Group=seed
+# <- where the console was installed, and its configuration
+ExecStart=/srv/seed/gm-console-app/venv/bin/seed-gm-console --config /srv/seed/gm-console-app/gm-console.json
+Restart=on-failure
+RestartSec=5
+UMask=0077
+Nice=10
+
+# everything is read only but where a command is left, where its answer is taken, and the console's own directory
+ProtectSystem=strict
+# (ProtectSystem=strict leaves /home, /root and /run/user as they are: without this line a <data> there stays writable)
+ProtectHome=read-only
+# <- <data>/play/admin/inbox and done, and `state` of the configuration (all three must exist)
+ReadWritePaths=/srv/seed/data/play/admin/inbox
+ReadWritePaths=/srv/seed/data/play/admin/done
+ReadWritePaths=/srv/seed/gm-console
+# <- <data>/secrets: the token, the CSRF key, Discord's secrets; the console never needs them
+InaccessiblePaths=/srv/seed/data/secrets
+
+# it talks to this host alone: the proxy in front of it, and the server's /health
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_INET
+
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+MemoryMax=256M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

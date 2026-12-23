@@ -1,0 +1,101 @@
+{
+ "made_by": "5ad29b2: its Tally, its adapters, a service on the loopback (1,000 in and 100 out a call)",
+ "calls": {
+  "two decisions, nothing cached": [
+   {
+    "use": "decision",
+    "again": false,
+    "model": "text-model",
+    "n": 2,
+    "length": 0,
+    "error": 0,
+    "unknown": 0,
+    "seconds": 1.0,
+    "input": 2000,
+    "cached": 0,
+    "output": 200,
+    "reasoning": null
+   }
+  ],
+  "two decisions, one of them silent on it": [
+   {
+    "use": "decision",
+    "again": false,
+    "model": "text-model",
+    "n": 2,
+    "length": 0,
+    "error": 0,
+    "unknown": 0,
+    "seconds": 1.0,
+    "input": 2000,
+    "cached": 0,
+    "output": 200,
+    "reasoning": null
+   }
+  ],
+  "two decisions, 800 cached and then none": [
+   {
+    "use": "decision",
+    "again": false,
+    "model": "text-model",
+    "n": 2,
+    "length": 0,
+    "error": 0,
+    "unknown": 0,
+    "seconds": 1.0,
+    "input": 2000,
+    "cached": 800,
+    "output": 200,
+    "reasoning": null
+   }
+  ],
+  "one decision, nothing cached": [
+   {
+    "use": "decision",
+    "again": false,
+    "model": "text-model",
+    "n": 1,
+    "length": 0,
+    "error": 0,
+    "unknown": 0,
+    "seconds": 1.0,
+    "input": 1000,
+    "cached": 0,
+    "output": 100,
+    "reasoning": null
+   }
+  ],
+  "one decision, cut at its length": [
+   {
+    "use": "decision",
+    "again": false,
+    "model": "text-model",
+    "n": 1,
+    "length": 1,
+    "error": 0,
+    "unknown": 0,
+    "seconds": 1.0,
+    "input": 1000,
+    "cached": 0,
+    "output": 100,
+    "reasoning": null
+   }
+  ],
+  "four decisions, one cut at its length": [
+   {
+    "use": "decision",
+    "again": false,
+    "model": "text-model",
+    "n": 4,
+    "length": 1,
+    "error": 0,
+    "unknown": 0,
+    "seconds": 1.0,
+    "input": 4000,
+    "cached": 0,
+    "output": 400,
+    "reasoning": null
+   }
+  ]
+ }
+}

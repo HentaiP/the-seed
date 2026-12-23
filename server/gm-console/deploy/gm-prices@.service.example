@@ -1,0 +1,78 @@
+# Looks OpenRouter's public prices up for the GM console's price list, once a day (gm-prices.timer
+# starts gm-prices@daily), and for an operator, each time as an instance of its own. The one unit of the
+# console that reaches out, so it is given nothing to lose: a user of its own, who owns the price list and nothing else;
+# no access to <data>, the console's log, the configuration, the server's logs or the backups; and no connection to this
+# host (the console trusts whoever reaches its port) but to its name server. What it can still do is reach the internet
+# and read what every user of the host may read. A *system* unit, for the reason gm-console.service gives.
+#   sudo useradd --system --no-create-home --shell /usr/sbin/nologin seed-prices
+#   sudo install -d -o seed-prices -g seed-prices -m 755 /srv/seed/gm-prices
+#   sudo cp gm-prices@.service.example /etc/systemd/system/gm-prices@.service       (then change the lines marked <- )
+#   sudo cp gm-prices.timer.example   /etc/systemd/system/gm-prices.timer
+#   sudo systemctl daemon-reload && sudo systemctl enable --now gm-prices.timer
+# The list names the models from the first run with --map on. Arguments are given to this unit and to nothing else, so the
+# limits below hold then too: they are left in /run/gm-prices/<instance> (root's), which that instance reads and takes away and
+# no other does. Two instances wait for one another. See the README, "費用".
+
+[Unit]
+Description=Look up the model prices of the GM console (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# <- a user of its own, never the server's: it owns the directory of the price list, which everyone may read
+User=seed-prices
+Group=seed-prices
+# <- where the console was installed, and `prices` of its configuration
+ExecStart=/srv/seed/gm-console-app/venv/bin/seed-gm-prices --file /srv/seed/gm-prices/prices.json $GM_PRICES_ARGS
+Environment=GM_PRICES_ARGS=
+EnvironmentFile=-/run/gm-prices/%i
+# (+: as root, outside the limits; whether the run went well or not)
+ExecStopPost=+/usr/bin/rm -f /run/gm-prices/%i
+TimeoutStartSec=10min
+UMask=0022
+
+ProtectSystem=strict
+# (ProtectSystem=strict leaves /home, /root and /run/user as they are: without this line a <data> there stays writable)
+ProtectHome=read-only
+# <- the directory of the price list alone
+ReadWritePaths=/srv/seed/gm-prices
+# <- <data>, the console's own directory, the server's configuration, logs and backups: nothing it has to do with
+# (a path with - before it need not be there)
+InaccessiblePaths=/srv/seed/data
+InaccessiblePaths=/srv/seed/gm-console
+InaccessiblePaths=-/srv/seed/config
+InaccessiblePaths=-/srv/seed/logs
+InaccessiblePaths=-/srv/seed/backups
+
+# nothing on this host, the console's port before all, and no cloud metadata; but the name server systemd-resolved keeps
+# there (an address that is allowed is allowed whatever is denied). <- a host whose /etc/resolv.conf names another
+# address of its own needs that one here
+IPAddressDeny=localhost link-local
+IPAddressAllow=127.0.0.53 127.0.0.54
+# (a name server may be behind a local socket or a netlink look-up)
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+MemoryMax=512M
+TasksMax=32

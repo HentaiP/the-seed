@@ -1,0 +1,25 @@
+{
+  "title": "營運後台",
+  "records_title": "引擎紀錄",
+  "port": 8790,
+  "timezone": "Asia/Taipei",
+  "data": "/srv/seed/data",
+  "state": "/srv/seed/gm-console",
+  "allowed_logins": ["gm@example.com"],
+  "allowed_hosts": ["server.example.ts.net:8443"],
+  "server": {
+    "health_url": "http://127.0.0.1:8765/health",
+    "config": "/srv/seed/config/server.json",
+    "logs": "/srv/seed/logs",
+    "version_file": "/srv/seed/VERSION"
+  },
+  "pack": "/srv/seed/packs",
+  "backup": { "path": "/srv/seed/backups/last-success", "max_age_hours": 26 },
+  "prices": "/srv/seed/gm-prices/prices.json",
+  "confinement": "refuse",
+  "content_turns": 5,
+  "records": [
+    { "id": "reports", "title": "玩家回報", "path": "/srv/seed/reports", "format": "markdown" },
+    { "id": "health", "title": "健康事件", "path": "/srv/seed/health/events.jsonl", "format": "jsonl" }
+  ]
+}
