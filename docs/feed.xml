@@ -5,7 +5,7 @@
   <subtitle>Automated feed of real commits and open RFC proposals for The Seed open-source virtual world kernel.</subtitle>
   <link rel="self" type="application/atom+xml" href="https://waterdolphinkiller.github.io/the-seed/feed.xml" />
   <link rel="alternate" type="text/html" href="https://waterdolphinkiller.github.io/the-seed/" />
-  <updated>2026-12-22T06:38:05Z</updated>
+  <updated>2026-12-22T10:09:12Z</updated>
   <entry>
     <id>tag:waterdolphinkiller.github.io,2026:the-seed:pr:13</id>
     <title>[PR #13] fix(session): 強化敘事一致性、事實延續與選項差異</title>
@@ -21,6 +21,14 @@
     <updated>2026-12-20T07:45:04Z</updated>
     <author><name>CyberNovaPixelPulse</name></author>
     <summary type="text">Draft RFC pull request by @CyberNovaPixelPulse</summary>
+  </entry>
+  <entry>
+    <id>tag:waterdolphinkiller.github.io,2026:the-seed:commit:d1a7725</id>
+    <title>[commit d1a7725] chore(pages): auto-sync live telemetry, RFCs, llms.txt &amp; sitemap [skip ci]</title>
+    <link rel="alternate" href="https://github.com/waterdolphinkiller/the-seed/commit/d1a7725" />
+    <updated>2026-12-22T10:09:12Z</updated>
+    <author><name>github-actions[bot]</name></author>
+    <summary type="text">chore(pages): auto-sync live telemetry, RFCs, llms.txt &amp; sitemap [skip ci]</summary>
   </entry>
   <entry>
     <id>tag:waterdolphinkiller.github.io,2026:the-seed:commit:5a2daa9</id>
@@ -75,14 +83,6 @@
     <title>[commit 3105f42] chore(pages): auto-sync live telemetry, RFCs, llms.txt &amp; sitemap [skip ci]</title>
     <link rel="alternate" href="https://github.com/waterdolphinkiller/the-seed/commit/3105f42" />
     <updated>2026-12-21T10:29:54Z</updated>
-    <author><name>github-actions[bot]</name></author>
-    <summary type="text">chore(pages): auto-sync live telemetry, RFCs, llms.txt &amp; sitemap [skip ci]</summary>
-  </entry>
-  <entry>
-    <id>tag:waterdolphinkiller.github.io,2026:the-seed:commit:165a114</id>
-    <title>[commit 165a114] chore(pages): auto-sync live telemetry, RFCs, llms.txt &amp; sitemap [skip ci]</title>
-    <link rel="alternate" href="https://github.com/waterdolphinkiller/the-seed/commit/165a114" />
-    <updated>2026-12-20T12:55:41Z</updated>
     <author><name>github-actions[bot]</name></author>
     <summary type="text">chore(pages): auto-sync live telemetry, RFCs, llms.txt &amp; sitemap [skip ci]</summary>
   </entry>
