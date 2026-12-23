@@ -624,7 +624,7 @@ class StartCheckTests(PlayCase):
         self.assertEqual(self.play_turn(a, "#look 看看")["status"], "committed")
         self.stopper()
         data = self.base / "data"
-        shutil.copytree(data, self.base / "snapshot")
+        shutil.copytree(data, self.base / "snapshot", ignore=shutil.ignore_patterns("*.lock"))
         self.start()
         a = self.login("1001")
         self.assertEqual(self.play_turn(a, "#lit 點燈")["status"], "committed")
@@ -632,14 +632,15 @@ class StartCheckTests(PlayCase):
         world = data / "play" / "world"
         shutil.rmtree(world)
         shutil.copytree(self.base / "snapshot" / "play" / "world", world)       # the world alone is put back
-        before = {p.relative_to(data): p.read_bytes() for p in data.rglob("*") if p.is_file()}
+        before = {p.relative_to(data): p.read_bytes() for p in data.rglob("*") if p.is_file()
+                  if p.name != ".lock"}                                 # (the refused start leaves its lock)
         with self.assertRaises(StoreError) as caught:
             self.start()
         self.assertIn("(file 1 of 1, by name, in <data>/play/turns)", str(caught.exception))
         self.assertNotIn(a.player_id, str(caught.exception) + self.log.getvalue())
         after = {p.relative_to(data): p.read_bytes() for p in data.rglob("*") if p.is_file()
-                 if p.name != "server.lock"}
-        self.assertEqual({k: v for k, v in before.items() if k.name != "server.lock"}, after)
+                 if p.name not in ("server.lock", ".lock")}
+        self.assertEqual({k: v for k, v in before.items() if k.name not in ("server.lock", ".lock")}, after)
         shutil.rmtree(data)
         shutil.copytree(self.base / "snapshot", data)                          # with <data> of the same time: fine
         self.start()
@@ -800,7 +801,7 @@ class ResetAndRollbackTests(PlayCase):
         inbox.mkdir(parents=True, exist_ok=True)
         (inbox / "0000000000001-0badc0de.json").write_text(json.dumps({"command": "notice", "text": "備份當下的公告"}),
                                                            "utf-8")
-        shutil.copytree(data, self.base / "backup")          # the backup begins here
+        shutil.copytree(data, self.base / "backup", ignore=shutil.ignore_patterns("*.lock"))          # the backup begins here
         backup_began = self.clock[0]
         self.clock[0] += 60
         self.start()                                           # (the notice is carried out at this start)

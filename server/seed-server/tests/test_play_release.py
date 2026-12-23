@@ -59,7 +59,7 @@ class ReleaseCase(PlayCase):
 
     def backup(self, name: str) -> float:
         """A copy of <data> while the server is stopped; when it began."""
-        shutil.copytree(self.data, self.base / name)
+        shutil.copytree(self.data, self.base / name, ignore=shutil.ignore_patterns("*.lock"))
         return self.clock[0]
 
     def put_back(self, name: str) -> None:

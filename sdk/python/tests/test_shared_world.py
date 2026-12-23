@@ -216,7 +216,7 @@ class SharedCase(unittest.TestCase):
     def on_disk(self, **kw) -> SharedWorld:
         """A world opened over a copy of the save as it is now, while the one that writes it stays open."""
         copy = Path(tempfile.mkdtemp(prefix="copy-", dir=self.base)) / "world"
-        shutil.copytree(self.save_dir, copy)
+        shutil.copytree(self.save_dir, copy, ignore=shutil.ignore_patterns("*.lock"))
         world = SharedWorld.open(self.zones, copy, **kw)
         self.addCleanup(world.close)
         return world

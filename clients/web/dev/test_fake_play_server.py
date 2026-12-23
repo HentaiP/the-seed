@@ -418,7 +418,7 @@ class FakePlayServerTest(unittest.TestCase):
                          [("answered", False, True), ("failed", True, False)])
 
     def test_one_support_message_by_its_id_and_message_not_found(self):
-        c, d = self.player(), self.player("user-b", "米拉")
+        c, d = self.player(), self.player("user-b", "阿禾")
         first = c.call("POST", "/play/v1/support/messages", {"client_message_id": str(uuid.uuid4()), "text": "怎麼登出？"})[1]
         mid = first["message"]["id"]
         c.events(f"/play/v1/support/messages/{mid}/events")

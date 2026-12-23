@@ -411,7 +411,7 @@ class ConsentRollbackTests(ConsentCase):
         self.assertEqual(self.noted(log), [(b.player_id, "withdraw")])
         self.stopper()
         data = self.base / "data"
-        shutil.copytree(data, self.base / "backup")              # the backup begins here: both said yes
+        shutil.copytree(data, self.base / "backup", ignore=shutil.ignore_patterns("*.lock"))              # the backup begins here: both said yes
         backup_began = self.clock[0]
         self.clock[0] += 60
         self.start()

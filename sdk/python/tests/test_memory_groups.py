@@ -356,7 +356,7 @@ class SplitTests(GroupCase):
         wanted = self.recalled(old, limit=50, max_chars=20_000)
         old.close()
         kept = self.base / "kept"
-        shutil.copytree(self.save, kept)
+        shutil.copytree(self.save, kept, ignore=shutil.ignore_patterns("*.lock"))
         control = self.sqlite()
         control.split_by_audience()
         control.close()

@@ -902,7 +902,7 @@ class UsableTests(SaveCase):
     def test_a_copy_is_no_other_slot_of_a_save_that_is_open(self):
         root = self.opened("one")
         session, lock = self.committed(root, [*look(), *look()], kind=None)
-        shutil.copytree(self.base / "one", self.base / "copy")
+        shutil.copytree(self.base / "one", self.base / "copy", ignore=shutil.ignore_patterns(".lock"))     # (held: Windows does not let it be read)
         for ask in (lambda game: game.resume(session, lock), lambda game: game.write(session, lock), lambda game: game.reopen(session)):
             with self.assertRaises(SaveError):
                 ask(SaveGame(self.opened("copy")))

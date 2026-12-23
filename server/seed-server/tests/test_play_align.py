@@ -1969,7 +1969,7 @@ class CommandsPutBack(AlignCase):
         self.erasures.write_text(json.dumps(between) + "\n", "utf-8")
         shutil.rmtree(self.admin)                                   # (no command to drop: the deletions alone)
         kept = self.base / "kept"
-        shutil.copytree(self.base / "data", kept)
+        shutil.copytree(self.base / "data", kept, ignore=shutil.ignore_patterns("*.lock"))
         real = Files.remove
 
         def stuck(files, rel):

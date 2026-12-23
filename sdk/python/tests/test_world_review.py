@@ -401,7 +401,7 @@ class ImportPlaceTests(QuickLocks):
     def test_a_directory_that_holds_a_single_player_save_is_no_place_for_a_world(self):
         legacy = shared_tests.ImportSaveTests.build_legacy_save(self)
         other = self.base / "other"                                                  # another save, of the same NPC
-        shutil.copytree(legacy, other)
+        shutil.copytree(legacy, other, ignore=shutil.ignore_patterns("*.lock"))
         link = self.base / "link"
         link.symlink_to(legacy, target_is_directory=True)
         before = files_of(legacy)
@@ -481,7 +481,7 @@ class ImportPlaceTests(QuickLocks):
                     SharedWorld.open(self.zones, target).close()
                 elif set(files_of(target)) <= {".lock"}:                             # nothing of it is there yet: a place like
                     other = self.base / f"made-{point}"                              # any other, for a world as well
-                    shutil.copytree(target, other)
+                    shutil.copytree(target, other, ignore=shutil.ignore_patterns("*.lock"))
                     SharedWorld.create(self.zones, other).close()
                     self.assertIn("world.json", files_of(other))
                     self.imported(legacy, target).close()
