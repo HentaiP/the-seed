@@ -317,7 +317,7 @@ flag_rules:                 # 選填：旗標的成立條件
     excludes_flags: ["mw_beast_driven_off"]   # 兩兩互斥；只對列出的這一對生效
     phases: ["lantern_night"]                  # 本區的時段 id；空 = 任何時段
     npc_present: []                            # 本區的 npc_id；必須真的出現在本回合
-    trigger: "給規劃者看的自然語言條件"
+    trigger: "給規劃者看的自然語言條件"         # 不要寫出還沒登場的人名：他登場之前，整句都不送給模型
 ```
 
 World #001 的 RFC-0002 提案中的 `zones` 不是 `flag_rules` 的鍵，因為任務的規則只在它自己的區域生效。

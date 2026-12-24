@@ -308,6 +308,14 @@ class World:
             zones.append((other.zone.npcs, other.ref_is_set, False))
         return names_absent(zones)
 
+    def trigger_of(self, flag: str, absent=None) -> str:
+        """What a flag's rule says brings it about, as far as this player may be told: "" when it says nothing, and while it names an NPC who
+        does not appear yet to them. Every text that says it asks here: the requests of a turn, and what is remembered of it. The flag may be
+        set all the same, and is spoken of by its name alone: it may be the very one by which they appear. `absent`: `absent_names`, for who
+        asks of many flags."""
+        said = self.rules.get(flag, {}).get("trigger") or ""
+        return "" if said and tells_of(self.absent_names() if absent is None else absent, said) else said
+
     def _not_told_of(self, flag: str) -> bool:
         """Whether nobody is told of any quest that declares `flag`: each of them waits yet or has ended (`quest_open`)."""
         quests = [quest for quest in self.zone.quests if flag in quest.flags]

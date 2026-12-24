@@ -162,7 +162,7 @@ def quests_told(world: World, flags) -> tuple[list[dict], list[str]]:
     held = [q for q in world.zone.quests if not quest_open(world, q)]
     board = quest_board(world, [q for q in world.zone.quests if q not in held])
     back = _kept_back(world, held)
-    board += [{"本回合成立": world.rules.get(flag, {}).get("trigger") or flag} for flag in flags or () if flag in back]
+    board += [{"本回合成立": world.trigger_of(flag) or flag} for flag in flags or () if flag in back]
     hidden = set() if flags is None else back - set(flags)
     return board, settable_flag_descriptions(world, hidden)
 
@@ -194,10 +194,11 @@ def settable_flag_descriptions(world: World, without=frozenset()) -> list[str]:
     """One line per flag the player's action may set: the flag name is a validated ASCII name; the author's trigger
     text and NPC names are data and travel as single-line JSON strings, so no author string can start a line."""
     names = {n.id: n.name for n in world.npcs}
-    out = []
-    for f in sorted(set(world.settable_flags()) - set(without)):
-        rule = world.rules.get(f, {})
-        line = f"{f}：{dump_json(rule['trigger'])}" if rule.get("trigger") else f
+    out, flags = [], sorted(set(world.settable_flags()) - set(without))
+    absent = world.absent_names() if flags else ()
+    for f in flags:
+        rule, trigger = world.rules.get(f, {}), world.trigger_of(f, absent)
+        line = f"{f}：{dump_json(trigger)}" if trigger else f
         if rule.get("npc_present"):
             line += "（需要在場：" + dump_json([names[i] for i in rule["npc_present"]]) + "）"
         out.append(line)

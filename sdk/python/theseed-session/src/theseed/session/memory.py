@@ -63,8 +63,8 @@ def _names(npc) -> tuple[str, ...]:
 
 
 def _trigger(world: World, flag: str) -> str | None:
-    """The trigger the quest file of `flag` declares, None without one."""
-    trigger = world.rules.get(flag, {}).get("trigger")
+    """The trigger the quest file of `flag` declares, as far as the player may be told it (`World.trigger_of`), None without one."""
+    trigger = world.trigger_of(flag)
     return trigger if isinstance(trigger, str) and trigger.strip() else None
 
 

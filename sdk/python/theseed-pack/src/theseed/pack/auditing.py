@@ -16,7 +16,7 @@ from theseed.fs.access import PackRoot, lexists_beneath, scan_beneath
 from .analysis import PREREQUISITE_NOTE, cross_pack_validate, rules_that_do_not_wait, titles_too_soon
 from .loader import ValidationSession, load_zone_at
 from .places import taken_as_hidden
-from .triggers import flags_without_trigger
+from .triggers import flags_without_trigger, triggers_not_told
 
 
 def find_zone_dirs(root, errors: list[str] | None = None, max_zones: int | None = None,
@@ -290,7 +290,7 @@ def _run_audit_report(root: Path, pack: PackRoot, strict: bool, max_zones: int |
             out.add(f"- warning: {safe_line(note)}")
         if zone is not None and zone.valid:
             for_authors += [f"- note: {label}/README.md: {note}" for note in taken_as_hidden(zone.readme_body or "")]
-            for_authors += [f"- suggestion: {label}/{note}" for note in flags_without_trigger(zone)]
+            for_authors += [f"- suggestion: {label}/{note}" for note in (*flags_without_trigger(zone), *triggers_not_told(zone))]
         warned += len(notes)
         cut_short = cut_short or zone is not None and bool(zone.unfinished)
         out.add("")
