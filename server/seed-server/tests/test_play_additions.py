@@ -709,6 +709,10 @@ class BoundCommandTests(PlayCase):
         self.assertTrue(started.wait(10))
         first = self.leave(command="reset", player=self.a.player_id, only=self.bound())
         self.service.inbox.run(self.service)
+        deadline = time.monotonic() + 10               # (a thread of its own begins it: the clock may not go on before that)
+        while self.a.player_id not in self.service.busy and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertIn(self.a.player_id, self.service.busy)
         second = self.leave(command="delete-actions", player=self.a.player_id, only=self.bound())
         third = self.leave(command="delete-actions", player=self.a.player_id, only=self.bound(character=None))
         self.service.inbox.run(self.service)
