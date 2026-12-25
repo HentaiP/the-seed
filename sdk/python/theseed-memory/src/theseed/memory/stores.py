@@ -1666,10 +1666,14 @@ class SqliteStore(_StoreLogic):
         """Change the memory under `lease` alone from now on, and take up what became of it meanwhile: what is still owed to a save
         is what the disk says, whoever settled it since, and nothing computed before is believed. MemoryRuleError while another
         still holds it. (Whose the store is is `theseed.memory.leased.belongs`.)"""
-        if self.held_by not in (None, lease):
-            raise MemoryRuleError("this memory store is held by another lease: that one is over first")
+        with self._mutex:                         # who holds it is asked and changed in one step: of two at once one is refused
+            if self.held_by not in (None, lease):
+                raise MemoryRuleError("this memory store is held by another lease: that one is over first")
+            self._taken_up(lease)
+
+    def _taken_up(self, lease) -> None:
         root = self._base.leased(lease)
-        with self._mutex, lease.using():
+        with lease.using():
             self.root = root
             for held in (self._dirs, self._views, self._through, self._whole):
                 held.clear()

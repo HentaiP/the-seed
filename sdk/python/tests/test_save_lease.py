@@ -3,6 +3,7 @@ memories they change, and what is still to be finished when one of them stops.""
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import inspect
 import json
@@ -51,6 +52,31 @@ def in_thread(run):
 
 
 # --------------------------------------------------------------------------- the lease itself
+
+
+class HoldTests(QuickLocks):
+    def test_of_two_leases_that_ask_for_a_store_at_once_one_holds_it(self):
+        """Whether it is held is looked at and changed in one step."""
+        with SqliteStore(self.base / "held") as store:
+            leases, out, real = (Lease(), Lease()), [], store._base.leased
+            both = threading.Barrier(2)
+
+            def leased(lease):
+                with contextlib.suppress(threading.BrokenBarrierError):
+                    both.wait(0.5)                                   # as late as it can be: each has seen that nobody holds it
+                return real(lease)
+
+            def hold(lease):
+                try:
+                    store.hold_by(lease)
+                    out.append(lease)
+                except MemoryRuleError:
+                    out.append(None)
+            with mock.patch.object(store._base, "leased", leased):
+                for thread in [in_thread(lambda lease=lease: hold(lease)) for lease in leases]:
+                    thread.join(10)
+            self.assertEqual(sorted(map(bool, out)), [False, True])
+            self.assertIs(store.held_by, next(filter(None, out)))
 
 
 class LeaseTests(QuickLocks):
