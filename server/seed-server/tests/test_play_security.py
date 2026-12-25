@@ -1190,6 +1190,52 @@ class GenerationTests(SecurityCase):
                 self.assertEqual(self.log.getvalue().count("others may read play.erasure_log"), said)
                 self.stopper()
 
+    @unittest.skipUnless(os.name == "posix", "owners are POSIX")
+    def test_a_log_that_is_somebody_elses_stops_the_start(self):
+        """An owner may change what is theirs, whatever its mode says now. Root's is nobody's who could not do as they like; and what
+        its owner cannot get to is no matter."""
+        from theseed_server.play_store import StoreError
+        self.start()
+        self.service._note_erasure("p_x", "delete")
+        self.stopper()
+        base, outside = os.path.realpath(self.base), os.path.realpath(self.outside)
+        log, number = f"{self.outside}/erasures.jsonl", f"{self.outside}/erasures.jsonl.generation"
+        real, whose = os.lstat, {}
+
+        def lstat(path, **kw):
+            info = real(path, **kw)
+            uid = whose.get(os.fspath(path))
+            return info if uid is None else os.stat_result((*info[:4], uid, *info[5:10]))
+        patches = (mock.patch.object(play_module.os, "lstat", lstat), mock.patch.object(play_module, "_way_to", lambda place: [outside, base]))
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(self.base.chmod, 0o700)
+        other = os.geteuid() + 1
+        for what, path, modes in (("directory", outside, (0o755, 0o755)), ("directory", outside, (0o755, 0o700)), ("log", log, (0o755, 0o755)), ("number beside it", number, (0o755, 0o755)),
+                                  ("directory", outside, (0o711, 0o700))):
+            with self.subTest(what, modes=modes):
+                self.base.chmod(modes[0]), self.outside.chmod(modes[1])
+                whose.clear()
+                whose[path] = other
+                with self.assertRaisesRegex(StoreError, f"its {what} is another user's \\(uid {other}\\).*uid {os.geteuid()}.*Nothing was changed"):
+                    self.start()
+                with mock.patch.dict(os.environ, {"SEED_ERASURE_CHECKED": "1"}):
+                    self.start()
+                self.stopper()
+        for given, modes in (({outside: 0, log: 0, number: 0}, (0o755, 0o755)), ({log: other, number: other}, (0o755, 0o700)), ({outside: other, log: other}, (0o700, 0o755))):
+            with self.subTest(given={os.path.basename(k): v for k, v in given.items()}, modes=modes):
+                self.base.chmod(modes[0]), self.outside.chmod(modes[1])
+                whose.clear()
+                whose.update(given)
+                self.start()
+                self.stopper()
+        whose.clear()                                                     # a way another user may open again is no closed one
+        whose.update({base: other, number: other})
+        self.base.chmod(0o700), self.outside.chmod(0o755)
+        with self.assertRaisesRegex(StoreError, "its number beside it is another user's"):
+            self.start()
+
     @unittest.skipUnless(os.name == "posix", "links and modes are POSIX")
     def test_what_is_beside_the_log_is_looked_at_itself_and_a_failure_is_said(self):
         """A link is refused as one, never judged by what it leads to (chmod would change that); and what the system says of a path

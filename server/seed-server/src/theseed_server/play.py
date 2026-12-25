@@ -1037,24 +1037,26 @@ class PlayService:
                              f"({failure.strerror or type(failure).__name__}): make them readable to the server. Nothing was "
                              "changed") from None
         if found:
-            raise StoreError(f"play.erasure_log: its {found[0]} is one others may change (mode {found[1]:04o}), and whoever writes "
-                             "there can have a restore delete what players did. See that nobody else wrote there, make it the "
-                             "server's alone (chmod 700 for the directory, 600 for the files) and start again. Nothing was "
-                             "changed")
+            raise StoreError(f"play.erasure_log: its {found[0]} {found[1]}, and whoever writes there can have a restore delete what "
+                             "players did. See that nobody else wrote there, make it the server's alone (chown to uid "
+                             f"{os.geteuid()}, chmod 700 for the directory, 600 for the files) and start again. Nothing was changed")
 
-    def _open_to_others(self, bits: int) -> tuple[str, int] | None:
-        """What of `play.erasure_log` others can get to and have one of the permissions `bits` on, and its mode: the directory
-        (to change what is in it), the log or the number beside it. None when nobody else can: a mode says nothing below a
-        directory they cannot enter. Each is looked at itself, and a link passed over: the opening refuses it as one
+    def _open_to_others(self, bits: int) -> tuple[str, str] | None:
+        """What of `play.erasure_log` others can get to and have one of the permissions `bits` on, or, asked who may change it, is
+        another user's (who may give themselves any), and which of the two: the directory (to change what is in it), the log or
+        the number beside it. None when nobody else can: neither says anything below a directory they cannot enter, when that
+        one is the server's own or root's. Each is looked at itself, and a link passed over: the opening refuses it as one
         (`_open_outside`), and what it leads to is no matter. Not asked on Windows, where access lists say it, nor in a container whose run script
         looked at the host's directory (`SEED_ERASURE_CHECKED`, compose.erasure.yaml)."""
         if os.name != "posix" or os.environ.get("SEED_ERASURE_CHECKED") == "1":
             return None
         log = self.cfg.erasure_log
         place = os.path.realpath(os.path.dirname(log) or ".")
+        ours = (0, os.geteuid())
         for path in _way_to(place):
             with contextlib.suppress(OSError):
-                if not os.lstat(path).st_mode & 0o011:
+                info = os.lstat(path)
+                if info.st_uid in ours and not info.st_mode & 0o011:
                     return None
         for what, path in (("directory", place), ("log", log), ("number beside it", log + ".generation")):
             with contextlib.suppress(FileNotFoundError):
@@ -1062,8 +1064,10 @@ class PlayService:
                 mode = stat.S_IMODE(info.st_mode)
                 if stat.S_ISLNK(info.st_mode):
                     continue
+                if bits & 0o022 and info.st_uid not in ours:
+                    return what, f"is another user's (uid {info.st_uid})"
                 if mode & bits & (0o777 if what != "directory" else 0o022):        # (that they see its names tells nothing)
-                    return what, mode
+                    return what, f"is one others may change (mode {mode:04o})"
         return None
 
     def _say_who_may_read_the_log(self) -> None:
