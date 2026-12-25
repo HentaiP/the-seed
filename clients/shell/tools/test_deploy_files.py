@@ -343,6 +343,28 @@ class DeployFiles(unittest.TestCase):
             with self.subTest(fine):
                 self.assertEqual(d.troubles("docs/one/a.css", fine.encode()), [])
 
+    def test_an_address_of_another_site_however_a_browser_spells_it(self):
+        away = ["//evil.example/a", r"\\evil.example/a", r"/\evil.example/a", r"\/evil.example/a", r"https:\\evil.example/a", r"https:/\evil.example/a", "http:evil.example/a",
+                "HTTPS:evil.example/a", "https:/evil.example/a", "ws:evil.example", "wss://evil.example", "ftp:evil.example/a", " \t/\n/evil.example/a", "\x01https:evil.example/a"]
+        here = ["a.png", "./a.png", "../a.png", "/a.png", "data:image/png;base64,AA//", "#https://x", "?u=//x", "a//b.png", "https.png", "httpsx:a", "blob:x", ""]
+        for url in away:
+            with self.subTest(url):
+                self.assertTrue(d.is_external(url))
+                self.assertIn("loads from another site", str(d.page_troubles(f'<img src="{html_escape(url)}">')))
+        for url in here:
+            with self.subTest(url):
+                self.assertFalse(d.is_external(url))
+        self.assertIn("another site", str(d.troubles("a.css", rb'a{background:url("\\\\evil.example/a")}')))       # (two for one in a string)
+        for code in ("import 'http:evil.example/x.js';", "import x from '/\\\\evil.example/x.js';", "fetch('https:evil.example/x');", "fetch('\\\\\\\\evil.example/x');",
+                     "import 'https://evil.example/x.js';"):
+            with self.subTest(code):
+                self.assertIn("of another site", str(d.code_troubles(code)))
+        for code in (r'fetch("\/\/evil.example\/x");', r'fetch("https:\/\/evil.example/x");', r'fetch("\\/evil.example/x");', r'import "\/\\evil.example/x.js";'):      # (as JSON's writers do)
+            with self.subTest(code):
+                self.assertIn("of another site", str(d.code_troubles(code)))
+        self.assertEqual(d.code_troubles("import './a.js'; import x from '../b.js'; fetch('/c.json'); fetch('d//e.json');"), [])
+        self.assertEqual(d.code_troubles(r"""fetch("\/assets\/data.json"); fetch('\/a.json'); import "\/b.js"; import x from '.\/c.js'; fetch("\\assets/d.json");"""), [])
+
     def shell_pack(self, name="site-h"):
         scenes = self.dir / f"scenes-{name}.json"
         scenes.write_text(json.dumps({"scenes": {"a": {"url": f"https://scenes.example/{V1}/index.html", "reviewed": V1}}}), encoding="utf-8")

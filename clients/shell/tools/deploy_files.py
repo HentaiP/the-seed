@@ -64,7 +64,8 @@ STORAGE = CLIENTS / "shell" / "kit" / "scene-storage.js"
 STORAGE_AT = "scene-storage.js"
 THREE = "vendor/three"
 ROBOTS = re.compile(r"""[ \t]*<meta\s+name=["']robots["'][^>]*>\n?""", re.I)
-ELSEWHERE = re.compile(r"(?:https?:)?//", re.I)
+#: another site's address as a browser reads one: a backslash is a slash to it, and `http:name` needs none at all
+ELSEWHERE = re.compile(r"(?:https?|wss?|ftp|file):|[/\\]{2}", re.I)
 DATA_SCRIPTS = {"application/json", "application/ld+json", "importmap"}
 #: elements whose address is loaded, and by which attribute; a link by its rel
 LOADS = {"script": "src", "img": "src", "image": "src", "audio": "src", "video": "src", "source": "src", "iframe": "src",
@@ -83,8 +84,8 @@ C0_SPACE = "".join(chr(n) for n in range(0x21))
 CODE = [
     (re.compile(r"\bnew\s+(?:Shared)?Worker\s*\("), "a worker (the policy has worker-src 'none')"),
     (re.compile(r"\bserviceWorker\s*\.\s*register\b"), "a service worker"),
-    (re.compile(r"""\b(?:from|import)\s*\(?\s*['"](?:https?:)?//"""), "a module of another site"),
-    (re.compile(r"""\b(?:fetch|importScripts)\s*\(\s*['"`](?:https?:)?//"""), "a file of another site"),
+    (re.compile(r"""\b(?:from|import)\s*\(?\s*['"](?:(?:https?|wss?|ftp|file):|[/\\]{2})"""), "a module of another site"),
+    (re.compile(r"""\b(?:fetch|importScripts)\s*\(\s*['"`](?:(?:https?|wss?|ftp|file):|[/\\]{2})"""), "a file of another site"),
     (re.compile(r"""\bnew\s+(?:EventSource|WebSocket)\s*\("""), "a connection to a server"),
     (re.compile(r"RTCPeerConnection\b"), "a WebRTC connection (no other part of the policy stops one where webrtc 'block' is not known)"),
 ]
@@ -402,7 +403,7 @@ def page_troubles(text: str) -> list[tuple[int, str]]:
 
 
 def code_troubles(text: str) -> list[tuple[int, str]]:
-    code = blanked(text)
+    code = re.sub(r"\\([\\/])", r"\1", blanked(text))        # (a string's `\/` is a slash, and `\\` one backslash)
     out = [(line_of(code, m.start()), why) for pattern, why in CODE for m in pattern.finditer(code)]
     for m in IMPORTED.finditer(code):
         name = m.group(1) or m.group(2)
