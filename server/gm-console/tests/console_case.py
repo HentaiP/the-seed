@@ -132,7 +132,12 @@ class ConsoleCase(PlayCase):
                 connection.putheader(name, value)
             if body is not None:
                 connection.putheader("Content-Length", str(len(body)))
+            # in one piece: a refusal does not wait for a body, and one still coming would reset the answer
+            parts: list[bytes] = []
+            connection.send = parts.append
             connection.endheaders(body)
+            del connection.send
+            connection.send(b"".join(parts))
             answer = connection.getresponse()
             return answer.status, {k.lower(): v for k, v in answer.getheaders()}, answer.read()
         finally:
