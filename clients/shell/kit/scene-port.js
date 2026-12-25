@@ -51,6 +51,7 @@ export function connectShell({ npcs = [], progress = false, acts = false, onThin
   let carries = false;
   let beside = null;
   let done = null;
+  let broken = false;
 
   const say = (message) => port?.postMessage(message);
 
@@ -82,6 +83,7 @@ export function connectShell({ npcs = [], progress = false, acts = false, onThin
     if (beside !== null) say({ type: 'near', npc: beside });
     if (busy) say({ type: 'busy', on: true });
     if (carries) say({ type: 'carries', on: true });
+    if (broken) say({ type: 'failed' });
   });
   window.addEventListener('keydown', (e) => {
     if (e.key === 'F6') { e.preventDefault(); e.stopImmediatePropagation(); say({ type: 'out' }); return; }
@@ -108,7 +110,7 @@ export function connectShell({ npcs = [], progress = false, acts = false, onThin
     busy(on) { if (busy !== Boolean(on)) { busy = Boolean(on); say({ type: 'busy', on: busy }); } },
     carries(on) { if (carries !== Boolean(on)) { carries = Boolean(on); say({ type: 'carries', on: carries }); } },
     progress(share) { const next = Math.min(1, Math.max(0, share)); if (next !== done) { done = next; say({ type: 'progress', done }); } },
-    failed() { say({ type: 'failed' }); },
+    failed() { broken = true; say({ type: 'failed' }); },
     present: (npc) => !busy && present.has(npc),
     get open() { return open; },
   };

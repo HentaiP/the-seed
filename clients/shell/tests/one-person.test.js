@@ -191,6 +191,14 @@ test('said to have failed, and it gets further all the same: that is taken back'
   await p.door(); assert.equal(state(p), 'walk');
 });
 
+test('the scene says failed before hello: the shell hears it when hello comes', async () => {
+  const p = await open({ who: null, kit: false, scenes: HERE, supports: { progress: true } });
+  p.load();
+  p.link.failed();                                               // before the shell's hello reached it
+  await pass();
+  assert.equal(p.$('door').dataset.code, 'failed');
+});
+
 test('they leave the talk without having signed in: nothing waits for that any more', async () => {
   let version = 'one';
   const p = await talking({ who: null, scenes: HERE, readList: async () => list({ signInHere: true, url: `http://localhost:8792/${version}/` }) });
