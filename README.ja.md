@@ -133,6 +133,6 @@ SDK ドキュメント：[`sdk/python/README.md`](./sdk/python/README.md) · 不
 
 ## ⚖️ デュアルライセンスと厳格なIP分離
 
-- **エンジンコード・プロトコル・スキーマ・SDK・サーバー・スクリプト・テスト**（`kernel/`、`nexus/`、`engine/`、`scripts/`、`sdk/`、`server/`、`tests/`）：**[MIT License](./LICENSE)**（`sdk/python/` と `server/seed-server/` の全12個の `pyproject.toml` で `license = "MIT"` を明記）
+- **エンジンコード・プロトコル・スキーマ・SDK・サーバー・クライアント・スクリプト・テスト**（`kernel/`、`nexus/`、`engine/`、`scripts/`、`sdk/`、`server/`、`clients/`、`tests/`）：**[MIT License](./LICENSE)**（`sdk/python/`、`server/seed-server/` と `server/gm-console/` の全13個の `pyproject.toml` で `license = "MIT"` を明記）
 - **ワールドテンプレートおよび仕様ドキュメント**（`templates/`、`kernel/*.md`、`nexus/*.md`）：[`LICENSE`](./LICENSE) に従い **CC BY-SA 4.0** でも利用可能
 - **IPファイアウォール**：`The Seed` のコアはオリジナルかつ商標フリーです。外部ワールドパックの内容と権利管理は、各リポジトリのメンテナーが責任を負います。

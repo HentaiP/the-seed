@@ -269,6 +269,6 @@ Docker 伺服器：`server/run_linux.sh <packs> <config> <data>`（macOS：`serv
 
 ## ⚖️ 雙重開源授權與純淨版權聲明（Dual License & Clean IP）
 
-- **引擎代碼、協議、Schema、SDK、伺服器、腳本與測試**（`kernel/`、`nexus/`、`engine/`、`scripts/`、`sdk/`、`server/`、`tests/`）：採用 **[MIT License](./LICENSE)**（`sdk/python/` 與 `server/seed-server/` 共 12 份 `pyproject.toml` 皆標記 `license = "MIT"`），免費商用與非商用皆可自由使用、修改與二次分發。
+- **引擎代碼、協議、Schema、SDK、伺服器、客戶端、腳本與測試**（`kernel/`、`nexus/`、`engine/`、`scripts/`、`sdk/`、`server/`、`clients/`、`tests/`）：採用 **[MIT License](./LICENSE)**（`sdk/python/`、`server/seed-server/` 與 `server/gm-console/` 共 13 份 `pyproject.toml` 皆標記 `license = "MIT"`），免費商用與非商用皆可自由使用、修改與二次分發。
 - **世界建構模板與核心規格文件**（`templates/`、`kernel/*.md`、`nexus/*.md`）：依 [`LICENSE`](./LICENSE) 額外提供 **CC BY-SA 4.0** 授權，鼓勵社群持續演化並共享改良成果。
 - **嚴格 IP 防火牆**：`The Seed` 本身是 100% 原創、無任何第三方註冊商標的通用虛擬世界引擎；所有衍生或同人題材世界包均存放於外部獨立倉庫，並由各世界維護者自行承擔其內容合規責任。

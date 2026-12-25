@@ -135,6 +135,6 @@ External World-Packs live in independent community repositories:
 
 ## ⚖️ Dual License & IP Firewall
 
-- **Engine code, protocols, schemas, SDK, server, scripts, and tests** (`kernel/`, `nexus/`, `engine/`, `scripts/`, `sdk/`, `server/`, `tests/`): **[MIT License](./LICENSE)** (all 12 `pyproject.toml` files in `sdk/python/` and `server/seed-server/` declare `license = "MIT"`).
+- **Engine code, protocols, schemas, SDK, server, clients, scripts, and tests** (`kernel/`, `nexus/`, `engine/`, `scripts/`, `sdk/`, `server/`, `clients/`, `tests/`): **[MIT License](./LICENSE)** (all 13 `pyproject.toml` files in `sdk/python/`, `server/seed-server/` and `server/gm-console/` declare `license = "MIT"`).
 - **Worldbuilding templates & spec docs** (`templates/`, `kernel/*.md`, `nexus/*.md`): additionally available under **CC BY-SA 4.0** per [`LICENSE`](./LICENSE).
 - **IP firewall**: the `The Seed` core is original and trademark-free. Each external World-Pack's maintainers are responsible for their own content licensing.

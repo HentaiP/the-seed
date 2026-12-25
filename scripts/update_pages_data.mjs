@@ -350,6 +350,10 @@ Live snapshot: HEAD ${data.repo.head_sha} (${data.last_modified_date}) · ${data
 - [Python SDK README](${REPO_URL}/blob/main/sdk/python/README.md): 11 PEP 420 theseed packages (Python 3.11+, stdlib + PyYAML + markdown-it-py only) with descriptor-pinned anti-symlink IO.
 - [SDK Invariants](${REPO_URL}/blob/main/sdk/python/INVARIANTS.md): Every engine choke point and the table-driven test suite that enforces it.
 - [Docker Server README](${REPO_URL}/blob/main/server/README.md): seed-server MCP over HTTP with Linux, macOS, and Windows launchers.
+- [GM Console README](${REPO_URL}/blob/main/server/gm-console/README.md): the operator's web console beside one server (health, players, usage, prices, records, and the same commands as seed-server play admin), on 127.0.0.1 only.
+- [Web Text Client README](${REPO_URL}/blob/main/clients/web/README.md): the static web client of the play API (/play/v1/*), no build step and no external resources, with its local fake server.
+- [3D Bridge README](${REPO_URL}/blob/main/clients/bridge3d/README.md): the module that joins a page of this site to the play API (no drawing, no DOM).
+- [Scene Shell README](${REPO_URL}/blob/main/clients/shell/README.md): the shell page that holds sign-in and the talk beside a 3D scene in a sandboxed iframe from another origin, with the kit for scene authors and the deploy check.
 - [AI Agent Kernel Skill](${REPO_URL}/blob/main/kernel/skills/the-seed-kernel/SKILL.md): Agent skill guide plus 10 reference specs verified by test_skill_docs.py.
 
 ## Ecosystem Worlds
