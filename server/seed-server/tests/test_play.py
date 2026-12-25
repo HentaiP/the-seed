@@ -28,6 +28,7 @@ import urllib.parse
 import uuid
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
@@ -1807,6 +1808,40 @@ class RateLimitTests(PlayCase):
             raise box["error"]
         self.assertEqual(box["turn"]["status"], "committed")
         self.assertGreater(self.service.reads.remaining(a.player_id, self.now()), 0)
+
+    def test_a_wait_told_to_come_later_does_and_then_has_its_answer(self):
+        """The reads of the minute are gone: the wait reads no earlier than the server said, and goes on from there. (The time it
+        waits is the server's own here, which nothing else moves.)"""
+        self.start(rate_limits=RateLimits(enabled=True, reads_per_minute=3))
+        a = self.player("1001", "阿石")
+        turn_id = self.act(a, "#look 看看")[3]["turn"]["id"]
+        self.assertTrue(self.wait_for_end(turn_id))
+        while a.call("GET", f"/play/v1/turns/{turn_id}")[0] == 200:
+            pass
+        slept, began = [], self.clock[0]
+
+        def sleep(seconds):
+            slept.append(seconds)
+            self.clock[0] += seconds
+        clock = SimpleNamespace(monotonic=lambda: self.clock[0], sleep=sleep, time=time.time)
+        with unittest.mock.patch.object(sys.modules[PlayCase.__module__], "time", clock):
+            self.assertEqual(self.wait_turn(a, turn_id, timeout=120)["status"], "committed")
+        self.assertEqual(len(slept), 1)
+        self.assertGreater(self.clock[0] - began, 1)
+        with unittest.mock.patch.object(sys.modules[PlayCase.__module__], "time", clock), \
+                self.assertRaisesRegex(AssertionError, "429 rate_limited"):
+            while True:
+                self.wait_turn(a, turn_id, timeout=0.5)
+
+    def wait_for_end(self, turn_id: str) -> bool:
+        """By the server's own record, not a read of the player's."""
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            with self.service.lock:
+                if self.service.turn_index[turn_id].status in ("committed", "voided"):
+                    return True
+            time.sleep(0.02)
+        return False
 
     def test_a_wait_on_a_slow_message_does_not_use_the_reads_up(self):
         """As for a turn: support that takes a second to answer is waited for with a pause that grows, not a read
