@@ -3,6 +3,7 @@
 
 import contextlib
 import http.server
+from email.message import Message
 import io
 import json
 import re
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.request
 from functools import partial
 from pathlib import Path
 
@@ -26,6 +28,9 @@ V1, V2 = "0123456789abcdef", "fedcba9876543210"
 
 class DeployFiles(unittest.TestCase):
     def setUp(self):
+        # The checks talk to a local server: a proxy named in the environment must not answer for it.
+        self.addCleanup(setattr, urllib.request, "getproxies", urllib.request.getproxies)
+        urllib.request.getproxies = lambda: {}
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.dir = Path(temp.name).resolve()
@@ -158,7 +163,8 @@ class DeployFiles(unittest.TestCase):
             def end_headers(self):
                 if asked is not None:
                     asked.append(self.headers.get("Origin"))
-                for key, value in headers(self.path).items():
+                sent = headers(self.path)
+                for key, value in (sent.items() if isinstance(sent, dict) else sent):
                     self.send_header(key, value)
                 super().end_headers()
 
@@ -241,6 +247,119 @@ class DeployFiles(unittest.TestCase):
         code.write_text(good + "import { go } from './tour.js';\n", encoding="utf-8")       # that one the program does not start without
         self.assertEqual(run("no")[0], 2)
 
+    def test_page_checks_read_what_a_browser_reads(self):
+        bad = [
+            ('<a href="&#106;avascript:alert(1)">x</a>', "javascript:"),
+            ('<a href="&#x6A;avascript:alert(1)">x</a>', "javascript:"),
+            ('<a href="&#x09;javascript:alert(1)">x</a>', "javascript:"),
+            ('<img src="&#104;ttps://cdn.example/x.png">', "<img> loads from another site"),
+            ('<IMG SRC="&#X48;TTPS://CDN.EXAMPLE/x.png">', "<img> loads from another site"),
+            ('<img srcset="small.png 1x, https://cdn.example/big.png 2x">', "<img> loads from another site"),
+            ('<source srcset="//cdn.example/x.webp 2x">', "<source> loads from another site"),
+            ('<video poster="https://cdn.example/p.jpg"></video>', "<video> loads from another site"),
+            ('<link rel="preload" as="image" imagesrcset="https://cdn.example/a.png 1x">', "<link> loads from another site"),
+            ('<a ping="https://tracker.example/p">x</a>', "<a> loads from another site"),
+            ('<button formaction="https://elsewhere.example/submit">go</button>', "<button> loads from another site"),
+            ('<button formaction="javascript:go()">go</button>', "javascript:"),
+            ('<meta http-equiv="Refresh" content="0;url=https://elsewhere.example/">', "meta refresh"),
+            ('<meta http-equiv="refresh" content="0;url=/local">', "meta refresh"),
+            ('<base href="https://elsewhere.example/">', "<base>"),
+            ('<svg><image href="https://cdn.example/a.png"></image></svg>', "<image> loads from another site"),
+            ('<svg><use xlink:href="https://cdn.example/s.svg#icon"></use></svg>', "<use> loads from another site"),
+            ('<svg><a xlink:href="javascript:alert(1)">x</a></svg>', "javascript:"),
+            ('<iframe srcdoc="&lt;script&gt;alert(1)&lt;/script&gt;"></iframe>', "<iframe>"),
+            ('<style>@import "https://fonts.example/x.css";</style>', "a style loads from another site"),
+            ('<style>\n.a { background: url("https://cdn.example/x.png") }</style>', "a style loads from another site"),
+            (r'<style>.a{background:url(\68 ttps://cdn.example/x.png)}</style>', "a style loads from another site"),
+            (r'<style>.a{background:url(https\3a \2f \2f cdn.example/x.png)}</style>', "a style loads from another site"),
+            (r'<style>@\69 mport "https://fonts.example/x.css";</style>', "a style loads from another site"),
+            ('<img src="https://cdn.example/x.png" src="ok.png">', "<img> loads from another site"),
+            ('<a href="https://ok.example/" href="javascript:alert(1)">x</a>', "javascript:"),
+            ('<link rel="stylesheet" href="&#47;&#47;cdn.example/x.css">', "<link> loads from another site"),
+        ]
+        for html, why in bad:
+            troubles = d.page_troubles(f"<!DOCTYPE html>\n<body>{html}")
+            self.assertTrue(any(why in text for _, text in troubles), f"{html}: {troubles}")
+        troubles = d.page_troubles('<!DOCTYPE html>\n<body>\n<style>\n.a{background:url(https://cdn.example/x.png)}\n</style>')
+        self.assertIn((4, "a style loads from another site"), troubles)
+        good = [
+            '<style>/* url(https://fonts.example/x.css) @import "https://x" */ .a{color:red}</style>',
+            '<style>.a{background:url(data:image/png;base64,AAAA)}</style>',
+            '<style>.a{background:url("local.png")}</style>',
+            '<img srcset="data:image/png;base64,AAAA 1x, ok.png 2x">',
+            '<img srcset="a.png 1x, b.png 2x" src="ok.png">',
+            '<a href="https://elsewhere.example/" ping="/local/collect">x</a>',
+            '<button formaction="/local">go</button>',
+            '<svg><use href="#icon"></use><image xlink:href="local.png"></image></svg>',
+            '<link rel="icon" href="icon.png"><video src="a.mp4" poster="local.jpg"></video>',
+            '<meta name="description" content="https://elsewhere.example/">',
+            '<script type="application/ld+json">{"url":"https://elsewhere.example/"}</script>',
+        ]
+        for html in good:
+            self.assertEqual(d.page_troubles(f"<!DOCTYPE html>\n<body>{html}"), [], html)
+        for path in (Path(__file__).resolve().parents[3] / "clients" / "shell" / name for name in ("index.html", "signed-in.html")):
+            self.assertEqual(d.page_troubles(path.read_text(encoding="utf-8")), [], str(path))
+        self.assertEqual(d.page_troubles(PAGE), [])
+
+    def shell_pack(self, name="site-h"):
+        scenes = self.dir / f"scenes-{name}.json"
+        scenes.write_text(json.dumps({"scenes": {"a": {"url": f"https://scenes.example/{V1}/index.html", "reviewed": V1}}}), encoding="utf-8")
+        code, said, err = self.run_it("shell", "--site", "https://play.example.net", "--scenes", scenes, "--out", self.dir / name)
+        self.assertEqual(code, 0, err)
+        return self.dir / name / "shell", self.dir / name / "shell.manifest.json", said.splitlines()[1].strip()
+
+    def test_the_shell_pages_headers_are_checked_as_a_whole(self):
+        made, manifest, policy = self.shell_pack()
+        base = {"Content-Security-Policy": policy, "Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer"}
+
+        def checked(headers):
+            url = self.serve(made, headers)
+            return self.run_it("check", manifest, url)
+
+        self.assertEqual(checked(lambda p: dict(base))[:2], (0, "as listed\n"))
+        for name, added in (("Content-Security-Policy", policy), ("Referrer-Policy", "no-referrer"),
+                            ("X-Content-Type-Options", "nosniff"), ("Cache-Control", "no-cache")):
+            code, said, _ = checked(lambda p, name=name, added=added: list(base.items()) + [(name, added)])
+            self.assertEqual((code, f"more than one {name} header" in said), (1, True), f"{name}: {said}")
+        code, said, _ = checked(lambda p: {k: v for k, v in base.items() if k != "Referrer-Policy"})
+        self.assertEqual((code, "no Referrer-Policy: no-referrer" in said), (1, True), said)
+        for old, new, directive in (("default-src 'none'; ", "", "default-src"), ("script-src 'self'", "script-src 'self' 'unsafe-inline'", "script-src"),
+                                    ("; base-uri 'none'", "", "base-uri"), ("; form-action 'none'", "", "form-action"),
+                                    ("; worker-src 'none'", "", "worker-src")):
+            code, said, _ = checked(lambda p, old=old, new=new: {**base, "Content-Security-Policy": policy.replace(old, new, 1)})
+            self.assertEqual((code, f"has {directive}" in said), (1, True), f"{directive}: {said}")
+        plain = re.sub(r"frame-src [^;]+; ", "", policy)
+        self.assertNotEqual(plain, policy)
+
+        def signed(path, headers=base):
+            if path == "/clients/shell/signed-in.html":
+                return {**headers, "Content-Security-Policy": plain}
+            return headers
+
+        code, said, _ = checked(signed)
+        self.assertEqual((code, said == "as listed\n"), (0, True), said)
+        code, said, _ = checked(lambda p: {**base, "Content-Security-Policy": re.sub(r"frame-src [^;]+; ", "frame-src https://elsewhere.example; ", policy, 1)})
+        self.assertEqual((code, "frame-src" in said), (1, True), said)
+
+    def test_fonts_need_a_long_immutable_cache(self):
+        def cache(*values):
+            message = Message()
+            for value in values:
+                message.add_header("Cache-Control", value)
+            return message
+
+        self.assertTrue(d.is_kept(cache("public, max-age=31536000, immutable")))
+        for bad in (("public, max-age=31536000",), ("max-age=31536000, immutable, no-cache",), ("max-age=600, immutable",),
+                    ("immutable",), ("no-store, max-age=31536000, immutable",), ("no-cache", "public, max-age=31536000, immutable")):
+            self.assertFalse(d.is_kept(cache(*bad)), bad)
+
+    def test_a_repeated_cors_header_is_reported(self):
+        made, manifest = self.pack()
+        duplicate = [("Access-Control-Allow-Origin", "*"), ("Access-Control-Allow-Origin", "*")]
+        code, said, _ = self.run_it("check", manifest, self.serve(made, lambda path: duplicate))
+        self.assertEqual((code, "more than one Access-Control-Allow-Origin header" in said), (1, True), said)
+
     def test_the_shell_s_site_has_the_pages_and_their_modules_only(self):
         scenes = self.dir / "scenes.json"
         scenes.write_text(json.dumps({"scenes": {"a": {"url": f"https://scenes.example/{V1}/docs/one/index.html", "reviewed": V1}, "b": {"url": f"https://other.example:8443/project/{V2}/index.html", "reviewed": V2}, "c": {"url": f"https://scenes.example/{V1}/docs/two/index.html", "reviewed": V1}}}), encoding="utf-8")
@@ -265,14 +384,14 @@ class DeployFiles(unittest.TestCase):
         shell = self.dir / "site" / "shell.manifest.json"
         for sent, right in ((policy, True), (None, False), (policy.replace("; frame-ancestors 'none'", ""), False), (policy.replace(f" https://scenes.example/{V1}/;", ";"), False), (policy.replace(f"/{V1}/;", "/;"), False),
                             (policy.replace("frame-src ", "frame-src https: "), False)):
-            headers = {"Cache-Control": "public, No-Cache", "X-Content-Type-Options": "nosniff", **({"Content-Security-Policy": sent} if sent else {})}
+            headers = {"Cache-Control": "public, No-Cache", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", **({"Content-Security-Policy": sent} if sent else {})}
             code, said, _ = self.run_it("check", shell, url)
             self.assertEqual((code, said == "as listed\n"), (0, True) if right else (1, False), f"{sent}: {said}")
         # while pages with the version of before are open the frame may show both; the line to put there is said
         old = f"https://scenes.example/{'0' * 16}/"
         both = policy.replace("frame-src ", f"frame-src {old} ")
         for sent, more, right in ((both, ("--beside", old), True), (both, (), False), (policy, ("--beside", old), False), (both.replace(old, "https://elsewhere.example/"), ("--beside", old), False)):
-            headers = {"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff", "Content-Security-Policy": sent}
+            headers = {"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Content-Security-Policy": sent}
             code, said, _ = self.run_it("check", shell, url, *more)
             self.assertEqual((code, said.startswith("as listed\n")), (0, True) if right else (1, False), f"{sent}: {said}")
             line = re.search(r"^Content-Security-Policy: (.*)$", said, re.M).group(1)
@@ -282,11 +401,11 @@ class DeployFiles(unittest.TestCase):
         for odd in ("https://scenes.example/", "http://scenes.example/" + "0" * 16 + "/", old + "docs/", "https:", f"https://*.example/{'0' * 16}/", old + "?shell=x", old + "#x", old + "?", f"https://elsewhere.example/{'0' * 16}/", f"https://scenes.example/more/{'0' * 16}/", f"https://a@scenes.example/{'0' * 16}/", f"https://SCENES.example/{'0' * 16}/"):
             self.assertEqual(self.run_it("check", shell, url, "--beside", odd)[0], 2, odd)
         for sent, right in (("max-age=0, must-revalidate", True), ("no-store", True), ("max-age=600", False), (None, False)):    # an old file beside a new one
-            headers = {"Content-Security-Policy": policy, "X-Content-Type-Options": "nosniff", **({"Cache-Control": sent} if sent else {})}
+            headers = {"Content-Security-Policy": policy, "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", **({"Cache-Control": sent} if sent else {})}
             code, said, _ = self.run_it("check", shell, url)
             self.assertEqual((code, said.count("no Cache-Control: no-cache")), (0, 0) if right else (1, len(there) + 2), f"{sent}: {said}")
         # what players open is an address without a file's name: it may be given out from elsewhere, or kept by a cache
-        fine = {"Content-Security-Policy": policy, "Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"}
+        fine = {"Content-Security-Policy": policy, "Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"}
         bare = {k: v for k, v in fine.items() if k != "Content-Security-Policy"}
         url = self.serve(made, lambda path: bare if path == "/clients/shell/signed-in.html" else fine)
         code, said, _ = self.run_it("check", shell, url)
@@ -351,10 +470,10 @@ class DeployFiles(unittest.TestCase):
         for age, right in (("public, max-age=31536000, immutable", True), ("no-cache", False), ("max-age=600", False), (None, False)):
             def headers(path, age=age):
                 kept = path.startswith("/clients/shell/fonts/")
-                return {"X-Content-Type-Options": "nosniff", "Content-Security-Policy": policy, **({"Cache-Control": age if kept else "no-cache"} if age or not kept else {})}
+                return {"X-Content-Type-Options": "nosniff", "Content-Security-Policy": policy, "Referrer-Policy": "no-referrer", **({"Cache-Control": age if kept else "no-cache"} if age or not kept else {})}
             code, said, _ = self.run_it("check", self.dir / "site" / "shell.manifest.json", self.serve(shell, headers))
             self.assertEqual((code, said.count("no Cache-Control: max-age")), (0, 0) if right else (1, 2), f"{age}: {said}")
-        fine = lambda path: {"X-Content-Type-Options": "nosniff", "Cache-Control": "max-age=31536000" if "/fonts/" in path else "no-cache", "Content-Security-Policy": policy.replace("font-src 'self'; ", "")}  # noqa: E731
+        fine = lambda path: {"X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "max-age=31536000" if "/fonts/" in path else "no-cache", "Content-Security-Policy": policy.replace("font-src 'self'; ", "")}  # noqa: E731
         self.assertIn("has font-src (none)", self.run_it("check", self.dir / "site" / "shell.manifest.json", self.serve(shell, fine))[1])
         for wrong, why in (({"fonts/0123456789abcdef.woff2": b"x"}, "not its contents"), ({"fonts.css": b"@font-face{src:url(fonts/0123456789abcdef.woff2)}"}, "not there"), ({"evil.js": b""}, "not one of"), ({"covers/x.svg": b""}, "not one of"),
                            ({"fonts.css": f"url(fonts/{fonts[0]})".encode(), f"fonts/{fonts[0]}": (made / "fonts" / fonts[0]).read_bytes()}, "license")):
@@ -403,6 +522,10 @@ class DeployFiles(unittest.TestCase):
             kept = scenes.read_bytes()
             code, said, _ = self.watch(manifest, scenes)        # closed already: said again, not written again
             self.assertEqual((code, scenes.read_bytes()), (1, kept))
+        scenes.write_bytes(before)
+        how.update({"headers": [("Access-Control-Allow-Origin", "*"), ("Access-Control-Allow-Origin", "*")], "instead": {}})
+        code, said, _ = self.watch(manifest, scenes)
+        self.assertEqual((code, "more than one Access-Control-Allow-Origin header" in said, "closed: a" in said), (1, True, True), said)
 
     def test_watch_says_only_that_nobody_answers_when_nobody_does(self):
         made, manifest, scenes, how = self.watched()

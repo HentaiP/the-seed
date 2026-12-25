@@ -11,8 +11,10 @@ relative paths, the import map (an inline script) goes, every module a page will
 (modulepreload), and the first things of every page are the scenes' policy,
 `noindex` and the storage the shell's frame does not have (kit/scene-storage.js). <version> is made of the contents, so
 the address in the shell's list always means the same files. What the policy would stop once it is deployed is refused
-here, with the file and the line: inline scripts and handlers, workers, other sites' files, other bare imports, and files
-of a kind that is not on the list (KINDS): what a browser opens as a page has to be .html, which has the policy in it.
+here, with the file and the line: inline scripts and handlers, workers, other sites' files (also through entities, srcset,
+poster, ping, formaction, meta refresh, SVG href/xlink:href and srcdoc), styles in <style> that load from another site
+(escapes and comments read as a browser reads them), other bare imports, and files of a kind that is not on the list
+(KINDS): what a browser opens as a page has to be .html, which has the policy in it.
 What works differently in the frame is said, and does not stop anything: IndexedDB, caches, cookies, locks.
 
 What LIST does not name but knows of is written `- docs/…  # why`: the page does without it, and an import of it fails there
@@ -25,9 +27,12 @@ may be a part of it, is refused (scenes.js `kinship` says when, and "separateSit
 Both write DIR/<name>.manifest.json next to what they made: the size and sha256 of every file. `check` reads each file
 again, in a directory or as the site gives it out, and fails when one differs, is missing, or (a directory) is too many.
 At an address it also reads the headers nobody would miss: Access-Control-Allow-Origin: * with a scene's files (without
-it the frame cannot load them); frame-ancestors and frame-src with the shell page (without them it looks the same); and
-Cache-Control: no-cache with everything of the shell's site (without it a browser may run an old file beside a new one).
-The addresses players open, / and /clients/shell/, are read as well: a site may give out something else there.
+it the frame cannot load them); the policy of the shell page (default-src, script-src, style-src, font-src, img-src,
+connect-src, worker-src, form-action, base-uri, frame-ancestors, and frame-src where there is an iframe),
+Referrer-Policy: no-referrer and X-Content-Type-Options: nosniff; and Cache-Control: no-cache with everything of the
+shell's site (without it a browser may run an old file beside a new one; a font is kept for good with immutable).
+A header sent more than once is said. The addresses players open, / and /clients/shell/, are read as well: a site may
+give out something else there.
 Keep the manifest somewhere the site cannot change it.
 """
 
@@ -59,13 +64,21 @@ STORAGE = CLIENTS / "shell" / "kit" / "scene-storage.js"
 STORAGE_AT = "scene-storage.js"
 THREE = "vendor/three"
 ROBOTS = re.compile(r"""[ \t]*<meta\s+name=["']robots["'][^>]*>\n?""", re.I)
-TAG = re.compile(r"""<(/?)([a-z][a-z0-9-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>""", re.I)
-ATTRIBUTE = re.compile(r"""([^\s=/"'>]+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+))?""")
 ELSEWHERE = re.compile(r"(?:https?:)?//", re.I)
 DATA_SCRIPTS = {"application/json", "application/ld+json", "importmap"}
 #: elements whose address is loaded, and by which attribute; a link by its rel
-LOADS = {"script": "src", "img": "src", "audio": "src", "video": "src", "source": "src", "iframe": "src", "embed": "src", "object": "data"}
+LOADS = {"script": "src", "img": "src", "image": "src", "audio": "src", "video": "src", "source": "src", "iframe": "src",
+         "embed": "src", "object": "data", "input": "src", "track": "src"}
 LINKS = {"stylesheet", "icon", "preload", "modulepreload", "manifest", "apple-touch-icon", "shortcut", "prefetch", "prerender"}
+#: SVG elements whose href/xlink:href loads a file (an SVG a's href is an ordinary link, as HTML's)
+HREF_LOADS = {"image", "use", "feimage", "script"}
+#: the headers of the shell's pages (README clients/shell) and the text client's (README clients/web)
+SHELL_REQUIRED = (("default-src", "'none'"), ("script-src", "'self'"), ("style-src", "'self'"), ("font-src", "'self'"),
+                  ("img-src", "'self'"), ("connect-src", "'self'"), ("worker-src", "'none'"), ("form-action", "'none'"),
+                  ("base-uri", "'none'"), ("frame-ancestors", "'none'"))
+CLIENT_REQUIRED = (("default-src", "'none'"), ("script-src", "'self'"), ("style-src", "'self'"), ("img-src", "'self'"),
+                   ("connect-src", "'self'"), ("base-uri", "'none'"), ("frame-ancestors", "'none'"))
+C0_SPACE = "".join(chr(n) for n in range(0x21))
 #: what a scene's own code may not do, as it is usually written. The policy has the last word; this says it in time.
 CODE = [
     (re.compile(r"\bnew\s+(?:Shared)?Worker\s*\("), "a worker (the policy has worker-src 'none')"),
@@ -76,7 +89,6 @@ CODE = [
     (re.compile(r"RTCPeerConnection\b"), "a WebRTC connection (no other part of the policy stops one where webrtc 'block' is not known)"),
 ]
 IMPORTED = re.compile(r"""(?:^|[;}\s])(?:import|export)\b[^'"`;()]*?\bfrom\s*['"]([^'"]+)['"]|(?:^|[;}\s])import\s*\(?\s*['"]([^'"]+)['"]""", re.M)
-STYLE = re.compile(r"""(?:url\(\s*['"]?|@import\s+['"])(?:https?:)?//""", re.I)
 #: files a scene may bring. Not .svg, .htm, .xhtml, .xml, .pdf: those open as pages of their own, without our policy
 KINDS = {".html", ".js", ".mjs", ".css", ".json", ".glb", ".gltf", ".bin", ".hdr", ".exr", ".ktx2", ".wasm", ".webp", ".png", ".jpg", ".jpeg", ".gif", ".avif",
          ".mp3", ".ogg", ".wav", ".m4a", ".woff2", ".woff", ".ttf", ".txt", ".glsl"}
@@ -138,43 +150,187 @@ def blanked(code: str) -> str:
     return re.sub(r"(?m)(?<![:'\"`\\])//[^\n]*$", keep, re.sub(r"/\*[\s\S]*?\*/", keep, code))
 
 
+CSS_COMMENT = re.compile(r"/\*[\s\S]*?(?:\*/|$)")
+CSS_ESCAPE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?|(\r\n|[\n\r\f])|([\s\S]))")
+CSS_REF = re.compile(r"""(?:url\(\s*|@import\s+(?:url\(\s*)?)(?:"([^"]*)"|'([^']*)'|([^)\s"']+))""", re.I)
+SRCSET_WS = " \t\n\r\f"
+
+
+def clean_url(value: str) -> str:
+    """A URL as a browser reads it before its scheme: outer C0 controls and spaces gone, tabs and line breaks removed."""
+    return re.sub(r"[\t\n\r]", "", value).strip(C0_SPACE)
+
+
+def is_external(value: str) -> bool:
+    return bool(ELSEWHERE.match(clean_url(value)))
+
+
+def is_script_url(value: str) -> bool:
+    return clean_url(value)[:11].lower() == "javascript:"
+
+
+def css_read(text: str) -> str:
+    """A style sheet without its comments and with its escapes, as a browser has it (roughly)."""
+    text = CSS_COMMENT.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), text)
+    def one(m):
+        if m.group(1):
+            cp = int(m.group(1), 16)
+            return "\ufffd" if cp == 0 or cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF else chr(cp)
+        if m.group(2):
+            return ""
+        return m.group(3)
+    return CSS_ESCAPE.sub(one, text)
+
+
+def css_remote(text: str) -> list[int]:
+    """Where in `text` a style loads from another site (an index into its text with comments blanked and escapes read)."""
+    read = css_read(text)
+    found = []
+    for m in CSS_REF.finditer(read):
+        target = next((group for group in m.groups() if group is not None), "")
+        if is_external(target):
+            found.append(m.start())
+    return found
+
+
+def srcset_urls(value: str) -> list[str]:
+    """The URLs of a srcset, as HTML reads them: a comma inside a URL (data:…) is part of it, not a separator."""
+    urls, i, n = [], 0, len(value)
+    while i < n:
+        while i < n and (value[i] in SRCSET_WS or value[i] == ","):
+            i += 1
+        if i >= n:
+            break
+        j = i
+        while j < n and value[j] not in SRCSET_WS:
+            j += 1
+        url, i = value[i:j], j
+        trailing = url.endswith(",")
+        while url.endswith(","):
+            url = url[:-1]
+        if url:
+            urls.append(url)
+        if trailing:
+            continue
+        depth = 0
+        while i < n:
+            ch = value[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")" and depth:
+                depth -= 1
+            elif ch == "," and depth == 0:
+                i += 1
+                break
+            i += 1
+    return urls
+
+
+class PageCheck(html.parser.HTMLParser):
+    """What in a page the scenes' policy would stop, with its line: read as a browser reads it (tags, attributes and
+    entities in any case or order; inline styles including escapes and comments; srcset, meta refresh, SVG links, srcdoc)."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.out: list[tuple[int, str]] = []
+        self.script = None
+        self.style = None
+
+    def say(self, line: int, why: str):
+        self.out.append((line, why))
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        attrs = [(key.lower(), value or "") for key, value in attrs]
+        line = self.getpos()[0]
+        rels = set()
+        for key, value in attrs:
+            if key == "rel":
+                rels.update(value.lower().split())
+        for key, value in attrs:
+            if re.fullmatch(r"on[a-z]+", key):
+                self.say(line, f"{key}=: use addEventListener in a script file")
+            if is_script_url(value):
+                self.say(line, f'{key}="javascript:…"')
+            if key == "srcdoc":
+                self.say(line, "srcdoc=: an inline page")
+            if key == "style":
+                if css_remote(value):
+                    self.say(line, "a style loads from another site")
+            if name_loads(tag, key):
+                if is_external(value):
+                    self.say(line, f"<{tag}> loads from another site: {clean_url(value)[:80]}")
+            if tag == "link" and key == "href" and LINKS & rels:
+                if is_external(value):
+                    self.say(line, f"<link> loads from another site: {clean_url(value)[:80]}")
+            if (tag in ("img", "source") and key == "srcset") or (tag == "link" and key == "imagesrcset"):
+                for url in srcset_urls(value):
+                    if is_external(url):
+                        self.say(line, f"<{tag}> loads from another site: {clean_url(url)[:80]}")
+                        break
+            if tag == "video" and key == "poster":
+                if is_external(value):
+                    self.say(line, f"<{tag}> loads from another site: {clean_url(value)[:80]}")
+            if tag in ("a", "area") and key == "ping":
+                if any(is_external(part) for part in value.split()):
+                    self.say(line, f"<{tag}> loads from another site: {clean_url(value)[:80]}")
+            if tag in ("button", "input") and key == "formaction":
+                if is_external(value):
+                    self.say(line, f"<{tag}> loads from another site: {clean_url(value)[:80]}")
+            if tag in HREF_LOADS and key in ("href", "xlink:href"):
+                if is_external(value):
+                    self.say(line, f"<{tag}> loads from another site: {clean_url(value)[:80]}")
+            if key == "background" and is_external(value):
+                self.say(line, f"<{tag}> loads from another site: {clean_url(value)[:80]}")
+        if {"dns-prefetch", "preconnect"} & rels:
+            self.say(line, '<link rel="dns-prefetch|preconnect">: it tells another site\'s server something, and no policy stops it')
+        if tag == "meta" and any(key == "http-equiv" and value.strip().lower() == "refresh" for key, value in attrs):
+            self.say(line, "a meta refresh (<meta http-equiv=\"refresh\">): it can go where the policy does not stop it")
+        if tag in ("form", "iframe", "base"):
+            self.say(line, f"<{tag}>: the policy does not allow it")
+        if tag == "script":
+            kind = next((value.strip().lower() for key, value in attrs if key == "type"), "")
+            self.script = {"line": line, "src": any(key == "src" for key, _ in attrs), "type": kind, "text": []}
+        elif tag == "style":
+            self.style = {"line": line, "text": []}
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag == "script" and self.script is not None:
+            script, self.script = self.script, None
+            if not script["src"] and script["type"] not in DATA_SCRIPTS and "".join(script["text"]).strip():
+                self.say(script["line"], "an inline script: put it in a file of its own")
+        elif tag == "style" and self.style is not None:
+            style, self.style = self.style, None
+            text = "".join(style["text"])
+            read = css_read(text)
+            for at in css_remote(text):
+                self.say(style["line"] + read[:at].count("\n"), "a style loads from another site")
+
+    def handle_data(self, data):
+        if self.script is not None:
+            self.script["text"].append(data)
+        elif self.style is not None:
+            self.style["text"].append(data)
+
+    def close(self):
+        super().close()
+        if self.script is not None:
+            self.handle_endtag("script")
+        if self.style is not None:
+            self.handle_endtag("style")
+
+
+def name_loads(tag: str, key: str) -> bool:
+    return LOADS.get(tag) == key
+
+
 def page_troubles(text: str) -> list[tuple[int, str]]:
     """What in a page the scenes' policy would stop, with its line."""
-    out = []
-    text = re.sub(r"<!--[\s\S]*?-->", lambda m: re.sub(r"[^\n]", " ", m.group()), text)
-    skip = 0
-    for tag in TAG.finditer(text):
-        if tag.start() < skip:                                  # inside a script
-            continue
-        name, line = tag.group(2).lower(), line_of(text, tag.start())
-        if tag.group(1):
-            continue
-        attributes = {k.lower(): (v or "").strip("\"'") for k, v in ATTRIBUTE.findall(tag.group(3))}
-        if name == "script":
-            end = re.compile(r"</script\s*>", re.I).search(text, tag.end())
-            skip = end.end() if end else len(text)
-            if "src" not in attributes and attributes.get("type", "").lower() not in DATA_SCRIPTS and text[tag.end():end.start() if end else None].strip():
-                out.append((line, "an inline script: put it in a file of its own"))
-        for key, value in attributes.items():
-            if re.fullmatch(r"on[a-z]+", key):
-                out.append((line, f"{key}=: use addEventListener in a script file"))
-            elif value.lower().startswith("javascript:"):
-                out.append((line, f"{key}=\"javascript:…\""))
-        address = attributes.get(LOADS.get(name, ""), "")
-        rel = set(attributes.get("rel", "").lower().split()) if name == "link" else set()
-        if LINKS & rel:
-            address = attributes.get("href", "")
-        if {"dns-prefetch", "preconnect"} & rel:
-            out.append((line, "<link rel=\"dns-prefetch|preconnect\">: it tells another site's server something, and no policy stops it"))
-        if ELSEWHERE.match(address):
-            out.append((line, f"<{name}> loads from another site: {address[:80]}"))
-        if name == "style" or "style" in attributes:
-            if STYLE.search(attributes.get("style", "")):
-                out.append((line, "a style loads from another site"))
-        if name in ("form", "iframe", "base"):
-            out.append((line, f"<{name}>: the policy does not allow it"))
-    return out
-
+    check = PageCheck()
+    check.feed(text)
+    check.close()
+    return check.out
 
 def code_troubles(text: str) -> list[tuple[int, str]]:
     code = blanked(text)
@@ -196,7 +352,8 @@ def troubles(path: str, body: bytes) -> list[str]:
         found = code_troubles(body.decode("utf-8"))
     elif path.endswith(".css"):
         text = body.decode("utf-8")
-        found = [(line_of(text, m.start()), "a style loads from another site") for m in STYLE.finditer(text)]
+        read = css_read(text)
+        found = [(line_of(read, at), "a style loads from another site") for at in css_remote(text)]
     else:
         return []
     return [f"{path}:{line}: {why}" for line, why in sorted(set(found))]
@@ -457,18 +614,30 @@ def fetch(base: str, path: str, scene: bool = False) -> tuple[bytes, object] | N
         return None
 
 
+def header_values(headers, name: str) -> list[str]:
+    """Every value of one header, in order: a proxy may send it more than once and `get` shows only the first."""
+    return list(headers.get_all(name) or [])
+
+
+def cache_control(headers) -> list[str]:
+    return [part.strip().lower() for value in header_values(headers, "Cache-Control") for part in value.split(",") if part.strip()]
+
+
 def is_kept(headers) -> bool:
-    ages = [int(m.group(1)) for part in (headers.get("Cache-Control") or "").split(",") if (m := re.fullmatch(r"max-age=(\d+)", part.strip().lower()))]
-    return bool(ages) and ages[0] >= KEPT_SECONDS
+    parts = cache_control(headers)
+    if any(part in ("no-cache", "no-store") for part in parts):
+        return False
+    ages = [int(m.group(1)) for part in parts if (m := re.fullmatch(r"max-age=(\d+)", part))]
+    return "immutable" in parts and bool(ages) and min(ages) >= KEPT_SECONDS
 
 
 def stays_fresh(headers) -> bool:
-    return bool(FRESH & {part.strip().lower() for part in (headers.get("Cache-Control") or "").split(",")})
+    return bool(FRESH & set(cache_control(headers)))
 
 
 def policy_of(headers) -> dict[str, str]:
     """The directives of a Content-Security-Policy, when there is exactly one."""
-    sent = headers.get_all("Content-Security-Policy") or []
+    sent = header_values(headers, "Content-Security-Policy")
     if len(sent) != 1:
         return {}
     return {name.lower(): " ".join(rest) for name, *rest in (part.split() for part in sent[0].split(";") if part.strip())}
@@ -493,11 +662,19 @@ def check(manifest: Path, where: str, beside: list[str] = ()) -> list[str]:
     for path, said in files.items():
         safe(path)
         if remote:
-            body, headers = fetch(where, path, kind == "scene") or (None, None)
-            if body is not None and kind == "scene" and headers.get("Access-Control-Allow-Origin") != "*":
-                wrong.append(f"no Access-Control-Allow-Origin: *  {path}")
+            fetched = fetch(where, path, kind == "scene")
+            body, headers = fetched if fetched is not None else (None, None)
+            if body is not None and kind == "scene":
+                origins = header_values(headers, "Access-Control-Allow-Origin")
+                if len(origins) > 1:
+                    wrong.append(f"more than one Access-Control-Allow-Origin header  {path}")
+                elif origins != ["*"]:
+                    wrong.append(f"no Access-Control-Allow-Origin: *  {path}")
             if body is not None and kind == "shell":
-                if path.startswith("clients/shell/fonts/"):
+                controls = header_values(headers, "Cache-Control")
+                if len(controls) > 1:
+                    wrong.append(f"more than one Cache-Control header  {path}")
+                elif path.startswith("clients/shell/fonts/"):
                     if not is_kept(headers):
                         wrong.append(f"no Cache-Control: max-age=31536000, immutable  {path}")
                 elif not stays_fresh(headers):
@@ -516,15 +693,33 @@ def check(manifest: Path, where: str, beside: list[str] = ()) -> list[str]:
                 if not page.endswith(".html"):                    # (those were said above)
                     wrong.append(f"missing    /{page}")
                 continue
+            body, headers = found
             if not page.endswith(".html"):
-                if entry(found[0]) != files.get(f"{page}index.html"):
+                if entry(body) != files.get(f"{page}index.html"):
                     wrong.append(f"different  /{page} is not {page}index.html")
-                if not stays_fresh(found[1]):
+                controls = header_values(headers, "Cache-Control")
+                if len(controls) > 1:
+                    wrong.append(f"more than one Cache-Control header  /{page}")
+                elif not stays_fresh(headers):
                     wrong.append(f"no Cache-Control: no-cache  /{page}")
-            if (found[1].get("X-Content-Type-Options") or "").strip().lower() != "nosniff":
+            kinds = header_values(headers, "X-Content-Type-Options")
+            if len(kinds) > 1:
+                wrong.append(f"more than one X-Content-Type-Options header  /{page}")
+            elif not kinds or kinds[0].strip().lower() != "nosniff":
                 wrong.append(f"no X-Content-Type-Options: nosniff  /{page}")
-            policy = policy_of(found[1])
-            for directive, value in (("frame-ancestors", "'none'"), *([("frame-src", " ".join(allowed(said_all, beside))), ("font-src", "'self'")] if page else [])):
+            referrer = header_values(headers, "Referrer-Policy")
+            if len(referrer) > 1:
+                wrong.append(f"more than one Referrer-Policy header  /{page}")
+            elif not referrer or referrer[0].strip().lower() != "no-referrer":
+                wrong.append(f"no Referrer-Policy: no-referrer  /{page}")
+            if len(header_values(headers, "Content-Security-Policy")) > 1:
+                wrong.append(f"more than one Content-Security-Policy header  /{page}")
+            policy = policy_of(headers)
+            shell_page = page.startswith("clients/shell/")
+            required = list(SHELL_REQUIRED if shell_page else CLIENT_REQUIRED)
+            if shell_page and (page != "clients/shell/signed-in.html" or "frame-src" in policy):
+                required.append(("frame-src", " ".join(allowed(said_all, beside))))
+            for directive, value in required:
                 if " ".join(sorted((policy.get(directive) or "").split())) != " ".join(sorted(value.split())):
                     wrong.append(f"the header of /{page} has {directive} {policy.get(directive, '(none)')}, not {value}")
     if not remote:
@@ -585,7 +780,10 @@ def look(base: str, path: str, said: dict) -> str | None:
         raise Unreachable(f"{path}: {type(failure).__name__}") from None
     if entry(body) != said:
         return f"different  {path}"
-    return None if headers.get("Access-Control-Allow-Origin") == "*" else f"no Access-Control-Allow-Origin: *  {path}"
+    origins = header_values(headers, "Access-Control-Allow-Origin")
+    if len(origins) > 1:
+        return f"more than one Access-Control-Allow-Origin header  {path}"
+    return None if origins == ["*"] else f"no Access-Control-Allow-Origin: *  {path}"
 
 
 def watch(manifest: Path, scenes: Path, state: Path, *, beside: str | None = None, everything: bool = False, pause: float = 20, now=time.time) -> tuple[int, list[str]]:
