@@ -1977,6 +1977,25 @@ class SettingsAndSecretTests(unittest.TestCase):
                     replace(good, **change).check()
                 self.assertIn(why, str(caught.exception))
 
+    def test_a_loopback_http_redirect_uri_is_on_the_loopback_alone(self):
+        """http:// is allowed for a redirect_uri on the loopback alone: 127.0.0.1, localhost or [::1], whatever the
+        case, with a port and a path. Who is before the host is not it: http://localhost:pass@evil.example is
+        evil.example (urlsplit, not the start of the string, says so); a dot after localhost, a backslash, another
+        address of the loopback range and a host with the loopback name in it are no."""
+        for uri in ("http://127.0.0.1/cb", "http://127.0.0.1:8080/cb", "http://LOCALHOST:8080/cb",
+                    "http://localhost/cb", "http://[::1]:8080/cb", "http://[::1]/cb"):
+            with self.subTest(uri=uri):
+                self.assertEqual(PlaySettings(enabled=True, auth=PlayAuth("1", "2", uri, "/")).check().auth.redirect_uri,
+                                 uri)
+        for uri in ("http://localhost:pass@evil.example/cb", "http://localhost@evil.example/cb",
+                    "http://127.0.0.1@evil.example/cb", "http://user@127.0.0.1/cb", "http://evil.example/cb",
+                    "http://127.0.0.1.evil.example/cb", "http://localhost./cb", "http://localhost\\@evil.example/cb",
+                    "http://localhost\\evil/cb", "http://127.0.0.1\\evil/cb", "http://[::1]@evil.example/cb",
+                    "http://127.0.0.2/cb", "http://127.0.0.1:8080\\evil/cb"):
+            with self.subTest(uri=uri):
+                with self.assertRaises(ValueError):
+                    PlaySettings(enabled=True, auth=PlayAuth("1", "2", uri, "/")).check()
+
     def test_the_discord_secrets_come_from_the_environment_or_private_files(self):
         from theseed.fs import SaveRoot
         with SaveRoot.open(self.base / "data", create=True) as data:

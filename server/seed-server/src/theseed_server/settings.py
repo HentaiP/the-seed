@@ -338,10 +338,22 @@ def _has_host(uri: str) -> bool:
 
 
 def _loopback_http(uri: str) -> bool:
-    for host in ("http://127.0.0.1", "http://localhost", "http://[::1]"):
-        if uri.startswith(host) and uri[len(host):][:1] in ("", ":", "/"):
-            return True
-    return False
+    """Whether `uri` is http:// on the loopback alone: its host is 127.0.0.1, localhost or [::1] (any case, a port or a
+    path after it), and nobody stands before the host (`http://localhost:pass@evil.example` is evil.example: `urlsplit`
+    says whose it is, not the start of the string). A trailing dot, a backslash, another address of the range and a
+    host merely starting with the loopback name are no."""
+    import urllib.parse
+    if "\\" in uri:
+        return False
+    try:
+        parts = urllib.parse.urlsplit(uri)
+        hostname = parts.hostname
+    except ValueError:
+        return False
+    if parts.scheme != "http" or not hostname or parts.username is not None or parts.password is not None \
+            or "@" in parts.netloc:
+        return False
+    return hostname.lower() in ("127.0.0.1", "localhost", "::1")
 
 
 #: What `play` may hold, and the type of each value (a number of seconds may be an integer or a fraction).
