@@ -4996,8 +4996,12 @@ class PlayService:
         (`SaveRoot.kind` and `listdir` say nothing is there for both), so the deletion is not reported as done."""
         if self.files.there(QUARANTINE) is None:
             return 0
-        entries = [e.name for e in PackRoot.listdir(self.files.root, QUARANTINE, limit=65536) if e.name.endswith(".bad")]
+        listed = [e for e in PackRoot.listdir(self.files.root, QUARANTINE, limit=65536) if e.name.endswith(".bad")]
+        entries = [e.name for e in listed if e.kind in ("file", "link")]        # (a link goes, and what it leads to is not read)
         own = {name for name in entries if name.startswith(f"{pid}.json.")}
+        if odd := sum(e.kind not in ("file", "link") and e.name.startswith(f"{pid}.json.") for e in listed):
+            self.log(f"{odd} entr{'y' if odd == 1 else 'ies'} of {QUARANTINE}/ named like a record of a player who was deleted "
+                     f"{'is' if odd == 1 else 'are'} no file: the server put none there, and it stays")
         with self.lock:
             mine = _message_ids(self._messages_of(pid))
         others: dict[str, set[str]] = {}

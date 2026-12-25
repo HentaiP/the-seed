@@ -464,6 +464,18 @@ class WhoseRecordTests(ReleaseCase):
         self.assertEqual(self.service.delete_actions(a.player_id)["set_aside"], 1)
         self.assertEqual(list(quarantine.iterdir()), [])
 
+    def test_a_directory_named_like_a_record_set_aside_stops_no_deletion(self):
+        """The server makes none: it holds nothing of the player's that the server put there, and it is no file to remove."""
+        self.start()
+        a = self.player("1001", "阿石")
+        quarantine = self.data / "play" / "quarantine"
+        for name in (f"{a.player_id}.json.1800000000.00000001.support.bad", "p_other.json.1800000000.00000002.turns.bad"):
+            (quarantine / name).mkdir(parents=True)
+        (quarantine / f"{a.player_id}.json.1800000000.00000003.bad").write_text("{", "utf-8")
+        self.assertEqual(self.service.delete_actions(a.player_id)["set_aside"], 1)
+        self.assertEqual(len(list(quarantine.iterdir())), 2)
+        self.assertIn("1 entry of quarantine/ named like a record of a player who was deleted is no file", self.log.getvalue())
+
     def test_nobody_waits_while_what_was_set_aside_is_read(self):
         a, b, place = self.with_a_conversation()
         self.play_overrides = {}
