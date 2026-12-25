@@ -45,8 +45,8 @@ _GAZE = "(?:看[過]?去|望[過]?去|看看|看|張望|觀望|觀察|望)"
 
 def _aim(n: int) -> str:
     """What is looked at, where the `n`th form of a look has it: a direction, a thing (the group `thing<n>`, or `at<n>` beside
-    a direction), or somebody."""
-    return f"(?:{_WHERE}(?:的?(?P<at{n}>{_THING}))?|{_THAT}?(?P<thing{n}>{_THING}){_PART}?|[他她它]們?)"
+    a direction), or somebody who was spoken of (`who<n>`)."""
+    return f"(?:{_WHERE}(?:的?(?P<at{n}>{_THING}))?|{_THAT}?(?P<thing{n}>{_THING}){_PART}?|(?P<who{n}>[他她它]們?))"
 
 
 _STANDS = f"(?:在(?:原地|{_WHERE}(?:的?{_THING})?|{_THAT}?{_THING}{_PART}?))?"      # where they stand is nothing they look at

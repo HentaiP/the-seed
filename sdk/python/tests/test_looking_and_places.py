@@ -68,13 +68,14 @@ class OnlyLooksTests(unittest.TestCase):
             self.assertFalse(only_looks(f"看看{name}"), name)
 
     def test_a_look_that_names_nothing_is_told_from_one_that_does(self):
-        for line in ("四處看看", "/look", "/look around", "我停下來，仔細觀察周圍的環境。", "看看四周", "環顧四周", "看看後面", "看看天空", "我在廣場四處看看", "我東張西望", "看看他", "看看附近的人", "四处看看"):
+        for line in ("四處看看", "/look", "/look around", "我停下來，仔細觀察周圍的環境。", "看看四周", "環顧四周", "看看後面", "看看天空", "我在廣場四處看看", "我東張西望", "看看附近的人", "四处看看"):
             self.assertTrue(looks_at_nothing(line), line)
+        self.assertEqual([read_look(line) for line in ("看看他", "向他看過去", "看向她們", "看看四周，再看看它")], [["他"], ["他"], ["她們"], ["它"]])
         for line in ("我在木牌前四處看看", "我在看板前四處看看", "我在看板前環顧四周", "我站在看板前看看四周", "在觀景台旁張望"):
             self.assertIn(read_look(line), ([], None), line)
         self.assertEqual([read_look(line) for line in ("我在看板前四處看看", "我在看板前看看木牌", "看看遠處的船", "看看四周，再看看那扇門", "看看人群", "/look 木牌", "/look around", "我開門")],
                          [[], ["木牌"], ["船"], ["門"], [], ["木牌"], [], None])
-        for line in ("看看那個箱子", "看看木牌", "/look 木牌", "看看牆上", "看看四周，再看看那扇門", "看那塊木牌", "看看守衛", "我打開箱子", "看看四周再開門", ""):
+        for line in ("看看那個箱子", "看看木牌", "/look 木牌", "看看牆上", "看看四周，再看看那扇門", "看那塊木牌", "看看守衛", "看看他", "向他看過去", "我往她們那邊", "看向它", "/look 他", "我打開箱子", "看看四周再開門", ""):
             self.assertFalse(looks_at_nothing(line), line)
 
     def test_a_line_of_any_length_is_told_at_once(self):
