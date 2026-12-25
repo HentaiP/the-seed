@@ -384,7 +384,7 @@ docker exec "$(docker ps -q --filter label=com.docker.compose.service=seed-serve
 - **通道與位址**：對外的通道（tunnel）必須以它自己看到的對端位址設定，或附加 `X-Forwarded-For` 交給下一層；否則所有玩家共用一個位址（見上面的反向代理段落）。
 - **存取紀錄**：通道與反向代理的存取紀錄不記查詢字串，也不記 cookie（`/play/v1/auth/callback` 的查詢字串有一次性的 `code`、`state`；cookie 是 session）。
 - **送到模型服務的內容**：玩家的行動、對話歷史、NPC 記憶的召回內容與客服訊息，都會送到 `models.json` 設定的模型服務（以及客服人格所用的服務）。選擇服務時要看它的保存與使用條款，並告知玩家。
-- **`<data>` 的備份**：備份含 Discord ID 對照（`players.json`）、session 雜湊、CSRF 金鑰（`secrets/play_key`）與祕密檔，也含共用世界的存檔、玩家檔與 NPC 記憶（`<data>/play/world/`），要與 `<data>` 同等保護（權限、加密、誰能讀）。保存期限要寫明；玩家的刪除請求（`delete-actions`）只作用在正式資料，**不涵蓋備份**，備份到期輪替後才會消失，隱私說明要照實告知。
+- **`<data>` 的備份**：備份含 Discord ID 對照（`players.json`）、session 雜湊、CSRF 金鑰（`secrets/play_key`）與祕密檔，也含共用世界的存檔、玩家檔與 NPC 記憶（`<data>/play/world/`），要與 `<data>` 同等保護（權限、加密、誰能讀）。保存期限要寫明；玩家的刪除請求（`delete-actions`）只作用在正式資料，**不涵蓋備份**，備份到期輪替後才會消失，隱私說明要照實告知。預設的同意說明（`DEFAULT_CONSENT_NOTICE`）已寫明備份依營運者的保存期保留、刪除不涵蓋備份，但沒有天數；自己寫 `notice` 的要把天數寫進去。`play.consent.version` 是設定裡的數字，伺服器不會從說明文字自己算版本：改了說明（預設或自己的）要自己把 `version` 加一，既有玩家才會重新回答；不加一的，已回答目前版本的人維持原回答、不會被重問。
 - **隱私說明的範例**：給 `play.consent.notice` 或網站上的說明用，照自己的部署改（保存天數、備份期限、聯絡方式）。刪除之後還留著什麼要寫出來：
 
   ```text

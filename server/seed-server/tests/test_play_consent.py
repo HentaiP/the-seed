@@ -93,7 +93,8 @@ class ConsentSettingsTests(unittest.TestCase):
         for given, days in (({}, (30, 30, 400)), ({"action_retention_days": 90, "support_retention_days": 7, "usage_retention_days": 30}, (90, 7, 30))):
             play = play_from_config({"consent": {"enabled": True}, **given})
             for said in ("行動和敘事：%d 天" % days[0], "客服對話：%d 天" % days[1], "模型用量：%d 天" % days[2],
-                         "仍可能看得出是誰", "刪除後仍會保留：\n・模型用量", "你在哪一區行動過（不含你說的話）"):
+                         "仍可能看得出是誰", "刪除後仍會保留：\n・模型用量", "你在哪一區行動過（不含你說的話）",
+                         "備份：依營運者的備份保存期保存，到期輪替後才消失；要求刪除不涵蓋備份"):
                 self.assertIn(said, play.consent_notice())
         self.assertEqual(play_from_config({"action_retention_days": 90, "consent": {"notice": "自己的 {actions}"}}).consent_notice(), "自己的 {actions}")
 
