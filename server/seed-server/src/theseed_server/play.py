@@ -107,7 +107,8 @@ RETENTION_EVERY_SECONDS = 3600
 #: player, so a shorter `action_retention_days` shortens it too, and a longer one never lengthens it
 MEMORY_BACKUP_DAYS = 30
 SUPPORT_REPLY_SECONDS = 180             # a reply still pending after this is failed (a support call that never returned)
-MAX_SUPPORT_RUNNING = 8                 # support replies in progress at once, server-wide
+MAX_SUPPORT_RUNNING = 8                 # support replies waited for at once, server-wide
+MAX_SUPPORT_CALLS = 24                  # ... and with those nobody waits for any more, whose calls run on
 SUPPORT_REPLY_MAX = 2000                # characters of one reply
 SUPPORT_HISTORY = 20                    # earlier messages (and replies) of the player's conversation support reads
 COMMIT_RESERVE_SECONDS = 10.0           # at most this much of a turn's time is kept for its save
@@ -831,6 +832,7 @@ class PlayService:
         self.messages: dict[str, dict] = {}         # player -> {"seq": n, "messages": [...]}
         self.message_index: dict[str, tuple[str, dict]] = {}
         self.support_running = 0
+        self.support_late: set[str] = set()       # messages past their time whose support has not come back
         self.usage = UsageLog(self.root, self.cfg.rate_limits.daily_reset_timezone, self.cfg.usage_retention_days,
                               self.log)
         self.calls = ModelCalls(self.cfg.max_model_calls)     # the turns' model calls running upstream
@@ -1699,7 +1701,7 @@ class PlayService:
     def close(self) -> None:
         """Stop: no turn commits any more (its commit check refuses), the timers and the ticker stop, the world is
         closed. A turn still running is voided by its own thread, or (when it does not end in time) at the next start,
-        which asks the world whether it was committed. A save under way (a turn let commit, past its time or not) is
+        which asks the world whether it was committed. An answer of support has that long to come too. A save under way (a turn let commit, past its time or not) is
         waited for: the world is never closed, nor the data directory let go (another server could take it), while one
         runs. So is a change holding a player (`busy`: a travel, an operator's move, reset or deletion; `trimming`: a
         retention sweep's trim), which writes the world's player files outside the service lock; from the stop on no
@@ -1732,7 +1734,7 @@ class PlayService:
                 # a world being opened again writes player files and ends turns: never under another server
                 reopening = self._reopen_thread is not None and self._reopen_thread.is_alive()
                 held = saves or changes or reopening
-                if not held and (not self.running or time.monotonic() >= started + 5):
+                if not held and (not self.running and not self.support_running or time.monotonic() >= started + 5):
                     # a last try at what could not be written, and from here on nothing is decided (`_end`): what is
                     # not on the disk now is judged by the next start, so no turn is ended or given back by halves
                     self._write_ends()
@@ -4430,7 +4432,8 @@ class PlayService:
                 raise PlayError(429, "rate_limited", "最近沒有得到回覆的訊息太多，請稍後再送。", retry_after=wait)
             if self.closing:
                 raise PlayError(503, "server_busy", "伺服器正在停止，請稍後再試。", retry_after=5)
-            if self.support_running >= MAX_SUPPORT_RUNNING:
+            if self.support_running >= MAX_SUPPORT_RUNNING \
+                    or self.support_running + len(self.support_late) >= MAX_SUPPORT_CALLS:
                 raise PlayError(503, "server_busy", "客服現在很忙，請稍後再送。", retry_after=5)
             quota, mid = None, "m_" + secrets.token_hex(12)
             if self.limits_on:
@@ -4502,7 +4505,10 @@ class PlayService:
             usage.recorded(lambda: self._reply(pid, message, identity))
         finally:
             with self.lock:
-                self.support_running = max(0, self.support_running - 1)
+                if message["id"] in self.support_late:
+                    self.support_late.discard(message["id"])
+                else:
+                    self.support_running = max(0, self.support_running - 1)
                 stopped = self._waits(message) and self.closing
                 if self._waits(message):                   # whatever happened, the message ends; by a stop, as at a start
                     self._message_failed(pid, message, counted=not stopped)
@@ -4536,7 +4542,7 @@ class PlayService:
             elif failure.answered and not tells:  # a model that answered, though nothing of use: no outage
                 self._support_heard()
         with self.lock:
-            if not self._waits(message) or self.closing:
+            if not self._waits(message) or self._shut or self.closing and reply is None:
                 return                                  # failed meanwhile (it took too long) or stopping
             if reply is None:
                 self._message_failed(pid, message)
@@ -4567,12 +4573,15 @@ class PlayService:
 
     def _expire_support(self, now: float) -> None:
         """A message still pending SUPPORT_REPLY_SECONDS after it was sent is failed (its reply is
-        dropped if it ever comes); one whose end could not be written is written again."""
+        dropped if it ever comes), and its place is another's, though its call may run on (MAX_SUPPORT_CALLS); one whose end
+        could not be written is written again."""
         with self.lock:
             self._write_message_ends()
             for pid, box in self.messages.items():
                 for message in [m for m in box["messages"] if self._waits(m) and now - m["created_at"] >= SUPPORT_REPLY_SECONDS]:
                     self._message_failed(pid, message)
+                    self.support_late.add(message["id"])
+                    self.support_running = max(0, self.support_running - 1)
                     self.lock.notify_all()
 
     def message_view(self, pid: str, message_id: str) -> dict:

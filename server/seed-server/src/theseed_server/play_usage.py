@@ -256,7 +256,9 @@ class UsageLog:
         """Write what ended and has all its calls back; everything that ended or was only accepted, when it is the `last`
         time."""
         if last:
-            for tally, (kind, began, ended) in list(self.begun.items()):
+            with self.lock:
+                begun = list(self.begun.items())
+            for tally, (kind, began, ended) in begun:
                 how = ended()
                 if how == "answered":
                     with tally.lock:

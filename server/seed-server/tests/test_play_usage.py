@@ -494,6 +494,19 @@ class RecordTests(UsageCase):
         line = self.stopped_line()
         self.assertEqual((line["outcome"], line["reason"], line["unfinished"]), ("failed", None, 1))
 
+    def test_the_last_flush_reads_what_was_begun_under_its_lock(self):
+        self.start()
+        usage, held = self.service.usage, []
+
+        class Watched(dict):
+            def items(self):
+                held.append(usage.lock.locked())
+                return super().items()
+        usage.begun = Watched()
+        usage.begin("support", self.clock[0], lambda: None)
+        usage.flush(last=True)
+        self.assertEqual((held, usage.begun), ([True], {}))
+
     def support_under_way(self):
         """A message to support whose model has not answered yet."""
         self.support = ModelSupport(self.model.text, "你是客服。")

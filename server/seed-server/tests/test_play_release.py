@@ -945,6 +945,46 @@ class SupportTests(ReleaseCase):
         self.start(**limits)
         self.assertEqual(left(), full - 1)
 
+    def test_a_message_past_its_time_keeps_nobody_else_out(self):
+        """Its call may run on until the endpoint gives up: the next player is not told that support is busy meanwhile, though
+        there is an end to how many such calls there may be."""
+        self.support = test_play.EchoSupport()
+        self.support.hold = (threading.Event(), threading.Event())
+        self.addCleanup(self.support.hold[1].set)
+        with mock.patch.object(play_module, "MAX_SUPPORT_RUNNING", 1), mock.patch.object(play_module, "MAX_SUPPORT_CALLS", 2):
+            self.start()
+            a, b, c = self.player("1001", "阿石"), self.player("1002", "小滿"), self.player("1003", "老周")
+            first = self.ask(a)[3]["message"]["id"]
+            self.assert_error(self.ask(b), 503, "server_busy")
+            self.later(play_module.SUPPORT_REPLY_SECONDS)
+            self.service.tick()
+            self.assertEqual(a.call("GET", f"/play/v1/support/messages/{first}")[3]["message"]["status"], "failed")
+            second = self.ask(b)
+            self.assertEqual(second[0], 202, second[3])
+            self.later(play_module.SUPPORT_REPLY_SECONDS)
+            self.service.tick()
+            self.assert_error(self.ask(c), 503, "server_busy")                      # two calls run on
+            self.support.hold[1].set()
+            self.wait_until(lambda: not self.service.support_late)
+            self.assertEqual(self.service.support_running, 0)
+            self.assertEqual(self.asked_and_ended(c)["status"], "answered")
+
+    def test_a_stop_waits_a_moment_for_an_answer_that_is_on_its_way(self):
+        self.support = test_play.EchoSupport()
+        self.support.hold = (threading.Event(), threading.Event())
+        self.start()
+        a = self.player("1001", "阿石")
+        self.ask(a)
+        self.assertTrue(self.support.hold[0].wait(10))
+        stopping = threading.Thread(target=self.service.close)
+        stopping.start()
+        self.wait_until(lambda: self.service.closing)
+        time.sleep(0.3)
+        self.support.hold[1].set()
+        stopping.join(20)
+        [message] = self.play_file(f"support/{a.player_id}.json")["messages"]
+        self.assertEqual((message["status"], message["reply"]), ("answered", "收到：我在哪裡？"))
+
     def test_a_deletion_that_does_not_begin_leaves_the_message_that_waits(self):
         self.support = test_play.EchoSupport()
         self.support.hold = (threading.Event(), threading.Event())
