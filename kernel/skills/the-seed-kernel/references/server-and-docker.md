@@ -94,10 +94,12 @@ a request refused before then gets its final answer and no `100`.
   user, with no allow entry that lets anyone but the user, SYSTEM and Administrators read or change them. Otherwise
   the start stops (exit 2), without the token, with: `secrets/token below the data directory is not private to the
   server's user (secrets/token: its group or others have permissions on it (mode 0644)), so others may have read or
-  replaced the token and it must never be used again: remove the secrets directory below the data directory (it holds
-  the token alone) and a new token, private, is made on the next start`. It never offers to make that token private
-  and keep it, and removing the directory, not the token alone, is also the way out when it is `secrets/` that others
-  could get into. When it is the data directory itself that is not the server's alone, a token made yet or not, the
+  replaced the token and it must never be used again: remove that token file, and the next start makes a new token,
+  private; ...`. It never offers to make that token private and keep it. When it is `secrets/` that others could get
+  into, the way out is to remove the directory, for the token alone would not help. It holds more than the token:
+  `play_key` (made anew), and with the play API `discord_client_secret`, `discord_bot_token` and the support persona.
+  The message says so: put those back before starting with the play API, and rotate the two Discord secrets at Discord
+  if others could read them. When it is the data directory itself that is not the server's alone, a token made yet or not, the
   start stops with `the data directory itself is not private to the server's user (the save directory itself: ...):
   make it the server's alone (...; the run scripts' --protect-data and -ProtectData do it) and start again`: removing
   `secrets/` would not help, and a private token below it is used again once the directory is private.
@@ -107,8 +109,8 @@ a request refused before then gets its final answer and no `100`.
   and `check_server.py` take the file by the same rule: a script prints a fingerprint only for a file that is the token
   alone, so it is always the one the log shows, and any other file is its failure (exit 1, nothing of it shown:
   `run_linux.sh: /path/to/data/secrets/token holds no usable token (the token alone: 32 to 256 of A-Z, a-z, 0-9, _ and
-  -, with nothing around it, not even a line end), so nothing of it is shown: remove it, then stop the server
-  (run_linux.sh down) and start it again, and it makes a new one`). Each of them reads the token once, 257 bytes at
+  -, with nothing around it, not even a line end), so nothing of it is shown: remove the token file (the rest of
+  the secrets directory stays), then stop the server (run_linux.sh down) and start it again, and it makes a new one`). Each of them reads the token once, 257 bytes at
   most, and judges and hashes (or sends) those very bytes. The container writes below the data directory and may have
   put anything at `secrets/` or its token by then, so each reads the file itself: `secrets` must be a directory and the
   token a regular file, neither a link (on Windows, any reparse point); anything else (a link to a file of the host, a
@@ -121,7 +123,8 @@ a request refused before then gets its final answer and no `100`.
 - Send it as `Authorization: Bearer <token>`; it is compared in constant time.
 - To rotate it, delete the file and restart. A file that holds no usable token stops the start with:
   `secrets/token below the data directory holds no usable token (the token alone: 32 to 256 of A-Z, a-z, 0-9, _ and -,
-  with nothing around it, not even a line end): remove it and a new one is made on the next start`.
+  with nothing around it, not even a line end): remove that token file and a new one is made on the next start; the rest of the
+  secrets directory stays`.
 
 ## Checking a running server
 
@@ -324,8 +327,9 @@ The directories can also come from `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` (
    anything about it is looked at and found to be those compared with the other mounts, are required again right
    before and right after the `icacls` call, and its owner is looked at once more right before it; another directory
    or a junction put in its place, or an owner given away, is refused and reported. A `secrets` folder or token that is exposed, or owned by someone else, is never repaired:
-   `-ProtectData` included, it is refused with the command that deletes the secrets directory
-   (`Remove-Item -LiteralPath "<data>\secrets" -Recurse -Force`); the next start makes a new token, yours alone.
+   `-ProtectData` included, it is refused with the command that deletes the one that is wrong: the secrets directory
+   (`Remove-Item -LiteralPath "<data>\secrets" -Recurse -Force`), or the token file alone
+   (`Remove-Item -LiteralPath "<data>\secrets\token" -Force`); the next start makes a new token, yours alone.
 3. Builds the image from this checkout when `SEED_IMAGE` (default `the-seed/seed-server:0.2.0`) is not there yet.
 4. Runs `docker compose -f server/compose.yaml --env-file server/compose.env up -d` (port `SEED_PORT`, default 8765;
    on Windows each path becomes the final path of the directory that was checked, read from an open handle of it
