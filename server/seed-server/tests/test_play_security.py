@@ -1086,6 +1086,77 @@ class GenerationTests(SecurityCase):
         self.assertEqual(sorted(p.name for p in self.outside.iterdir()), before)          # (what it tried with is gone)
         self.assertEqual(a.call("GET", "/play/v1/me")[0], 200)
 
+    def test_a_log_that_is_no_file_of_its_own_is_never_written_nor_read(self):
+        """A link, a file with another name, a FIFO, for the log or the number beside it: the start says so, and what they lead
+        to stays as it is. Put in place while the server runs, a deletion is not noted there either."""
+        from theseed_server.play_store import StoreError
+        self.start()
+        self.player("1001", "阿石")
+        self.stopper()
+        elsewhere = self.base / "elsewhere"
+        elsewhere.write_text("", "utf-8")
+        log = self.outside / "erasures.jsonl"
+
+        def link(path):
+            os.symlink(elsewhere, path)
+
+        def dangling(path):
+            os.symlink(self.base / "nowhere", path)
+        kinds = {"another name": lambda path: os.link(elsewhere, path)}
+        if os.name == "posix":                                             # (elsewhere a link takes a privilege to make)
+            kinds.update({"a link": link, "a link to nothing": dangling})
+            kinds["a FIFO"] = os.mkfifo
+        for name in ("erasures.jsonl", "erasures.jsonl.generation"):
+            for kind, make in kinds.items():
+                with self.subTest(name, kind=kind):
+                    path, kept = self.outside / name, self.outside / "kept"
+                    there = path.exists()
+                    if there:
+                        path.rename(kept)
+                    make(path)
+                    with self.assertRaises(StoreError) as caught:
+                        self.start()
+                    self.assertIn("play.erasure_log", str(caught.exception))
+                    path.unlink()
+                    if there:
+                        kept.rename(path)
+                    self.assertEqual(elsewhere.read_text("utf-8"), "")
+                    self.assertFalse((self.base / "nowhere").exists())
+        self.start()
+        self.assertFalse(log.exists())
+        os.link(elsewhere, log)
+        with self.assertRaises(OSError):
+            self.service._note_erasure("p_x", "delete")
+        self.assertEqual(elsewhere.read_text("utf-8"), "")
+        log.unlink()
+        new = self.outside / "erasures.jsonl.generation.new"               # what is in the way of the new number goes, unread
+        os.link(elsewhere, new)
+        self.service._note_erasure("p_x", "delete")
+        self.assertEqual((elsewhere.read_text("utf-8"), new.exists()), ("", False))
+        self.assertIn('"p_x"', log.read_text("ascii"))
+
+    @unittest.skipUnless(os.name == "posix", "modes are POSIX")
+    def test_a_log_others_may_write_stops_the_start_and_one_they_may_read_is_said(self):
+        """Whoever writes there could have a restore delete what players did."""
+        from theseed_server.play_store import StoreError
+        self.start()
+        self.service._note_erasure("p_x", "delete")
+        self.stopper()
+        log = self.outside / "erasures.jsonl"
+        for path, mode in ((self.outside, 0o770), (self.outside, 0o1777), (log, 0o620), (log, 0o602)):
+            with self.subTest(path=path.name, mode=oct(mode)):
+                was = path.stat().st_mode & 0o7777
+                path.chmod(mode)
+                with self.assertRaisesRegex(StoreError, "others may change.*Nothing was changed"):
+                    self.start()
+                path.chmod(was)
+        for path, mode, said in ((self.outside, 0o755, 0), (self.outside, 0o700, 0), (log, 0o644, 0), (self.outside, 0o755, 1)):
+            with self.subTest(path=path.name, mode=oct(mode)):
+                path.chmod(mode)
+                self.start()
+                self.assertEqual(self.log.getvalue().count("others may read play.erasure_log"), said)
+                self.stopper()
+
     def test_what_the_start_tries_the_log_with_is_nobody_elses_file(self):
         """Another process on the same log (a server that stops while this one starts) may be writing the number: the file
         it writes stays as it is. What is tried with is new, and gone after a failure too."""

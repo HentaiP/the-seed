@@ -54,6 +54,7 @@ import math
 import os
 import re
 import secrets
+import stat
 import threading
 import time
 import uuid
@@ -423,6 +424,25 @@ def _write_whole(fd: int, data: bytes) -> None:
         if written <= 0:
             raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
         data = data[written:]
+
+
+def _open_outside(path: str, flags: int) -> int:
+    """`play.erasure_log`, or a file beside it, opened: a file of its own, and nothing else. No link is followed (it could lead
+    into <data>, or to a file of somebody's), a FIFO is not waited for, and a file with another name is not taken: what is
+    written there would be written elsewhere too. FileNotFoundError when it is not there."""
+    if os.path.islink(path):                      # (where the open cannot say so; elsewhere O_NOFOLLOW does)
+        raise OSError(errno.ELOOP, "it is a link")
+    fd = os.open(path, flags | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.EINVAL, "it is not a regular file")
+        if info.st_nlink > 1:
+            raise OSError(errno.EMLINK, "it has another name (a hard link)")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def clean_suggestions(values) -> list[str]:
@@ -930,7 +950,7 @@ class PlayService:
         """The number beside the erasure log, 0 when there is none; StoreError when it is there and cannot be read."""
         def read() -> int:
             try:
-                with open(self.cfg.erasure_log + ".generation", "rb") as handle:
+                with os.fdopen(_open_outside(self.cfg.erasure_log + ".generation", os.O_RDONLY), "rb") as handle:
                     return self._generation_in(json.loads(handle.read(256).decode("utf-8")))
             except FileNotFoundError:
                 return 0
@@ -959,6 +979,7 @@ class PlayService:
         if self.cfg.erasure_log is None:
             return
         self._need_the_erasure_log()
+        self._say_who_may_read_the_log()
         outside = self._outside_generation()
         try:
             self.generation = self._generation_in(self.files.read(GENERATION, {"generation": 0}))
@@ -981,9 +1002,13 @@ class PlayService:
         probe, binary = f"{log}.{secrets.token_hex(8)}.probe", getattr(os, "O_BINARY", 0)
         try:
             try:
-                os.close(os.open(log, os.O_WRONLY | os.O_APPEND | binary))
+                fd = _open_outside(log, os.O_WRONLY | os.O_APPEND)
+                try:
+                    held = os.fstat(fd)
+                finally:
+                    os.close(fd)
             except FileNotFoundError:             # none yet, or no directory: the next line tells
-                pass
+                held = None
             made = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL | binary, 0o600)
             try:
                 os.close(made)
@@ -995,6 +1020,23 @@ class PlayService:
             raise StoreError(f"play.erasure_log is set, and its directory {os.path.dirname(log)} {why}: deletions, resets and "
                              "consents withdrawn could not be noted. In a container it is the directory SEED_ERASURE "
                              "mounts, given at every start (server/README.md). Nothing was changed") from None
+        if os.name != "posix":                    # (the run script looks at the access list there)
+            return
+        place = os.stat(os.path.dirname(log) or ".")
+        for what, info in (("directory", place), ("log", held)):
+            if info is not None and info.st_mode & 0o022:
+                raise StoreError(f"play.erasure_log: its {what} is one others may change (mode {stat.S_IMODE(info.st_mode):04o}), and "
+                                 "whoever writes there can have a restore delete what players did. See that nobody else wrote "
+                                 "there, make it the server's alone (chmod 700 for the directory, 600 for the log) and start "
+                                 "again. Nothing was changed")
+
+    def _say_who_may_read_the_log(self) -> None:
+        """A log one of these versions made is nobody else's to read; one put there by hand may be."""
+        with contextlib.suppress(OSError):
+            log = self.cfg.erasure_log
+            if os.name == "posix" and os.stat(log).st_mode & 0o044 and os.stat(os.path.dirname(log)).st_mode & 0o011:
+                self.log("others may read play.erasure_log, which says who had what deleted and when: make its directory the "
+                         "server's alone (chmod 700)")
 
     def _holds_anything(self) -> bool:
         """(before anything else is read) Whether <data> holds a player, a world or a turn's record. StoreError when it
@@ -1022,7 +1064,9 @@ class PlayService:
             self.files.write(GENERATION, {"generation": number})
             self.generation = number
             target = self.cfg.erasure_log + ".generation"
-            fd = os.open(target + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
+            with contextlib.suppress(FileNotFoundError):       # what a stop left, or somebody put there: it goes, and is not
+                os.unlink(target + ".new")                     # written into
+            fd = _open_outside(target + ".new", os.O_WRONLY | os.O_CREAT | os.O_EXCL)
             try:
                 _write_whole(fd, encode({"generation": number}))
                 os.fsync(fd)
@@ -2661,7 +2705,7 @@ class PlayService:
     def _append_erasure(self, entry: dict) -> None:
         """(holding `erasure_lock`) One line at the end of `play.erasure_log`, whole and on the disk, or none of it."""
         path, line = self.cfg.erasure_log, json.dumps(entry, ensure_ascii=True) + "\n"
-        fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+        fd = _open_outside(path, os.O_RDWR | os.O_APPEND | os.O_CREAT)
         try:
             size = os.lseek(fd, 0, os.SEEK_END)
             if size and (os.lseek(fd, size - 1, os.SEEK_SET), os.read(fd, 1))[1] != b"\n":
@@ -2684,7 +2728,7 @@ class PlayService:
         line that is not one."""
         path = self.cfg.erasure_log
         try:
-            with open(path, "rb") as handle:
+            with os.fdopen(_open_outside(path, os.O_RDONLY), "rb") as handle:
                 lines = handle.read(64 * 1024 * 1024 + 1)
         except FileNotFoundError:
             return []
