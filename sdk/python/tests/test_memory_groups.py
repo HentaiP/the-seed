@@ -739,6 +739,32 @@ class WriteBegunBeforeDeletionTests(GroupCase):
         self.assertGone(group)
         self.assertEqual({e.audience for e in other.events(NPC)}, {B})
 
+    def test_what_stays_of_a_deleted_player_is_no_group_and_takes_nobodys_place(self):
+        """Where the directory of a deleted group cannot be taken away (Windows; elsewhere the store is told that
+        its root is one) it is left with its lock file: nothing goes through it again, and it is not counted against how
+        many players an NPC may remember."""
+        with mock.patch.object(STORES, "MAX_MEMORY_ENTRIES", 6), mock.patch.object(STORES, "MAX_GROUP_ENTRIES", 64):
+            store = self.sqlite()
+            store.root.backend = "windows"
+            store.record(ev("霧好大。", WORLD))
+            for n in range(12):
+                store.record(ev(f"我是{n}號。", f"player:p{n}"))
+                self.assertEqual(store.forget_audience(f"player:p{n}"), 1)
+            players = self.memory_dir / NPC / "players"
+            self.assertEqual(len(list(players.iterdir())), 12)
+            self.assertEqual(store._places(), ([(f"{NPC}/world", True)], True))
+            for n in range(6):
+                store.record(ev("我來了。", f"player:q{n}"))
+            with self.assertRaisesRegex(MemoryRuleError, "as many entries as a store lists"):         # those who are there count
+                store.record(ev("我也來了。", "player:q6"))
+            store.record(ev("我回來了。", "player:p3"))
+            store.close()
+            again = self.sqlite()
+            again.root.backend = "windows"
+            again.discard_after(100)
+            self.assertEqual(len(again.events(NPC)), 8)
+            self.assertEqual(again.forget_audience("player:q0"), 1)
+
     @unittest.skipUnless(backend_name() == "posix", "a lock file that may be open stays on this platform")
     def test_what_an_earlier_version_left_of_a_deleted_player_goes_when_the_memory_is_opened(self):
         store = self.sqlite()

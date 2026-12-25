@@ -1788,18 +1788,21 @@ class SqliteStore(_StoreLogic):
         """`memory/<place>`, each directory on the way listed and checked (`_dir`); a missing one None, or, with `make`
         (the caller holds the makers' lock, memory/.lock, so the listing it is made after stays true), made when the
         directory it goes in holds fewer than MAX_MEMORY_ENTRIES entries, the lock file counted (MemoryRuleError
-        otherwise: a store opened later lists every directory of memory/ in full). The NPC's files are made with its
-        directory."""
+        otherwise: a store opened later lists every directory of memory/ in full), and not what is left of players who
+        were deleted (`_left`). The NPC's files are made with its directory."""
         parent, made = "memory", False
+        base, group = place_parts(place)
+        players = f"memory/{base}/{PLAYERS_DIR}" if group not in (None, WORLD_GROUP) else None
         for part in place.split("/"):
-            entries = self._listing(parent)
+            entries = self._groups_listing(parent) if parent == players else self._listing(parent)
             if any(e.name != part and e.name.casefold() == part.casefold() for e in entries):
                 raise MemoryRuleError("two ids that differ only in case cannot keep memories apart on every file system")
             found = next((e for e in entries if e.name == part), None)
             if found is None:
                 if not make:
                     return None
-                if len(entries) + 1 > MAX_MEMORY_ENTRIES:
+                if len(entries) + 1 > MAX_MEMORY_ENTRIES and (
+                        parent != players or sum(not self._left(f"{parent}/{e.name}") for e in entries) + 1 > MAX_MEMORY_ENTRIES):
                     raise MemoryRuleError(_FULL.format(where=parent, limit=MAX_MEMORY_ENTRIES))
                 try:
                     self.root.mkdir(f"{parent}/{part}")
@@ -1856,15 +1859,27 @@ class SqliteStore(_StoreLogic):
             self.root.remove(f"memory/{base}/{COUNTER}")
 
     def _groups(self, base: str, *, usable: bool = True) -> list[str]:
-        """The groups the NPC kept at `base` has on disk: the world's, then the players'. Without `usable`, also what has
-        the name of one and is no directory (every operation on it refuses it)."""
+        """The groups the NPC kept at `base` has on disk: the world's, then the players', without what is left of one that
+        was deleted (`_left`). Without `usable`, also what has the name of one and is no directory (every operation on it
+        refuses it)."""
         rel = f"memory/{base}"
         world = self.root.kind(f"{rel}/{WORLD_GROUP}")
         out = [f"{base}/{WORLD_GROUP}"] if world == "dir" or (world is not None and not usable) else []
         if self.root.kind(f"{rel}/{PLAYERS_DIR}") == "dir":
-            out += [f"{base}/{PLAYERS_DIR}/{entry.name}" for entry in self._listing(f"{rel}/{PLAYERS_DIR}")
-                    if (entry.kind == "dir" or not usable) and PLAYER_DIR_RE.match(entry.name)]
+            out += [f"{base}/{PLAYERS_DIR}/{entry.name}" for entry in self._groups_listing(f"{rel}/{PLAYERS_DIR}")
+                    if (entry.kind == "dir" or not usable) and PLAYER_DIR_RE.match(entry.name)
+                    and not (entry.kind == "dir" and self._left(f"{rel}/{PLAYERS_DIR}/{entry.name}"))]
         return out
+
+    def _groups_listing(self, rel: str):
+        """The entries of the directory `rel` of an NPC's players: where the directories of deleted ones stay, as many more
+        as those may be."""
+        return self._listing(rel, None if self.root.backend == "posix" else MAX_GROUP_ENTRIES)
+
+    def _left(self, rel: str) -> bool:
+        """Whether the directory `rel` of a player's group is what a deletion left where it takes none away (`_take_away`):
+        no memory, and nobody's place. (On the posix backend it is one that waits to be taken away: it is looked at.)"""
+        return self.root.backend != "posix" and self.root.kind(rel) == "dir" and self._bare(rel)
 
     def _holds_groups(self) -> bool:
         """Whether any NPC of the save has a group (a shared world's memory, whatever this store was opened as)."""
@@ -1960,7 +1975,8 @@ class SqliteStore(_StoreLogic):
         file, then the directory, under the makers' lock like every directory of memory/ that is made. Whoever waits for
         that lock is told its file is gone (`SaveRoot.lock`) and looks for the group again (`_changing`). It stays, empty,
         where a file that is open cannot be taken away for certain (any backend but posix), or when something else was
-        put into it meanwhile: it holds nothing of the player's then, and the next look at it tries again."""
+        put into it meanwhile: it holds nothing of the player's then, is no group (`_left`), and is used again when they
+        come back."""
         self._dirs.pop(place, None)
         if self.root.backend != "posix":
             return
