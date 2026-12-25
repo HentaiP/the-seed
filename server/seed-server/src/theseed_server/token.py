@@ -41,6 +41,17 @@ def fingerprint(token: str) -> str:
     return hashlib.sha256(token.encode("ascii")).hexdigest()[:8]
 
 
+def _at_fault(data: SaveRoot, failure: PermissionError) -> str:
+    """Which path a read of the token was refused for: what NotPrivate names, or, when the system refused to open one, the
+    token when the secrets directory (found private before the token was asked for) lets this process look into it."""
+    if isinstance(failure, NotPrivate):
+        return failure.where or ""
+    try:
+        return TOKEN_FILE if data.look(TOKEN_FILE) is not None else "secrets"
+    except OSError:
+        return "secrets"
+
+
 def load_or_create(data: SaveRoot) -> tuple[str, bool]:
     """(token, made now): the token of `data` when it is private, or one made and published exclusively when there is
     none yet (another start's, when it published first). TokenError when it is there but not private, or no token."""
@@ -62,7 +73,7 @@ def load_or_create(data: SaveRoot) -> tuple[str, bool]:
                                  "no access for its group or others: mode 0700 on Linux and macOS, an access list for "
                                  "that user, SYSTEM and Administrators alone on Windows; the run scripts' --protect-data "
                                  "and -ProtectData do it) and start again") from None
-            if isinstance(failure, NotPrivate) and failure.where == TOKEN_FILE:
+            if _at_fault(data, failure) == TOKEN_FILE:
                 raise TokenError(f"{TOKEN_FILE} below the data directory is not private to the server's user "
                                  f"({failure.strerror}), so others may have read or replaced the token and it must never "
                                  "be used again: remove that token file, and the next start makes a new token, private; "

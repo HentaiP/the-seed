@@ -188,6 +188,28 @@ class TokenTests(Running):
                 self.assertIn(says, str(caught.exception))
                 self.assertNotIn(never, str(caught.exception))
 
+    @unittest.skipIf(WINDOWS or getattr(os, "geteuid", lambda: 0)() == 0, "a file its owner may not read is a mode's doing")
+    def test_a_token_that_cannot_be_opened_costs_nothing_but_itself(self):
+        """The system's own refusal says no path: the advice is of what could not be opened, never the whole directory for a
+        token alone."""
+        from theseed.fs import SaveRoot
+        data = self.base / "data"
+        with SaveRoot.open(data, create=True) as root:
+            root.publish(tokens.TOKEN_FILE, self.GOOD.encode("ascii"))
+            for path, says, never in (("secrets/token", "remove that token file", "remove the secrets directory"),
+                                      ("secrets", "remove the secrets directory", "remove that token file")):
+                with self.subTest(path):
+                    was = (data / path).stat().st_mode & 0o777
+                    (data / path).chmod(0)
+                    try:
+                        with self.assertRaises(tokens.TokenError) as caught:
+                            tokens.load_or_create(root)
+                    finally:
+                        (data / path).chmod(was)
+                    self.assertIn(says, str(caught.exception))
+                    self.assertNotIn(never, str(caught.exception))
+            self.assertEqual(tokens.load_or_create(root), (self.GOOD, False))
+
     @unittest.skipIf(WINDOWS, "a data directory's mode bits (the same rule is held on Windows by test_fs_windows)")
     def test_a_data_directory_others_may_change_stops_the_start_until_it_is_private(self):
         """On a real data directory: with group or others let in, the start stops with the advice to make it private,

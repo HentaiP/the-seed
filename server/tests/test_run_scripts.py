@@ -452,6 +452,9 @@ class ScriptCase(unittest.TestCase):
                     self.assertEqual(code, 1, out + err)
                     self.assertIn(said, err)
                     self.assertIn("nothing of it is read or shown", err)
+                    if label.startswith("the secrets directory replaced by a"):
+                        self.assertNotIn("Remove-Item", err)     # no command goes through it: what is behind is somebody's
+                        self.assertNotRegex(err, r"rm -rf \S*/token")
                     self.assertNotIn("token fingerprint", out + err)
                     self.assertNotIn(hidden, out + err)
                     self.assertNotIn("Authorization", out + err)

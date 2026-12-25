@@ -391,7 +391,7 @@ function Assert-NoReparsePoint {
             if ($path -eq $DataGiven -or $path -eq $DataPath) {
                 Stop-Script "$path is a junction or a link (a reparse point): what it leads to is neither looked at nor changed. Give the data directory as a directory of its own; nothing was started"
             }
-            Stop-Script "$path is a junction or a link (a reparse point): what it leads to is neither looked at nor changed. Remove it (the server makes what it needs there); nothing was started"
+            Stop-Script "$path is a junction or a link (a reparse point): what it leads to is neither looked at nor changed. Take away the link itself (a directory: cmd /c rmdir `"$path`"; a file: cmd /c del `"$path`"), which leaves what it leads to as it is (the server makes what it needs there); nothing was started"
         }
     }
 }
@@ -671,8 +671,14 @@ for ($start = 0; $start -lt $starts.Count; $start++) {
         Write-Output "seed-server: should this be interrupted now, the container left still has $($env:SEED_SERVER_OPTIONS): never restart that one by hand (it would do it once more), run this command again without the option"
     }
 }
-function Stop-Token([string]$Why) {
-    Stop-Script "$TokenPath $Why, so nothing of it is read or shown: remove the token file (Remove-Item -LiteralPath `"$TokenPath`" -Force), then stop the server (-Down) and start it again; a new token, yours alone, is made on the next start, and the rest of the secrets directory (play_key, the Discord secrets, the support persona) is not exposed and stays" 1
+function Stop-Token([string]$Why, [switch]$Elsewhere) {
+    # A command that names the token through a junction or a link at the secrets directory would delete somebody else's
+    # file: then only the link itself is to go, by a command that takes away nothing else (rmdir, without /S).
+    $attributes = Get-Attributes $SecretsPath
+    if ($Elsewhere -or $null -eq $attributes -or ($attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        Stop-Script "$TokenPath $Why, so nothing of it is read or shown: $SecretsPath is not the directory that was looked at before the start. Delete nothing in it. Stop the server (-Down), and when it is a junction or a link take away that alone (cmd /c rmdir `"$SecretsPath`": what it leads to stays), then start again: the server makes a new token. Put the Discord secrets and the support persona back before starting with the play API, and rotate the Discord client secret and bot token at Discord if others could read them" 1
+    }
+    Stop-Script "$TokenPath $Why, so nothing of it is read or shown: stop the server (-Down), remove the token file (Remove-Item -LiteralPath `"$TokenPath`" -Force) and start it again; a new token, yours alone, is made on the next start, and the rest of the secrets directory (play_key, the Discord secrets, the support persona) is not exposed and stays" 1
 }
 
 function Read-Token {
@@ -700,7 +706,7 @@ function Read-Token {
         $length = [SeedRun.FinalPath]::GetFinalPathNameByHandleW($handle, $buffer, 32768, 0)
         if ($length -eq 0 -or $length -ge 32768 -or
                 -not [string]::Equals($buffer.ToString(), "\\?\$TokenPath", [System.StringComparison]::OrdinalIgnoreCase)) {
-            Stop-Token "is not a file of its own in the secrets directory (a junction or a link led elsewhere)"
+            Stop-Token "is not a file of its own in the secrets directory (a junction or a link led elsewhere)" -Elsewhere
         }
         $stream = New-Object System.IO.FileStream($handle, [System.IO.FileAccess]::Read)
         $read = New-Object byte[] 257
