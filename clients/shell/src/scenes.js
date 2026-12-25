@@ -38,11 +38,9 @@ const LOCAL = new Set(['localhost', '127.0.0.1']);
 /**
  * Whether two host names may be one site to a browser: 'same' (one is the other, or a part of it), 'alike' (their last
  * two parts are the same), or null. Which it is for 'alike' the names do not say: play.example.com and
- * scenes.example.com are one site, a.github.io and b.github.io are two. Nor does a multi-part public suffix (co.uk,
- * github.io, ts.net) end at the last two parts: the site is the name below the suffix, so play.example.co.uk and
- * scenes.example.co.uk are one site (do not set separateSite) while a.co.uk and b.co.uk are two. This check sees only
- * the last two parts and does not carry the public suffix list: the operator's "separateSite": true says they know
- * the two names are different sites.
+ * scenes.example.com are one site, a.github.io and b.github.io are two. Below co.uk it takes the third part:
+ * a.co.uk and b.co.uk are two sites, play.example.co.uk and scenes.example.co.uk are one (never "separateSite"). Only
+ * the public suffix list tells, and it is not carried here: "separateSite": true is the operator's word for it.
  */
 export function kinship(a, b) {
   const [x, y] = [a, b].map((h) => h.toLowerCase().replace(/\.$/, ''));
