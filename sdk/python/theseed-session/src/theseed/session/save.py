@@ -422,8 +422,42 @@ def _from_v1(save: dict) -> dict:
         entry[DAY_KEY] = save[DAY_KEY]
     minute = save["world"].get("minute")
     elapsed = minute if isinstance(minute, int) and not isinstance(minute, bool) and minute >= 0 else 0
+    if elapsed > MAX_NUMBER:
+        raise SaveError(f"{WORLD_FILE}: the snapshot's minute must be at most {MAX_NUMBER}")
     return {"schema": SAVE_SCHEMA, "pack": top_pack_lock(save["pack"]), "current_zone": zid,
             "elapsed_minutes": elapsed, "shared_flags": [], "zones": {zid: entry}}
+
+
+def _backup_names(data: bytes, name: str) -> tuple[str, str]:
+    """Where `data`, the world.json of an earlier layout, may be kept: under `name`, or under a name made of its digest
+    too where `name` holds another."""
+    return name, f"{name.removesuffix('.json')}.{_digest(data).removeprefix('sha256:')[:12]}.json"
+
+
+def _holds(root: SaveRoot, name: str, data: bytes) -> bool:
+    try:
+        return root.read_bytes(name, limit=len(data)) == data
+    except OSError:                               # not there, larger, or no regular file: not this one
+        return False
+
+
+def _keep_backup(root: SaveRoot, data: bytes, name: str) -> None:
+    """Keep `data` before anything replaces it. A backup of an earlier migration of the directory is never written over
+    (somebody put an earlier save back since, or went on with an earlier version): this one goes beside it."""
+    first, beside = _backup_names(data, name)
+    if not _holds(root, first, data):
+        root.write_atomic(beside if _there(root, first) is not None else first, data)
+
+
+def _is_kept(root: SaveRoot, limit: int) -> bool:
+    """Whether there is a world.json and a backup of the very same bytes."""
+    if _there(root, WORLD_FILE) != "file":
+        return False
+    try:
+        data = root.read_bytes(WORLD_FILE, limit=limit)
+    except OSError:
+        return False
+    return any(_holds(root, name, data) for old in (V1_BACKUP_FILE, V2_BACKUP_FILE) for name in _backup_names(data, old))
 
 
 def _validate_zone_entry(entry, where: str = WORLD_FILE) -> None:
@@ -1153,7 +1187,7 @@ class SaveGame:
         index_bytes, payloads, files, legacy, data, unread = self._prepared(session, lock, held.mark)
         limit = self._limit()
         if legacy is not None:                    # kept before anything replaces it
-            held.root.write_atomic(legacy[1], legacy[0])
+            _keep_backup(held.root, *legacy)
         for key in sorted(payloads):
             held.root.write_atomic(*payloads[key])
         had_index = _there(self.root, INDEX_FILE) == "file"
@@ -1175,7 +1209,7 @@ class SaveGame:
             if not verdict:
                 raise failure                 # the index on disk is the one before: nothing was committed
             # else: the replace happened before the call failed: the save is the new one
-        self._sweep(held.root, {name for name, _ in files.values()}, legacy is not None)
+        self._sweep(held.root, {name for name, _ in files.values()}, legacy is not None, limit)
         return _digest(index_bytes), committed_turns({**data, UNREAD: unread}), _clocks(data)
 
     def _prepared(self, session, lock: dict, expected: str | None) -> tuple:
@@ -1263,13 +1297,15 @@ class SaveGame:
         return index_bytes, payloads, files, legacy, data, unread
 
     @staticmethod
-    def _sweep(root: SaveRoot, kept: set[str], legacy: bool) -> None:
+    def _sweep(root: SaveRoot, kept: set[str], legacy: bool, limit: int) -> None:
         """After a write: remove the zone files the index does not point to (those it pointed to before, and any a
-        write that stopped part way left), and world.json of an earlier layout once its backup is written. What
-        cannot be removed now is left for the next write: the save is committed whatever this does."""
+        write that stopped part way left), and world.json of an earlier layout once its backup is written, in this
+        write or in one before that could not remove it (any other world.json is somebody's: nothing reads it, and it
+        stays). What cannot be removed now is left for the next write: the save is committed whatever this does."""
         try:
-            if legacy:
-                root.remove(WORLD_FILE)
+            if legacy or _is_kept(root, limit):
+                with contextlib.suppress(OSError):         # (in use: the zone files go all the same)
+                    root.remove(WORLD_FILE)
             for entry in root.listdir(ZONES_DIR):
                 rel = f"{ZONES_DIR}/{entry.name}"
                 if rel not in kept and entry.kind in ("file", "link"):

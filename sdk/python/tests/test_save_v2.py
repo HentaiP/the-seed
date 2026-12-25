@@ -613,6 +613,78 @@ class SaveV2Tests(TwoZoneCase):
                          [".lock", "index.json", "world.v1.json", "zones"])
         self.assertEqual(len(list((self.base / "save" / "zones").iterdir())), 1)
 
+    def v1_save(self, action="翻找木箱。", minute=None) -> tuple[bytes, object, dict]:
+        zone, lock = self.load("zone-a")
+        played = self.session(zone, FIND_RELIC)
+        self.assertEqual(played.act(action).status, "committed")
+        world = played.world.snapshot() if minute is None else {**played.world.snapshot(), "minute": minute}
+        v1 = {"schema": "the-seed/save/v1", "pack": lock, "world": world, "turn": played.turn, "consolidated_day": 0}
+        return (json.dumps(v1, ensure_ascii=False) + "\n").encode("utf-8"), zone, lock
+
+    def migrate(self, root, zone, lock) -> None:
+        session = Session(World(zone, seed=1), None)
+        SaveGame(root).resume(session, lock)
+        SaveGame(root).write(session, lock)
+
+    def test_a_backup_of_an_earlier_v1_save_is_never_written_over(self):
+        """Somebody put a v1 save back, or went on with an older version, in a directory that was brought to v2 before."""
+        raw, zone, lock = self.v1_save()
+        root, save = self.open_save(), self.base / "save"
+        put_save(save, None, raw=raw)
+        (save / "world.v1.json").write_bytes(b"what was kept the first time")
+        self.migrate(root, zone, lock)
+        self.assertEqual((save / "world.v1.json").read_bytes(), b"what was kept the first time")
+        kept = [p.name for p in save.glob("world*.json")]
+        self.assertEqual(len(kept), 2, kept)
+        [other] = [name for name in kept if name != "world.v1.json"]
+        self.assertRegex(other, r"\Aworld\.v1\.[0-9a-f]{12}\.json\Z")
+        self.assertEqual((save / other).read_bytes(), raw)
+
+    def test_a_migration_that_stopped_before_its_commit_keeps_one_backup(self):
+        raw, zone, lock = self.v1_save()
+        root, save = self.open_save(), self.base / "save"
+        put_save(save, None, raw=raw)
+        (save / "world.v1.json").write_bytes(raw)
+        self.migrate(root, zone, lock)
+        self.assertEqual([p.name for p in save.glob("world*.json")], ["world.v1.json"])
+
+    def test_a_world_json_that_could_not_be_removed_goes_with_a_later_write_and_another_one_stays(self):
+        raw, zone, lock = self.v1_save()
+        for earlier in (None, b"another backup"):
+            with self.subTest(earlier=earlier):
+                root, save = self.open_save(), self.base / "save"
+                put_save(save, None, raw=raw)
+                if earlier is not None:
+                    (save / "world.v1.json").write_bytes(earlier)
+                session, game, real = Session(World(zone, seed=1), None), SaveGame(root), SaveRoot.remove
+                game.resume(session, lock)
+
+                def busy(self_, rel):
+                    if rel == "world.json":
+                        raise PermissionError(13, "in use")
+                    return real(self_, rel)
+                with mock.patch.object(SaveRoot, "remove", busy):
+                    game.write(session, lock)
+                self.assertTrue((save / "world.json").is_file())
+                game.write(session, lock)
+                self.assertFalse((save / "world.json").exists())
+                (save / "world.json").write_bytes(b"put there by somebody")               # none of ours: it stays
+                game.write(session, lock)
+                self.assertEqual((save / "world.json").read_bytes(), b"put there by somebody")
+                root.close()
+
+    def test_a_v1_save_whose_clock_is_past_every_number_is_refused(self):
+        for minute, good in ((2 ** 53, True), (2 ** 53 + 1, False), (10 ** 40, False)):
+            with self.subTest(minute=minute):
+                raw, zone, lock = self.v1_save(minute=minute)
+                root = self.open_save()
+                put_save(self.base / "save", None, raw=raw)
+                if good:
+                    self.assertEqual(SaveGame(root).read()["elapsed_minutes"], minute)
+                else:
+                    with self.assertRaisesRegex(SaveError, "minute"):
+                        SaveGame(root).read()
+
     def test_a_failed_write_leaves_the_save_and_its_shared_list_as_they_were(self):
         """RFC §5 case 8: a write that fails midway leaves the last save unchanged, its shared list and snapshot in
         agreement."""
