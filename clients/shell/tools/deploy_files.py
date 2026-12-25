@@ -294,6 +294,12 @@ class PageCheck(html.parser.HTMLParser):
         elif tag == "style":
             self.style = {"line": line, "text": []}
 
+    def handle_startendtag(self, tag, attrs):
+        """`<script/>` closes nothing in HTML: what follows is the script still."""
+        self.handle_starttag(tag, attrs)
+        if tag.lower() in self.CDATA_CONTENT_ELEMENTS:
+            self.set_cdata_mode(tag.lower())
+
     def handle_endtag(self, tag):
         tag = tag.lower()
         if tag == "script" and self.script is not None:
@@ -331,6 +337,7 @@ def page_troubles(text: str) -> list[tuple[int, str]]:
     check.feed(text)
     check.close()
     return check.out
+
 
 def code_troubles(text: str) -> list[tuple[int, str]]:
     code = blanked(text)

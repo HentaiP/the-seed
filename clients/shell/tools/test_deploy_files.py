@@ -273,6 +273,8 @@ class DeployFiles(unittest.TestCase):
             (r'<style>.a{background:url(\68 ttps://cdn.example/x.png)}</style>', "a style loads from another site"),
             (r'<style>.a{background:url(https\3a \2f \2f cdn.example/x.png)}</style>', "a style loads from another site"),
             (r'<style>@\69 mport "https://fonts.example/x.css";</style>', "a style loads from another site"),
+            ('<script/>go()</script>', "an inline script"),                        # (the slash closes nothing in HTML)
+            ('<style/>@import "https://fonts.example/x.css";</style>', "a style loads from another site"),
             ('<img src="https://cdn.example/x.png" src="ok.png">', "<img> loads from another site"),
             ('<a href="https://ok.example/" href="javascript:alert(1)">x</a>', "javascript:"),
             ('<link rel="stylesheet" href="&#47;&#47;cdn.example/x.css">', "<link> loads from another site"),
