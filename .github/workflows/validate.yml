@@ -181,6 +181,7 @@ jobs:
           both=$(SEED_ERASURE="$check/erasure" docker compose -f server/compose.yaml -f server/compose.erasure.yaml --env-file server/compose.env config)
           printf '%s\n' "$both" | grep "source: $check/erasure"
           printf '%s\n' "$both" | grep 'target: /erasure'
+          printf '%s\n' "$both" | grep 'SEED_ERASURE_CHECKED: "0"'
           rm -rf "$check"
       - name: A missing mount source starts nothing
         run: |

@@ -559,7 +559,8 @@ export SEED_PACKS SEED_CONFIG SEED_DATA SEED_UID SEED_GID SEED_PORT SEED_IMAGE
 # adds the /erasure mount); without it the start is what it is without the erasure log's mount.
 set -- -f "$HERE/compose.yaml"
 if [ -n "$SEED_ERASURE" ]; then
-    export SEED_ERASURE
+    SEED_ERASURE_CHECKED=1      # its owner and who else may use it were looked at above: the server need not
+    export SEED_ERASURE SEED_ERASURE_CHECKED
     set -- "$@" -f "$HERE/compose.erasure.yaml"
 fi
 

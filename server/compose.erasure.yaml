@@ -7,12 +7,13 @@
 #
 #   SEED_ERASURE  the erasure log's directory -> /erasure  (writable; outside the data directory and its backups)
 #
-# SEED_ERASURE_CHECKED tells the server that who else may use that directory was looked at on the host. It goes by no mode
-# it sees in here then: Docker Desktop may show a directory that is yours alone as everybody's.
+# SEED_ERASURE_CHECKED=1 tells the server that who else may use that directory was looked at on the host, which the run
+# scripts do before they set it. It goes by no owner or mode it sees in here then: Docker Desktop may show a directory that
+# is yours alone as everybody's. Without it (this file given to docker compose by hand) the server looks at them itself.
 services:
   seed-server:
     environment:
-      SEED_ERASURE_CHECKED: "1"
+      SEED_ERASURE_CHECKED: "${SEED_ERASURE_CHECKED:-0}"
     volumes:
       - type: bind
         source: ${SEED_ERASURE:?set SEED_ERASURE to the absolute path of the erasure log's directory}

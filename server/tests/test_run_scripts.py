@@ -66,7 +66,7 @@ if argv[:1] == ["compose"]:
     else:
         env_file = None
 seen = {k: effective.get(k) for k in ("SEED_PACKS", "SEED_CONFIG", "SEED_DATA", "SEED_IMAGE", "SEED_PORT", "SEED_UID",
-                                      "SEED_GID", "SEED_ERASURE", "SEED_SERVER_OPTIONS", "COMPOSE_PROJECT_NAME")}
+                                      "SEED_GID", "SEED_ERASURE", "SEED_ERASURE_CHECKED", "SEED_SERVER_OPTIONS", "COMPOSE_PROJECT_NAME")}
 with open(state / "calls.jsonl", "a", encoding="utf-8") as log:
     log.write(json.dumps({"argv": argv, "env": seen, "env_file": env_file, "command": rest[:1]}) + "\n")
 
@@ -319,6 +319,9 @@ class ScriptCase(unittest.TestCase):
         self.assertEqual(up["argv"], self.compose("up", "-d", erasure=erasure))
         self.assertEqual(calls[-2]["argv"], self.compose("ps", "-q", "seed-server", erasure=erasure))
         self.assertEqual(up["env_file"], str(self.server / "compose.env"))
+        self.assertEqual(up["env"]["SEED_ERASURE_CHECKED"], "1" if erasure else None)     # said once it is so, by the script
+        if getattr(self, "shell", "").startswith(("powershell", "pwsh")):   # and to that start alone: its environment is that of the window it was called in
+            self.assertIsNone(calls[-2]["env"]["SEED_ERASURE_CHECKED"])
         self.assertEqual((up["env"]["SEED_IMAGE"], up["env"]["SEED_PORT"]), ("the-seed/seed-server:0.2.0", "8765"))
         self.assertIn("seed-server: healthy, MCP at http://127.0.0.1:8765/mcp", out)
         self.assertIn(f"token fingerprint: {hashlib.sha256(TOKEN).hexdigest()[:8]}", out)
@@ -2189,7 +2192,7 @@ class BundleFiles(unittest.TestCase):
         extra = yaml.safe_load(ERASURE_COMPOSE.read_text(encoding="utf-8"))
         self.assertEqual(list(extra), ["services"])
         self.assertEqual(list(extra["services"]), ["seed-server"])
-        self.assertEqual(extra["services"]["seed-server"].pop("environment"), {"SEED_ERASURE_CHECKED": "1"})     # (the run script did)
+        self.assertEqual(extra["services"]["seed-server"].pop("environment"), {"SEED_ERASURE_CHECKED": "${SEED_ERASURE_CHECKED:-0}"})     # (no script: not looked at)
         self.assertEqual(list(extra["services"]["seed-server"]), ["volumes"])
         [mount] = extra["services"]["seed-server"]["volumes"]
         self.assertEqual((mount["type"], mount["target"], mount["bind"]), ("bind", "/erasure", {"create_host_path": False}))
