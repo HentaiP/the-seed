@@ -5003,13 +5003,15 @@ class PlayService:
             if deletes:
                 self.deleting.add(pid)
             deadline = time.monotonic() + self.cfg.queue_timeout_seconds + self.cfg.turn_timeout_seconds + 10
-            while self._active(pid) is not None:
-                if self.closing:                  # the stop waits for this hold, and the turn may never end now
+            while True:
+                if self.closing:                  # the stop waits for this hold; the turn may never end now, or just did
                     self.deleting.discard(pid)
                     self.busy.discard(pid)
                     self.lock.notify_all()
                     raise NotStarted(503, "server_busy", f"伺服器正在停止，{word}沒有開始，請在重新啟動後再執行一次 "
                                                         f"{command}。", retry_after=5)
+                if self._active(pid) is None:
+                    return
                 left = deadline - time.monotonic()
                 if left <= 0:
                     self.deleting.discard(pid)

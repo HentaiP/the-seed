@@ -498,6 +498,23 @@ class ResetWaitsTests(SecurityCase):
         self.assertEqual(a.call("GET", "/play/v1/me")[0], 200)
         self.assertIn("not started", self.answer(second)["error"])
 
+    def test_a_stop_that_ends_the_turn_does_not_let_the_waiting_command_begin(self):
+        """The stop ends the turn it waited for before it looks again: it has not begun either way, whoever comes first."""
+        self.start()
+        a, service = self.player("1001", "阿石"), self.service
+        for command in ("reset", "delete-actions"):
+            with self.subTest(command=command):
+                turn = [object()]
+
+                def wait(timeout):                                    # the lock is let go of: the stop comes, the turn ends
+                    service.closing = True
+                    turn.clear()
+                with mock.patch.object(service, "_active", lambda pid: turn[0] if turn else None), \
+                        mock.patch.object(service.lock, "wait", wait), self.assertRaises(play_module.NotStarted):
+                    service._stop_for(a.player_id, command)
+                self.assertNotIn(a.player_id, service.busy | service.deleting)
+                service.closing = False
+
     def test_a_deletion_that_does_not_begin_leaves_the_message_that_waits(self):
         """`not started` is what it says: past its time, or at a stop, the question the player waits for is as it was, and
         is answered; one that begins fails it first."""
