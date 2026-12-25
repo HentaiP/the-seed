@@ -67,7 +67,6 @@ export const NAME_LETTER_RANGES = Object.freeze([
 
 const EMOJI = /\p{Extended_Pictographic}|\p{Regional_Indicator}|[⃣️\u{1F3FB}-\u{1F3FF}]/u;
 const CONTROL = /\p{Cc}/u;
-const CONTROL_EXCEPT_NEWLINE = /(?!\n)\p{Cc}/u;
 
 function codePoints(s) {
   return Array.from(s);
@@ -103,6 +102,18 @@ export function describeNameChar(ch) {
 const PY_SPACE = '\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008'
   + '\u2009\u200a\u2028\u2029\u202f\u205f\u3000';
 const PY_STRIP = new RegExp(`^[${PY_SPACE}]+|[${PY_SPACE}]+$`, 'gu');
+
+// What the server refuses as a control character in plain text (play_names._control): Cc, Cf, Cs, Co, and the two line
+// and paragraph separators, except that line feeds are allowed where the server allows them. Cn (unassigned) is left to
+// the server: which code points are unassigned depends on the Unicode version the browser and the server each carry, so
+// refusing one here could refuse what a newer server takes; the server still refuses it there.
+const PLAIN_CONTROL = /[\p{Cc}\p{Cf}\p{Cs}\p{Co}\u2028\u2029]/u;
+const PLAIN_CONTROL_EXCEPT_NEWLINE = /(?!\n)[\p{Cc}\p{Cf}\p{Cs}\p{Co}\u2028\u2029]/u;
+
+/** NFC, CRLF as one LF, then Python's str.strip: the server's `plain_text` before its checks. */
+function plainForm(raw) {
+  return String(raw ?? '').normalize('NFC').replace(/\r\n/g, '\n').replace(PY_STRIP, '');
+}
 
 /** NFC, then strip as the server does (`normal_name`). */
 export function normalName(raw) {
@@ -151,33 +162,34 @@ export function validateCharacterName(raw, extraReserved = []) {
 
 /** Check the optional appearance text. Returns `{ ok, value, reason? }`; reason is too_long or control. */
 export function validateAppearance(raw) {
-  const value = String(raw ?? '').normalize('NFC').trim();
+  const value = plainForm(raw);
   if (codePoints(value).length > APPEARANCE_MAX) return { ok: false, reason: 'too_long', value };
-  if (CONTROL.test(value)) return { ok: false, reason: 'control', value };
+  if (PLAIN_CONTROL.test(value)) return { ok: false, reason: 'control', value };
   return { ok: true, value };
 }
 
 /**
- * Check an action (RFC-0004 §2.5): NFC, trimmed, 1–500 characters, no control characters except line
- * breaks, at most 5 lines. CRLF and lone CR are folded to LF first. Returns `{ ok, action, reason? }`;
- * reason is empty, too_long, too_many_lines or control.
+ * Check an action (RFC-0004 §2.5): NFC, trimmed as the server does, 1–500 characters, no control characters except
+ * line breaks, at most 5 lines. CRLF becomes one LF; a lone CR is not folded and is refused as a control character,
+ * as on the server. Returns `{ ok, action, reason? }`; reason is empty, too_long, too_many_lines or control.
  */
 export function validateAction(raw) {
-  const action = String(raw ?? '').replace(/\r\n?/g, '\n').normalize('NFC').trim();
+  const action = plainForm(raw);
   const length = codePoints(action).length;
   if (length === 0) return { ok: false, reason: 'empty', action };
   if (length > ACTION_MAX) return { ok: false, reason: 'too_long', action };
-  if (CONTROL_EXCEPT_NEWLINE.test(action)) return { ok: false, reason: 'control', action };
+  if (PLAIN_CONTROL_EXCEPT_NEWLINE.test(action)) return { ok: false, reason: 'control', action };
   if (action.split('\n').length > ACTION_MAX_LINES) return { ok: false, reason: 'too_many_lines', action };
   return { ok: true, action };
 }
 
-/** Check a support message (RFC-0004 §2.11): 1–1000 characters after trimming. */
+/** Check a support message (RFC-0004 §2.11): 1–1000 characters after trimming, no control characters except line breaks. */
 export function validateSupportText(raw) {
-  const text = String(raw ?? '').replace(/\r\n?/g, '\n').normalize('NFC').trim();
+  const text = plainForm(raw);
   const length = codePoints(text).length;
   if (length === 0) return { ok: false, reason: 'empty', text };
   if (length > SUPPORT_MAX) return { ok: false, reason: 'too_long', text };
+  if (PLAIN_CONTROL_EXCEPT_NEWLINE.test(text)) return { ok: false, reason: 'control', text };
   return { ok: true, text };
 }
 

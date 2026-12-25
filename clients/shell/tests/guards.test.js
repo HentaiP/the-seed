@@ -536,6 +536,6 @@ test('the end of the sign-in: says so to this site’s pages, closes, and says s
   };
   assert.deepEqual(await end(''), [1, '']);
   const why = [];
-  for (const code of ['denied', 'state_invalid', 'not_member', 'unavailable', '__proto__', '<b>x</b>']) { const [closed, said] = await end(`?login_error=${encodeURIComponent(code)}`); assert.equal(closed, 0); assert.doesNotMatch(said, /object|<b>/); why.push(said); }
-  assert.equal(new Set(why).size, 5);                            // each its own, and one for what is not known
+  for (const code of ['denied', 'state_invalid', 'not_member', 'unavailable', 'expired', '__proto__', '<b>x</b>']) { const [closed, said] = await end(`?login_error=${encodeURIComponent(code)}`); assert.equal(closed, 0); assert.doesNotMatch(said, /object|<b>/); why.push(said); }
+  assert.equal(new Set(why).size, 6);                            // each its own, and one for what is not known
 });

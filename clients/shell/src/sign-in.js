@@ -7,7 +7,7 @@
 export const CHANNEL = 'seed-signin';
 /** In the storage of that window alone: where it ends without a sign-in, the text client sends it on to signed-in.html (web/src/app.js). */
 export const MARK = 'seed.signin.window';
-const WHY = { denied: '登入已取消。', state_invalid: '登入逾時。', not_member: '尚未加入指定的 Discord 伺服器。', unavailable: '登入服務暫時無法使用。' };
+const WHY = { denied: '登入已取消。', state_invalid: '登入逾時。', not_member: '尚未加入指定的 Discord 伺服器。', unavailable: '登入服務暫時無法使用。', expired: '登入已過期或已登出，請重新登入。' };
 /** Why a sign-in came to nothing: `login_error` in the address of the page it ended on. */
 export const whyNot = (code) => (Object.hasOwn(WHY, code) ? WHY[code] : '登入失敗。');
 const WINDOW = 'popup,width=480,height=760';

@@ -285,6 +285,7 @@ export const STRINGS = {
   'support.unavailable': '客服目前沒有開放。',
   'support.text.empty': '請輸入訊息。',
   'support.text.too_long': '訊息最多 1000 字。',
+  'support.text.control': '請移除控制字元。',
 
   // Action validation
   'action.empty': '請輸入內容。',

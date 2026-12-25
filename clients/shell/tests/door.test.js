@@ -72,7 +72,7 @@ test('the sign-in has a window of its own, whose way back to this page is cut; t
 });
 
 test('a sign-in in the page\'s own place that came to nothing: why is said once, and the next one comes back here as well', async () => {
-  for (const [code, words] of [['denied', '登入已取消。'], ['not_member', '尚未加入指定的 Discord 伺服器。'], ['unavailable', '登入服務暫時無法使用。'], ['<b>x', '登入失敗。']]) {
+  for (const [code, words] of [['denied', '登入已取消。'], ['not_member', '尚未加入指定的 Discord 伺服器。'], ['unavailable', '登入服務暫時無法使用。'], ['expired', '登入已過期或已登出，請重新登入。'], ['<b>x', '登入失敗。']]) {
     const p = await open({ who: null, scenes: HERE, popup: false, page: `http://127.0.0.1:8790/clients/shell/?scene=one&login_error=${encodeURIComponent(code)}` });
     assert.equal(p.told.filter((x) => x === words).length, 1, code);
     assert.equal(p.window.location.href, 'http://127.0.0.1:8790/clients/shell/?scene=one');

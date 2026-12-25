@@ -6,6 +6,7 @@ import { validateCharacterName, validateAction, validateAppearance, validateSupp
 
 // The same cases the server's rule (play_names.py) is checked against; see tests/name-cases.json.
 const CASES = JSON.parse(readFileSync(new URL('./name-cases.json', import.meta.url), 'utf8'));
+const TEXT_CASES = JSON.parse(readFileSync(new URL('./text-cases.json', import.meta.url), 'utf8'));
 
 const ok = (raw) => {
   const r = validateCharacterName(raw);
@@ -171,12 +172,30 @@ test('nameKey folds width and case the same way for comparison (NFKC, casefold, 
   assert.equal(nameKey('ﾐﾅ'), nameKey('ミナ'));
 });
 
+test('the shared text cases: the client takes exactly what the server takes', () => {
+  const rules = { appearance: validateAppearance, action: validateAction, support: validateSupportText };
+  for (const [kind, check] of Object.entries(rules)) {
+    for (const kindCase of ['accept', 'reject']) {
+      for (const c of TEXT_CASES[kind][kindCase]) {
+        assert.equal(check(c.text).ok, kindCase === 'accept', `${kind} ${JSON.stringify(c.text)} (${c.why})`);
+      }
+    }
+  }
+  assert.equal(validateAppearance('\x1c披風\x85').value, '披風');
+  assert.equal(validateAction('  看看四周  ').action, '看看四周');
+  assert.equal(validateSupportText('請問怎麼登出？').text, '請問怎麼登出？');
+});
+
 test('appearance: optional, at most 200 characters, no control characters', () => {
   assert.deepEqual(validateAppearance(''), { ok: true, value: '' });
   assert.equal(validateAppearance('  披著灰色斗篷的旅人 ').value, '披著灰色斗篷的旅人');
   assert.equal(validateAppearance('字'.repeat(200)).ok, true);
   assert.equal(validateAppearance('字'.repeat(201)).reason, 'too_long');
   assert.equal(validateAppearance('a\u0000b').reason, 'control');
+  assert.equal(validateAppearance('a\u200db').reason, 'control');        // ZWJ is Cf
+  assert.equal(validateAppearance('a\u2028b').reason, 'control');        // LINE SEPARATOR
+  assert.equal(validateAppearance('\ufeff披風').reason, 'control');      // BOM is Cf and Python does not strip it
+  assert.equal(validateAppearance('\x1c披風\x85').value, '披風');       // Python strips these; trim() would not
 });
 
 test('action: 1..500 characters, line breaks allowed up to 5 lines, no other control characters', () => {
@@ -188,17 +207,27 @@ test('action: 1..500 characters, line breaks allowed up to 5 lines, no other con
   assert.equal(validateAction('字'.repeat(501)).reason, 'too_long');
   assert.equal(validateAction('1\n2\n3\n4\n5').ok, true);
   assert.equal(validateAction('1\n2\n3\n4\n5\n6').reason, 'too_many_lines');
-  assert.equal(validateAction('1\r\n2\r3').action, '1\n2\n3');
+  assert.equal(validateAction('1\r\n2').action, '1\n2');                 // CRLF is one LF
+  assert.equal(validateAction('1\r\n2\r3').reason, 'control');           // a lone CR is not folded
   assert.equal(validateAction('a\tb').reason, 'control');
   assert.equal(validateAction('a\u001bb').reason, 'control');
+  assert.equal(validateAction('a\u200db').reason, 'control');             // ZWJ is Cf
+  assert.equal(validateAction('a\u2028b').reason, 'control');
   assert.equal(validateAction('揮手 👋').ok, true);          // emoji are not forbidden in actions
+  assert.equal(validateAction('揮手 \ufe0f').ok, true);       // variation selector is Mn
 });
 
-test('support text: 1..1000 characters', () => {
+test('support text: 1..1000 characters, line breaks allowed, no control characters', () => {
   assert.equal(validateSupportText('').reason, 'empty');
   assert.equal(validateSupportText('請問怎麼登出？').ok, true);
+  assert.equal(validateSupportText('第一行\n第二行').ok, true);
   assert.equal(validateSupportText('字'.repeat(1000)).ok, true);
   assert.equal(validateSupportText('字'.repeat(1001)).reason, 'too_long');
+  assert.equal(validateSupportText('a\tb').reason, 'control');
+  assert.equal(validateSupportText('a\u200db').reason, 'control');
+  assert.equal(validateSupportText('1\r\n2').text, '1\n2');
+  assert.equal(validateSupportText('1\r2').reason, 'control');
+  assert.equal(validateSupportText('家人👨‍👩‍👧').reason, 'control');
 });
 
 test('countChars counts code points', () => {

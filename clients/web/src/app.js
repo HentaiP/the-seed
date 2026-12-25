@@ -265,6 +265,8 @@ function takeSession(next) {
   api.setCsrf(next.csrf);
   api.setView(next.view);
   api.setAccepts(next.accepts ?? []);
+  // A sign-in that ended here rather than on signed-in.html leaves no mark for the next one (sign-in.js MARK).
+  try { window.sessionStorage.removeItem('seed.signin.window'); } catch { /* no storage: here, as ever */ }
 }
 
 /** Who is signed in now: true when it is still this page's player (with the CSRF value of now); otherwise it starts over. */

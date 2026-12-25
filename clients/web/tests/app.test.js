@@ -956,6 +956,13 @@ test('the window a scene’s page opened for the sign-in ends without one: it go
   }
 });
 
+test('a sign-in that ends on the text client clears the mark left in that window', async () => {
+  const api = playApi();
+  api.signIn('p_a');
+  const p = await open(api, 'http://test/', { ready: (w) => w.sessionStorage.setItem('seed.signin.window', '1') });
+  assert.equal(p.window.sessionStorage.getItem('seed.signin.window'), null);
+});
+
 test('cancelled, sent again at once, refused, taken, and slow: each time it says what it waits for, and never which try it is', async () => {
   const api = playApi({ ids: true }); api.signIn('p_a');
   const p = await open(api);

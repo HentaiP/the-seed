@@ -154,10 +154,12 @@ test('no third-party loads: no external URLs, fonts, or trackers', () => {
   }
 });
 
-test('no credentials in web storage: only the theme key is stored, nothing in sessionStorage or cookies; one mark of another page is read there', () => {
+test('no credentials in web storage: only the theme key is stored, nothing in sessionStorage or cookies; one mark of another page is read and cleared there', () => {
   for (const f of srcFiles) {
-    const code = read(f).replace(/^\s*\/\/.*$/gm, '');
-    assert.ok(!/sessionStorage/.test(code.replace("window.sessionStorage.getItem('seed.signin.window') === '1'", '')), `${f} uses sessionStorage`);
+    const code = read(f).replace(/^\s*\/\/.*$/gm, '')
+      .replace("window.sessionStorage.getItem('seed.signin.window') === '1'", '')
+      .replace("window.sessionStorage.removeItem('seed.signin.window')", '');
+    assert.ok(!/sessionStorage/.test(code), `${f} uses sessionStorage`);
     assert.ok(!/document\.cookie/.test(code), `${f} touches document.cookie`);
     for (const m of code.matchAll(/localStorage\.setItem\(([^,]+),/g)) assert.equal(m[1].trim(), 'THEME_KEY', f);
   }

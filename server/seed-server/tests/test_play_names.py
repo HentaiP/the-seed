@@ -25,9 +25,19 @@ for _src in reversed(SOURCES):
         sys.path.insert(0, _src)
 
 from theseed_server import play_names  # noqa: E402
-from theseed_server.play_names import name_problem, normal_name  # noqa: E402
+from theseed_server.play_names import (ACTION_LINES, ACTION_MAX, APPEARANCE_MAX, MESSAGE_MAX,  # noqa: E402
+                                       name_problem, normal_name, plain_text)
 
 CASES = HERE / "name-cases.json"
+TEXT_CASES = HERE / "text-cases.json"
+WEB = REPO / "clients" / "web" / "tests"
+#: What play.py takes of each kind of plain text: appearance is optional and one line; an action has a line limit;
+#: a support message has neither.
+TEXT_RULES = {
+    "appearance": lambda text: not text.strip() or plain_text(text, max_chars=APPEARANCE_MAX, newlines=False) is not None,
+    "action": lambda text: plain_text(text, max_chars=ACTION_MAX, max_lines=ACTION_LINES) is not None,
+    "support": lambda text: plain_text(text, max_chars=MESSAGE_MAX) is not None,
+}
 SOURCE = HERE.parent / "src"
 
 # Run by each interpreter in a subprocess. -E ignores PYTHONPATH, so the source directory comes as argv[1]; the
@@ -89,6 +99,11 @@ class NameCasesTests(unittest.TestCase):
             with self.subTest(name=case["name"]):
                 self.assertIsNotNone(name_problem(normal_name(case["name"])), case.get("why"))
 
+    def test_the_case_files_are_the_same_bytes_on_both_sides(self):
+        for name in ("name-cases.json", "text-cases.json"):
+            with self.subTest(name=name):
+                self.assertEqual((WEB / name).read_bytes(), (HERE / name).read_bytes(), name)
+
     def test_documented_choices_hold(self):
         for name in ("ﾕｰﾘ", "締〆", "ゝゞヽヾ", "A・B", "A·B", "A B", "A-B", "ゟヿ", "\U0002ebf0\U00031350"):
             with self.subTest(accept=name):
@@ -125,6 +140,16 @@ class NameCasesTests(unittest.TestCase):
             self.skipTest(f"fewer than two distinct Python versions available: {sorted(versions) or 'none'}")
         digests = {result["digest"] for result in results}
         self.assertEqual(len(digests), 1, [(r["python"], r["version"], r["unicode"], r["digest"]) for r in results])
+
+
+class TextCasesTests(unittest.TestCase):
+    def test_each_kind_takes_what_the_shared_cases_accept_and_refuses_what_they_refuse(self):
+        cases = json.loads(TEXT_CASES.read_text(encoding="utf-8"))
+        for kind, rule in TEXT_RULES.items():
+            for side, wanted in (("accept", True), ("reject", False)):
+                for case in cases[kind][side]:
+                    with self.subTest(kind=kind, side=side, text=case["text"]):
+                        self.assertEqual(rule(case["text"]), wanted, case.get("why"))
 
 
 if __name__ == "__main__":
