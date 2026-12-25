@@ -51,6 +51,10 @@ ORIGIN = "https://play.test"
 REDIRECT = "https://play.test/play/v1/auth/callback"
 T0 = 1_800_000_000.0            # 2027-01-15T08:00:00Z: the fake wall clock's start
 DAY = 86400
+#: the waits on a turn or a message (`read_until`): the first pause between reads and the longest it grows to. A slow
+#: disk (Windows takes many times 30 ms over a turn) polls many times a turn: the pause doubles, so the minute's reads
+#: are not used up (429 rate_limited, RFC-0004 §2.8).
+WAIT_FIRST, WAIT_LONGEST = 0.03, 0.5
 
 
 def plan(beat, on_stage=(), flags=()):
@@ -337,15 +341,35 @@ class PlayCase(unittest.TestCase):
     def act(self, client: Client, action: str, cid: str | None = None):
         return client.call("POST", "/play/v1/turns", {"client_turn_id": cid or str(uuid.uuid4()), "action": action})
 
-    def wait_turn(self, client: Client, turn_id: str, statuses=("committed", "voided"), timeout=15) -> dict:
+    def read_until(self, client: Client, path: str, done, what: str, timeout: float = 15):
+        """(the body of the 200 answer `done` accepted) of a GET `path` read until the turn or message `what` names has
+        ended. The pause between reads starts at WAIT_FIRST and doubles up to WAIT_LONGEST; a 429 `rate_limited`
+        waits out its Retry-After and is read again no earlier (one whose wait would pass the deadline fails saying
+        so)."""
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            status, _, _, body = client.call("GET", f"/play/v1/turns/{turn_id}")
-            self.assertEqual(status, 200, body)
-            if body["turn"]["status"] in statuses:
-                return body["turn"]
-            time.sleep(0.03)
-        self.fail(f"turn {turn_id} never reached {statuses}")
+        pause = WAIT_FIRST
+        while True:
+            status, got, _, body = client.call("GET", path)
+            if status == 429:
+                wait = int(header(got, "retry-after") or (body.get("error") or {}).get("retry_after") or 1)
+                if time.monotonic() + wait >= deadline:
+                    self.fail(f"{what} never ended: the reads of the minute are used up (429 rate_limited, "
+                              f"Retry-After {wait}s)")
+                pause = max(pause, wait)
+            elif status != 200:
+                self.assertEqual(status, 200, body)
+            elif done(body):
+                return body
+            left = deadline - time.monotonic()
+            if left <= 0:
+                self.fail(f"{what} never ended")
+            time.sleep(min(pause, left))
+            pause = min(pause * 2, WAIT_LONGEST)
+
+    def wait_turn(self, client: Client, turn_id: str, statuses=("committed", "voided"), timeout=15) -> dict:
+        body = self.read_until(client, f"/play/v1/turns/{turn_id}",
+                               lambda body: body["turn"]["status"] in statuses, f"turn {turn_id} ({statuses})", timeout)
+        return body["turn"]
 
     def play_turn(self, client: Client, action: str) -> dict:
         status, _, _, body = self.act(client, action)
@@ -399,14 +423,11 @@ class PlayCase(unittest.TestCase):
 
     def wait_message(self, client: Client, message_id: str, timeout=15) -> dict:
         """The message once it is answered or failed (only one message of a player waits for a reply at a time)."""
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            items = client.call("GET", "/play/v1/support/messages?limit=50")[3]["items"]
-            found = next((m for m in items if m["id"] == message_id), None)
-            if found is not None and found["status"] != "pending":
-                return found
-            time.sleep(0.03)
-        self.fail(f"message {message_id} never answered")
+        body = self.read_until(client, "/play/v1/support/messages?limit=50",
+                               lambda body: any(m["id"] == message_id and m["status"] != "pending"
+                                                for m in body["items"]),
+                               f"message {message_id}", timeout)
+        return next(m for m in body["items"] if m["id"] == message_id)
 
     def assert_error(self, answer, status: int, code: str):
         got_status, got, payload, body = answer
@@ -1759,6 +1780,62 @@ class RateLimitTests(PlayCase):
         self.assertEqual(a.call("POST", "/play/v1/character", {"name": "阿石"})[0], 201)
         self.service.reset_character(a.player_id)
         self.assert_error(a.call("POST", "/play/v1/character", {"name": "阿石"}), 429, "rate_limited")
+
+    def test_a_wait_on_a_slow_turn_does_not_use_the_reads_up(self):
+        """A turn held for a second: its wait reads it a few times and backs off, so the minute's reads are nowhere
+        near used up (a slow disk on Windows does what the hold does here)."""
+        self.start(rate_limits=RateLimits(enabled=True, reads_per_minute=12))
+        a = self.player("1001", "阿石")                         # its GET /session is one read
+        started, release = self.model.hold("#look")
+        self.addCleanup(release.set)
+        turn_id = self.act(a, "#look 看看")[3]["turn"]["id"]
+        self.assertTrue(started.wait(10))
+        box: dict = {}
+
+        def waiting():
+            try:
+                box["turn"] = self.wait_turn(a, turn_id)
+            except BaseException as failure:         # noqa: BLE001 - read again in the test's own thread
+                box["error"] = failure
+        wait = threading.Thread(target=waiting, daemon=True)
+        wait.start()
+        time.sleep(1.0)                                     # (what the polling of before used to wait on: 33 reads)
+        release.set()
+        wait.join(15)
+        self.assertFalse(wait.is_alive())
+        if "error" in box:
+            raise box["error"]
+        self.assertEqual(box["turn"]["status"], "committed")
+        self.assertGreater(self.service.reads.remaining(a.player_id, self.now()), 0)
+
+    def test_a_wait_on_a_slow_message_does_not_use_the_reads_up(self):
+        """As for a turn: support that takes a second to answer is waited for with a pause that grows, not a read
+        for every 30 ms of it."""
+        self.support = EchoSupport()
+        self.support.hold = (threading.Event(), threading.Event())
+        self.addCleanup(self.support.hold[1].set)
+        self.start(rate_limits=RateLimits(enabled=True, reads_per_minute=12))
+        a = self.login("1001")                             # its GET /session is one read
+        message_id = a.call("POST", "/play/v1/support/messages",
+                            {"client_message_id": str(uuid.uuid4()), "text": "你好"})[3]["message"]["id"]
+        self.assertTrue(self.support.hold[0].wait(10))
+        box: dict = {}
+
+        def waiting():
+            try:
+                box["message"] = self.wait_message(a, message_id)
+            except BaseException as failure:         # noqa: BLE001 - read again in the test's own thread
+                box["error"] = failure
+        wait = threading.Thread(target=waiting, daemon=True)
+        wait.start()
+        time.sleep(1.0)
+        self.support.hold[1].set()
+        wait.join(15)
+        self.assertFalse(wait.is_alive())
+        if "error" in box:
+            raise box["error"]
+        self.assertEqual(box["message"]["status"], "answered")
+        self.assertGreater(self.service.reads.remaining(a.player_id, self.now()), 0)
 
     def test_failed_credentials_from_one_address_are_rate_limited_auth(self):
         self.start(rate_limits=RateLimits(enabled=True, auth_failures_per_minute=3))
