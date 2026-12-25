@@ -13,6 +13,7 @@ import threading
 import unittest
 import urllib.request
 from functools import partial
+from html import escape as html_escape
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -327,6 +328,20 @@ class DeployFiles(unittest.TestCase):
         for path in (Path(__file__).resolve().parents[3] / "clients" / "shell" / name for name in ("index.html", "signed-in.html")):
             self.assertEqual(d.page_troubles(path.read_text(encoding="utf-8")), [], str(path))
         self.assertEqual(d.page_troubles(PAGE), [])
+
+    def test_a_string_of_a_style_opens_no_comment(self):
+        """A comment begins outside strings and addresses, and what is behind one that does not is read."""
+        away = 'background:url("https://evil.example/x.png")'
+        for before in ('content:"/*";', "content:'/*';", 'content:"\\"/*";', "content:'\\'/*';", 'content:"/*\n;', "content:\\\"/**/;", 'content:\\";content:"/*";', "background:url(x/*);",
+                       "background:URL( a/*b );", "background:\\75 rl(x/*);", 'background:url(a"/*);', 'content:"*/" /* " */;'):
+            css = f".a{{{before}}}\n.b{{{away}}}"
+            with self.subTest(before):
+                self.assertEqual(d.troubles("docs/one/a.css", css.encode()), [f"docs/one/a.css:{css.count(chr(10)) + 1}: a style loads from another site"])
+                self.assertIn("a style loads from another site", str(d.page_troubles(f"<style>{css}</style>")))
+                self.assertIn("a style loads from another site", str(d.page_troubles(f'<p style="{html_escape(before + away)}">')))
+        for fine in (f"/* {away} */", f'/* " */ .a{{color:red}} /* {away} */', f'.a{{content:"a"}} /* it\'s {away} */', f"/* never closed {away}", f'.a{{content:"\\""}} /* {away} */'):
+            with self.subTest(fine):
+                self.assertEqual(d.troubles("docs/one/a.css", fine.encode()), [])
 
     def shell_pack(self, name="site-h"):
         scenes = self.dir / f"scenes-{name}.json"

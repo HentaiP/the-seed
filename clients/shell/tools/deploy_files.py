@@ -150,7 +150,10 @@ def blanked(code: str) -> str:
     return re.sub(r"(?m)(?<![:'\"`\\])//[^\n]*$", keep, re.sub(r"/\*[\s\S]*?\*/", keep, code))
 
 
-CSS_COMMENT = re.compile(r"/\*[\s\S]*?(?:\*/|$)")
+#: a style sheet from left to right, as far as it takes to know where a comment begins (the one group): not after a backslash, in
+#: a string (one that is not closed ends with its line) or in an address without quotes, up to its bracket
+CSS_TOKEN = re.compile(r"""(?<![\w\\-])(?:\\?u|\\0{0,4}[57]5\s?)(?:\\?r|\\0{0,4}[57]2\s?)(?:\\?l|\\0{0,4}[46]c\s?)\(\s*(?!["'\s])(?:\\[\s\S]|[^)\\])*"""
+                       r"""|\\[\s\S]|"(?:\\[\s\S]|[^"\\\n\r\f])*"?|'(?:\\[\s\S]|[^'\\\n\r\f])*'?|(/\*[\s\S]*?(?:\*/|$))""", re.I)
 CSS_ESCAPE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?|(\r\n|[\n\r\f])|([\s\S]))")
 CSS_REF = re.compile(r"""(?:url\(\s*|@import\s*(?:url\(\s*)?)(?:"([^"]*)"|'([^']*)'|([^)\s"']+))""", re.I)
 SRCSET_WS = " \t\n\r\f"
@@ -171,7 +174,7 @@ def is_script_url(value: str) -> bool:
 
 def css_read(text: str) -> str:
     """A style sheet without its comments and with its escapes, as a browser has it (roughly)."""
-    text = CSS_COMMENT.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), text)
+    text = CSS_TOKEN.sub(lambda m: re.sub(r"[^\n]", " ", m[1]) if m[1] else m[0], text)
     def one(m):
         if m.group(1):
             cp = int(m.group(1), 16)
