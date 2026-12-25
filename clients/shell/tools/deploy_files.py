@@ -226,6 +226,19 @@ def srcset_urls(value: str) -> list[str]:
     return urls
 
 
+#: the elements whose text is no markup in HTML, and those that have no end there
+RAW = ("script", "style")
+VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+#: what begins SVG and MathML, and what in them holds HTML again
+FOREIGN = ("svg", "math")
+HTML_WITHIN = {"foreignobject", "desc", "title", "annotation-xml", "mi", "mo", "mn", "ms", "mtext"}
+#: in HTML, where a tag may be text, or nothing
+NO_TAGS = ("title", "textarea", "noscript", "select", "xmp", "iframe", "noembed", "noframes", "plaintext")
+#: comments and sections that do not end at one place for every reader (HTML's own, SVG's, Python's of one version or another)
+ODD = re.compile(r"<!---?>|--!>|<!\[")
+ODD_END = "a reader may take another end for it, and what is behind would not be looked at"
+
+
 class PageCheck(html.parser.HTMLParser):
     """What in a page the scenes' policy would stop, with its line: read as a browser reads it (tags, attributes and
     entities in any case or order; inline styles including escapes and comments; srcset, meta refresh, SVG links, srcdoc)."""
@@ -235,6 +248,17 @@ class PageCheck(html.parser.HTMLParser):
         self.out: list[tuple[int, str]] = []
         self.script = None
         self.style = None
+        self.within: list[str] = []               # what of FOREIGN or NO_TAGS is open, and what is open in it
+        self.raw: list[tuple[int, int]] = []      # where the text of a script or a style is
+        self.lines = [0]                          # where each line begins
+
+    def feed(self, data):
+        self.lines += [m.end() for m in re.finditer("\n", data)]
+        super().feed(data)
+
+    def at(self) -> int:
+        line, column = self.getpos()
+        return self.lines[line - 1] + column
 
     def say(self, line: int, why: str):
         self.out.append((line, why))
@@ -243,6 +267,8 @@ class PageCheck(html.parser.HTMLParser):
         tag = tag.lower()
         attrs = [(key.lower(), value or "") for key, value in attrs]
         line = self.getpos()[0]
+        if (self.within or tag in FOREIGN or tag in NO_TAGS) and tag not in VOID:
+            self.within.append(tag)
         rels = set()
         for key, value in attrs:
             if key == "rel":
@@ -290,28 +316,57 @@ class PageCheck(html.parser.HTMLParser):
             self.say(line, f"<{tag}>: the policy does not allow it")
         if tag == "script":
             kind = next((value.strip().lower() for key, value in attrs if key == "type"), "")
-            self.script = {"line": line, "src": any(key == "src" for key, _ in attrs), "type": kind, "text": []}
+            self.script = {"line": line, "at": self.at() + len(self.get_starttag_text()), "foreign": len(self.within) > 1, "src": any(key == "src" for key, _ in attrs), "type": kind, "text": []}
         elif tag == "style":
-            self.style = {"line": line, "text": []}
+            self.style = {"line": line, "at": self.at() + len(self.get_starttag_text()), "foreign": len(self.within) > 1, "text": []}
 
     def handle_startendtag(self, tag, attrs):
-        """`<script/>` closes nothing in HTML: what follows is the script still."""
+        """`<script/>` closes nothing in HTML, where what follows is the script still, and is closed in SVG: nobody has to guess."""
+        if tag.lower() in RAW:
+            self.say(self.getpos()[0], f"<{tag.lower()}/>: write its end as a tag of its own, </{tag.lower()}>")
         self.handle_starttag(tag, attrs)
-        if tag.lower() in self.CDATA_CONTENT_ELEMENTS:
-            self.set_cdata_mode(tag.lower())
+        if tag.lower() not in NO_TAGS or set(FOREIGN).intersection(self.within):
+            self.handle_endtag(tag)
+
+    def set_cdata_mode(self, elem, *args, **more):
+        """Only what these two hold is no markup. (Python takes more for text, a title too; in SVG that one holds tags.)"""
+        if elem.lower() in RAW:
+            super().set_cdata_mode(elem, *args, **more)
 
     def handle_endtag(self, tag):
         tag = tag.lower()
+        self.leave(tag)
         if tag == "script" and self.script is not None:
             script, self.script = self.script, None
+            self.odd(script)
             if not script["src"] and script["type"] not in DATA_SCRIPTS and "".join(script["text"]).strip():
                 self.say(script["line"], "an inline script: put it in a file of its own")
         elif tag == "style" and self.style is not None:
             style, self.style = self.style, None
+            self.odd(style)
             text = "".join(style["text"])
             read = css_read(text)
             for at in css_remote(text):
                 self.say(style["line"] + read[:at].count("\n"), "a style loads from another site")
+
+    def leave(self, tag: str):
+        """An end tag, in what is open. In SVG and MathML a browser passes over one that does not fit while HTML is open in there; so
+        does this, and is still inside then: rather too long than too short."""
+        if self.within and self.within[-1] == tag:
+            self.within.pop()
+        elif tag in FOREIGN and tag in self.within:
+            last = len(self.within) - 1 - self.within[::-1].index(tag)
+            if not HTML_WITHIN.intersection(self.within[last:]):
+                del self.within[last:]
+        elif tag in NO_TAGS and tag in self.within and not set(FOREIGN).intersection(self.within[:self.within.index(tag)]):
+            del self.within[self.within.index(tag):]
+
+    def odd(self, element: dict):
+        """In SVG a script and a style hold tags, and in a title there is none: there what looks like a tag is not left to be read in
+        two ways."""
+        self.raw.append((element["at"], self.at()))
+        if element["foreign"] and re.search(r"<[a-z!/?]", "".join(element["text"]), re.I):
+            self.say(element["line"], f"markup in a script or a style ({ODD_END})")
 
     def handle_data(self, data):
         if self.script is not None:
@@ -336,7 +391,11 @@ def page_troubles(text: str) -> list[tuple[int, str]]:
     check = PageCheck()
     check.feed(text)
     check.close()
-    return check.out
+    out = check.out
+    for m in ODD.finditer(text):
+        if not any(begin <= m.start() < end for begin, end in check.raw):        # (there it is text, or was looked at: `odd`)
+            out.append((line_of(text, m.start()), f"{m[0]} ({ODD_END})"))
+    return out
 
 
 def code_troubles(text: str) -> list[tuple[int, str]]:

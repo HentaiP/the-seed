@@ -276,12 +276,28 @@ class DeployFiles(unittest.TestCase):
             (r'<style>.a{background:url(\68 ttps://cdn.example/x.png)}</style>', "a style loads from another site"),
             (r'<style>.a{background:url(https\3a \2f \2f cdn.example/x.png)}</style>', "a style loads from another site"),
             (r'<style>@\69 mport "https://fonts.example/x.css";</style>', "a style loads from another site"),
-            ('<script/>go()</script>', "an inline script"),                        # (the slash closes nothing in HTML)
-            ('<style/>@import "https://fonts.example/x.css";</style>', "a style loads from another site"),
             ('<img src="https://cdn.example/x.png" src="ok.png">', "<img> loads from another site"),
             ('<a href="https://ok.example/" href="javascript:alert(1)">x</a>', "javascript:"),
             ('<link rel="stylesheet" href="&#47;&#47;cdn.example/x.css">', "<link> loads from another site"),
         ]
+        odd = "a reader may take another end for it"
+        behind = '<meta http-equiv="refresh" content="0;url=https://evil.example"><link rel="preconnect" href="https://evil.example">'
+        for tag in ("script", "style", "SCRIPT", "Style"):                       # closed in SVG, and not in HTML: said, and what follows is read
+            for html in (f"<{tag}/>", f"<{tag} />{behind}", f"<svg><{tag}/></svg>{behind}", f'<svg><{tag} type="application/json"/></svg>{behind}', f"<math><{tag}/></math>{behind}"):
+                troubles = [text for _, text in d.page_troubles(f"<!DOCTYPE html>\n<body>{html}")]
+                self.assertTrue(any(f"<{tag.lower()}/>" in text for text in troubles), f"{html}: {troubles}")
+                self.assertEqual((any("meta refresh" in text for text in troubles), any("preconnect" in text for text in troubles)), (behind in html,) * 2, html)
+        # what is text to one reader and tags to another: in SVG a style holds tags, and HTML has no CDATA; and comments that end where not all agree
+        bad += [(f"<svg><style>{behind}</style></svg>", odd), (f'<svg><script type="application/json">{behind}</script></svg>', odd),
+                (f'<svg><script href="a.js">{behind}</script></svg>', odd), (f"<![CDATA[>{behind}]]>", odd), (f"<!-->{behind}-->", odd), (f"<!--->{behind}-->", odd),
+                (f"<!-- x --!>{behind}-->", odd), ("<svg><![CDATA[x]]></svg>", odd), ('<script type="application/json">{}</script><![CDATA[x]]>', odd),
+                # still in it: not closed, or closed where a browser does not take it for the end
+                *((f"{within}<style>{behind}</style>", odd) for within in (
+                    "<svg>", "<svg></math>", "<svg><svg></svg>", "<math><mi>x</mi>", "<svg><g></g>", "</svg><svg>", "<svg/><svg>", "<svg><foreignObject><div></svg>",
+                    "<svg><foreignObject><div></foreignObject></svg></div></foreignObject>", "<svg><title><b></title></svg></b></title>")),
+                *((f"<{text}><style></{text}>{behind}{end}", odd) for text in ("title", "textarea", "noscript", "select") for end in ("", "</style>")),
+                (f"<title/><style></title>{behind}</style>", odd),
+                (f"<svg><title>{behind}</title></svg>", "meta refresh"), (f"<title>{behind}</title>", "meta refresh")]
         for html, why in bad:
             troubles = d.page_troubles(f"<!DOCTYPE html>\n<body>{html}")
             self.assertTrue(any(why in text for _, text in troubles), f"{html}: {troubles}")
@@ -299,6 +315,12 @@ class DeployFiles(unittest.TestCase):
             '<link rel="icon" href="icon.png"><video src="a.mp4" poster="local.jpg"></video>',
             '<meta name="description" content="https://elsewhere.example/">',
             '<script type="application/ld+json">{"url":"https://elsewhere.example/"}</script>',
+            # a value's syntax in a style and HTML in data are no markup where no SVG is around them, whatever came before
+            *(before + text for before in ("", '<svg viewBox="0 0 1 1"><path d="M0 0"/></svg>', "<svg/>", "<svg><title/></svg>", "<svg><g><path d='M0 0'></g></svg>", "<SVG><title>a</title><desc>b</desc></SVG>",
+                                           "<svg><foreignObject><div>a<br></div></foreignObject></svg>", "<math><mi>x</mi></math>", "<svg><svg></svg></svg>",
+                                           "<title>a</title>", "<select><option>a<option>b</select>", "<noscript><style>.a{color:red}</style></noscript>", "<textarea><svg></textarea>")
+              for text in ('<style>@property --a { syntax: "<color>"; inherits: false; initial-value: red }</style>', '<script type="application/json">{"a": "<b>x</b><br/>"}</script>',
+                           '<script type="application/json">{"a": "<![CDATA[text]]>", "b": "<!--> --!>"}</script>', "<style>/*<![CDATA[*/ .a{color:red} /*]]>*/</style>")),
         ]
         for html in good:
             self.assertEqual(d.page_troubles(f"<!DOCTYPE html>\n<body>{html}"), [], html)
