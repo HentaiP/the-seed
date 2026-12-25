@@ -79,9 +79,13 @@ class _Reading:
     notes: list[str] = field(default_factory=list)
 
 
+_BEGUN = 2              # how far into `<!--` its end is looked for
+
+
 def _shown(tokens: list[Token], notes: list[str]) -> list[bool]:
     """Of every token, whether a reader sees it: one that stands after a comment left open does not, until something closes it.
-    A comment that an empty line cuts in two is text to the parser; its author meant a comment, so it is one here."""
+    A comment that an empty line cuts in two is text to the parser; its author meant a comment, so it is one here. The end of
+    one is looked for from the dashes it begins with (`<!-->` and `<!--->` are whole ones, in HTML and to the parser)."""
     out, since = [], None
     for token in tokens:
         out.append(since is None)
@@ -90,7 +94,7 @@ def _shown(tokens: list[Token], notes: list[str]) -> list[bool]:
                 at = text.find("<!--" if since is None else "-->")
                 if at < 0:
                     break
-                text, since = text[at + 3:], token.map[0] + 1 if since is None and token.map else None if since is not None else 1
+                text, since = text[at + (_BEGUN if since is None else 3):], token.map[0] + 1 if since is None and token.map else None if since is not None else 1
     if since is not None:
         notes.append(f"the comment that begins at line {since} is closed by nothing: what stands after it is told to nobody")
     return out
@@ -119,7 +123,7 @@ def _visible(nodes) -> str:
 def _uncommented(text: str) -> str:
     """`text` without its whole comments. (Not by an expression, which looks for the end again from every beginning.)"""
     out, at = [], 0
-    while (begin := text.find("<!--", at)) >= 0 and (end := text.find("-->", begin + 4)) >= 0:
+    while (begin := text.find("<!--", at)) >= 0 and (end := text.find("-->", begin + _BEGUN)) >= 0:
         out.append(text[at:begin])
         at = end + 3
     return "".join(out) + text[at:]

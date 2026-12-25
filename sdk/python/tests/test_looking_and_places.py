@@ -683,6 +683,9 @@ class PlaceListTests(unittest.TestCase):
         body = "## 地圖\n\n- **廣場**：石板。\n- **水井**：水。<!-- 暗號山海\n\n  第二段 -->\n- **橋面**：石頭。\n"
         self.assertEqual(list(extract_places(body)), ["廣場", "橋面"])
         self.assertNotIn("暗號", json.dumps(extract_places(body), ensure_ascii=False))
+        for whole in ("<!-->", "<!--->"):                                       # these two are whole: nothing is hidden by them
+            body = f"## 地圖\n\n- **廣場**：石板。\n\n{whole}\n\n- **水井**：水。{whole}\n- **橋面**：石頭。\n"
+            self.assertEqual((list(extract_places(body)), notes_on_places(body)), (["廣場", "水井", "橋面"], []))
         body = "## 地圖\n\n- **廣場**：石板。\n\n文字 <!-- 還沒寫完\n\n- **密室**：暗號山海。\n\n寫完了 -->\n\n- **橋面**：石頭。\n"
         self.assertEqual(list(extract_places(body)), ["廣場", "橋面"])
 

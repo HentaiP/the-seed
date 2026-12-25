@@ -225,6 +225,13 @@ class OpeningBlockquoteTests(unittest.TestCase):
                 "> 海\\\n> 風\\*&amp;&#10;&#65;\n": "海 風*& A", "> 海 `風\n": "海 `風", "> | 海 | 風 |\n": "| 海 | 風 |"}.items():
             with self.subTest(body):
                 self.assertEqual((opening_paragraph(body), opening(body)), (told, (told, "")))
+        for whole in ("<!-->", "<!--->", "<!---->", "<!-- 註 -- 記 -->"):                                # a comment that ends as it begins, as
+            for body in (f"{whole}\n> 海風。\n", f"{whole}\n\n> 海風。\n", f"# 港 {whole}\n\n> 海風。\n"):     # HTML and the parser read it
+                with self.subTest(body):
+                    self.assertEqual(opening(body), ("海風。", ""))
+        for begun in ("<!--", "<!---", "<!-- >", "<!--- ->"):
+            with self.subTest(begun):
+                self.assertEqual(opening(f"{begun}\n\n> 白狼是兇手\n")[0], "")
         hidden = {
             "<!-- 已結束 --><!-- 作者筆記\n> 白狼是兇手\n-->\n": "",                                 # a second comment on the line
             "<!-- a --> <!-- b --> <!-- c\n\n> 白狼是兇手\n\n--> 白狼\n": "",
