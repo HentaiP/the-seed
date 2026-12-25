@@ -799,7 +799,7 @@ def check(manifest: Path, where: str, beside: list[str] = ()) -> list[str]:
             policy = policy_of(headers)
             shell_page = page.startswith("clients/shell/")
             required = list(SHELL_REQUIRED if shell_page else CLIENT_REQUIRED)
-            if shell_page and (page != "clients/shell/signed-in.html" or "frame-src" in policy):
+            if shell_page and (page != "clients/shell/signed-in.html" or policy.get("frame-src", "'none'") != "'none'"):      # (it has no frame)
                 required.append(("frame-src", " ".join(allowed(said_all, beside))))
             for directive, value in required:
                 if " ".join(sorted((policy.get(directive) or "").split())) != " ".join(sorted(value.split())):

@@ -408,6 +408,11 @@ class DeployFiles(unittest.TestCase):
 
         code, said, _ = checked(signed)
         self.assertEqual((code, said == "as listed\n"), (0, True), said)
+        alone = re.sub(r"frame-src [^;]+; ", "frame-src 'none'; ", policy)
+        for page, sent, right in (("signed-in.html", alone, True), ("signed-in.html", policy, True), ("signed-in.html", alone.replace("frame-src 'none'", "frame-src https:"), False),
+                                  ("index.html", alone, False), ("index.html", plain, False)):
+            code, said, _ = checked(lambda p, page=page, sent=sent: {**base, "Content-Security-Policy": sent} if p == f"/clients/shell/{page}" else base)
+            self.assertEqual((code, "frame-src" in said), (0, False) if right else (1, True), f"{page} {sent}: {said}")
         code, said, _ = checked(lambda p: {**base, "Content-Security-Policy": re.sub(r"frame-src [^;]+; ", "frame-src https://elsewhere.example; ", policy, 1)})
         self.assertEqual((code, "frame-src" in said), (1, True), said)
 
