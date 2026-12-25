@@ -269,6 +269,9 @@ class DeployFiles(unittest.TestCase):
             ('<svg><a xlink:href="javascript:alert(1)">x</a></svg>', "javascript:"),
             ('<iframe srcdoc="&lt;script&gt;alert(1)&lt;/script&gt;"></iframe>', "<iframe>"),
             ('<style>@import "https://fonts.example/x.css";</style>', "a style loads from another site"),
+            ('<style>@import"https://fonts.example/x.css";</style>', "a style loads from another site"),
+            ("<style>@import/**/'https://fonts.example/x.css';</style>", "a style loads from another site"),
+            ('<style>@import url(https://fonts.example/x.css);</style>', "a style loads from another site"),
             ('<style>\n.a { background: url("https://cdn.example/x.png") }</style>', "a style loads from another site"),
             (r'<style>.a{background:url(\68 ttps://cdn.example/x.png)}</style>', "a style loads from another site"),
             (r'<style>.a{background:url(https\3a \2f \2f cdn.example/x.png)}</style>', "a style loads from another site"),
@@ -331,6 +334,11 @@ class DeployFiles(unittest.TestCase):
                                     ("; worker-src 'none'", "", "worker-src")):
             code, said, _ = checked(lambda p, old=old, new=new: {**base, "Content-Security-Policy": policy.replace(old, new, 1)})
             self.assertEqual((code, f"has {directive}" in said), (1, True), f"{directive}: {said}")
+        # a browser goes by the first of two directives of one name, and by all of several policies: neither is one to rely on
+        for sent, why in ((f"frame-src 'none'; {policy}", "names frame-src more than once"), (policy + "; Script-Src 'self'", "names script-src more than once"),
+                          (f"{policy}, default-src 'none'", "more than one Content-Security-Policy")):
+            code, said, _ = checked(lambda p, sent=sent: {**base, "Content-Security-Policy": sent})
+            self.assertEqual((code, why in said), (1, True), f"{sent}: {said}")
         plain = re.sub(r"frame-src [^;]+; ", "", policy)
         self.assertNotEqual(plain, policy)
 

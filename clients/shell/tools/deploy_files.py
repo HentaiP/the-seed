@@ -152,7 +152,7 @@ def blanked(code: str) -> str:
 
 CSS_COMMENT = re.compile(r"/\*[\s\S]*?(?:\*/|$)")
 CSS_ESCAPE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?|(\r\n|[\n\r\f])|([\s\S]))")
-CSS_REF = re.compile(r"""(?:url\(\s*|@import\s+(?:url\(\s*)?)(?:"([^"]*)"|'([^']*)'|([^)\s"']+))""", re.I)
+CSS_REF = re.compile(r"""(?:url\(\s*|@import\s*(?:url\(\s*)?)(?:"([^"]*)"|'([^']*)'|([^)\s"']+))""", re.I)
 SRCSET_WS = " \t\n\r\f"
 
 
@@ -642,12 +642,25 @@ def stays_fresh(headers) -> bool:
     return bool(FRESH & set(cache_control(headers)))
 
 
+def policies(headers) -> list[list[tuple[str, str]]]:
+    """Every Content-Security-Policy sent, in headers of their own or with commas between them in one: its directives in order."""
+    sent = [one for value in header_values(headers, "Content-Security-Policy") for one in value.split(",") if one.strip()]
+    return [[(name.lower(), " ".join(rest)) for name, *rest in (part.split() for part in one.split(";") if part.strip())] for one in sent]
+
+
 def policy_of(headers) -> dict[str, str]:
-    """The directives of a Content-Security-Policy, when there is exactly one."""
-    sent = header_values(headers, "Content-Security-Policy")
-    if len(sent) != 1:
-        return {}
-    return {name.lower(): " ".join(rest) for name, *rest in (part.split() for part in sent[0].split(";") if part.strip())}
+    """The directives of a Content-Security-Policy, when there is exactly one: of two of one name the first, as a browser has it."""
+    sent = policies(headers)
+    return dict(reversed(sent[0])) if len(sent) == 1 else {}
+
+
+def policy_troubles(headers) -> list[str]:
+    """What makes a policy another than it reads."""
+    sent = policies(headers)
+    if len(sent) > 1:
+        return ["more than one Content-Security-Policy header"]
+    names = [name for name, _ in (sent[0] if sent else ())]
+    return [f"the Content-Security-Policy names {name} more than once" for name in sorted({n for n in names if names.count(n) > 1})]
 
 
 def allowed(said_all: dict, beside: list[str]) -> list[str]:
@@ -683,7 +696,7 @@ def check(manifest: Path, where: str, beside: list[str] = ()) -> list[str]:
                     wrong.append(f"more than one Cache-Control header  {path}")
                 elif path.startswith("clients/shell/fonts/"):
                     if not is_kept(headers):
-                        wrong.append(f"no Cache-Control: max-age=31536000, immutable  {path}")
+                        wrong.append(f"no Cache-Control: max-age=31536000, immutable (30 days at the least)  {path}")
                 elif not stays_fresh(headers):
                     wrong.append(f"no Cache-Control: no-cache  {path}")
         else:
@@ -719,8 +732,7 @@ def check(manifest: Path, where: str, beside: list[str] = ()) -> list[str]:
                 wrong.append(f"more than one Referrer-Policy header  /{page}")
             elif not referrer or referrer[0].strip().lower() != "no-referrer":
                 wrong.append(f"no Referrer-Policy: no-referrer  /{page}")
-            if len(header_values(headers, "Content-Security-Policy")) > 1:
-                wrong.append(f"more than one Content-Security-Policy header  /{page}")
+            wrong += [f"{why}  /{page}" for why in policy_troubles(headers)]
             policy = policy_of(headers)
             shell_page = page.startswith("clients/shell/")
             required = list(SHELL_REQUIRED if shell_page else CLIENT_REQUIRED)
