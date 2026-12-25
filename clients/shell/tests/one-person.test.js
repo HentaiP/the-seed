@@ -199,6 +199,14 @@ test('the scene says failed before hello: the shell hears it when hello comes', 
   assert.equal(p.$('door').dataset.code, 'failed');
 });
 
+test('failed before hello, and it gets further all the same: that is what the shell hears', async () => {
+  const p = await open({ who: null, kit: false, scenes: HERE, supports: { progress: true } });
+  p.load();
+  p.link.failed(); p.link.progress(0.4);
+  await pass();
+  assert.notEqual(p.$('door').dataset.code, 'failed');
+});
+
 test('they leave the talk without having signed in: nothing waits for that any more', async () => {
   let version = 'one';
   const p = await talking({ who: null, scenes: HERE, readList: async () => list({ signInHere: true, url: `http://localhost:8792/${version}/` }) });

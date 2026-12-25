@@ -51,7 +51,7 @@ export function connectShell({ npcs = [], progress = false, acts = false, onThin
   let carries = false;
   let beside = null;
   let done = null;
-  let broken = false;
+  let broken = false;                                          // said to have failed, and no further since
 
   const say = (message) => port?.postMessage(message);
 
@@ -80,10 +80,10 @@ export function connectShell({ npcs = [], progress = false, acts = false, onThin
     port = event.ports[0];
     port.onmessage = hear;
     if (done !== null) say({ type: 'progress', done });
+    if (broken) say({ type: 'failed' });
     if (beside !== null) say({ type: 'near', npc: beside });
     if (busy) say({ type: 'busy', on: true });
     if (carries) say({ type: 'carries', on: true });
-    if (broken) say({ type: 'failed' });
   });
   window.addEventListener('keydown', (e) => {
     if (e.key === 'F6') { e.preventDefault(); e.stopImmediatePropagation(); say({ type: 'out' }); return; }
@@ -109,7 +109,7 @@ export function connectShell({ npcs = [], progress = false, acts = false, onThin
     near(npc) { const next = mine.has(npc) ? npc : null; if (next !== beside) { beside = next; say({ type: 'near', npc: next }); } },
     busy(on) { if (busy !== Boolean(on)) { busy = Boolean(on); say({ type: 'busy', on: busy }); } },
     carries(on) { if (carries !== Boolean(on)) { carries = Boolean(on); say({ type: 'carries', on: carries }); } },
-    progress(share) { const next = Math.min(1, Math.max(0, share)); if (next !== done) { done = next; say({ type: 'progress', done }); } },
+    progress(share) { const next = Math.min(1, Math.max(0, share)); if (next !== done) { done = next; broken = false; say({ type: 'progress', done }); } },
     failed() { broken = true; say({ type: 'failed' }); },
     present: (npc) => !busy && present.has(npc),
     get open() { return open; },
