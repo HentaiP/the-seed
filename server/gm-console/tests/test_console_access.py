@@ -460,6 +460,8 @@ systemctl() {
         ("--from",),
         ("--", "--file", "/tmp/other.json"),
         ("--retire", "a", "extra"),
+        ("--retire", "--file", "--from", "2026-12-20"),
+        ("--map", "--file=v/a"),
     )
 
     def setUp(self):

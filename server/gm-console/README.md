@@ -153,7 +153,7 @@ gm_prices() {      # 帶參數跑一次，印出它說了什麼；0 是成功，
         value=$1; shift
         case $value in *=*) ;; *) echo "gm_prices: --map 只收 模型=vendor/id" >&2; return 2 ;; esac
         model=${value%%=*}
-        case $model in ''|*[!A-Za-z0-9._-]*) echo "gm_prices: --map 的模型名稱只許英數與 . _ -" >&2; return 2 ;; esac
+        case $model in ''|-*|*[!A-Za-z0-9._-]*) echo "gm_prices: --map 的模型名稱只許英數與 . _ -" >&2; return 2 ;; esac
         value=${value#*=}
         case $value in */*) ;; *) echo "gm_prices: --map 的 id 只收 vendor/name" >&2; return 2 ;; esac
         case ${value%%/*} in [a-z0-9]*) ;; *) echo "gm_prices: --map 的 id 只收 vendor/name" >&2; return 2 ;; esac
@@ -169,7 +169,7 @@ gm_prices() {      # 帶參數跑一次，印出它說了什麼；0 是成功，
       --retire)
         [ "$#" -gt 0 ] || { echo "gm_prices: --retire 後面要模型" >&2; return 2; }
         value=$1; shift
-        case $value in ''|*[!A-Za-z0-9._-]*) echo "gm_prices: --retire 只收模型名稱（英數與 . _ -）" >&2; return 2 ;; esac
+        case $value in ''|-*|*[!A-Za-z0-9._-]*) echo "gm_prices: --retire 只收模型名稱（英數與 . _ -）" >&2; return 2 ;; esac
         args="$args --retire $value" ;;
       *)
         echo "gm_prices: 不接受的參數：$arg（只收 --map、--from、--retire）" >&2; return 2 ;;
