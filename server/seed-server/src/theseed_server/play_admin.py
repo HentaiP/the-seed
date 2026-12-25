@@ -482,7 +482,7 @@ def main(argv: list[str] | None = None, out=None, err=None) -> int:
         args = parser.parse_args(argv)
     except SystemExit as stop:
         return int(stop.code or 0)
-    if args.wait < 0 or args.wait != args.wait:
+    if not math.isfinite(args.wait) or args.wait < 0:
         print("seed-server play admin: --wait is a number of seconds, 0 or more", file=err)
         return 2
     command = {"command": args.command}

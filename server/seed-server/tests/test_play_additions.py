@@ -406,6 +406,19 @@ class AdminTests(PlayCase):
         self.assertEqual(items[-1]["text"], "伺服器回來了")
         self.assertEqual(list((self.base / "data" / "play" / "admin" / "inbox").iterdir()), [])
 
+    def test_the_wait_is_a_finite_number_of_seconds(self):
+        """`--wait` is a number of seconds, 0 or more: an infinity (which never stops waiting), nan and a negative
+        number are usage errors (exit 2) before the data directory is looked at, and nothing is left in the inbox."""
+        data = self.base / "data"
+        (data / "play").mkdir(parents=True)
+        for wait in ("inf", "nan", "-inf", "-1"):
+            with self.subTest(wait=wait):
+                out, err = io.StringIO(), io.StringIO()
+                code = play_admin.main(["--data", str(data), f"--wait={wait}", "players"], out, err)
+                self.assertEqual(code, 2)
+                self.assertIn("--wait", err.getvalue())
+                self.assertEqual(list((data / "play").iterdir()), [])
+
     def cli(self, *argv) -> tuple[int, str, str]:
         """The command line with nobody there to answer it."""
         out, err = io.StringIO(), io.StringIO()
