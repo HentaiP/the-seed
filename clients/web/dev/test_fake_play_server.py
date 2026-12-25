@@ -215,6 +215,14 @@ class FakePlayServerTest(unittest.TestCase):
 
     def test_turn_stream_resume_and_idempotency(self):
         c = self.player()
+        world = self.server.world
+        gate = threading.Event()                                  # hold the worker in its queue wait until the checks below are done
+        real_nap = world.nap
+        def held_nap(seconds):
+            gate.wait()
+            real_nap(seconds)
+        world.nap = held_nap
+        self.addCleanup(lambda: (gate.set(), setattr(world, "nap", real_nap)))
         cid = str(uuid.uuid4())
         status, data, headers = c.call("POST", "/play/v1/turns", {"client_turn_id": cid, "action": "我向老樂師打聽那支笛子。"})
         self.assertEqual(status, 202, data)
@@ -230,6 +238,7 @@ class FakePlayServerTest(unittest.TestCase):
         busy = c.call("POST", "/play/v1/turns", {"client_turn_id": str(uuid.uuid4()), "action": "再一個"})[1]["error"]
         self.assertEqual((busy["code"], busy["details"]["turn_id"]), ("turn_in_progress", turn["id"]))
         self.assertEqual(c.call("GET", "/play/v1/me")[1]["me"]["active_turn"], turn["id"])
+        gate.set()
 
         events = c.events(f"/play/v1/turns/{turn['id']}/events")
         names = [e[1] for e in events]
@@ -455,11 +464,12 @@ class FakePlayServerTest(unittest.TestCase):
     def test_cancelling_a_running_turn_is_202_and_ends_voided(self):
         server_world = self.server.world
         server_world.phantoms = 0
+        server_world.speed = 100.0                                 # a slow action waits long enough to be seen running
         c = self.player()
-        tid = c.call("POST", "/play/v1/turns", {"client_turn_id": str(uuid.uuid4()), "action": "慢慢來"})[1]["turn"]["id"]
-        for _ in range(200):
-            if c.call("GET", f"/play/v1/turns/{tid}")[1]["turn"]["status"] == "running":
-                break
+        tid = c.call("POST", "/play/v1/turns", {"client_turn_id": str(uuid.uuid4()), "action": "很慢"})[1]["turn"]["id"]
+        deadline = time.monotonic() + 5
+        while c.call("GET", f"/play/v1/turns/{tid}")[1]["turn"]["status"] != "running":
+            self.assertLess(time.monotonic(), deadline, "the turn never said it was running")
         status, data, _ = c.call("DELETE", f"/play/v1/turns/{tid}")
         self.assertEqual((status, data["turn"]["status"]), (202, "running"))
         events = c.events(f"/play/v1/turns/{tid}/events", last_event_id=1001)
