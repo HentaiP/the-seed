@@ -765,6 +765,38 @@ class WriteBegunBeforeDeletionTests(GroupCase):
             self.assertEqual(len(again.events(NPC)), 8)
             self.assertEqual(again.forget_audience("player:q0"), 1)
 
+    def test_a_memory_full_of_what_is_left_of_deleted_players_is_read_whatever_opens_it(self):
+        """As many directories as one listing reads: another is not made, so a store opened later still reads those that are
+        there; and one that can take such directories away (the save was brought to Linux) does, and goes on."""
+        with mock.patch.object(STORES, "MAX_MEMORY_ENTRIES", 6), mock.patch.object(STORES, "MAX_GROUP_ENTRIES", 20):
+            store = self.sqlite()
+            store.root.backend = "windows"
+            store.record(ev("我來了。", "player:q0"))
+            players = self.memory_dir / NPC / "players"
+            for n in range(19):
+                store.record(ev(f"我是{n}號。", f"player:p{n}"))
+                store.forget_audience(f"player:p{n}")
+            self.assertEqual(len(list(players.iterdir())), 20)
+            with self.assertRaisesRegex(MemoryRuleError, "as many entries as a store lists"):
+                store.record(ev("沒有地方了。", "player:late"))
+            store.record(ev("我又來了。", "player:q0"))
+            store.close()
+            reader = SqliteStore(self.save, policy=KEEPS, read_only=True)
+            self.addCleanup(reader.close)
+            reader.group_by_audience()
+            self.assertEqual(len(reader.events(NPC, audience="player:q0")), 2)
+            for backend in ("windows", None):
+                with self.subTest(backend=backend):
+                    again = self.sqlite()
+                    if backend is not None:
+                        again.root.backend = backend
+                    again.discard_after(100)
+                    self.assertEqual(len(again.events(NPC)), 2)
+                    if again.root.backend == "posix":
+                        self.assertEqual([p.name for p in players.iterdir()], ["q0"])
+                        again.record(ev("這裡有位子了。", "player:late"))
+                    again.close()
+
     @unittest.skipUnless(backend_name() == "posix", "a lock file that may be open stays on this platform")
     def test_what_an_earlier_version_left_of_a_deleted_player_goes_when_the_memory_is_opened(self):
         store = self.sqlite()
@@ -966,6 +998,42 @@ class WorldEvidenceTests(GroupCase):
                     self.assertEqual(self.thoughts(store), [])
                     self.assertNotIn(self.THOUGHT, store.core(NPC))
                     self.assertEqual(store.consolidate(NPC, now_minute=40).duplicates, 1)          # hers, the next time
+
+    def test_a_world_that_could_not_be_read_when_it_was_computed_is_looked_at_when_it_is_written(self):
+        """What it was computed on is not known: it is written when the world's group holds what it rests on, and left for the
+        next time when it does not, or cannot be read still."""
+        world = f"{NPC}/world"
+        for what in ("there", "gone", "unreadable"):
+            for kind, store, (bell,), own, _ in self.split(saw("引擎確認成立：bell。", WORLD)):
+                with self.subTest(kind, what=what):
+                    store.consolidate(NPC, now_minute=20)
+                    for minute in (21, 22):
+                        store.record(ev("玩家說：「霧好大。」", A, minute=minute))
+                    state, ledger = store._state, store._ledger
+
+                    def broken(real):
+                        def read(place):
+                            if place == world:
+                                raise OSError(5, "Input/output error")
+                            return real(place)
+                        return read
+                    with mock.patch.object(store, "_state", broken(state)):
+                        prepared = store.prepare_consolidation(NPC, now_minute=30)
+                    self.assertEqual((len(prepared.groups), prepared.failures), (1, ("OSError",)))
+                    before = store._version(f"{NPC}/players/alice")
+                    if what == "gone":
+                        store._forget(world, [bell.id], False, "忘記")
+                    with mock.patch.object(store, "_ledger", broken(ledger) if what == "unreadable" else ledger):
+                        report = store.commit_consolidation(prepared)
+                    written = store._version(f"{NPC}/players/alice") != before
+                    self.assertEqual((written, report.status, len(report.failures)),
+                                     {"there": (True, "consolidated", 1), "gone": (False, "conflict", 1),
+                                      "unreadable": (False, report.status, 2)}[what])
+                    if what == "gone":
+                        store.forget(NPC, event_ids=[bell.id])
+                        self.assertEqual(self.thoughts(store), [])
+                    else:
+                        self.assertEqual(self.thoughts(store), [(bell.id, own.id)])
 
     def test_what_else_the_world_learned_meanwhile_does_not_hold_her_group_back(self):
         for kind, store, (bell,), own, _ in self.split(saw("引擎確認成立：bell。", WORLD)):

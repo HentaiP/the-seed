@@ -304,7 +304,7 @@ class PreparedGroup:
     entry: str = ""
     newest: int | None = None        # the newest event looked at, None when it was skipped
     leans: bool = False              # it follows what the same consolidation makes of the world's group
-    rests: frozenset[str] = frozenset()      # the world's events that what it writes rests on, as they were found there
+    rests: frozenset[str] = frozenset()      # the world's events that what it writes rests on
 
 
 @dataclass(frozen=True)
@@ -983,14 +983,15 @@ class _StoreLogic:
         if report.status == "unchanged" and not bad:
             return PreparedGroup(place, version, fingerprint, report, newest=newest)
         entry = log_entry(plan, old_core, now_minute=now_minute, bad=bad, limit=_entry_limit(place))
-        rests = outside(plan.events, plan.core or "") if world is not None and beyond else set()
+        rests = outside(plan.events, plan.core or "") if beyond else set()      # (known to be there or not: `_write_back`)
         return PreparedGroup(place, version, fingerprint, replace(report, status="consolidated"), tuple(events), plan, entry,
                              newest, leans, frozenset(rests))
 
     def _write_back(self, group: PreparedGroup) -> ConsolidationReport:
         """Write a prepared consolidation (the memory's lock held); its report, a conflict when a file changed, or when the
         world's group does not hold any more what a player's inference in it rests on, whether that group had something
-        to consolidate or not. The world's lock is not asked for: whatever takes an event out of the world's group sees
+        to consolidate or not, and could be read when this was computed or not; one that cannot be read now raises, and
+        this group waits with it. The world's lock is not asked for: whatever takes an event out of the world's group sees
         to the players' groups too, each under its lock, so one that comes after this look comes to this group later."""
         if group.plan is not None:
             if (self._fingerprint(group.place) != group.fingerprint    # compared again, inside the lock, right before
@@ -1805,9 +1806,11 @@ class SqliteStore(_StoreLogic):
             if found is None:
                 if not make:
                     return None
-                if len(entries) + 1 > MAX_MEMORY_ENTRIES and (
-                        parent != players or sum(not self._left(f"{parent}/{e.name}") for e in entries) + 1 > MAX_MEMORY_ENTRIES):
-                    raise MemoryRuleError(_FULL.format(where=parent, limit=MAX_MEMORY_ENTRIES))
+                if len(entries) + 1 > MAX_MEMORY_ENTRIES:
+                    limit = MAX_GROUP_ENTRIES if parent == players else MAX_MEMORY_ENTRIES
+                    if len(entries) + 1 > limit or \
+                            sum(not self._left(f"{parent}/{e.name}") for e in entries) + 1 > MAX_MEMORY_ENTRIES:
+                        raise MemoryRuleError(_FULL.format(where=parent, limit=limit))
                 try:
                     self.root.mkdir(f"{parent}/{part}")
                     made = True
@@ -1876,14 +1879,25 @@ class SqliteStore(_StoreLogic):
         return out
 
     def _groups_listing(self, rel: str):
-        """The entries of the directory `rel` of an NPC's players: where the directories of deleted ones stay, as many more
-        as those may be."""
-        return self._listing(rel, None if self.root.backend == "posix" else MAX_GROUP_ENTRIES)
+        """The entries of the directory `rel` of an NPC's players: more than of any other, for where the directories of
+        deleted ones stay they are among them (on any backend: a save is brought from one system to another)."""
+        return self._listing(rel, MAX_GROUP_ENTRIES)
 
     def _left(self, rel: str) -> bool:
         """Whether the directory `rel` of a player's group is what a deletion left where it takes none away (`_take_away`):
-        no memory, and nobody's place. (On the posix backend it is one that waits to be taken away: it is looked at.)"""
-        return self.root.backend != "posix" and self.root.kind(rel) == "dir" and self._bare(rel)
+        no memory, and nobody's place."""
+        return self.root.kind(rel) == "dir" and self._bare(rel)
+
+    def _sweep_left(self, base: str) -> None:
+        """Take away what is left of deleted players of the NPC at `base`, where that can be done: left by an earlier
+        version, by a deletion that stopped, or by another system. What stays is passed over as before."""
+        rel = f"memory/{base}/{PLAYERS_DIR}"
+        if self.root.backend != "posix" or self._viewing() or self.root.kind(rel) != "dir":
+            return
+        for entry in self._groups_listing(rel):
+            if entry.kind == "dir" and PLAYER_DIR_RE.match(entry.name) and self._left(f"{rel}/{entry.name}"):
+                with contextlib.suppress(OSError, MemoryRuleError), self._changing(f"{base}/{PLAYERS_DIR}/{entry.name}"):
+                    pass                              # (its lock given, a directory that holds nothing else goes)
 
     def _holds_groups(self) -> bool:
         """Whether any NPC of the save has a group (a shared world's memory, whatever this store was opened as)."""
@@ -1906,6 +1920,7 @@ class SqliteStore(_StoreLogic):
                 if not usable:
                     raise MemoryRuleError("an unusable directory")
                 self._split(base)
+                self._sweep_left(base)
                 groups = ([base] if self._holds_ledger(base) else []) + self._groups(base)
                 if len(out) + len(groups) > MAX_GROUP_ENTRIES:
                     raise MemoryRuleError("more groups than a listing holds")
@@ -1980,7 +1995,7 @@ class SqliteStore(_StoreLogic):
         that lock is told its file is gone (`SaveRoot.lock`) and looks for the group again (`_changing`). It stays, empty,
         where a file that is open cannot be taken away for certain (any backend but posix), or when something else was
         put into it meanwhile: it holds nothing of the player's then, is no group (`_left`), and is used again when they
-        come back."""
+        come back, or goes once the save is opened where it can (`_sweep_left`)."""
         self._dirs.pop(place, None)
         if self.root.backend != "posix":
             return
