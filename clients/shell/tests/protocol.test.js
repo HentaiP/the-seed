@@ -61,6 +61,7 @@ test('a scene on a name that is a part of ours, or ends like it, is refused; the
   const at = (host, more) => () => readScene(list({ url: `https://${host}/${V}/`, ...more }), 'one', 'https://play.example.com/clients/shell/');
   for (const host of ['scenes.play.example.com', 'example.com']) for (const more of [{}, { separateSite: true }]) assert.throws(at(host, more), { code: 'same_site' });
   assert.throws(at('scenes.example.com'), { code: 'same_site', message: /github\.io.*"separateSite": true/ });
+  assert.throws(at('scenes.example.com'), { code: 'same_site', message: /play\.example\.co\.uk and scenes\.example\.co\.uk are one site/ });
   assert.throws(at('scenes.example.com', { separateSite: 'yes' }), { code: 'same_site' });
   assert.ok(at('scenes.example.com', { separateSite: true })());
 });

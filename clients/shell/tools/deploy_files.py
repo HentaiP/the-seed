@@ -335,7 +335,10 @@ def scene_files(docs: Path, three: Path, listed: list[str], without: list[str] =
 
 
 def kinship(a: str, b: str) -> str | None:
-    """Whether two host names may be one site to a browser: as `kinship` of scenes.js."""
+    """Whether two host names may be one site to a browser: as `kinship` of scenes.js. Only the last two parts are
+    compared: a multi-part public suffix (co.uk, github.io, ts.net) is not in a list here, so play.example.co.uk and
+    scenes.example.co.uk look alike though they are one site, and a.co.uk and b.co.uk are two. "separateSite" is the
+    operator's word that the names are different sites."""
     x, y = (h.lower().removesuffix(".") for h in (a, b))
     if x == y or x.endswith("." + y) or y.endswith("." + x):
         return "same"
@@ -396,8 +399,9 @@ def shell_files(scenes: Path, site: str, extra: Path | None = None) -> tuple[dic
         if kin == "same":
             raise Refused(f"{name}: {url.hostname} is a part of {own.hostname}. Somebody else's program needs a domain of its own")
         if kin == "alike" and scene.get("separateSite") is not True:
-            raise Refused(f"{name}: {url.hostname} and {own.hostname} end alike. If names below that ending belong to different people (github.io, "
-                          'ts.net, co.uk, …: the public suffix list has it), say "separateSite": true for this scene; else give scenes a domain of their own')
+            raise Refused(f"{name}: {url.hostname} and {own.hostname} end alike. If names below that ending belong to different people (the public suffix "
+                          'list has it: github.io, ts.net; or a.co.uk and b.co.uk), say "separateSite": true for this scene; if both are the same name below '
+                          'a multi-part suffix (play.example.co.uk and scenes.example.co.uk are one site), do not; else give scenes a domain of their own')
         version = VERSION.match(url.path)
         if not version:
             raise Refused(f"{name}: its url has to be of one version, as `scene` made it (…/<16 letters and digits>/…)")

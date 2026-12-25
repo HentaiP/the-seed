@@ -38,7 +38,11 @@ const LOCAL = new Set(['localhost', '127.0.0.1']);
 /**
  * Whether two host names may be one site to a browser: 'same' (one is the other, or a part of it), 'alike' (their last
  * two parts are the same), or null. Which it is for 'alike' the names do not say: play.example.com and
- * scenes.example.com are one site, a.github.io and b.github.io are two.
+ * scenes.example.com are one site, a.github.io and b.github.io are two. Nor does a multi-part public suffix (co.uk,
+ * github.io, ts.net) end at the last two parts: the site is the name below the suffix, so play.example.co.uk and
+ * scenes.example.co.uk are one site (do not set separateSite) while a.co.uk and b.co.uk are two. This check sees only
+ * the last two parts and does not carry the public suffix list: the operator's "separateSite": true says they know
+ * the two names are different sites.
  */
 export function kinship(a, b) {
   const [x, y] = [a, b].map((h) => h.toLowerCase().replace(/\.$/, ''));
@@ -64,7 +68,9 @@ export function readScene(list, id, page) {
   if (kin === 'same' && (url.protocol === 'https:' || url.origin === here.origin)) throw new SceneError('same_site', `${url.hostname} is a part of this site; scenes need a domain of their own`);
   if (kin === 'alike' && raw.separateSite !== true) {
     throw new SceneError('same_site', `${url.hostname} and ${here.hostname} end alike. If names below that ending belong to different people `
-      + '(github.io, ts.net, co.uk, … : the public suffix list has it), say "separateSite": true for this scene; else give scenes a domain of their own');
+      + '(the public suffix list has it: github.io, ts.net; or a.co.uk and b.co.uk), say "separateSite": true for this scene; '
+      + 'if both are the same name below a multi-part suffix (play.example.co.uk and scenes.example.co.uk are one site), do not; '
+      + 'else give scenes a domain of their own');
   }
   if (url.username || url.password) throw new SceneError('bad_list', 'url');
   // Only what somebody has read is opened, and only that version of it: another one is not reviewed by changing the address
