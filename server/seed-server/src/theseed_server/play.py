@@ -1770,6 +1770,18 @@ class PlayService:
         self.files.write("sessions.json", {"sessions": self.sessions})
         self.sessions_unsaved = self.sessions_used = False
 
+    def _note_sessions(self) -> None:
+        """(holding the lock) The sessions, where whoever asks has nothing to wait for the disk for: that one was used, or is
+        past its time, is so whether it is written or not. A write that fails is said once, and made by the periodic work
+        (`_save_sessions_again`), or at the stop. Not for what must not come back after a restart: a logout, a revocation, a
+        membership that ended and a sign-in say it when they could not be written."""
+        known = self.sessions_unsaved
+        try:
+            self._save_sessions()
+        except Exception as failure:              # noqa: BLE001 - written again
+            if not known:
+                self.log(f"the sessions could not be written: {type(failure).__name__}")
+
     def _save_sessions_at_stop(self) -> None:
         """(holding the lock) What the last requests used, which was not worth a write each, is kept: the time a stop takes
         is not idle time of a player who was here."""
@@ -2165,7 +2177,7 @@ class PlayService:
                 found = self._session_of(key, now)
                 if found is None and key in self.sessions:
                     del self.sessions[key]
-                    self._save_sessions()
+                    self._note_sessions()
                 failed = found is None or self.players.get(found["player_id"]) is None
             if failed:
                 if self.limits_on and values:
@@ -2183,7 +2195,7 @@ class PlayService:
             # written now and then alone, for all of them: often enough that a restart finds none idle that is not
             if self._sessions_due(now):
                 self.sessions_written = now
-                self._save_sessions()
+                self._note_sessions()
             return pid, key, True
 
     @staticmethod

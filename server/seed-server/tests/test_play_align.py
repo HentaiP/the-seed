@@ -27,7 +27,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_play  # noqa: E402,F401 - its SignInTests by the module, so they are not collected again here
 from test_play import ORIGIN, PlayCase, all_headers, header  # noqa: E402
 
-from theseed_server.settings import PlaySettings  # noqa: E402
+from theseed_server.play import SESSION_TOUCH_SECONDS  # noqa: E402
+from theseed_server.settings import PlaySettings, RateLimits  # noqa: E402
 
 
 def wait_for(condition, timeout=10.0) -> bool:
@@ -1448,10 +1449,7 @@ class EndsInterrupted(EndsRefused):
         self.assertIsNotNone(self.on_disk(a)["quota"])
 
 
-class LogoutNotRecorded(LogoutCase):
-    """RFC-0004 §2.3: a logout whose write fails is no success; the session is over all the same, and written so as
-    soon as it can be."""
-
+class SessionsRefused(LogoutCase):
     def refuse_sessions(self):
         real, on = self.service.files.write, [1]
 
@@ -1461,6 +1459,11 @@ class LogoutNotRecorded(LogoutCase):
             return real(rel, value)
         self.service.files.write = write
         return on.clear
+
+
+class LogoutNotRecorded(SessionsRefused):
+    """RFC-0004 §2.3: a logout whose write fails is no success; the session is over all the same, and written so as
+    soon as it can be."""
 
     def logged_out(self, client, **kw) -> None:
         answer = client.call("POST", self.LOGOUT, **kw)
@@ -1502,6 +1505,36 @@ class LogoutNotRecorded(LogoutCase):
         self.service.tick()
         self.assertEqual(json.loads((self.base / "data" / "play" / "sessions.json").read_text("utf-8")),
                          {"sessions": {}})
+
+
+class UseNotRecorded(SessionsRefused):
+    """A request that only shows whose it is waits for no disk: that a session was used, or is over, is written when it can be."""
+
+    def test_a_good_session_is_answered(self):
+        self.start()
+        a = self.login("1001")
+        works = self.refuse_sessions()
+        for _ in range(3):
+            self.clock[0] += SESSION_TOUCH_SECONDS + 1
+            self.assertEqual(a.call("GET", "/play/v1/session")[0], 200)
+        self.assertTrue(self.service.sessions_unsaved)
+        self.assertEqual(self.log.getvalue().count("the sessions could not be written: OSError"), 1)
+        works()
+        self.service.tick()
+        [kept] = json.loads((self.base / "data" / "play" / "sessions.json").read_text("utf-8"))["sessions"].values()
+        self.assertEqual(kept["used"], self.clock[0])
+
+    def test_one_past_its_time_is_401_and_counts_as_a_failure(self):
+        self.start(rate_limits=RateLimits(enabled=True, auth_failures_per_minute=1), session_idle_seconds=30)
+        a, b = self.login("1001"), self.login("1002")
+        works = self.refuse_sessions()
+        self.clock[0] += 31
+        self.assert_error(a.call("GET", "/play/v1/session"), 401, "unauthenticated")
+        self.assert_error(b.call("GET", "/play/v1/session"), 429, "rate_limited_auth")
+        self.assertEqual(self.service.sessions, {})
+        works()
+        self.service.tick()
+        self.assertEqual(json.loads((self.base / "data" / "play" / "sessions.json").read_text("utf-8")), {"sessions": {}})
 
 
 # --------------------------------------------------------------------------- /me before a turn's end is told (§2.4, §2.5)
