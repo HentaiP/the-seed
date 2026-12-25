@@ -1029,8 +1029,14 @@ class PlayService:
                              "mounts, given at every start (server/README.md). Nothing was changed") from None
 
     def _need_it_to_be_ours(self) -> None:
-        """(the same) StoreError when somebody else may change the log or what is beside it."""
-        if found := self._open_to_others(0o022):
+        """(the same) StoreError when somebody else may change the log or what is beside it, or when that cannot be told."""
+        try:
+            found = self._open_to_others(0o022)
+        except OSError as failure:
+            raise StoreError("play.erasure_log: who may change it, its directory or the number beside it cannot be told "
+                             f"({failure.strerror or type(failure).__name__}): make them readable to the server. Nothing was "
+                             "changed") from None
+        if found:
             raise StoreError(f"play.erasure_log: its {found[0]} is one others may change (mode {found[1]:04o}), and whoever writes "
                              "there can have a restore delete what players did. See that nobody else wrote there, make it the "
                              "server's alone (chmod 700 for the directory, 600 for the files) and start again. Nothing was "
@@ -1039,7 +1045,8 @@ class PlayService:
     def _open_to_others(self, bits: int) -> tuple[str, int] | None:
         """What of `play.erasure_log` others can get to and have one of the permissions `bits` on, and its mode: the directory
         (to change what is in it), the log or the number beside it. None when nobody else can: a mode says nothing below a
-        directory they cannot enter. Not asked on Windows, where access lists say it, nor in a container whose run script
+        directory they cannot enter. Each is looked at itself, and a link passed over: the opening refuses it as one
+        (`_open_outside`), and what it leads to is no matter. Not asked on Windows, where access lists say it, nor in a container whose run script
         looked at the host's directory (`SEED_ERASURE_CHECKED`, compose.erasure.yaml)."""
         if os.name != "posix" or os.environ.get("SEED_ERASURE_CHECKED") == "1":
             return None
@@ -1047,11 +1054,14 @@ class PlayService:
         place = os.path.realpath(os.path.dirname(log) or ".")
         for path in _way_to(place):
             with contextlib.suppress(OSError):
-                if not os.stat(path).st_mode & 0o011:
+                if not os.lstat(path).st_mode & 0o011:
                     return None
         for what, path in (("directory", place), ("log", log), ("number beside it", log + ".generation")):
             with contextlib.suppress(FileNotFoundError):
-                mode = stat.S_IMODE(os.stat(path).st_mode)
+                info = os.lstat(path)
+                mode = stat.S_IMODE(info.st_mode)
+                if stat.S_ISLNK(info.st_mode):
+                    continue
                 if mode & bits & (0o777 if what != "directory" else 0o022):        # (that they see its names tells nothing)
                     return what, mode
         return None

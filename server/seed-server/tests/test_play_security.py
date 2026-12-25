@@ -1190,6 +1190,45 @@ class GenerationTests(SecurityCase):
                 self.assertEqual(self.log.getvalue().count("others may read play.erasure_log"), said)
                 self.stopper()
 
+    @unittest.skipUnless(os.name == "posix", "links and modes are POSIX")
+    def test_what_is_beside_the_log_is_looked_at_itself_and_a_failure_is_said(self):
+        """A link is refused as one, never judged by what it leads to (chmod would change that); and what the system says of a path
+        that cannot be looked at is a start's refusal, not an error out of it."""
+        from theseed_server.play_store import StoreError
+        self.start()
+        self.service._note_erasure("p_x", "delete")
+        self.stopper()
+        self.base.chmod(0o755), self.outside.chmod(0o755)
+        self.addCleanup(self.base.chmod, 0o700)
+        way = [os.path.realpath(self.outside), os.path.realpath(self.base)]
+        cut = mock.patch.object(play_module, "_way_to", lambda place: way)
+        cut.start()
+        self.addCleanup(cut.stop)
+        number, kept = self.outside / "erasures.jsonl.generation", self.outside / "kept"
+        number.rename(kept)
+        open_to_all = self.base / "open"
+        open_to_all.write_text("{}", "utf-8")
+        open_to_all.chmod(0o666)
+        for where in (open_to_all, Path("/dev/null"), number, self.base / "nowhere"):
+            with self.subTest(str(where.name)):
+                number.symlink_to(where)
+                with self.assertRaises(StoreError) as caught:
+                    self.start()
+                self.assertIn("it is a link", str(caught.exception))
+                self.assertNotIn("chmod", str(caught.exception))
+                number.unlink()
+        kept.rename(number)
+        real = os.lstat
+
+        def refused(path, **kw):
+            if os.fspath(path) == str(number):
+                raise OSError(13, "Permission denied", str(path))
+            return real(path, **kw)
+        with mock.patch.object(play_module.os, "lstat", refused), self.assertRaisesRegex(StoreError, "play.erasure_log.*Permission denied.*Nothing was changed") as caught:
+            self.start()
+        self.assertNotIn(str(self.base), str(caught.exception))
+        self.start()
+
     def test_what_the_start_tries_the_log_with_is_nobody_elses_file(self):
         """Another process on the same log (a server that stops while this one starts) may be writing the number: the file
         it writes stays as it is. What is tried with is new, and gone after a failure too."""
