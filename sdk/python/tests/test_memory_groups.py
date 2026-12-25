@@ -1028,7 +1028,7 @@ class WorldEvidenceTests(GroupCase):
                     written = store._version(f"{NPC}/players/alice") != before
                     self.assertEqual((written, report.status, len(report.failures)),
                                      {"there": (True, "consolidated", 1), "gone": (False, "conflict", 1),
-                                      "unreadable": (False, report.status, 2)}[what])
+                                      "unreadable": (False, "skipped", 2)}[what])
                     if what == "gone":
                         store.forget(NPC, event_ids=[bell.id])
                         self.assertEqual(self.thoughts(store), [])

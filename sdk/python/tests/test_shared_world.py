@@ -1124,7 +1124,8 @@ class PublicContentTests(SharedCase):
             if event["audience"] == "world":
                 self.assertEqual(set(event), set(shared_mod.EVENT_KEYS))
             else:
-                self.assertEqual((event["actor"], event["audience"]), (event["audience"][7:], event["audience"]))
+                self.assertEqual(event["audience"], f"player:{event['actor']}")
+                self.assertIn(event["actor"], ("alice", "bob"))
                 self.assertIn(event["zone"], ("zone-a", "zone-b"))
         self.assertEqual([e["text"] for e in on_disk if e["audience"] == "player:alice"],
                          ["玩家在 石燈港 行動", "玩家在 石燈港 使旗標 lantern_lit 成立", "玩家在 石燈港 行動"])
