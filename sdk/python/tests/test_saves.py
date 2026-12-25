@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import os
 import shutil
@@ -412,6 +413,26 @@ WINDOWS = os.name == "nt"
 def fallback():
     """The patches that make SaveRoot.open choose the fallback backend."""
     return (mock.patch.object(_posix, "HAVE_DIR_FD", False), mock.patch.object(_windows, "available", lambda: False))
+
+
+class SameDirectoryTests(TempSave):
+    def test_the_directories_that_were_opened_are_compared_and_not_what_their_paths_name_now(self):
+        for name, patches in (("this system", ()), ("fallback", fallback())):
+            with self.subTest(name), contextlib.ExitStack() as patched:
+                for patch in patches:
+                    patched.enter_context(patch)
+                outer = self.base / name
+                outer.mkdir()
+                first = self.opened(outer / "save", create=True)
+                self.assertTrue(first.same_directory(self.opened(outer / "save")))
+                (outer / "save").rename(outer / "moved")
+                second = self.opened(outer / "save", create=True)              # another directory where it was
+                self.assertFalse(first.same_directory(second))
+                self.assertFalse(second.same_directory(first))
+                self.assertTrue(first.same_directory(self.opened(outer / "moved")))
+                second.close()
+                (outer / "save").rmdir()
+                self.assertTrue(first.same_directory(self.opened(outer / "moved")))         # nothing is at its path any more
 
 
 class PublishTests(TempSave):

@@ -806,10 +806,9 @@ class SaveRoot(PackRoot):
 
     def same_directory(self, other: "SaveRoot") -> bool:
         """Whether the two roots are one directory, whatever paths they were opened by (the directories themselves are
-        compared, as they are held)."""
-        if self.fd is not None and other.fd is not None:
-            return os.path.samestat(os.fstat(self.fd), os.fstat(other.fd))
-        return os.path.samefile(self.path, other.path)
+        compared, as they are held, on the fallback as they were when they were opened: `identity`)."""
+        mine = self.identity()
+        return mine is not None and mine == other.identity()
 
     def rmdir(self, rel) -> None:
         """Remove the empty directory `rel`: OSError when it is not empty, not a directory (a link is never followed) or
