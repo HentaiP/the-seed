@@ -154,10 +154,10 @@ class ValidityTests(unittest.TestCase):
 class ClockTests(unittest.TestCase):
     def test_a_clock_starts_at_a_whole_minute_that_is_not_negative(self):
         zone = load_zone(EXAMPLE, "zones/zone-001")
-        for bad in (-1, -90, 1.5, "25", True, None):
+        for bad in (-1, -90, 1.5, "25", True, None, 2 ** 53 + 1, 10 ** 40):
             with self.subTest(bad), self.assertRaises(ValueError):
                 World(zone, start_minute=bad)
-        self.assertEqual(World(zone, start_minute=0).minute, 0)
+        self.assertEqual([World(zone, start_minute=n).minute for n in (0, 2 ** 53)], [0, 2 ** 53])
 
 
 def strict_json(text: str):
@@ -222,7 +222,9 @@ class TemperatureTests(unittest.TestCase):
                                     encoding="utf-8")
                 zone = load_zone(self.pack, "zones/zone-001")
                 ends = zone._primary[0].temp_range
-                temperature = World(zone, start_minute=long - 1).temperature()
+                world = World(zone)
+                world.minute = long - 1                 # (no clock starts there, nor is saved so)
+                temperature = world.temperature()
                 self.assertTrue(min(ends) <= temperature <= max(ends), (ends, temperature))
 
     def test_the_temperature_is_held_to_its_range_and_then_rounded_to_a_tenth(self):
@@ -313,7 +315,7 @@ class SnapshotTests(unittest.TestCase):
                     ({k: v for k, v in good.items() if k != "seed"}, "exactly the keys"),
                     ({**good, "extra": 1}, "exactly the keys"),
                     ({**good, "seed": True}, "seed"), ({**good, "seed": "5"}, "seed"),
-                    ({**good, "minute": -1}, "minute"), ({**good, "minute": 1.5}, "minute"),
+                    ({**good, "minute": -1}, "minute"), ({**good, "minute": 1.5}, "minute"), ({**good, "minute": 2 ** 53 + 1}, "minute"),
                     ({**good, "flags": "mw_shallows_relit"}, "flags"),
                     ({**good, "flags": ["mw_shallows_relit", "mw_shallows_relit"]}, "flags"),
                     ({**good, "flags": ["dragon_slain"]}, "declares no flag"),

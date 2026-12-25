@@ -143,6 +143,12 @@ class SameOutputTests(unittest.TestCase):
                     self.assertIn(option, err)
                     self.assertIn("a whole number that is not negative", err)
 
+    def test_a_clock_option_past_every_minute_a_save_holds_is_a_usage_error(self):
+        for option in ("--start-minute", "--minutes-per-turn"):
+            with self.subTest(option=option):
+                code, _, err = seed("preview", str(ZONE), "--pack-root", str(EXAMPLE), option, str(2 ** 53 + 1))
+                self.assertEqual((code, "at most 9007199254740992" in err), (2, True), err)
+
     def test_a_zone_that_does_not_validate_is_listed_the_same_way(self):
         with tempfile.TemporaryDirectory() as tmp:
             zone = Path(tmp) / "zones" / "z"

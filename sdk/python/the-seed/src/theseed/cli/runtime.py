@@ -22,6 +22,7 @@ from pathlib import Path
 
 from theseed.core.errors import BudgetSpent
 from theseed.core.limits import Meter, ValidationLimits
+from theseed.core.numeric import MAX_NUMBER
 from theseed.core.text import display_text, safe_line
 from theseed.fs.access import PackRoot, read_named
 from theseed.fs.saves import SaveRoot
@@ -60,13 +61,15 @@ def finite_number(text: str) -> float:
 
 def whole_minutes(text: str) -> int:
     """An argparse type: a whole number of minutes that is not negative (the clock, a save and a memory event all
-    refuse a minute below zero)."""
+    refuse a minute below zero, and one past MAX_NUMBER)."""
     try:
         value = int(text)
     except ValueError:
         value = -1
     if value < 0:
         raise argparse.ArgumentTypeError("must be a whole number that is not negative")
+    if value > MAX_NUMBER:
+        raise argparse.ArgumentTypeError(f"must be at most {MAX_NUMBER}")
     return value
 
 

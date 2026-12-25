@@ -16,6 +16,7 @@ import random
 import re
 import unicodedata
 
+from theseed.core.numeric import MAX_NUMBER
 from theseed.core.text import has_unpaired_surrogate, names_of, tells_of
 from theseed.core.types import Npc, Persona, Phase, Quest, Zone
 from theseed.pack.places import MAP_SECTION_RE, PLACE_RE, extract_places, opening, opening_as_read  # noqa: F401 - the first two are for old imports
@@ -48,6 +49,8 @@ class World:
             raise ValueError("zone has validation errors; run --audit to see them")
         if isinstance(start_minute, bool) or not isinstance(start_minute, int) or start_minute < 0:
             raise ValueError("the start minute is a whole number that is not negative")    # as a snapshot's minute is
+        if start_minute > MAX_NUMBER:
+            raise ValueError(f"the start minute is at most {MAX_NUMBER}")
         self.zone = zone
         self.seed = seed
         self.minute = start_minute
@@ -169,7 +172,7 @@ class World:
 
     def check_snapshot(self, snapshot: dict) -> None:
         """ValueError, naming the rule, unless this world can be set back to `snapshot`: exactly the snapshot's keys, this version, this world and
-        zone, integers for the seed and a minute that is not negative, flags this zone declares, each once and no two of
+        zone, integers for the seed and a minute that is not negative (and at most MAX_NUMBER), flags this zone declares, each once and no two of
         them that exclude each other (a pair that names another zone's shared flag is not the snapshot's to hold: the
         two may have been established in either order, each zone checking only when it establishes its own, so a
         snapshot is never refused for what another zone established after it), and a last reply of at most
@@ -186,6 +189,8 @@ class World:
             raise ValueError("the seed must be an integer")
         if isinstance(minute, bool) or not isinstance(minute, int) or minute < 0:
             raise ValueError("the minute must be an integer that is not negative")
+        if minute > MAX_NUMBER:
+            raise ValueError(f"the minute must be at most {MAX_NUMBER}")
         if not isinstance(flags, list) or not all(isinstance(f, str) for f in flags) or len(set(flags)) != len(flags):
             raise ValueError("the flags must be a list of distinct names")
         undeclared = sorted(set(flags) - self.allowed_flags)

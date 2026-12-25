@@ -30,6 +30,7 @@ import re
 from dataclasses import dataclass, field
 
 from theseed.core.ids import NAME, NAME_RE
+from theseed.core.numeric import MAX_NUMBER           # the largest minute or turn it holds: a ledger line past it is no event
 from theseed.core.text import has_unpaired_surrogate, has_visible_text
 
 ORIGINS = ("witnessed", "narrated", "told", "inferred", "authored")
@@ -63,10 +64,6 @@ WORLD_AUDIENCE = "world"         # RFC-0003 §2.3: what every player's turns may
 MAX_ACTORS = 16
 MAX_FLAGS = 8
 MAX_EVIDENCE = 32
-#: The largest world minute or turn the memory holds (an event's, a recall's clock, a consolidation's clock): every whole
-#: number up to it is exactly a float, so no rule of ranking or consolidation overflows. A ledger line past it is no
-#: event.
-MAX_NUMBER = 2 ** 53
 EVENT_KEYS = ("id", "npc_id", "world_minute", "turn", "origin", "kind", "text", "actors", "flags", "importance",
               "supersedes", "recalled")
 
