@@ -575,7 +575,12 @@ class Session:
         return [n for n in self.world.npcs if any(map(self.world.ref_is_set, n.until_flags))]
 
     def _ever_met(self) -> dict[str, str]:
-        return self._recorded(self.history) if self.met is None else self.met
+        """Whom this player has met here. Not one whose lines are all in turns no model is given: of those it is not known that
+        the player ever read them."""
+        told = self._recorded(self.told_history())
+        met = told if self.met is None else self.met
+        unsure = self._recorded([self.history[i] for i in sorted(self.withheld)]).keys() - told.keys()
+        return {npc_id: name for npc_id, name in met.items() if npc_id not in unsure} if unsure else met
 
     @staticmethod
     def _recorded(history: list[dict]) -> dict[str, str]:
@@ -598,7 +603,7 @@ class Session:
         their names out of what is told; the names of flags are the engine's and stay. What is kept stays as it is."""
         history = [m for i, m in enumerate(self.planner_history) if i not in self.withheld_plans] if self.withheld_plans else self.planner_history
         history, outcome = self._sent(history), self.last_outcome if self.history_turns and not self.withheld_last else None
-        known = {**self._recorded(self.history), **self._ever_met()}
+        known = {**self._recorded(self.told_history()), **self._ever_met()}
         gone = {n.name: (n.name, n.id, *n.aliases) for n in self._gone() if known.get(n.id) != n.name}
         names = {n.name for n in self.world.npcs}
 
@@ -1222,7 +1227,7 @@ class Session:
             return "\n".join(str(t) for t in [zone.name, zone.readme_body, *cards, *(q.body for q in zone.quests)] if t)
 
         def known_text() -> str:
-            said = [m["content"] for m in self.history if m.get("role") == "user" and isinstance(m.get("content"), str)]
+            said = [m["content"] for m in self.told_history() if m.get("role") == "user" and isinstance(m.get("content"), str)]
             return "\n".join([player_input, *(str(v) for v in (self.character or {}).values()), *said])
         return Context(OUTPUT_LANGUAGE, world_text, known_text)
 
@@ -1442,8 +1447,9 @@ class Session:
     def _tell_look(self, player_input: str, notes: list[str], reason: str, retries: list[str], advance: bool) -> "TurnResult":
         """The turn of a player who only looked, when nothing a model made of it could be used (`looking.look_scene`):
         nobody is on stage and no flag is set, whatever the refused plan or reply said, and nothing of either goes into it."""
-        replies = [message_body(m) for m in self.told_history() if m["role"] == "assistant"]
-        obj = look_scene(self.world, first=not self.history and not self.world.last_reply, before=replies[-2:])
+        told = self.told_history()
+        replies = [message_body(m) for m in told if m["role"] == "assistant"]
+        obj = look_scene(self.world, first=not told and not self.world.last_reply, before=replies[-2:])
         notes[:] = [note.replace("，本回合作廢", "") for note in notes]
         notes.append("（玩家只是看看四周：模型寫的都不能用，由引擎來寫）")
         with self.changing():       # (as in `act`: the save is still this session's, and stays so until the turn is whole)

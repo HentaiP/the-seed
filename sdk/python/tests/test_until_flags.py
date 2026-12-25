@@ -332,6 +332,20 @@ class DepartedTests(UntilCase):
         self.assertNotIn(AFTER, str(first))
         self.assertEqual(self.told(w)[0], [["守門人"]] * 2)                             # alice did
 
+    def test_whom_only_a_turn_held_back_had_there_is_nobody_the_player_met(self):
+        """A host cannot vouch for the turn: nobody is told of whom it alone had speak. One who spoke in another turn too was met."""
+        for again in (False, True):
+            with self.subTest(again=again):
+                w = self.world(memory=True, save=False)
+                self.act(w, GUARD)
+                mark = w.players["alice"].commit
+                if again:
+                    self.act(w, [GUARD[0], scene("他又看了你一眼。", ["守門人"], [("守門人", "天黑前回來。")])])
+                self.act(w, LIT)
+                model = script(*PLAIN)
+                self.assertTrue(w.act("alice", "我找守門人。", model, withheld=[mark]).committed)
+                self.assertEqual([SEC_DEPARTED in contents(c["messages"]) for c in model.calls], [again] * 2)
+
     def test_one_who_left_before_a_player_came_is_refused_like_a_name_nobody_has(self):
         """What the models are asked, what becomes of the turn and what is said of it: the same, letter for letter."""
         def tried(name, where, second_good):

@@ -355,6 +355,26 @@ class WithheldTests(SeamCase):
                 w.trim_history("alice", keep=0, planner_keep=0)
                 self.assertEqual(w.holds_replies("alice", named), set())
 
+    def test_nor_what_the_engine_makes_of_the_history_itself(self):
+        """The writing the player used, that they looked before and whom they met: none of it is known by a turn that is held back."""
+        with self.subTest("another writing system"):
+            said = "招牌上寫著「さくらさくらがさいている」。"
+            for held_back in (False, True):
+                w = self.make_world(memory=False, save=False)
+                self.sent(w, action="我唸出「さくらさくらがさいている」。", replies=PLAIN)
+                self.sent(w, action="我坐在堤邊。")
+                mark = w.players["alice"].talk("zone-a").history[1]["commit"]
+                model = script(PLAIN[0], scene(said), scene("招牌上的字已經褪色了。"))
+                result = w.act("alice", "我看招牌。", model, withheld=[mark] if held_back else [])
+                self.assertEqual((result.status, "さくら" in result.text), ("committed", not held_back), result.notes)
+        with self.subTest("the first look"):
+            for held_back in (False, True):
+                w = self.make_world(memory=False, save=False)
+                self.sent(w, action="我坐下。", replies=PLAIN)
+                result = w.act("alice", "我四處看看。", script(PLAIN[0], scene("嗯。", ["沒有這個人"]), scene("嗯。", ["沒有這個人"])),
+                               withheld=[w.players["alice"].commit, "zone-a/" + reply_digest(w.players["alice"].last_replies["zone-a"])] if held_back else [])
+                self.assertEqual((result.told_by_engine, "港口的舊燈塔旁有一座" in result.text), (True, held_back), result.notes)
+
     def test_plans_from_before_they_had_marks_are_all_held_back(self):
         w = self.make_world(memory=True, save=False)
         self.sent(w, action="我拾起一枚黃玉石。", replies=[plan("拾起黃玉石"), scene("黃玉石在掌心發涼。")])
