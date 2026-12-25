@@ -38,7 +38,8 @@ InaccessiblePaths=/srv/seed/data/secrets
 # it talks to this host alone: the proxy in front of it, and the server's /health
 IPAddressDeny=any
 IPAddressAllow=localhost
-RestrictAddressFamilies=AF_INET
+# (localhost is 127.0.0.0/8 and ::1: a server.health_url on [::1] needs AF_INET6)
+RestrictAddressFamilies=AF_INET AF_INET6
 
 CapabilityBoundingSet=
 AmbientCapabilities=

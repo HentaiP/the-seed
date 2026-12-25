@@ -340,8 +340,8 @@ class ConfinementTests(ConsoleCase):
             self.assertNotRegex("\n".join(directives), r"%h|default\.target|PrivateUsers", name)
         console = (deploy / "gm-console.service.example").read_text("utf-8")
         for want in ("WantedBy=multi-user.target", "IPAddressDeny=any", "IPAddressAllow=localhost",
-                     "InaccessiblePaths=/srv/seed/data/secrets"):
-            self.assertIn(want, console.splitlines())
+                     "InaccessiblePaths=/srv/seed/data/secrets", "RestrictAddressFamilies=AF_INET AF_INET6"):
+            self.assertIn(want, console.splitlines())     # ([::1] is a loopback health_url the settings accept)
         prices = (deploy / "gm-prices@.service.example").read_text("utf-8").splitlines()
         for want in ("User=seed-prices", "IPAddressDeny=localhost link-local", "IPAddressAllow=127.0.0.53 127.0.0.54",
                      "InaccessiblePaths=/srv/seed/data", "InaccessiblePaths=-/srv/seed/backups"):
