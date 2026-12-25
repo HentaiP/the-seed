@@ -78,7 +78,7 @@ class ActionTests(ConsoleCase):
     def test_a_reset(self):
         self.play_turn(self.stone, "#look 看看")
         op = self.op()
-        body = {"op": op, "confirm": "阿石", "reason": REASON}
+        body = {"op": op, "confirm": "阿石", "reason": REASON, "character": self.mark(self.base_path)}
         self.do(f"{self.base_path}/reset", **body)
         self.assert_error(self.me(), 404, "no_character")
         player = self.get(self.base_path)["player"]
@@ -100,6 +100,31 @@ class ActionTests(ConsoleCase):
                                         if p.is_file() and not p.name.endswith(".lock")))      # (Windows lets nobody read one that is held)
 
     # -- once, and only as meant
+
+    def test_a_reset_or_a_deletion_sent_again_with_another_character_is_a_conflict(self):
+        """The id the page made is the request: sent again with the same content it is answered with what became of the
+        first (not judged anew: after a reset the character is gone); with another character than the one it was asked
+        for (a page showing a character made since) it is `op_conflict`, as for any other action."""
+        for what in ("reset", "delete-actions"):
+            with self.subTest(action=what):
+                if self.get(self.base_path)["player"]["character"] is None:
+                    self.assertEqual(self.stone.call("POST", "/play/v1/character", {"name": "阿石"})[0], 201)
+                self.play_turn(self.stone, "#secret 鑰匙藏在石板下")
+                body = {"op": self.op(), "confirm": "阿石", "reason": REASON,
+                        "character": self.mark(self.base_path)}
+                self.do(f"{self.base_path}/{what}", **body)
+                if what == "reset":
+                    self.assertEqual(self.stone.call("POST", "/play/v1/character", {"name": "阿石"})[0], 201)
+                else:
+                    self.service.reset_character(self.stone.player_id)          # (a character made since: another mark)
+                    self.assertEqual(self.stone.call("POST", "/play/v1/character", {"name": "阿石"})[0], 201)
+                other = self.mark(self.base_path)
+                self.assertNotEqual(other, body["character"])
+                self.assertEqual(self.ask("POST", f"{self.base_path}/{what}", {**body, "character": other}),
+                                 (409, {"error": "op_conflict"}))
+                self.assertEqual(self.ask("POST", f"{self.base_path}/{what}", {**body, "character": "p_" + "0" * 20}),
+                                 (409, {"error": "op_conflict"}))
+                self.assertEqual(self.ask("POST", f"{self.base_path}/{what}", body)[1]["state"], "done")
 
     def test_the_name_must_be_typed_and_a_reason_given(self):
         for what in ("reset", "delete-actions"):

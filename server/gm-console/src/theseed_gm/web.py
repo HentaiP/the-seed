@@ -47,7 +47,7 @@ from theseed.core.text import fold_name, json_nesting_exceeds, name_in, safe_lin
 from theseed_server.play_names import plain_text
 
 from . import __version__, confine, sources
-from .actions import ActionError, Actions
+from .actions import ActionError, Actions, fingerprint
 from .audit import Audit, AuditError
 from .settings import ConfigError, Settings, read_config
 from .store import Store
@@ -376,11 +376,19 @@ class Api:
     def _confirmed(self, login: str, pid: str, body: dict, action: str) -> dict:
         """A command that removes something: of the character the page showed, its name typed again, and a reason; for the
         server that is there and takes commands now, and no later one. An action sent again is not judged anew (after a
-        reset there is no name to compare with): what became of it is told."""
+        reset there is no name to compare with): what became of it is told, and only for the same request — the fingerprint
+        of the character in the body, the one `ask` kept, is compared under the lock the actions hold: another one is
+        `op_conflict`, as it is for any other action."""
         self._only(body, "op", "confirm", "reason", "character")
-        known = self.app.actions.ops.get(body.get("op")) if isinstance(body.get("op"), str) else None
-        if known is not None and (known.get("login"), known.get("action"), known.get("target")) == (login, action, pid):
-            return self.app.actions.view(known)
+        character, op = body.get("character"), body.get("op")
+        own = fingerprint({"command": action, "player": pid, "character": character}) \
+            if isinstance(character, str) else None
+        with self.app.actions.cond:
+            known = self.app.actions.ops.get(op) if isinstance(op, str) else None
+            if known is not None and (known.get("login"), known.get("action"), known.get("target")) == (login, action, pid):
+                if known.get("print") != own:
+                    raise Problem(409, "op_conflict")
+                return self.app.actions.view(known)
         health = self.views.health.look(fresh=True)          # never left to be done whenever a server starts next:
         if health not in ("ok", "fail"):                     # one that does not answer in time may be none,
             raise Problem(503, "server_slow" if health == "slow" else "server_down")
