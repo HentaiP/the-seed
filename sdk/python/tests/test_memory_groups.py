@@ -917,6 +917,42 @@ class WorldEvidenceTests(GroupCase):
                     self.assertEqual(self.thoughts(store), [(second.id, own.id)])
                     self.assertIn(self.THOUGHT, store.core(NPC, audience=A))
 
+    def test_what_the_world_lost_since_a_consolidation_was_computed_is_not_written_for_her(self):
+        """A forget and a return go through an NPC's groups one after the other. A consolidation in which the world's group
+        had nothing new, computed before one of them and written when it has done the world's and not hers yet, leaves hers
+        alone: what her inference rests on is looked for again when it is written, not only when it was computed."""
+        world = f"{NPC}/world"
+        changes = {"forget": (lambda s, bell: s._forget(world, [bell.id], False, "忘記"), lambda s, bell: s.forget(NPC, event_ids=[bell.id])),
+                   "return": (lambda s, bell: s._discard_place(world, 4, 1440), lambda s, bell: s.discard_after(4))}
+        for change, (half, whole) in changes.items():
+            for kind, store, (bell, _), own, _ in self.split(saw("引擎確認成立：bell。", WORLD, turn=5), saw("引擎確認成立：lamp。", WORLD)):
+                with self.subTest(kind, change=change):
+                    store.consolidate(NPC, now_minute=20)
+                    for minute in (21, 22):
+                        store.record(ev("玩家說：「霧好大。」", A, minute=minute))
+                    prepared = store.prepare_consolidation(NPC, now_minute=30)
+                    self.assertEqual([group.report.status for group in prepared.groups], ["skipped", "consolidated"])
+                    before = store._version(f"{NPC}/players/alice")
+                    half(store, bell)
+                    self.assertEqual(store.commit_consolidation(prepared).status, "conflict")
+                    self.assertEqual(store._version(f"{NPC}/players/alice"), before)
+                    whole(store, bell)
+                    self.assertEqual(self.thoughts(store), [])
+                    self.assertNotIn(self.THOUGHT, store.core(NPC))
+                    self.assertEqual(store.consolidate(NPC, now_minute=40).duplicates, 1)          # hers, the next time
+
+    def test_what_else_the_world_learned_meanwhile_does_not_hold_her_group_back(self):
+        for kind, store, (bell,), own, _ in self.split(saw("引擎確認成立：bell。", WORLD)):
+            with self.subTest(kind):
+                store.consolidate(NPC, now_minute=20)
+                for minute in (21, 22):
+                    store.record(ev("玩家說：「霧好大。」", A, minute=minute))
+                prepared = store.prepare_consolidation(NPC, now_minute=30)
+                store.record(saw("引擎確認成立：lamp。", WORLD, turn=3, minute=29))                    # another zone's turn
+                self.assertEqual(store.commit_consolidation(prepared).duplicates, 1)
+                self.assertEqual(len(self.texts(store, A, "霧好大")), 1)
+                self.assertEqual(self.thoughts(store), [(bell.id, own.id)])
+
     def test_it_goes_with_what_it_rests_on(self):
         many = [saw(f"引擎確認成立：lamp_{n}。", WORLD, minute=50 + n) for n in range(6)]
         with mock.patch.object(POLICY, "TIER_RULES", self.RULES):

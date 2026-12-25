@@ -304,6 +304,7 @@ class PreparedGroup:
     entry: str = ""
     newest: int | None = None        # the newest event looked at, None when it was skipped
     leans: bool = False              # it follows what the same consolidation makes of the world's group
+    rests: frozenset[str] = frozenset()      # the world's events that what it writes rests on, as they were found there
 
 
 @dataclass(frozen=True)
@@ -982,14 +983,19 @@ class _StoreLogic:
         if report.status == "unchanged" and not bad:
             return PreparedGroup(place, version, fingerprint, report, newest=newest)
         entry = log_entry(plan, old_core, now_minute=now_minute, bad=bad, limit=_entry_limit(place))
+        rests = outside(plan.events, plan.core or "") if world is not None and beyond else set()
         return PreparedGroup(place, version, fingerprint, replace(report, status="consolidated"), tuple(events), plan, entry,
-                             newest, leans)
+                             newest, leans, frozenset(rests))
 
     def _write_back(self, group: PreparedGroup) -> ConsolidationReport:
-        """Write a prepared consolidation (the memory's lock held); its report, a conflict when a file changed."""
+        """Write a prepared consolidation (the memory's lock held); its report, a conflict when a file changed, or when the
+        world's group does not hold any more what a player's inference in it rests on, whether that group had something
+        to consolidate or not. The world's lock is not asked for: whatever takes an event out of the world's group sees
+        to the players' groups too, each under its lock, so one that comes after this look comes to this group later."""
         if group.plan is not None:
-            if self._fingerprint(group.place) != group.fingerprint:    # compared again, inside the lock, right before
-                return replace(group.report, status="conflict", notes=(CONFLICT,))                         # replacing
+            if (self._fingerprint(group.place) != group.fingerprint    # compared again, inside the lock, right before
+                    or group.rests - self._of_world(group.place, set(group.rests))):                       # replacing
+                return replace(group.report, status="conflict", notes=(CONFLICT,))
             self._replace(group.place, group.plan.events, group.plan.core, group.entry, before=list(group.before))
         if group.newest is not None:
             self._mark_consolidated(group.place, group.newest)
