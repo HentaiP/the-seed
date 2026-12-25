@@ -673,6 +673,77 @@ class SaveV2Tests(TwoZoneCase):
                 self.assertEqual((save / "world.json").read_bytes(), b"put there by somebody")
                 root.close()
 
+    def test_a_backups_second_name_is_never_written_over_either(self):
+        raw, zone, lock = self.v1_save()
+        save, second = self.base / "save", f"world.v1.{hashlib.sha256(raw).hexdigest()[:12]}"
+        root = self.open_save()
+        put_save(save, None, raw=raw)
+        taken = {"world.v1.json": b"one", f"{second}.json": b"two", f"{second}.2.json": b"three"}
+        for name, data in taken.items():
+            (save / name).write_bytes(data)
+        self.migrate(root, zone, lock)
+        self.assertEqual({name: (save / name).read_bytes() for name in taken}, taken)
+        self.assertEqual((save / f"{second}.3.json").read_bytes(), raw)
+
+    def test_no_name_left_for_the_backup_writes_nothing(self):
+        raw, zone, lock = self.v1_save()
+        save, second = self.base / "save", f"world.v1.{hashlib.sha256(raw).hexdigest()[:12]}"
+        root = self.open_save()
+        put_save(save, None, raw=raw)
+        for name in ("world.v1.json", f"{second}.json", *(f"{second}.{n}.json" for n in range(2, 10))):
+            (save / name).write_bytes(name.encode())
+        before = {p.name: p.read_bytes() for p in save.glob("*.json")}
+        with self.assertRaisesRegex(SaveError, "no name is free"):
+            self.migrate(root, zone, lock)
+        self.assertEqual({p.name: p.read_bytes() for p in save.glob("*.json")}, before)
+
+    def test_nothing_that_goes_wrong_in_the_tidying_after_a_commit_undoes_it(self):
+        """The index is on the disk: whatever the look for an old world.json or a zone file raises, the write is done, the
+        memory stays with it, and the session plays on."""
+        for broken in ("look", "listdir", "remove"):
+            for failure in (OSError(5, "Input/output error"), RuntimeError("odd")):
+                with self.subTest(broken=broken, failure=type(failure).__name__):
+                    shutil.rmtree(self.base / "save", ignore_errors=True)
+                    root = self.open_save()
+                    session, lock = self.play_relic(root)
+                    game, real, committed = SaveGame(root), SaveRoot.write_atomic, []
+                    game.resume(session, lock)
+                    session.turn += 1
+                    original = getattr(SaveRoot, broken)
+
+                    def write(self_, rel, data):
+                        real(self_, rel, data)
+                        committed.append(rel == "index.json")
+
+                    def fails(self_, *args, **kw):
+                        if committed and committed[-1]:
+                            raise failure
+                        return original(self_, *args, **kw)
+                    with mock.patch.object(SaveRoot, "write_atomic", write), mock.patch.object(SaveRoot, broken, fails), \
+                            mock.patch.object(session, "rewind_memory", side_effect=AssertionError("brought back")):
+                        game.write(session, lock)
+                    self.assertTrue(committed[-1])
+                    self.assertEqual(json.loads((self.base / "save" / "index.json").read_text("utf-8"))["zones"]["zone-a"]["turn"],
+                                     session.turn)
+                    game.write(session, lock)                                        # it is still its session's
+                    root.close()
+
+    def test_a_clock_at_its_end_stays_there_and_the_save_is_read_back(self):
+        zone, lock = self.load("zone-a")
+        root = self.open_save()
+        session = Session(World(zone, seed=1, start_minute=2 ** 53), None)
+        game = first_write(SaveGame(root), session, lock)
+        session.advance(1)
+        game.write(session, lock)
+        fresh = Session(World(zone, seed=1), None)
+        SaveGame(root).resume(fresh, lock)
+        self.assertEqual((fresh.world.minute, fresh.elapsed_minutes), (2 ** 53, 2 ** 53))
+        fresh.world.minute = 2 ** 53 + 1                                   # (a host's own doing)
+        before = save_files(self.base / "save")
+        with self.assertRaisesRegex(SaveError, "minute must be at most"):
+            SaveGame(root).write(fresh, lock)
+        self.assertEqual(save_files(self.base / "save"), before)
+
     def test_a_v1_save_whose_clock_is_past_every_number_is_refused(self):
         for minute, good in ((2 ** 53, True), (2 ** 53 + 1, False), (10 ** 40, False)):
             with self.subTest(minute=minute):

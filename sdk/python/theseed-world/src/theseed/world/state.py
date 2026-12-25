@@ -142,7 +142,8 @@ class World:
         return weather_for_slot(names, self.seed, self.minute // WEATHER_SLOT_MIN) if names else None
 
     def advance(self, minutes: int) -> None:
-        self.minute += max(0, int(minutes))
+        """Move the clock on; at MAX_NUMBER it stands still, for no snapshot holds a later minute."""
+        self.minute = max(self.minute, min(MAX_NUMBER, self.minute + max(0, int(minutes))))
 
     def cycle_minutes(self) -> int:
         """How long one loop of the main cycle (one day of this world) lasts."""

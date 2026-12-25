@@ -428,10 +428,11 @@ def _from_v1(save: dict) -> dict:
             "elapsed_minutes": elapsed, "shared_flags": [], "zones": {zid: entry}}
 
 
-def _backup_names(data: bytes, name: str) -> tuple[str, str]:
-    """Where `data`, the world.json of an earlier layout, may be kept: under `name`, or under a name made of its digest
-    too where `name` holds another."""
-    return name, f"{name.removesuffix('.json')}.{_digest(data).removeprefix('sha256:')[:12]}.json"
+def _backup_names(data: bytes, name: str) -> list[str]:
+    """Where `data`, the world.json of an earlier layout, may be kept, in turn: under `name`, or, where that holds another,
+    under a name made of its digest too, and of a number where even that one is taken."""
+    own = f"{name.removesuffix('.json')}.{_digest(data).removeprefix('sha256:')[:12]}"
+    return [name, f"{own}.json", *(f"{own}.{n}.json" for n in range(2, 10))]
 
 
 def _holds(root: SaveRoot, name: str, data: bytes) -> bool:
@@ -444,9 +445,14 @@ def _holds(root: SaveRoot, name: str, data: bytes) -> bool:
 def _keep_backup(root: SaveRoot, data: bytes, name: str) -> None:
     """Keep `data` before anything replaces it. A backup of an earlier migration of the directory is never written over
     (somebody put an earlier save back since, or went on with an earlier version): this one goes beside it."""
-    first, beside = _backup_names(data, name)
-    if not _holds(root, first, data):
-        root.write_atomic(beside if _there(root, first) is not None else first, data)
+    for free in _backup_names(data, name):
+        if _there(root, free) is None:
+            root.write_atomic(free, data)
+            return
+        if _holds(root, free, data):
+            return
+    raise SaveError(f"no name is free for a backup of {WORLD_FILE} (up to {free}, each holds something else): it was not "
+                    "written (the last one stays)")
 
 
 def _is_kept(root: SaveRoot, limit: int) -> bool:
@@ -469,6 +475,9 @@ def _validate_zone_entry(entry, where: str = WORLD_FILE) -> None:
         raise SaveError(f"{where}: world must be a world snapshot")
     _check_turn(entry["turn"], where)
     _check_day(entry.get(DAY_KEY, 0), where)
+    minute = entry["world"].get("minute")         # (the rest of the snapshot is judged with its zone: `World.check_snapshot`)
+    if isinstance(minute, int) and minute > MAX_NUMBER:
+        raise SaveError(f"{where}: the snapshot's minute must be at most {MAX_NUMBER}")
 
 
 def _check_top(save: dict, where: str, zone_keys) -> None:
@@ -1301,7 +1310,8 @@ class SaveGame:
         """After a write: remove the zone files the index does not point to (those it pointed to before, and any a
         write that stopped part way left), and world.json of an earlier layout once its backup is written, in this
         write or in one before that could not remove it (any other world.json is somebody's: nothing reads it, and it
-        stays). What cannot be removed now is left for the next write: the save is committed whatever this does."""
+        stays). What cannot be removed now is left for the next write: the save is committed whatever this does, so
+        nothing it raises goes further (a write that raises brings the memory back to the save before)."""
         try:
             if legacy or _is_kept(root, limit):
                 with contextlib.suppress(OSError):         # (in use: the zone files go all the same)
@@ -1310,7 +1320,7 @@ class SaveGame:
                 rel = f"{ZONES_DIR}/{entry.name}"
                 if rel not in kept and entry.kind in ("file", "link"):
                     root.remove(rel)
-        except OSError:
+        except Exception:                         # noqa: BLE001 - SaveError among them: what is there could not be told
             pass
 
     @_of_an_open_root

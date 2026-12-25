@@ -1139,7 +1139,7 @@ class Session:
         with self.changing():
             self._end_of_day(notes)
             self.world.advance(minutes)
-            self.elapsed_minutes += max(0, int(minutes))
+            self.elapsed_minutes = min(MAX_NUMBER, self.elapsed_minutes + max(0, int(minutes)))
         return notes
 
     def resume(self, snapshot: dict, turn: int, consolidated_day: int | None = None,
@@ -1491,7 +1491,7 @@ class Session:
                 self._remember(player_input, plan, obj, cast, accepted, notes)
         if advance:                 # a day this ends is consolidated at the start of the next turn or wait
             self.world.advance(self.minutes_per_turn)
-            self.elapsed_minutes += max(0, int(self.minutes_per_turn))
+            self.elapsed_minutes = min(MAX_NUMBER, self.elapsed_minutes + max(0, int(self.minutes_per_turn)))
         return TurnResult("committed", text, tuple(accepted), tuple(notes), self.world.snapshot(),
                           choices=self.writing.choices,
                           planner_added=self.writing.planner_added, short_choices=short,
