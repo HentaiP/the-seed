@@ -78,7 +78,9 @@ seed-server --root kernel/runtime/examples/mistweir --data ./seed-data
 - POSIX 上 token 與 `secrets` 目錄都屬於伺服器的使用者、群組與其他人沒有任何權限（`mode & 077` 為 0）。
 - Windows 上都屬於目前使用者，存取清單沒有讓你、`SYSTEM`、`Administrators` 以外的人讀取或修改的允許項目。
 
-不是私有的就不啟動（結束碼 2），那一行說出哪裡不私有，以及這個 token 可能已經被別人讀過或換掉、不可以再用：刪掉 data 底下的 `secrets` 目錄（裡面只有 token），下次啟動會重新產生一個私有的；它不會叫你把那個 token 改回私有後繼續用（不私有的是 `secrets` 目錄時，只刪 token 也還是會停在這裡，所以要刪整個目錄），也不印 token。
+不是私有的就不啟動（結束碼 2），那一行說出哪裡不私有，以及這個 token 可能已經被別人讀過或換掉、不可以再用：刪掉出問題的那個——只是 token 檔不私有就刪 `<data>/secrets/token`，`secrets` 目錄本身不私有就刪掉整個目錄（只刪 token 還是會停在目錄）——下次啟動會重新產生一個私有的；它不會叫你把那個 token 改回私有後繼續用，也不印 token。
+
+0.2.0 起 `<data>/secrets/` 裡不只 token：還有 `play_key`（`/play` 的 CSRF 金鑰，刪掉會自動重做）、啟用 `/play` 時的 `discord_client_secret`、`discord_bot_token` 與客服人格檔（`play.support.persona_file`）。只刪 token 時它們不受影響、照樣留著；刪掉整個目錄時它們會一起消失，要先把用得到的放回去（Discord 兩個也可以用環境變數給），而且目錄可能被別人讀過時，要到 Discord 重新產生 client secret 與 bot token。
 
 不私有的是 data 目錄本身時（不管 token 產生了沒有），一樣不啟動，那一行說的則是把 data 目錄改成只有伺服器的使用者能用（Linux／macOS 是屬於它、模式 0700，Windows 是只給它、`SYSTEM`、`Administrators` 的存取清單；啟動腳本的 `--protect-data`／`-ProtectData` 就是做這件事），改好再啟動：刪 `secrets` 幫不了它，私有的 token 會照常沿用。
 
@@ -544,9 +546,9 @@ macOS 的存取控制清單（ACL）可以讓別人進來而 mode 看不出來�
 chmod -N '<data>' && chmod 700 '<data>'
 ```
 
-`--protect-data` 用同樣小心的方式執行它；`secrets` 目錄或 token 有這樣的 ACL 則永遠不修復，只印出刪除 `secrets` 目錄的指令 `rm -rf '<data>/secrets'`（`--protect-data` 也一樣拒絕）。
+`--protect-data` 用同樣小心的方式執行它；`secrets` 目錄或 token 有這樣的 ACL 則永遠不修復，印出刪除出問題那個的指令：`secrets` 目錄是 `rm -rf '<data>/secrets'`，只是 token 則是 `rm -rf '<data>/secrets/token'`（其餘檔案留著，見「token」）；目錄整個刪掉時 `play_key`、Discord 憑證與客服人格檔也一起沒了，要放回去，Discord 憑證可能被別人讀過時要到 Discord 輪替（`--protect-data` 也一樣拒絕）。
 
-在看任何 ACL 之前，Linux 與 macOS 的腳本都先確認 `secrets` 是目錄、token 是一般檔案，而且兩者都不是連結：連結（不管指到哪裡，或哪裡都沒指到）、FIFO、裝置、目錄都一樣拒絕，印出同一道刪除 `secrets` 目錄的指令（`--protect-data` 也一樣），所以連結指到的東西從不被判斷、打開或修改，FIFO 也從不被打開。
+在看任何 ACL 之前，Linux 與 macOS 的腳本都先確認 `secrets` 是目錄、token 是一般檔案，而且兩者都不是連結：連結（不管指到哪裡，或哪裡都沒指到）、FIFO、裝置、目錄都一樣拒絕，印出刪除出問題那個的指令（目錄，或只是 token 檔；`--protect-data` 也一樣），所以連結指到的東西從不被判斷、打開或修改，FIFO 也從不被打開。
 
 Linux 的 ACL 給別人的權限不會超過 mode 的群組欄位（mask）所顯示的，所以只看 mode 就夠了。
 
@@ -564,13 +566,14 @@ icacls "<data>" /inheritance:r /grant:r "*<你的 SID>:(OI)(CI)F" "*S-1-5-18:(OI
 
 加 `-ProtectData` 時腳本自己執行這一道指令，只改 data 目錄，而且只在它仍是檢查過的那個目錄時才改：它的身分（磁碟區序號與檔案 ID，開的是目錄本身，junction 一律不跟隨）在看它的任何東西之前就先讀好，而且必須與重疊檢查時的相同；`icacls` 之前與之後都要再等於它，`icacls` 之前也再看一次擁有者。中途換成另一個目錄或 junction、或擁有者被換掉，都拒絕並回報。
 
-`secrets` 目錄或 token 檔若是外露（同樣的允許項目）或擁有者不是那三者之一，永遠不會自動修復：印出刪除 `secrets` 目錄的指令：
+`secrets` 目錄或 token 檔若是外露（同樣的允許項目）或擁有者不是那三者之一，永遠不會自動修復：出問題的是 `secrets` 目錄就印出刪除目錄的指令，只是 token 檔就只刪 token：
 
 ```powershell
 Remove-Item -LiteralPath "<data>\secrets" -Recurse -Force
+Remove-Item -LiteralPath "<data>\secrets\token" -Force
 ```
 
-下次啟動會重新產生一個只有你能用的 token（`-ProtectData` 也一樣拒絕）。
+（兩行依情況擇一。）下次啟動會重新產生一個只有你能用的 token（`-ProtectData` 也一樣拒絕）；刪掉目錄時裡面其它的檔（`play_key`、Discord 憑證、客服人格檔）一起消失，要放回去，Discord 憑證可能被別人讀過時要到 Discord 輪替。
 
 ### 停止
 

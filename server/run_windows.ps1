@@ -34,7 +34,9 @@
 # never followed) before anything about it is looked at and found to be those compared with the other mounts, are
 # required again right before and right after the icacls call, and its owner is looked at once more right before it. A
 # secrets directory or token that is exposed or owned by anyone else is never repaired: it is refused with the command
-# that deletes Data\secrets (a new token, yours alone, is made on the next start), -ProtectData included. The
+# that deletes it (Data\secrets, or the token file alone when that is what is wrong; a new token, yours alone, is made
+# on the next start; Data\secrets also holds play_key and, with the play API, the Discord secrets and the support
+# persona, which then go too), -ProtectData included. The
 # container runs as the image's own user (10001:10001, set explicitly), or as -Uid/-Gid when they are given (each 1
 # to 2147483647 in ASCII digits without a leading zero: never 0, root, nor past the largest Docker takes; checked with
 # the port, before anything is looked at): SEED_UID and SEED_GID inherited from the environment are not used, and
@@ -468,7 +470,10 @@ function Assert-Owners {
             if ($path -eq $DataPath) {
                 Stop-Script "$path is owned by $account ($owner), who can let anyone in whatever its access list says: make it yours (takeown /F `"$path`") and run again; nothing was started"
             }
-            Stop-Script "$path is owned by $account ($owner), who may have read or replaced the token: delete the secrets directory (Remove-Item -LiteralPath `"$SecretsPath`" -Recurse -Force); a new token, yours alone, is made on the next start; nothing was started"
+            if ($path -eq $TokenPath) {
+                Stop-Script "$path is owned by $account ($owner), who may have read or replaced the token: delete the token file (Remove-Item -LiteralPath `"$TokenPath`" -Force); a new token, yours alone, is made on the next start, and the rest of the secrets directory (play_key, the Discord secrets, the support persona) is not exposed and stays; nothing was started"
+            }
+            Stop-Script "$path is owned by $account ($owner), who may have read or replaced the token: delete the secrets directory (Remove-Item -LiteralPath `"$SecretsPath`" -Recurse -Force); the next start makes a new token and a new play_key. It also holds the Discord secrets (discord_client_secret, discord_bot_token) and the support persona: put those back (or give the Discord secrets in the environment) before starting with the play API, and rotate the Discord client secret and bot token at Discord if others could read them; nothing was started"
         }
     }
 }
@@ -497,8 +502,14 @@ if ($known.Count -gt 0) {
             [Console]::Error.WriteLine("${Name}: $($item.Path) lets others read or change it ($who), and the token would be made there; nothing was started.")
         }
     }
-    [Console]::Error.WriteLine("A secrets directory or token that lets others in is never repaired or used again, -ProtectData included. Delete the secrets directory with this command; a new token, yours alone, is made on the next start:")
-    [Console]::Error.WriteLine("  Remove-Item -LiteralPath `"$SecretsPath`" -Recurse -Force")
+    [Console]::Error.WriteLine("A secrets directory or token that lets others in is never repaired or used again, -ProtectData included.")
+    if (@($known | Where-Object { $_.Path -eq $SecretsPath }).Count -gt 0) {
+        [Console]::Error.WriteLine("Delete the secrets directory with this command; the next start makes a new token and a new play_key. It also holds the Discord secrets (discord_client_secret, discord_bot_token) and the support persona: put those back (or give the Discord secrets in the environment) before starting with the play API, and rotate the Discord client secret and bot token at Discord if others could read them:")
+        [Console]::Error.WriteLine("  Remove-Item -LiteralPath `"$SecretsPath`" -Recurse -Force")
+    } else {
+        [Console]::Error.WriteLine("Delete the token file with this command; a new token, yours alone, is made on the next start, and the rest of the secrets directory (play_key, the Discord secrets, the support persona) is not exposed and stays:")
+        [Console]::Error.WriteLine("  Remove-Item -LiteralPath `"$TokenPath`" -Force")
+    }
     exit 2
 }
 
@@ -661,7 +672,7 @@ for ($start = 0; $start -lt $starts.Count; $start++) {
     }
 }
 function Stop-Token([string]$Why) {
-    Stop-Script "$TokenPath $Why, so nothing of it is read or shown: remove the secrets directory ($SecretsPath), then stop the server (-Down) and start it again, and it makes a new token" 1
+    Stop-Script "$TokenPath $Why, so nothing of it is read or shown: remove the token file (Remove-Item -LiteralPath `"$TokenPath`" -Force), then stop the server (-Down) and start it again; a new token, yours alone, is made on the next start, and the rest of the secrets directory (play_key, the Discord secrets, the support persona) is not exposed and stays" 1
 }
 
 function Read-Token {
@@ -722,7 +733,7 @@ if ($null -eq $bytes) {
 # not even a line end (the server refuses anything else). Only such a file's fingerprint is shown, hashed from the very
 # bytes that were read and judged, and it is then the one the server's log shows.
 if ([System.Text.Encoding]::ASCII.GetString($bytes) -cnotmatch '\A[A-Za-z0-9_-]{32,256}\z') {
-    [Console]::Error.WriteLine("${Name}: $TokenPath holds no usable token (the token alone: 32 to 256 of A-Z, a-z, 0-9, _ and -, with nothing around it, not even a line end), so nothing of it is shown: remove it, then stop the server (-Down) and start it again, and it makes a new one")
+    [Console]::Error.WriteLine("${Name}: $TokenPath holds no usable token (the token alone: 32 to 256 of A-Z, a-z, 0-9, _ and -, with nothing around it, not even a line end), so nothing of it is shown: remove the token file (the rest of the secrets directory stays), then stop the server (-Down) and start it again, and it makes a new one")
     exit 1
 }
 $hasher = [System.Security.Cryptography.SHA256]::Create()

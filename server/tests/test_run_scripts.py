@@ -1252,7 +1252,7 @@ class ShellScript(ScriptCase):
                     code, out, err, calls = self.run_script(args)
                     self.assertEqual(code, 2, out + err)
                     self.assertIn(f"{os.path.realpath(path)} has an access control list", err)
-                    self.assertIn(f"\n  rm -rf '{os.path.realpath(secrets)}'\n", err)
+                    self.assertIn(f"\n  rm -rf '{os.path.realpath(path)}'\n", err)    # (the token alone, or the directory)
                     self.assertEqual(calls, [])
                     self.assertTrue(self.has_acl(kind, path))                       # never repaired
                     self.assertEqual(token.read_bytes(), TOKEN)
@@ -1445,7 +1445,11 @@ class ShellScript(ScriptCase):
                         code, out, err, calls = self.run_script(args, timeout=60, token="")    # the stand-in
                         self.assertEqual(code, 2, out + err)                                  # writes none
                         self.assertIn("nothing was started", err)
-                        self.assertIn(f"\n  rm -rf '{secrets}'\n", err)
+                        target = secrets if where == "secrets" else secrets + "/token"
+                        self.assertIn(f"\n  rm -rf '{target}'\n", err)
+                        self.assertIn("rotate the Discord client secret and bot token at Discord" if where == "secrets"
+                                      else "the rest of the secrets directory (play_key, the Discord secrets, the "
+                                           "support persona) is not exposed and stays", err)
                         self.assertNotIn("access control list", err)
                         self.assertEqual(calls, [])
                         self.assertEqual(self.mode(), 0o755)                         # nothing was changed
@@ -1733,8 +1737,12 @@ class PowerShellScript(ScriptCase):
                         self.assertIn(f"{path} lets others read or change it", err)
                         self.assertIn(f"({sid})", err)
                         self.assertIn("may be known to them already", err)
-                        self.assertIn(f'\n  Remove-Item -LiteralPath "{secrets}" -Recurse -Force\n',
+                        self.assertIn((f'\n  Remove-Item -LiteralPath "{secrets}" -Recurse -Force\n' if path == secrets
+                                       else f'\n  Remove-Item -LiteralPath "{token}" -Force\n'),
                                       err.replace("\r\n", "\n"))
+                        self.assertIn("rotate the Discord client secret and bot token at Discord" if path == secrets
+                                      else "the rest of the secrets directory (play_key, the Discord secrets, the "
+                                           "support persona) is not exposed and stays", err)
                         self.assertNotIn("icacls", err)                                  # nothing to fix: delete it
                         self.assertEqual(calls, [])
                         self.assertEqual((readers(secrets), readers(token)), before)     # nothing was changed
@@ -2114,6 +2122,39 @@ def unpinned_build_inputs(dockerfile: str, read) -> list[str]:
                         problems.append(f"{name}: {entry[0]} has no hash for one of the base image's platforms")
     return problems
 
+
+# --------------------------------------------------------------------------- what the secrets deletion advice says
+
+class SecretsDeletionAdvice(unittest.TestCase):
+    """Since 0.2.0 the secrets directory holds more than the token (play_key, and with the play API
+    discord_client_secret, discord_bot_token and the support persona). When only the token file is at fault the token
+    file alone is deleted and the rest stays, not exposed; when the secrets directory itself is at fault it goes
+    whole, the others have to be put back, and the Discord client secret and bot token rotated at Discord. The three
+    run scripts and the server say the same."""
+
+    #: the sentence of the directory that goes whole, and of the token file alone
+    DIRECTORY = ("the next start makes a new token and a new play_key. It also holds the Discord secrets "
+                 "(discord_client_secret, discord_bot_token) and the support persona: put those back (or give the "
+                 "Discord secrets in the environment) before starting with the play API, and rotate the Discord "
+                 "client secret and bot token at Discord if others could read them")
+    TOKEN = ("the rest of the secrets directory (play_key, the Discord secrets, the support persona) is not exposed "
+             "and stays")
+
+    def test_the_run_scripts_say_what_else_the_secrets_directory_holds(self):
+        for name in ("run_linux.sh", "run_mac.sh", "run_windows.ps1"):
+            with self.subTest(script=name):
+                text = (SERVER / name).read_text(encoding="utf-8")
+                for sentence in (self.DIRECTORY, self.TOKEN):
+                    self.assertIn(sentence, text)
+
+    def test_the_server_says_the_same(self):
+        text = (SERVER / "seed-server" / "src" / "theseed_server" / "token.py").read_text(encoding="utf-8")
+        joined = re.sub(r'"\s*\n\s*"', "", text)              # (adjacent string literals, as one says them)
+        for sentence in (self.DIRECTORY, self.TOKEN):
+            self.assertIn(sentence, joined)
+
+
+# --------------------------------------------------------------------------- what the bundle's own files say
 
 class BundleFiles(unittest.TestCase):
     """compose.yaml and the Dockerfile read as the files they are: what the container may hold and use, and how its

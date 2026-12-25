@@ -181,7 +181,7 @@ class TokenTests(Running):
         theseed.fs says it refused."""
         for where, says, never in (("", "the data directory itself is not private", "remove the secrets directory"),
                                    ("secrets", "remove the secrets directory", "the data directory itself"),
-                                   ("secrets/token", "remove the secrets directory", "the data directory itself")):
+                                   ("secrets/token", "remove that token file", "remove the secrets directory")):
             with self.subTest(where=where or "the data directory"):
                 with self.assertRaises(tokens.TokenError) as caught:
                     tokens.load_or_create(self.Refusing(where))
@@ -311,9 +311,11 @@ class TokenTests(Running):
     @unittest.skipIf(WINDOWS, "POSIX modes (the Windows access-list test is below)")
     def test_a_token_that_is_not_private_is_never_offered_back_and_the_way_out_makes_a_new_one(self):
         """A token others could read or replace is no secret any more: the start stops saying it must never be used
-        again, without offering to make it private and keep it, and what it says to do (remove the secrets directory)
-        makes a new token on the next start, also when it is the directory that others could get into: there, removing
-        the token alone would leave the start stopping on the directory."""
+        again, without offering to make it private and keep it, and what it says to do makes a new token on the next
+        start: the token file alone when it is the token that is not private (the rest of the secrets directory, which
+        holds play_key and, with the play API, the Discord secrets and the support persona, stays), the secrets
+        directory when it is the directory that others could get into (removing the token alone would leave the start
+        stopping on the directory), there also saying to put the others back and to rotate the Discord secrets."""
         for name, mode in (("secrets/token", 0o644), ("secrets", 0o755)):
             with self.subTest(open=name, mode=oct(mode)):
                 data = self.base / name.replace("/", "-")
@@ -326,21 +328,32 @@ class TokenTests(Running):
                     return made
                 self.assertTrue(again())
                 old = (data / "secrets" / "token").read_text(encoding="ascii")
+                (data / "secrets" / "play_key").write_bytes(b"k" * 43)     # (a file of the play API's beside it)
                 (data / name).chmod(mode)
                 with self.assertRaises(tokens.TokenError) as caught:
                     again()
                 message = str(caught.exception)
                 self.assertIn("must never be used again", message)
-                self.assertIn("remove the secrets directory", message)
                 self.assertNotIn("yours alone", message)
                 self.assertNotIn(old, message)
                 if name == "secrets":
+                    self.assertIn("remove the secrets directory", message)
+                    self.assertIn("play_key", message)
+                    self.assertIn("rotate the Discord client secret and bot token", message)
                     (data / "secrets" / "token").unlink()
                     with self.assertRaises(tokens.TokenError):              # the token alone: still stopped
                         again()
-                shutil.rmtree(data / "secrets")
-                self.assertTrue(again())
-                self.assertNotEqual((data / "secrets" / "token").read_text(encoding="ascii"), old)
+                    shutil.rmtree(data / "secrets")
+                    self.assertTrue(again())
+                    self.assertNotEqual((data / "secrets" / "token").read_text(encoding="ascii"), old)
+                else:
+                    self.assertIn("remove that token file", message)
+                    self.assertNotIn("rotate the Discord", message)
+                    (data / "secrets" / "token").unlink()                   # the token file alone: enough
+                    self.assertTrue(again())
+                    self.assertEqual((data / "secrets" / "play_key").read_bytes(), b"k" * 43)
+                    self.assertNotEqual((data / "secrets" / "token").read_text(encoding="ascii"), old)
+                    self.assertFalse(again())                               # (the next start reads the new one back)
 
     @unittest.skipUnless(WINDOWS, "a Windows access list")
     def test_a_token_whose_access_list_lets_others_in_is_refused(self):
@@ -357,7 +370,7 @@ class TokenTests(Running):
                         start(Settings(root=EXAMPLE, data=self.base / "data", checkout=REPO, port=0).check(), log=io.StringIO())
                     self.assertIn("private", str(caught.exception))
                     self.assertIn("must never be used again", str(caught.exception))
-                    self.assertIn("remove the secrets directory", str(caught.exception))
+                    self.assertIn("remove that token file", str(caught.exception))
                 finally:
                     subprocess.run(["icacls", str(token_file), "/remove:g", grant.split(":")[0]], capture_output=True,
                                    check=True)

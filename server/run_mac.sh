@@ -19,10 +19,11 @@
 # is, its device and inode checked, and only while its name still leads to it (a link or another directory put in its
 # place meanwhile is neither changed nor started, and is reported). DATA/secrets must be a directory and its token a
 # regular file, neither a link: anything else there (a link to anywhere, a FIFO, a device, a directory) is refused
-# with the command that deletes DATA/secrets before anything about them is looked at, --protect-data included. On
+# with the command that deletes it (DATA/secrets, or the token alone when that is what is odd) before anything about
+# them is looked at, --protect-data included. On
 # macOS an access control list on DATA, which the mode does not show, is refused as well, and --protect-data removes
 # it (chmod -N) with the same care; one on DATA/secrets or its token is never repaired, --protect-data included: it is
-# refused with the command that deletes DATA/secrets. The image is built from this checkout when it is not there yet
+# refused with the command that deletes it. The image is built from this checkout when it is not there yet
 # (SEED_IMAGE names it; the tag is the version: an update to another version is built, one that is there is not built
 # again), the container runs as you (so the token is yours to read), or as SEED_UID:SEED_GID when they
 # are given, and never as root: run as root, the script needs SEED_UID and SEED_GID, neither 0 (each 1 to 2147483647
@@ -433,9 +434,22 @@ else
 fi
 # The secrets directory and its token are looked at as themselves, before anything else about them: one that is a link
 # (to anywhere), or no directory, no regular file (a FIFO, a device, a directory), is never followed, opened, judged or
-# repaired, --protect-data included: what a link leads to may be anything of this host. It is refused with the command
-# that deletes the secrets directory; the next start makes a new token, yours alone.
+# repaired, --protect-data included: what a link leads to may be anything of this host. The one that is odd is refused
+# with the command that deletes it, the token file alone when it is the token that is odd; the next start makes a new
+# token, yours alone.
 secrets="$SEED_DATA/secrets"
+# What the token is not alone in the secrets directory since 0.2.0: play_key, and with the play API discord_client_secret,
+# discord_bot_token and the support persona. say_token_removed PATH is printed when the token file alone is what must go
+# (the rest stays); say_secrets_removed PATH when the directory itself must go (the others go with it: put them back, and
+# rotate the Discord secrets, for others may have read them).
+say_token_removed() {
+    printf 'Delete the token file with this command; a new token, yours alone, is made on the next start, and the rest of the secrets directory (play_key, the Discord secrets, the support persona) is not exposed and stays:\n  rm -rf %s\n' \
+        "$(quote "$1")"
+}
+say_secrets_removed() {
+    printf 'Delete the secrets directory with this command; the next start makes a new token and a new play_key. It also holds the Discord secrets (discord_client_secret, discord_bot_token) and the support persona: put those back (or give the Discord secrets in the environment) before starting with the play API, and rotate the Discord client secret and bot token at Discord if others could read them:\n  rm -rf %s\n' \
+        "$(quote "$1")"
+}
 odd=
 if [ -L "$secrets" ] || { [ -e "$secrets" ] && [ ! -d "$secrets" ]; }; then
     odd="$secrets is not a directory of its own (it is a link, or no directory at all)"
@@ -444,19 +458,25 @@ elif [ -L "$secrets/token" ] || { [ -e "$secrets/token" ] && [ ! -f "$secrets/to
 fi
 if [ -n "$odd" ]; then
     printf '%s: %s: what it leads to or holds is neither looked at nor used; nothing was started.\n' "$NAME" "$odd" >&2
-    printf 'Delete the secrets directory with this command; a new token, yours alone, is made on the next start:\n  rm -rf %s\n' \
-        "$(quote "$secrets")" >&2
+    if [ -L "$secrets" ] || { [ -e "$secrets" ] && [ ! -d "$secrets" ]; }; then
+        say_secrets_removed "$secrets" >&2
+    else
+        say_token_removed "$secrets/token" >&2
+    fi
     exit 2
 fi
 # A secrets directory or token that an access control list may open to others is never repaired, --protect-data
-# included: the token there may be known to them already. It is refused with the command that deletes the secrets
-# directory; the next start makes a new token, yours alone.
+# included: the token there may be known to them already. It is refused with the command that deletes it.
 for path in "$secrets" "$secrets/token"; do
     if [ -e "$path" ] && has_acl "$path"; then
         printf '%s: %s has an access control list that may let others read or change it, so the token may be known to them already; nothing was started.\n' \
             "$NAME" "$path" >&2
-        printf 'A secrets directory or token that lets others in is never repaired or used again, --protect-data included. Delete the secrets directory with this command; a new token, yours alone, is made on the next start:\n  rm -rf %s\n' \
-            "$(quote "$SEED_DATA/secrets")" >&2
+        printf 'A secrets directory or token that lets others in is never repaired or used again, --protect-data included.\n' >&2
+        if [ "$path" = "$secrets" ]; then
+            say_secrets_removed "$path" >&2
+        else
+            say_token_removed "$path" >&2
+        fi
         exit 2
     fi
 done
@@ -629,7 +649,7 @@ case $got in
     token:*)
         got=${got#token:}
         if ! is_token "$got"; then
-            printf '%s: %s holds no usable token (the token alone: 32 to 256 of A-Z, a-z, 0-9, _ and -, with nothing around it, not even a line end), so nothing of it is shown: remove it, then stop the server (%s down) and start it again, and it makes a new one\n' \
+            printf '%s: %s holds no usable token (the token alone: 32 to 256 of A-Z, a-z, 0-9, _ and -, with nothing around it, not even a line end), so nothing of it is shown: remove the token file (the rest of the secrets directory stays), then stop the server (%s down) and start it again, and it makes a new one\n' \
                 "$NAME" "$token" "$NAME" >&2
             exit 1
         fi
@@ -640,15 +660,18 @@ case $got in
     unreadable)
         echo "the token is there but belongs to the container's user; read it as that user or with sudo" >&2 ;;
     odd-secrets)
-        printf '%s: %s is not a directory of its own (it is a link, or no directory at all), so nothing of it is read or shown: remove it, then stop the server (%s down) and start it again, and it makes a new token\n' \
+        printf '%s: %s is not a directory of its own (it is a link, or no directory at all), so nothing of it is read or shown: stop the server (%s down) first.\n' \
             "$NAME" "$secrets" "$NAME" >&2
+        say_secrets_removed "$secrets" >&2
         exit 1 ;;
     odd)
-        printf '%s: %s is not a file of its own (it is a link, a FIFO, a device or a directory), so nothing of it is read or shown: remove it, then stop the server (%s down) and start it again, and it makes a new one\n' \
+        printf '%s: %s is not a file of its own (it is a link, a FIFO, a device or a directory), so nothing of it is read or shown: stop the server (%s down) first.\n' \
             "$NAME" "$token" "$NAME" >&2
+        say_token_removed "$token" >&2
         exit 1 ;;
     *)
-        printf '%s: %s or the token in it changed while the token was read (it is not what was looked at), so nothing of it is read or shown: remove the secrets directory, then stop the server (%s down) and start it again, and it makes a new token\n' \
+        printf '%s: %s or the token in it changed while the token was read (it is not what was looked at), so nothing of it is read or shown: stop the server (%s down) first.\n' \
             "$NAME" "$secrets" "$NAME" >&2
+        say_secrets_removed "$secrets" >&2
         exit 1 ;;
 esac
