@@ -70,7 +70,15 @@ export function startShell(list, { unread = false, readList = null, page = windo
   // A sign-in in this page's own place that came to nothing ends here as well: why is said once, and is no part of the
   // address, which the server knows letter by letter (return_paths)
   const failed = url.searchParams.get('login_error');
-  if (failed !== null) { url.search = url.search.replace(/[?&]login_error=[^&]*$/, ''); try { window.history.replaceState(null, '', url.pathname + url.search + url.hash); } catch { /* it stays to be seen */ } }
+  if (failed !== null) {
+    const kept = url.search.replace(/^\?/, '').split('&').filter((part) => {
+      let key = part.split('=', 1)[0];
+      try { key = decodeURIComponent(key.replace(/\+/g, ' ')); } catch { /* as written */ }
+      return key !== 'login_error';
+    }).join('&');
+    url.search = kept ? `?${kept}` : '';
+    try { window.history.replaceState(null, '', url.pathname + url.search + url.hash); } catch { /* it stays to be seen */ }
+  }
   let scene = null;
   let bad = unread ? 'unread' : null;
   if (!bad) try { scene = readScene(list, url.searchParams.get('scene'), page); } catch (err) {

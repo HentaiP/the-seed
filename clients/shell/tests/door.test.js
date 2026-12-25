@@ -90,6 +90,14 @@ test('a sign-in in the page\'s own place that came to nothing: why is said once,
     assert.equal(new URL(p.went[0], 'http://x').searchParams.get('return_to'), `/clients/shell/${query}`);
     p.shell.dispose();
   }
+  // Wherever the parameter came: it goes, and everything else stays as it was written
+  for (const [page, left] of [['?login_error=denied&scene=one&v=a~b', '?scene=one&v=a~b'],
+    ['?scene=one&login_error=denied&v=~day&seed=1', '?scene=one&v=~day&seed=1'],
+    ['?login_error=denied', '']]) {
+    const p = await open({ who: null, scenes: HERE, popup: false, page: `http://127.0.0.1:8790/clients/shell/${page}` });
+    assert.equal(p.window.location.href, `http://127.0.0.1:8790/clients/shell/${left}`);
+    p.shell.dispose();
+  }
   const plain = await open({ who: null, scenes: HERE });
   assert.doesNotMatch(plain.told.join(), /登入/);
 });
