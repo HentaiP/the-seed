@@ -235,7 +235,7 @@ flag_rules:
   前置條件同時含互斥對兩端的旗標或 NPC，現行 SDK 就是錯誤，本 RFC 維持（§2.5）；只有經過 `scope: world` 旗標的依賴不再展開，現有世界包沒有 `scope: world`，不受影響。主週期長度一致只要求宣告了 `shared_flags` 的世界包，舊世界包不受影響。
 - **舊 SDK 讀新世界包**：不相容。現行 `MANIFEST_SPEC` 嚴格拒絕未知鍵，含 `shared_flags` 的 `world-pack.yaml` 會被舊版 SDK 拒絕；含 `<zone_id>/<flag>` 的 `requires_flags`、`excludes_flags`、`appears_when` 也不是舊版接受的旗標名稱。使用本 RFC 欄位的世界包，需要支援本 RFC 的 SDK 版本。
 - **存檔**：SDK 同時讀得懂 v1 與 v2。讀到 v1（`world.json`）時，在記憶體裡包成只有一個區域的 v2：`zones.<zone_id>` 放原內容（快照沒有 `zone_id` 時鍵是 `""`，§2.6），共用清單依 §2.6 計算（通常是空的）。第一次寫回時才存成 v2，依序為：
-  1. 把 `world.json` 的原內容寫成 `world.v1.json`。已經有一份內容不同的 `world.v1.json` 時不覆寫它，改寫成 `world.v1.<內容 SHA-256 的前 12 碼>.json`。
+  1. 把 `world.json` 的原內容寫成 `world.v1.json`。已經有一份內容不同的 `world.v1.json` 時不覆寫它，改寫成 `world.v1.<內容 SHA-256 的前 12 碼>.json`；這個名字也被別的內容占用就加上編號（`.2` 到 `.9`），都占用時不寫入。
   2. 寫區域檔。
   3. 寫 `index.json`，這一步是提交。
   4. 刪除 `world.json`。刪不掉就留到下一次寫入再刪；內容和備份不同的 `world.json` 不刪。

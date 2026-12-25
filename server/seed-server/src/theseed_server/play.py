@@ -427,6 +427,14 @@ def _write_whole(fd: int, data: bytes) -> None:
         data = data[written:]
 
 
+def _way_to(place: str) -> list[str]:
+    """`place` and every directory above it."""
+    way = [place]
+    while (above := os.path.dirname(way[-1])) != way[-1]:
+        way.append(above)
+    return way
+
+
 def _open_outside(path: str, flags: int) -> int:
     """`play.erasure_log`, or a file beside it, opened: a file of its own, and nothing else. No link is followed (it could lead
     into <data>, or to a file of somebody's), a FIFO is not waited for, and a file with another name is not taken: what is
@@ -981,6 +989,7 @@ class PlayService:
         if self.cfg.erasure_log is None:
             return
         self._need_the_erasure_log()
+        self._need_it_to_be_ours()
         self._say_who_may_read_the_log()
         outside = self._outside_generation()
         try:
@@ -1004,13 +1013,9 @@ class PlayService:
         probe, binary = f"{log}.{secrets.token_hex(8)}.probe", getattr(os, "O_BINARY", 0)
         try:
             try:
-                fd = _open_outside(log, os.O_WRONLY | os.O_APPEND)
-                try:
-                    held = os.fstat(fd)
-                finally:
-                    os.close(fd)
+                os.close(_open_outside(log, os.O_WRONLY | os.O_APPEND))
             except FileNotFoundError:             # none yet, or no directory: the next line tells
-                held = None
+                pass
             made = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL | binary, 0o600)
             try:
                 os.close(made)
@@ -1022,21 +1027,40 @@ class PlayService:
             raise StoreError(f"play.erasure_log is set, and its directory {os.path.dirname(log)} {why}: deletions, resets and "
                              "consents withdrawn could not be noted. In a container it is the directory SEED_ERASURE "
                              "mounts, given at every start (server/README.md). Nothing was changed") from None
-        if os.name != "posix":                    # (the run script looks at the access list there)
-            return
-        place = os.stat(os.path.dirname(log) or ".")
-        for what, info in (("directory", place), ("log", held)):
-            if info is not None and info.st_mode & 0o022:
-                raise StoreError(f"play.erasure_log: its {what} is one others may change (mode {stat.S_IMODE(info.st_mode):04o}), and "
-                                 "whoever writes there can have a restore delete what players did. See that nobody else wrote "
-                                 "there, make it the server's alone (chmod 700 for the directory, 600 for the log) and start "
-                                 "again. Nothing was changed")
+
+    def _need_it_to_be_ours(self) -> None:
+        """(the same) StoreError when somebody else may change the log or what is beside it."""
+        if found := self._open_to_others(0o022):
+            raise StoreError(f"play.erasure_log: its {found[0]} is one others may change (mode {found[1]:04o}), and whoever writes "
+                             "there can have a restore delete what players did. See that nobody else wrote there, make it the "
+                             "server's alone (chmod 700 for the directory, 600 for the files) and start again. Nothing was "
+                             "changed")
+
+    def _open_to_others(self, bits: int) -> tuple[str, int] | None:
+        """What of `play.erasure_log` others can get to and have one of the permissions `bits` on, and its mode: the directory
+        (to change what is in it), the log or the number beside it. None when nobody else can: a mode says nothing below a
+        directory they cannot enter. Not asked on Windows, where access lists say it, nor in a container whose run script
+        looked at the host's directory (`SEED_ERASURE_CHECKED`, compose.erasure.yaml)."""
+        if os.name != "posix" or os.environ.get("SEED_ERASURE_CHECKED") == "1":
+            return None
+        log = self.cfg.erasure_log
+        place = os.path.realpath(os.path.dirname(log) or ".")
+        for path in _way_to(place):
+            with contextlib.suppress(OSError):
+                if not os.stat(path).st_mode & 0o011:
+                    return None
+        for what, path in (("directory", place), ("log", log), ("number beside it", log + ".generation")):
+            with contextlib.suppress(FileNotFoundError):
+                mode = stat.S_IMODE(os.stat(path).st_mode)
+                if mode & bits & (0o777 if what != "directory" else 0o022):        # (that they see its names tells nothing)
+                    return what, mode
+        return None
 
     def _say_who_may_read_the_log(self) -> None:
         """A log one of these versions made is nobody else's to read; one put there by hand may be."""
         with contextlib.suppress(OSError):
-            log = self.cfg.erasure_log
-            if os.name == "posix" and os.stat(log).st_mode & 0o044 and os.stat(os.path.dirname(log)).st_mode & 0o011:
+            found = self._open_to_others(0o044)
+            if found is not None and found[0] == "log":
                 self.log("others may read play.erasure_log, which says who had what deleted and when: make its directory the "
                          "server's alone (chmod 700)")
 

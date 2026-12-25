@@ -6,8 +6,13 @@
 # exactly what compose.yaml alone makes. server.json then names a file in it: "erasure_log": "/erasure/erasure.log".
 #
 #   SEED_ERASURE  the erasure log's directory -> /erasure  (writable; outside the data directory and its backups)
+#
+# SEED_ERASURE_CHECKED tells the server that who else may use that directory was looked at on the host. It goes by no mode
+# it sees in here then: Docker Desktop may show a directory that is yours alone as everybody's.
 services:
   seed-server:
+    environment:
+      SEED_ERASURE_CHECKED: "1"
     volumes:
       - type: bind
         source: ${SEED_ERASURE:?set SEED_ERASURE to the absolute path of the erasure log's directory}

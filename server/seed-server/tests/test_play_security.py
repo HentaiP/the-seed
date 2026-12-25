@@ -1137,22 +1137,38 @@ class GenerationTests(SecurityCase):
 
     @unittest.skipUnless(os.name == "posix", "modes are POSIX")
     def test_a_log_others_may_write_stops_the_start_and_one_they_may_read_is_said(self):
-        """Whoever writes there could have a restore delete what players did."""
+        """Whoever writes there could have a restore delete what players did. What nobody else can reach is not asked of: a mode
+        says nothing below a directory they cannot enter, nor where the run script judged the host's directory (a mount of
+        Docker Desktop may show every mode as 0777)."""
         from theseed_server.play_store import StoreError
         self.start()
         self.service._note_erasure("p_x", "delete")
         self.stopper()
-        log = self.outside / "erasures.jsonl"
-        for path, mode in ((self.outside, 0o770), (self.outside, 0o1777), (log, 0o620), (log, 0o602)):
-            with self.subTest(path=path.name, mode=oct(mode)):
-                was = path.stat().st_mode & 0o7777
+        log, number = self.outside / "erasures.jsonl", self.outside / "erasures.jsonl.generation"
+
+        def modes(base, outside, held, beside):
+            for path, mode in ((self.base, base), (self.outside, outside), (log, held), (number, beside)):
                 path.chmod(mode)
-                with self.assertRaisesRegex(StoreError, "others may change.*Nothing was changed"):
+        self.addCleanup(self.base.chmod, 0o700)
+        way = play_module._way_to(os.path.realpath(self.outside))
+        self.assertEqual((way[:2], way[-1]), ([os.path.realpath(self.outside), os.path.realpath(self.base)], "/"))
+        cut = mock.patch.object(play_module, "_way_to", lambda place: way[:2])     # (what lies above the test's own may be closed)
+        cut.start()
+        self.addCleanup(cut.stop)
+        refused = (("directory", 0o755, 0o770, 0o600, 0o600), ("directory", 0o755, 0o1777, 0o600, 0o600), ("log", 0o755, 0o755, 0o620, 0o600),
+                   ("log", 0o755, 0o711, 0o602, 0o600), ("number beside it", 0o755, 0o755, 0o600, 0o666))
+        for what, *given in refused:
+            with self.subTest(what, modes=[oct(m) for m in given]):
+                modes(*given)
+                with self.assertRaisesRegex(StoreError, f"its {what} is one others may change.*Nothing was changed"):
                     self.start()
-                path.chmod(was)
-        for path, mode, said in ((self.outside, 0o755, 0), (self.outside, 0o700, 0), (log, 0o644, 0), (self.outside, 0o755, 1)):
-            with self.subTest(path=path.name, mode=oct(mode)):
-                path.chmod(mode)
+                with mock.patch.dict(os.environ, {"SEED_ERASURE_CHECKED": "1"}):
+                    self.start()
+                self.stopper()
+        for said, *given in ((0, 0o755, 0o700, 0o660, 0o660), (0, 0o700, 0o777, 0o666, 0o666), (0, 0o755, 0o755, 0o600, 0o644), (0, 0o755, 0o700, 0o644, 0o600),
+                             (1, 0o755, 0o755, 0o644, 0o600)):
+            with self.subTest(said=said, modes=[oct(m) for m in given]):
+                modes(*given)
                 self.start()
                 self.assertEqual(self.log.getvalue().count("others may read play.erasure_log"), said)
                 self.stopper()

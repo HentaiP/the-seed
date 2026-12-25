@@ -2189,6 +2189,7 @@ class BundleFiles(unittest.TestCase):
         extra = yaml.safe_load(ERASURE_COMPOSE.read_text(encoding="utf-8"))
         self.assertEqual(list(extra), ["services"])
         self.assertEqual(list(extra["services"]), ["seed-server"])
+        self.assertEqual(extra["services"]["seed-server"].pop("environment"), {"SEED_ERASURE_CHECKED": "1"})     # (the run script did)
         self.assertEqual(list(extra["services"]["seed-server"]), ["volumes"])
         [mount] = extra["services"]["seed-server"]["volumes"]
         self.assertEqual((mount["type"], mount["target"], mount["bind"]), ("bind", "/erasure", {"create_host_path": False}))
