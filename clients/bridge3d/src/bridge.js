@@ -184,8 +184,9 @@ export function createBridge({
   /** Take a `/me`. False when it is of another view: then this connection is over and a new one is being made. */
   function takeMe(c, me) {
     if (!isSameView(c.session, me)) { if (isSamePlayer(c.session, me)) changedView(); else changedPlayer(); return false; }
-    // An answer that left before a newer turn or move is older: the newer state stays (state_version, §2.4)
-    if (me.state_version < c.me?.state_version) return true;
+    // An answer that left before a newer turn or move is older: the newer state stays (state_version, §2.4). Without a
+    // view a lower number may be another character's (as in the text client).
+    if (typeof c.session?.view === 'string' && me.state_version < c.me?.state_version) return true;
     const moved = c.me?.location?.zone !== me.location?.zone;
     c.me = me;
     c.memory.character = true;
@@ -203,7 +204,7 @@ export function createBridge({
 
   /** The session the server just gave: the same view's goes on with the new CSRF value, another's starts anew. */
   function takeSession(session) {
-    if (memory?.until < now()) { memory = null; emit('identity', { reason: 'expired' }); }           // kept too long while the page was left
+    if (typeof memory?.until === 'number' && memory.until < now()) { memory = null; emit('identity', { reason: 'expired' }); }   // kept too long while the page was left
     if (memory && !isSamePlayer(memory.session, session)) changedPlayer();
     else if (memory?.character && isRemade(memory.session, session)) changedPlayer('character_remade');
     else if (conn && !isSameSession(conn.session, session)) changedView();

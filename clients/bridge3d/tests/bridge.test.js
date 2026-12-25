@@ -813,6 +813,26 @@ test('signed in again, and the character made anew after that: it is another cha
   assert.equal(w.of('identity').at(-1).reason, 'character_remade');
 });
 
+test('kept turns with no time limit (until null) are not taken for expired; one with a time before now is', async () => {
+  for (const [until, expired] of [[null, false], [1, true]]) {
+    const api = playApi({ ids: true });
+    api.signIn('p_a');
+    const w = page({ api, who: null, recall: { player: 'p_a', unsettled: [], open: [], until } });
+    await w.bridge.connect(); await settle();
+    assert.equal(w.of('identity').some((e) => e.reason === 'expired'), expired, String(until));
+  }
+});
+
+test('a server without a view: a character made anew by a reset is taken though its state_version is lower', async () => {
+  const w = page(older());
+  await w.bridge.connect();
+  assert.equal(w.bridge.state.stateVersion, 3);
+  w.api.reset('p_a');                                          // its state_version begins again at 0
+  await w.bridge.connect(); await settle();
+  assert.equal(w.bridge.state.status, Status.READY);
+  assert.equal(w.bridge.state.stateVersion, 0);
+});
+
 test('found to be offline while a send waits for a look: it is not sent, and keeps its id for when the server is back', async () => {
   const w = page({ offlineAfter: 1, retryDelays: [59000] });
   await w.bridge.connect();
