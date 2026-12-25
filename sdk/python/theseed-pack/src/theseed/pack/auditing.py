@@ -302,10 +302,11 @@ def _run_audit_report(root: Path, pack: PackRoot, strict: bool, max_zones: int |
     if stopped_after is None:
         across: list[str] = []
         public: list[str] = []
+        together: list[str] = []                   # what is wrong only where every zone is one world
         unfinished = [f"zones/{zone.zone_dir.name}: {note}" if hasattr(zone, "zone_dir") else note
                       for zone in loaded for note in zone.unfinished]
         shared_issues = cross_pack_validate(loaded, limits, across, lambda pack_root: _below(root, pack_root), public,
-                                            public if serving else None, unfinished, None if serving else public)
+                                            public if serving else None, unfinished, None if serving else together)
         if not serving:                            # (a server plays the pack loaded whole: nothing of this is true there)
             public += titles_too_soon(loaded, limits)
         if shared_issues:
@@ -330,6 +331,12 @@ def _run_audit_report(root: Path, pack: PackRoot, strict: bool, max_zones: int |
             warned += len(across)
             out.add("## ⚠ prerequisites across zones")
             for note in across:
+                out.add(f"- warning: {safe_line(note)}")
+            out.add("")
+        if together:
+            warned += len(together)
+            out.add("## ⚠ played as one shared world")
+            for note in together:
                 out.add(f"- warning: {safe_line(note)}")
             out.add("")
         if public:

@@ -261,6 +261,10 @@ class AloneTests(SeamCase):
         alone = run_audit_report(self.pack, strict=True)
         self.assertEqual(alone.failed, 0, alone.text)
         self.assertRegex(alone.text, r"- warning: .*x_told.*in a shared world, where every zone counts, it never can")
+        block = alone.text.split("## ⚠ played as one shared world\n")[1].split("\n\n")[0].splitlines()
+        self.assertTrue(all("in a shared world, where every zone counts, it never can" in line for line in block), block)
+        self.assertNotIn("it never can", alone.text.partition("## ⚠ names of NPCs")[2])
+        self.assertEqual(alone.warnings, alone.text.count("- warning: "))
 
 
 class PreviewTests(SeamCase):
