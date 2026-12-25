@@ -220,7 +220,8 @@ def main(argv: list[str] | None = None, *, get=fetch, now=time.time) -> int:
     be done."""
     parser = argparse.ArgumentParser(prog="seed-gm-prices", description="Look up OpenRouter's public prices and add those "
                                      "that changed to the GM console's price list. Needs no key.")
-    parser.add_argument("--file", type=Path, required=True, help="the price list (`prices` of the console's configuration)")
+    parser.add_argument("--file", type=Path, action="append", default=[], required=True,
+                        help="the price list (`prices` of the console's configuration); given once")
     parser.add_argument("--map", action="append", default=[], metavar="MODEL=ID",
                         help="the OpenRouter id of a model of the server's models file (looked up from then on, whether there "
                              "is a price of it today or not)")
@@ -230,6 +231,9 @@ def main(argv: list[str] | None = None, *, get=fetch, now=time.time) -> int:
     parser.add_argument("--retire", action="append", default=[], metavar="MODEL",
                         help="no longer look this model up; what it was used for keeps its prices (--map takes it up again)")
     args = parser.parse_args(argv)
+    if len(args.file) != 1:                     # (the unit names the list; a second --file would point elsewhere)
+        print("seed-gm-prices: --file is given once: the price list is not an argument's to change", file=sys.stderr)
+        return 2
     mapped = {}
     for one in args.map:
         model, _, ident = one.partition("=")
@@ -237,7 +241,7 @@ def main(argv: list[str] | None = None, *, get=fetch, now=time.time) -> int:
             print("seed-gm-prices: --map is MODEL=vendor/name", file=sys.stderr)
             return 2
         mapped[model] = ident
-    path = args.file.absolute()
+    path = args.file[0].absolute()
     try:
         with alone(path):
             try:

@@ -141,10 +141,43 @@ sudo cp server/gm-console/deploy/gm-prices.timer.example /etc/systemd/system/gm-
 sudo systemctl daemon-reload
 
 gm_prices() {      # 帶參數跑一次，印出它說了什麼；0 是成功，不是 0 就是失敗，或有價格沒查到
-  local id status
+  local id status args="" arg value model
+  # 參數會整行寫進 systemd 的 EnvironmentFile（會解讀引號與反斜線），ExecStart 再把 $GM_PRICES_ARGS 切成字：只收
+  # --map 模型=vendor/id、--from YYYY-MM-DD、--retire 模型三種，值只許英數與 . _ - / =；換行（能多寫出一行環境
+  # 變數）、空白、引號、反斜線、$、--file 及其他一律拒絕，什麼都不寫。
+  while [ "$#" -gt 0 ]; do
+    arg=$1; shift
+    case $arg in
+      --map)
+        [ "$#" -gt 0 ] || { echo "gm_prices: --map 後面要 模型=vendor/id" >&2; return 2; }
+        value=$1; shift
+        case $value in *=*) ;; *) echo "gm_prices: --map 只收 模型=vendor/id" >&2; return 2 ;; esac
+        model=${value%%=*}
+        case $model in ''|*[!A-Za-z0-9._-]*) echo "gm_prices: --map 的模型名稱只許英數與 . _ -" >&2; return 2 ;; esac
+        value=${value#*=}
+        case $value in */*) ;; *) echo "gm_prices: --map 的 id 只收 vendor/name" >&2; return 2 ;; esac
+        case ${value%%/*} in [a-z0-9]*) ;; *) echo "gm_prices: --map 的 id 只收 vendor/name" >&2; return 2 ;; esac
+        case ${value#*/} in [a-z0-9]*) ;; *) echo "gm_prices: --map 的 id 只收 vendor/name" >&2; return 2 ;; esac
+        case ${value#*/} in */*) echo "gm_prices: --map 的 id 只收 vendor/name" >&2; return 2 ;; esac
+        case $value in *[!a-z0-9._/-]*) echo "gm_prices: --map 的 id 只收 vendor/name" >&2; return 2 ;; esac
+        args="$args --map $model=$value" ;;
+      --from)
+        [ "$#" -gt 0 ] || { echo "gm_prices: --from 後面要 YYYY-MM-DD" >&2; return 2; }
+        value=$1; shift
+        case $value in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;; *) echo "gm_prices: --from 只收 YYYY-MM-DD" >&2; return 2 ;; esac
+        args="$args --from $value" ;;
+      --retire)
+        [ "$#" -gt 0 ] || { echo "gm_prices: --retire 後面要模型" >&2; return 2; }
+        value=$1; shift
+        case $value in ''|*[!A-Za-z0-9._-]*) echo "gm_prices: --retire 只收模型名稱（英數與 . _ -）" >&2; return 2 ;; esac
+        args="$args --retire $value" ;;
+      *)
+        echo "gm_prices: 不接受的參數：$arg（只收 --map、--from、--retire）" >&2; return 2 ;;
+    esac
+  done
   id=$(date +%s)_$$_$RANDOM                            # 每次都是自己的一個 unit、自己的參數檔
   sudo install -d -m 700 /run/gm-prices || return
-  if ! printf 'GM_PRICES_ARGS=%s\n' "$*" | sudo tee "/run/gm-prices/$id" >/dev/null; then
+  if ! printf 'GM_PRICES_ARGS=%s\n' "${args# }" | sudo tee "/run/gm-prices/$id" >/dev/null; then
     sudo rm -f "/run/gm-prices/$id"; return 1          # 只寫了一半的也不留
   fi
   sudo systemctl start "gm-prices@$id.service"; status=$?       # 會等它跑完；有價格沒查到時不是 0
@@ -165,6 +198,8 @@ gm_prices --map text-model-a=vendor-a/text-model-a-1214 \
 ```
 
 **手動執行也一律經過這個 unit**，不要直接以 `seed-prices` 執行程式：連不到後台、讀不到資料的限制是 unit 給的，光有專屬的使用者並沒有。參數放在 `/run/gm-prices/`（只有 root 進得去）裡每次各自的檔，每天的排程（`gm-prices@daily`）讀不到也刪不掉它，函式結束時一定刪除。兩次執行撞在一起時，後到的會等前一個寫完，再從它寫好的價目表接著做。
+
+函式只收 `--map`、`--from`、`--retire` 三種參數（值限英數與 `. _ - / =`）：它們會整行進 systemd 的 `EnvironmentFile`（systemd 會解讀引號與反斜線，換行能多寫出一行環境變數），`ExecStart` 再把 `$GM_PRICES_ARGS` 切成字，所以換行、空白、引號、反斜線、`$`、`--file` 及其他參數都直接拒絕、什麼都不寫。`--file` 只由 unit 自己指定，`seed-gm-prices` 也拒收第二個 `--file`（價格表只有那一個位置）。
 
 `seed-prices` 要讀得到後台的 venv 與這個 checkout（SDK 是可編輯安裝），上層目錄要讓它走得進去；`gm-console.json` 是 `0600`，它讀不到。
 

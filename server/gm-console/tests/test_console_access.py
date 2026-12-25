@@ -12,6 +12,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -363,6 +364,57 @@ class ConfinementTests(ConsoleCase):
         self.assertEqual(json.loads((deploy / "gm-console.example.json").read_text("utf-8"))["confinement"], "refuse")
 
 
+def environment_file(text: str) -> dict[str, str]:
+    """What systemd reads of an EnvironmentFile (measured on systemd 262): one `KEY=VALUE` a line, quotes around the
+    value and backslashes taken, no variable expansion; a line that is no such line is skipped."""
+    out = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line[0] in "#;" or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if not key or any(ch.isspace() for ch in key):
+            continue
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if not value.startswith("'"):
+            value = re.sub(r"\\(.)", r"\1", value)
+        out[key] = value
+    return out
+
+
+def exec_words(value: str) -> list[str]:
+    """What ExecStart makes of one `$WORD` from the environment (`$GM_PRICES_ARGS`): split at whitespace, quotes keep
+    their words together and are taken, backslashes are taken, nothing inside the value is expanded."""
+    words, word, quote, i = [], "", "", 0
+    while i < len(value):
+        ch = value[i]
+        if quote:
+            if ch == quote:
+                quote = ""
+            elif ch == "\\" and quote == '"' and i + 1 < len(value):
+                i += 1
+                word += value[i]
+            else:
+                word += ch
+        elif ch in " \t\n":
+            if word:
+                words.append(word)
+                word = ""
+        elif ch in "\"'":
+            quote = ch
+        elif ch == "\\" and i + 1 < len(value):
+            i += 1
+            word += value[i]
+        else:
+            word += ch
+        i += 1
+    if word:
+        words.append(word)
+    return words
+
+
 @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("bash"), "a function for the shell of a Linux host")
 class PriceFunctionTests(unittest.TestCase):
     """`gm_prices` as the README gives it, with stand-ins for what it runs as root."""
@@ -379,6 +431,37 @@ systemctl() {
 }
 """
 
+    #: arguments (each one word, as the operator typed it) that must not reach the EnvironmentFile: a newline writes a
+    #: line of its own (another variable for the unit), a space would be two words in ExecStart, quotes and a backslash
+    #: are read by systemd, and `--file` is the unit's own argument (a second one points the run at another list).
+    HOSTILE = (
+        ("--retire", "a\nLD_PRELOAD=/tmp/x.so"),
+        ("--retire", "a\n--file", "/tmp/other.json"),
+        ("--retire", "a b"),
+        ("--retire", "a'b"),
+        ("--retire", 'a"b'),
+        ("--retire", "a\\b"),
+        ("--retire", "$HOME"),
+        ("--retire", "a;b"),
+        ("--retire", "a%n"),
+        ("--retire", "a#b"),
+        ("--file", "/tmp/other.json"),
+        ("--file=/tmp/other.json",),
+        ("--map", "a=v/a", "--file", "/tmp/other.json"),
+        ("--map", "a=b/c d"),
+        ("--map", "a=b/c\n--file=/tmp/other.json"),
+        ("--map", "=v/a"),
+        ("--map", "a="),
+        ("--map", "a=b/c/d"),
+        ("--from", "2026-12-20\nSEED_INJECTED=1"),
+        ("--from", "2026-1-1"),
+        ("--retire",),
+        ("--map",),
+        ("--from",),
+        ("--", "--file", "/tmp/other.json"),
+        ("--retire", "a", "extra"),
+    )
+
     def setUp(self):
         self.base = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.base, True)
@@ -388,6 +471,12 @@ systemctl() {
 
     def call(self, *args: str, fail: int = 0, more: str = "") -> subprocess.CompletedProcess:
         script = f"{self.FAKES}{more}\n{self.function}\ngm_prices {' '.join(args)}"
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
+                              env={"PATH": "/usr/bin:/bin", "BASE": str(self.base), "FAIL": str(fail)})
+
+    def call_words(self, *args: str, fail: int = 0) -> subprocess.CompletedProcess:
+        """`gm_prices` given each argument as the shell hands words to it (quoted as a person would have quoted them)."""
+        script = f"{self.FAKES}\n{self.function}\ngm_prices {shlex.join(args)}"
         return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
                               env={"PATH": "/usr/bin:/bin", "BASE": str(self.base), "FAIL": str(fail)})
 
@@ -407,6 +496,66 @@ systemctl() {
             self.assertNotEqual(self.call("--retire a", more=tee).returncode, 0)
             self.assertFalse((self.base / "asked").exists())
             self.assertEqual(list(self.run_dir.iterdir()), [], tee)
+
+    def test_arguments_the_unit_could_not_take_as_words_are_refused_and_nothing_is_written(self):
+        """gm_prices writes its arguments as one line of a systemd EnvironmentFile (which reads quotes and backslashes,
+        and where a newline is a line of its own: another variable for the unit) and the unit splits them into words at
+        `$GM_PRICES_ARGS`. So only `--map MODEL=vendor/name`, `--from YYYY-MM-DD` and `--retire MODEL` go through, of
+        A-Z a-z 0-9 . _ - / =; everything else, `--file` among it, is refused before a file is made."""
+        for args in self.HOSTILE:
+            with self.subTest(args=args):
+                ran = self.call_words(*args)
+                self.assertEqual(ran.returncode, 2, ran.stderr)
+                self.assertIn("gm_prices:", ran.stderr)
+                self.assertFalse((self.base / "asked").exists(), args)
+                self.assertFalse((self.base / "given").exists(), args)
+                self.assertEqual(list(self.run_dir.iterdir()) if self.run_dir.exists() else [], [], args)
+
+    def test_the_accepted_arguments_are_the_words_of_the_unit(self):
+        ran = self.call_words("--map", "text-model-a=vendor-a/text-model-a-1214", "--from", "2026-12-20",
+                              "--retire", "old-model", "--map", "b=v/b")
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        line = "GM_PRICES_ARGS=--map text-model-a=vendor-a/text-model-a-1214 --from 2026-12-20 --retire old-model --map b=v/b\n"
+        self.assertEqual((self.base / "given").read_text("utf-8"), line)
+        self.assertEqual(exec_words(environment_file(line)["GM_PRICES_ARGS"]),
+                         ["--map", "text-model-a=vendor-a/text-model-a-1214", "--from", "2026-12-20",
+                          "--retire", "old-model", "--map", "b=v/b"])
+        self.assertEqual(list(self.run_dir.iterdir()), [])
+
+    def test_what_systemd_reads_of_an_environment_file(self):
+        """The two rules gm_prices guards against, as systemd reads them: a newline in the line writes a second
+        variable for the unit, and words are split at whitespace when `$GM_PRICES_ARGS` is expanded."""
+        self.assertEqual(environment_file("GM_PRICES_ARGS=--retire a\nLD_PRELOAD=/tmp/x.so\n"),
+                         {"GM_PRICES_ARGS": "--retire a", "LD_PRELOAD": "/tmp/x.so"})     # what the whitelist stops
+        self.assertEqual(exec_words("--retire a b"), ["--retire", "a", "b"])               # (a space: two arguments)
+        self.assertEqual(exec_words(environment_file(
+            "GM_PRICES_ARGS=--retire \"a b\" --map c=d/e\\ f --retire $HOME --retire \"q;r\"\n")["GM_PRICES_ARGS"]),
+            ["--retire", "a b", "--map", "c=d/e", "f", "--retire", "$HOME", "--retire", "q;r"])
+
+    @unittest.skipUnless(shutil.which("systemd-run"), "systemd-run is not installed here")
+    def test_systemd_itself_reads_the_file_and_splits_the_words_so(self):
+        """The same against a real systemd (its user manager, a temporary unit of its own, none installed or changed):
+        the unguarded line writes a second variable, and the accepted line gives the unit exactly the words given."""
+        run = ["systemd-run", "--user", "--wait", "--pipe", "-q"]
+        try:
+            probe = subprocess.run([*run, "/bin/true"], capture_output=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as failure:
+            self.skipTest(f"no user systemd manager here: {failure}")
+        if probe.returncode != 0:
+            self.skipTest("no user systemd manager here")
+        injected = self.base / "injected"
+        injected.write_text("GM_PRICES_ARGS=--retire a\nSEED_INJECTED=1\n", "utf-8")
+        got = subprocess.run([*run, f"--property=EnvironmentFile={injected}", sys.executable, "-c",
+                              "import os; print(os.environ.get('SEED_INJECTED'))"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(got.stdout.strip(), "1", got.stderr)             # the newline the whitelist refuses does this
+        ran = self.call_words("--map", "a=v/a", "--retire", "b")
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        accepted = self.base / "accepted"
+        accepted.write_text((self.base / "given").read_text("utf-8"), "utf-8")
+        got = subprocess.run([*run, f"--property=EnvironmentFile={accepted}", sys.executable, "-c",
+                              "import os, sys; print(sys.argv[1:], os.environ.get('SEED_INJECTED'))",
+                              "$GM_PRICES_ARGS"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(got.stdout.strip(), "['--map', 'a=v/a', '--retire', 'b'] None", got.stderr)
 
 
 class ConfigTests(unittest.TestCase):

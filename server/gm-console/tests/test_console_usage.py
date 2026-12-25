@@ -208,6 +208,19 @@ class UpdateTests(unittest.TestCase):
 
     MAPS = ("t=vendor/text", "e=vendor/embed", "d=vendor/decide")
 
+    def test_the_price_list_is_given_once(self):
+        """`--file` names the console's price list and is the unit's own argument: a second one (a way to point the run
+        at another file from the arguments) is refused before anything is read or written."""
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            code = up.main(["--file", str(self.file), "--file", str(self.file.with_name("other.json"))],
+                           get=self.get, now=lambda: utc("2026-12-22 12:00"))
+        self.assertEqual(code, 2)
+        self.assertIn("--file", err.getvalue())
+        self.assertEqual(self.asked, [])
+        self.assertFalse(self.file.exists())
+        self.assertFalse(self.file.with_name("other.json").exists())
+
     def test_the_first_time_and_a_day_when_nothing_changed(self):
         self.assertEqual(self.run_it(*self.MAPS)[0], 0)
         first = self.kept()
