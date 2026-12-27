@@ -260,6 +260,7 @@ drwx------ saves/one/memory/zones/zone-001/npc-mw-ferry-girl
 -rw------- saves/one/memory/zones/zone-001/npc-mw-ferry-girl/events.jsonl
 -rw------- saves/one/memory/zones/zone-001/npc-mw-ferry-girl/intents.jsonl
 -rw------- saves/one/memory/zones/zone-001/npc-mw-ferry-girl/next_id
+-rw------- saves/one/world.json
 drwx------ saves/one/zones
 -rw------- saves/one/zones/<32 hex digits>.json
 ```
@@ -391,7 +392,7 @@ by `start` or `resume` alone, and one whose memory stays on disk does not play b
 to the session that began or resumed it last: the one before plays, remembers and writes nothing more. `seed preview`
 reads with `lock_save=False` and makes no lock file, and what it resumed is never written. `current_zone` is the zone last played, and `seed play --save DIR` without a zone continues there. A
 v1 save is read as a one-zone v2 in memory (`shared_flags` empty; its zone key the snapshot's `zone_id`, `""` for a
-zone that states none) and written back as v2 on the first write, the v1 file renamed to `world.v1.json`; the resume
+zone that states none) and written back as v2 on the first write, the v1 file kept as `world.v1.json`; the resume
 recomputes the shared list from the pack like any other. A v2 `world.json` of the earlier single-file layout is read
 the same way and turned into the index and zone files on the first write, kept as `world.v2.json`.
 
