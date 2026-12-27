@@ -43,10 +43,11 @@ It exited 143. Started again on the same data directory: `seed-server: using the
 
 The configuration file takes only `host`, `port`, `max_body_bytes`, `max_concurrency`, `max_connections`,
 `request_timeout_seconds`, `read_timeout_seconds`, `max_sessions`, `session_idle_seconds`, `health_cache_seconds`,
-`health_timeout_seconds` and `allowed_origins`; options win over the file. Another key: `seed-server: cannot start:
+`health_timeout_seconds`, `allowed_origins` and `play` (an object: the play API's own settings, off unless its
+`enabled` is true; `server/README.md`); options win over the file. Another key: `seed-server: cannot start:
 unknown configuration key 'colour' (known: allowed_origins, health_cache_seconds, health_timeout_seconds, host,
-max_body_bytes, max_concurrency, max_connections, max_sessions, port, read_timeout_seconds, request_timeout_seconds,
-session_idle_seconds)`.
+max_body_bytes, max_concurrency, max_connections, max_sessions, play, port, read_timeout_seconds,
+request_timeout_seconds, session_idle_seconds)`.
 
 ## Routes
 
@@ -183,7 +184,7 @@ holds its concurrency slot until then; many timeouts at once make new requests g
 ## Docker
 
 The image (`server/Dockerfile`, built from the repository root) holds the server, the SDK packages it uses
-(`theseed-core`, `-fs`, `-pack`, `-nexus`, `-mcp`) and the templates and specs the tools serve, at
+(`theseed-core`, `-fs`, `-pack`, `-world`, `-llm`, `-memory`, `-session`, `-nexus`, `-mcp`) and the templates and specs the tools serve, at
 `/opt/the-seed/checkout`:
 
 - base `python:3.11-slim`, pinned by the digest of its multi-platform index; a multi-stage build that installs wheels
@@ -308,11 +309,19 @@ The directories can also come from `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` (
    showing it, `run_mac.sh` also refuses a data directory whose list has an allow entry (`ls -le`; deny entries alone,
    such as the `everyone deny delete` of a home folder's own folders, let no one in), with `chmod -N '<data>' && chmod
    700 '<data>'`, which `--protect-data` runs the same careful way; a `secrets` folder or token with such a list is
-   never repaired, only refused with `rm -rf '<data>/secrets'`. Before any list is looked at, the Linux and macOS
+   never repaired, only refused. Before any list is looked at, the Linux and macOS
    scripts require `secrets` to be a directory and its token a regular file, neither a link: a link (to anywhere, or
-   to nothing), a FIFO, a device or a directory there is refused with the same `rm -rf '<data>/secrets'`,
+   to nothing), a FIFO, a device or a directory there is refused too,
    `--protect-data` included, so what a link leads to is never judged, opened or repaired, and a FIFO is never
-   opened. On Linux an access control list can give others no
+   opened. Each is refused with the command that deletes the one that is wrong, and no more:
+   - the token alone: `rm -rf '<data>/secrets/token'`. The rest of the directory (`play_key`, the Discord secrets, the
+     support persona) was not exposed and stays; the next start makes a new token.
+   - the `secrets` directory itself: `rm -rf '<data>/secrets'`. The next start makes a new token and a new `play_key`.
+     The Discord secrets (`discord_client_secret`, `discord_bot_token`) and the support persona go with it: put them back
+     (or give the Discord secrets in the environment) before a start with the play API, and rotate the Discord client
+     secret and bot token at Discord if others could read them.
+
+   On Linux an access control list can give others no
    more than the mode's group letters show. On Windows (Docker Desktop, where a file the container writes takes the folder's access list),
    `run_windows.ps1` first refuses a Data folder, `secrets` folder or token that is a junction or a link (any reparse
    point, the data directory itself included: it could send the look, or the repair, anywhere; nothing it leads to is
