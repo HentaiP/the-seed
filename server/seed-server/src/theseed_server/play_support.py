@@ -22,6 +22,7 @@ import stat
 from theseed.llm import DECODE_ERRORS, TRANSPORT_ERRORS, judged
 
 from .play import SupportUnavailable, segments
+from .play_outside import OthersMayChange, way_in
 
 PERSONA_MAX_BYTES = 64 * 1024
 REPLY_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["reply"],
@@ -38,42 +39,36 @@ class PersonaError(ValueError):
     """The persona file cannot be used (the message says where and why, never what it holds)."""
 
 
-def _check_ancestors(path: str) -> None:
-    """(POSIX) Every directory above an absolute persona path is root's or the server user's, and none but its owner
-    may change what it holds, unless it is sticky (no one else may then rename or remove the server's entries): no
-    other user can swap a directory of the path for one of theirs."""
-    me = os.geteuid()
-    directory = os.path.dirname(path)
-    while True:
-        try:
-            info = os.stat(directory)
-        except OSError as failure:
-            raise PersonaError(f"play.support.persona_file: a directory above it cannot be read "
-                               f"({failure.strerror or 'error'})") from None
-        if info.st_uid not in (0, me) or (info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX):
-            raise PersonaError("play.support.persona_file: a directory above it may be changed by another user "
-                               "(keep it in directories only the server's user or root may write)")
-        parent = os.path.dirname(directory)
-        if parent == directory:
-            return
-        directory = parent
+def _directory_of(path: str) -> int:
+    """(POSIX) The directory of an absolute persona path, open: every directory on the way to it, itself too, is root's or the
+    server user's, and none but its owner may change what it holds, unless it is sticky (no one else may then rename or
+    remove the server's entries): no other user can swap a directory of the path for one of theirs (`way_in`)."""
+    try:
+        return way_in(os.path.dirname(path), whole=True)[0]
+    except OthersMayChange as found:
+        raise PersonaError(f"play.support.persona_file: on the way to it, {found.path} {found.why} (keep it in directories only "
+                           "the server's user or root may change)") from None
+    except OSError as failure:
+        raise PersonaError(f"play.support.persona_file: its directory cannot be reached ({failure.strerror or 'error'})") from None
 
 
 def load_persona(data, name: str) -> str:
     """The persona text: `name` relative to `<data>/secrets/` (read as privately as a secret), or, on POSIX, an
     absolute path to a regular file that only the server's user may read: owned by it, no group or other permission,
-    one link, no link as its last part, in directories no other user may change (`_check_ancestors`), opened without
+    one link, no link as its last part, in directories no other user may change (`_directory_of`), opened without
     waiting (a FIFO never holds the start). Elsewhere a persona is a file below `<data>/secrets/` alone (its privacy is
     checked there as a secret's)."""
     if os.path.isabs(name):
         if os.name != "posix":
             raise PersonaError("play.support.persona_file is a file name below <data>/secrets/ on this system (an "
                                "absolute path's privacy cannot be checked here)")
-        _check_ancestors(name)
+        directory = _directory_of(name)
         try:
-            fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            fd = os.open(os.path.basename(name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
         except OSError as failure:
             raise PersonaError(f"play.support.persona_file cannot be opened ({failure.strerror or 'error'})") from None
+        finally:
+            os.close(directory)
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode):

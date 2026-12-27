@@ -6,6 +6,8 @@ saying so, the withdrawals the erasure log keeps, and what the opening card show
 from __future__ import annotations
 
 import ast
+import contextlib
+import errno
 import io
 import itertools
 import json
@@ -29,7 +31,7 @@ sys.path.insert(0, str(HERE))
 import test_play  # noqa: E402
 from test_play import EchoSupport, PlayCase, header, plan, scene  # noqa: E402
 
-from theseed_server import play as play_module, play_http  # noqa: E402
+from theseed_server import play as play_module, play_http, play_outside  # noqa: E402
 from theseed.world import opening_text  # noqa: E402
 from theseed_server.play import OPENING_INTRO_CHARS, PlayError, PlayService  # noqa: E402
 from theseed_server.settings import PlayConsent, PlaySettings, RateLimits  # noqa: E402
@@ -1037,12 +1039,52 @@ class SignInOfOthersTests(SecurityCase):
 # --------------------------------------------------------------------------- m4: a backup put back without a word
 
 
+class StandIn:
+    """`os`, as one module has it, but for what is given."""
+
+    def __init__(self, **given):
+        self.__dict__.update(given)
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+
 class GenerationTests(SecurityCase):
     def setUp(self):
         super().setUp()
         self.outside = self.base / "outside"
         self.outside.mkdir()
         self.play_overrides = {"erasure_log": str(self.outside / "erasures.jsonl")}
+
+    def try_the_log(self):
+        """What a start does first with the log, alone."""
+        tried = SimpleNamespace(cfg=SimpleNamespace(erasure_log=str(self.outside / "erasures.jsonl")), outside=None)
+        try:
+            PlayService._need_the_erasure_log(tried)
+        finally:
+            if tried.outside is not None:
+                tried.outside.close()
+
+    def whose(self) -> dict:
+        """(POSIX) From now on whose a file is said to be, by its path as it is now: {path: uid}, to be filled. What lies above the
+        test's own directory is root's, and open to be gone through: it may be anything where the test runs."""
+        given: dict = {}
+        above = {(i.st_dev, i.st_ino) for i in map(os.stat, Path(os.path.realpath(self.base)).parents)}
+
+        def seen(info):
+            if (info.st_dev, info.st_ino) in above:
+                return os.stat_result((0o40755, *info[1:4], 0, *info[5:10]))
+            for path, uid in given.items():
+                with contextlib.suppress(OSError):
+                    it = os.stat(path, follow_symlinks=False)
+                    if (it.st_dev, it.st_ino) == (info.st_dev, info.st_ino):
+                        return os.stat_result((*info[:4], uid, *info[5:10]))
+            return info
+        patch = mock.patch.object(play_outside, "os", StandIn(stat=lambda *a, **kw: seen(os.stat(*a, **kw)), fstat=lambda fd: seen(os.fstat(fd))))
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.addCleanup(self.base.chmod, 0o700)
+        return given
 
     def assert_refused(self):
         from theseed_server.play_store import StoreError
@@ -1071,7 +1113,7 @@ class GenerationTests(SecurityCase):
         real = os.open
 
         def read_only(path, flags, *args, **kw):
-            if str(path).startswith(str(self.outside)) and flags & (os.O_WRONLY | os.O_RDWR):
+            if flags & (os.O_WRONLY | os.O_RDWR):
                 raise OSError(30, "Read-only file system")
             return real(path, flags, *args, **kw)
 
@@ -1088,7 +1130,7 @@ class GenerationTests(SecurityCase):
         self.outside.unlink()
         away.rename(self.outside)
         with mock.patch.object(play_module.os, "open", read_only), self.assertRaisesRegex(StoreError, "Read-only file system"):
-            PlayService._need_the_erasure_log(SimpleNamespace(cfg=SimpleNamespace(erasure_log=str(log))))
+            self.try_the_log()
         if os.name == "posix" and os.getuid() != 0:
             self.outside.chmod(0o500)
             refused("Permission denied")
@@ -1097,7 +1139,7 @@ class GenerationTests(SecurityCase):
         refused("cannot be written")
         log.rmdir()
         before = sorted(p.name for p in self.outside.iterdir())
-        PlayService._need_the_erasure_log(SimpleNamespace(cfg=SimpleNamespace(erasure_log=str(log))))
+        self.try_the_log()
         self.assertEqual(sorted(p.name for p in self.outside.iterdir()), before)
         self.start()
         self.assertEqual(sorted(p.name for p in self.outside.iterdir()), before)          # (what it tried with is gone)
@@ -1166,12 +1208,7 @@ class GenerationTests(SecurityCase):
         def modes(base, outside, held, beside):
             for path, mode in ((self.base, base), (self.outside, outside), (log, held), (number, beside)):
                 path.chmod(mode)
-        self.addCleanup(self.base.chmod, 0o700)
-        way = play_module._way_to(os.path.realpath(self.outside))
-        self.assertEqual((way[:2], way[-1]), ([os.path.realpath(self.outside), os.path.realpath(self.base)], "/"))
-        cut = mock.patch.object(play_module, "_way_to", lambda place: way[:2])     # (what lies above the test's own may be closed)
-        cut.start()
-        self.addCleanup(cut.stop)
+        self.whose()
         refused = (("directory", 0o755, 0o770, 0o600, 0o600), ("directory", 0o755, 0o1777, 0o600, 0o600), ("log", 0o755, 0o755, 0o620, 0o600),
                    ("log", 0o755, 0o711, 0o602, 0o600), ("number beside it", 0o755, 0o755, 0o600, 0o666))
         for what, *given in refused:
@@ -1198,19 +1235,9 @@ class GenerationTests(SecurityCase):
         self.start()
         self.service._note_erasure("p_x", "delete")
         self.stopper()
-        base, outside = os.path.realpath(self.base), os.path.realpath(self.outside)
+        outside = str(self.outside)
         log, number = f"{self.outside}/erasures.jsonl", f"{self.outside}/erasures.jsonl.generation"
-        real, whose = os.lstat, {}
-
-        def lstat(path, **kw):
-            info = real(path, **kw)
-            uid = whose.get(os.fspath(path))
-            return info if uid is None else os.stat_result((*info[:4], uid, *info[5:10]))
-        patches = (mock.patch.object(play_module.os, "lstat", lstat), mock.patch.object(play_module, "_way_to", lambda place: [outside, base]))
-        for patch in patches:
-            patch.start()
-            self.addCleanup(patch.stop)
-        self.addCleanup(self.base.chmod, 0o700)
+        whose = self.whose()
         other = os.geteuid() + 1
         for what, path, modes in (("directory", outside, (0o755, 0o755)), ("directory", outside, (0o755, 0o700)), ("log", log, (0o755, 0o755)), ("number beside it", number, (0o755, 0o755)),
                                   ("directory", outside, (0o711, 0o700))):
@@ -1231,9 +1258,9 @@ class GenerationTests(SecurityCase):
                 self.start()
                 self.stopper()
         whose.clear()                                                     # a way another user may open again is no closed one
-        whose.update({base: other, number: other})
+        whose.update({str(self.base): other, number: other})
         self.base.chmod(0o700), self.outside.chmod(0o755)
-        with self.assertRaisesRegex(StoreError, "its number beside it is another user's"):
+        with self.assertRaisesRegex(StoreError, f"on the way to it, {self.base} is another user's .uid {other}"):
             self.start()
 
     @unittest.skipUnless(os.name == "posix", "links and modes are POSIX")
@@ -1244,12 +1271,8 @@ class GenerationTests(SecurityCase):
         self.start()
         self.service._note_erasure("p_x", "delete")
         self.stopper()
+        self.whose()
         self.base.chmod(0o755), self.outside.chmod(0o755)
-        self.addCleanup(self.base.chmod, 0o700)
-        way = [os.path.realpath(self.outside), os.path.realpath(self.base)]
-        cut = mock.patch.object(play_module, "_way_to", lambda place: way)
-        cut.start()
-        self.addCleanup(cut.stop)
         number, kept = self.outside / "erasures.jsonl.generation", self.outside / "kept"
         number.rename(kept)
         open_to_all = self.base / "open"
@@ -1264,21 +1287,170 @@ class GenerationTests(SecurityCase):
                 self.assertNotIn("chmod", str(caught.exception))
                 number.unlink()
         kept.rename(number)
-        real = os.lstat
+        known = play_outside.os
 
         def refused(path, **kw):
-            if os.fspath(path) == str(number):
+            if path == number.name:
                 raise OSError(13, "Permission denied", str(path))
-            return real(path, **kw)
-        with mock.patch.object(play_module.os, "lstat", refused), self.assertRaisesRegex(StoreError, "play.erasure_log.*Permission denied.*Nothing was changed") as caught:
+            return known.stat(path, **kw)
+        with mock.patch.object(play_outside, "os", StandIn(stat=refused, fstat=known.fstat)), self.assertRaisesRegex(StoreError, "play.erasure_log.*Permission denied.*Nothing was changed") as caught:
             self.start()
         self.assertNotIn(str(self.base), str(caught.exception))
         self.start()
 
+    @unittest.skipUnless(os.name == "posix", "modes, owners and links are POSIX")
+    def test_nobody_else_can_put_another_directory_in_the_place_of_the_logs(self):
+        """Its own mode says nothing of that: a directory is moved away by whoever may change the one above it, and a link by whoever
+        may change the one it is in. Each directory gone through is asked, on the way a link leads too."""
+        from theseed_server.play_store import StoreError
+        whose, other = self.whose(), os.geteuid() + 1
+        self.base.chmod(0o755)
+        shared, away, sticky = self.base / "shared", self.base / "away", self.base / "sticky"
+        for path, mode in ((shared, 0o755), (shared / "deep", 0o755), (shared / "deep" / "log", 0o700), (away, 0o755), (away / "log", 0o700),
+                           (sticky, 0o1777), (sticky / "log", 0o700)):
+            path.mkdir()
+            path.chmod(mode)
+        (self.base / "link").symlink_to(away / "log")
+        (shared / "round").symlink_to("../away/./log/../log")
+        (shared / "far").symlink_to(away / "log")
+        (sticky / "link").symlink_to(away)
+        (self.base / "loop").symlink_to(self.base / "loop")
+        with self.assertRaises(OSError) as caught:
+            play_outside.way_in(str(self.base / "loop"))
+        self.assertEqual(caught.exception.errno, errno.ELOOP)
+        plain, by_link, around, in_sticky = shared / "deep" / "log", self.base / "link", shared / "round", sticky / "link" / "log"
+        for log, modes, owners, said in (
+                (plain, {}, {}, None), (by_link, {}, {}, None), (around, {}, {}, None), (in_sticky, {}, {}, None), (sticky / "log", {}, {}, None),
+                (plain, {shared: 0o775}, {}, shared), (plain, {shared: 0o757}, {}, shared), (plain, {shared / "deep": 0o777}, {}, shared / "deep"),
+                (plain, {}, {shared: other}, shared), (plain, {}, {shared: 0}, None), (plain, {shared: 0o1777}, {}, None),
+                (plain, {shared: 0o1777}, {shared: other}, shared),               # (whoever owns a sticky one moves what they like)
+                (plain, {shared: 0o1777}, {shared / "deep": other}, shared / "deep"),
+                (by_link, {away: 0o777}, {}, away), (around, {away: 0o775}, {}, away), (around, {shared: 0o777}, {}, shared), (by_link, {}, {away: other}, away),
+                (in_sticky, {}, {sticky / "link": other}, sticky / "link"), (by_link, {}, {by_link: other}, by_link),
+                (plain, {shared: 0o700, shared / "deep": 0o777}, {shared / "deep": other}, None),       # nobody else gets that far in
+                (plain, {shared: 0o700}, {shared: other}, shared),                # (whose it is may open it again)
+                (around, {shared: 0o700, away: 0o777}, {}, away), (shared / "far", {shared: 0o700, away: 0o777}, {}, away)):     # (the link leads out of there again)
+            with self.subTest(str(log.relative_to(self.base)), modes={p.name: oct(m) for p, m in modes.items()}, owners={p.name: u for p, u in owners.items()}):
+                before = {path: path.stat().st_mode for path in modes}
+                for path, mode in modes.items():
+                    path.chmod(mode)
+                whose.clear()
+                whose.update({str(path): uid for path, uid in owners.items()})
+                self.play_overrides = {"erasure_log": str(log / "erasures.jsonl")}
+                if said is None:
+                    self.start()
+                    self.service._note_erasure("p_x", "delete")
+                    self.assertEqual(sorted(p.name for p in Path(os.path.realpath(log)).iterdir()), ["erasures.jsonl", "erasures.jsonl.generation"])
+                    self.stopper()
+                    for path in log.iterdir():
+                        path.unlink()
+                else:
+                    with self.assertRaises(StoreError) as caught:
+                        self.start()
+                    self.assertIn(f"on the way to it, {said} ", str(caught.exception))
+                    self.assertIn("Nothing was changed", str(caught.exception))
+                    with mock.patch.dict(os.environ, {"SEED_ERASURE_CHECKED": "1"}):
+                        self.start()
+                    self.stopper()
+                    for path in log.iterdir():
+                        path.unlink()
+                for path, mode in before.items():
+                    path.chmod(mode)
+
+    @unittest.skipUnless(os.name == "posix", "Windows renames no directory somebody has open below")
+    def test_what_was_looked_at_is_what_is_written_in_whatever_comes_in_its_place(self):
+        """Another directory, a link to one or nothing at the log's path, while the server runs or right after its start looked: the
+        work is not done rather than noted where no restore reads it, and nothing is written into what was put there."""
+        from theseed_server.play_store import StoreError
+        away, theirs = self.base / "away", self.base / "theirs"
+        theirs.mkdir()
+        puts = {"a link": lambda: self.outside.symlink_to(theirs), "another directory": lambda: self.outside.mkdir(), "nothing": lambda: None}
+
+        def put_back():
+            if self.outside.is_symlink():
+                self.outside.unlink()
+            elif self.outside.exists():
+                self.assertEqual(list(self.outside.iterdir()), [])
+                self.outside.rmdir()
+            away.rename(self.outside)
+        self.start()
+        a = self.player("1001", "阿石")
+        kept = {p.name: p.read_bytes() for p in self.outside.iterdir()}
+        for what, put in puts.items():
+            with self.subTest(what):
+                self.outside.rename(away)
+                put()
+                with self.assertRaises(PlayError) as caught:
+                    self.service.delete_actions(a.player_id)
+                self.assertEqual(caught.exception.code, "delete_incomplete")
+                with self.assertRaisesRegex(StoreError, "another directory is in its place"):
+                    self.service._erasures_since(0)               # (never as if nothing had been noted)
+                self.assertEqual((list(theirs.iterdir()), {p.name: p.read_bytes() for p in away.iterdir()}), ([], kept))
+                put_back()
+        self.service.delete_actions(a.player_id)
+        self.assertEqual(len((self.outside / "erasures.jsonl").read_text("ascii").splitlines()), 1)
+        self.stopper()
+        real = play_outside.way_in
+
+        def swapped(place, **kw):
+            found = real(place, **kw)
+            self.outside.rename(away)
+            put()
+            return found
+        for what, put in puts.items():
+            with self.subTest(what, when="at the start"):
+                with mock.patch.object(play_outside, "way_in", swapped), self.assertRaisesRegex(StoreError, "another directory is in its place"):
+                    self.start()
+                self.assertEqual(list(theirs.iterdir()), [])
+                put_back()
+        self.start()
+
+    @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "it counts the open descriptors")
+    def test_the_directory_is_let_go_of(self):
+        def held():
+            return [p for p in (os.readlink(f"/proc/self/fd/{fd}") for fd in os.listdir("/proc/self/fd") if os.path.lexists(f"/proc/self/fd/{fd}"))
+                    if p in (str(self.outside), str(self.base), "/")]
+        from theseed_server.play_store import StoreError
+        before = held()
+        self.start()
+        self.assertIn(str(self.outside), held())
+        service = self.service
+        self.stopper()
+        self.assertEqual(held(), before)
+        with self.assertRaises(OSError):                          # (nor is it the working directory then)
+            service._append_erasure({})
+        self.outside.joinpath("erasures.jsonl.generation").write_text("{", "utf-8")
+        with self.assertRaises(StoreError):
+            self.start()
+        self.assertEqual(held(), before)
+
+    @unittest.skipUnless(sys.platform == "linux" and os.geteuid() != 0, "a directory is gone through without a leave to read it (O_PATH)")
+    def test_a_directory_on_the_way_need_not_be_one_the_server_may_read(self):
+        between = self.base / "between"
+        (between / "log").mkdir(parents=True, mode=0o700)
+        between.chmod(0o311)
+        self.addCleanup(between.chmod, 0o700)
+        self.play_overrides = {"erasure_log": str(between / "log" / "erasures.jsonl")}
+        self.start()
+        self.service._note_erasure("p_x", "delete")
+
+    @unittest.skipUnless(os.name == "posix", "a directory is synced on POSIX")
+    def test_the_first_line_is_on_the_disk_with_the_logs_name(self):
+        self.start()
+        synced, real, outside = [], os.fsync, self.service.outside
+        with mock.patch.object(play_outside, "os", StandIn(fsync=lambda fd: (synced.append(fd), real(fd)))):
+            self.service._append_erasure({"player_id": "p_x"})
+            self.assertEqual(synced, [outside.fd])
+            self.service._append_erasure({"player_id": "p_y"})
+            self.assertEqual(synced, [outside.fd])
+            (self.outside / "erasures.jsonl").unlink()
+        with mock.patch.object(outside, "sync", side_effect=OSError(5, "Input/output error")), self.assertRaises(OSError):
+            self.service._append_erasure({"player_id": "p_z"})
+        self.assertEqual((self.outside / "erasures.jsonl").read_bytes(), b"")         # not noted: the work is given again
+
     def test_what_the_start_tries_the_log_with_is_nobody_elses_file(self):
         """Another process on the same log (a server that stops while this one starts) may be writing the number: the file
         it writes stays as it is. What is tried with is new, and gone after a failure too."""
-        log = self.outside / "erasures.jsonl"
         theirs = [self.outside / "erasures.jsonl.generation.new", self.outside / "erasures.jsonl.generation"]
         for path in theirs:
             path.write_text("7", "ascii")
@@ -1286,15 +1458,15 @@ class GenerationTests(SecurityCase):
 
         def noted(path, flags, *args, **kw):
             fd = real(path, flags, *args, **kw)
-            tried.append((str(path), flags, fd))
+            if flags & (os.O_WRONLY | os.O_RDWR):
+                tried.append((os.path.basename(path), flags, fd))
             return fd
 
         def failing(fd):
             close(fd)
-            if tried and fd == tried[-1][2]:
+            if len(tried) > 2 and fd == tried[-1][2]:
                 raise OSError(5, "Input/output error")
-        try_it = lambda: PlayService._need_the_erasure_log(      # noqa: E731
-            SimpleNamespace(cfg=SimpleNamespace(erasure_log=str(log))))
+        try_it = self.try_the_log
         from theseed_server.play_store import StoreError
         with mock.patch.object(play_module.os, "open", noted):
             try_it(), try_it()
@@ -1303,7 +1475,7 @@ class GenerationTests(SecurityCase):
         self.assertEqual(len({path for path, _, _ in tried}), 3)
         for path, flags, _ in tried:
             self.assertEqual(flags & (os.O_CREAT | os.O_EXCL), os.O_CREAT | os.O_EXCL)
-            self.assertNotIn(path, [str(p) for p in theirs])
+            self.assertNotIn(path, [p.name for p in theirs])
         self.assertEqual(sorted(self.outside.iterdir()), sorted(theirs))
         self.assertEqual([p.read_text("ascii") for p in theirs], ["7", "7"])
 

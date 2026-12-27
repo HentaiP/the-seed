@@ -77,6 +77,7 @@ from theseed.world.state import begun_by, names_absent
 from .play_discord import Discord, DiscordOverloaded, DiscordRefused, DiscordUnavailable
 from .play_names import (ACTION_LINES, ACTION_MAX, APPEARANCE_MAX, MESSAGE_MAX, fold, name_problem, normal_name,
                          plain_text)
+from .play_outside import OthersMayChange, Outside
 from .play_store import (CONFLICTS, GENERATION, PLAY_DIR, PLAYER_FILE_BYTES, QUARANTINE, RESTORE, RESTORED, SET_ASIDE_RE, Daily, Files, StoreError, Window,
                          encode, load_key, parse_rfc3339, patiently, rfc3339, system_word)
 from .play_text import FORMAT, KEPT, kept, told, vouched
@@ -427,33 +428,6 @@ def _write_whole(fd: int, data: bytes) -> None:
         data = data[written:]
 
 
-def _way_to(place: str) -> list[str]:
-    """`place` and every directory above it."""
-    way = [place]
-    while (above := os.path.dirname(way[-1])) != way[-1]:
-        way.append(above)
-    return way
-
-
-def _open_outside(path: str, flags: int) -> int:
-    """`play.erasure_log`, or a file beside it, opened: a file of its own, and nothing else. No link is followed (it could lead
-    into <data>, or to a file of somebody's), a FIFO is not waited for, and a file with another name is not taken: what is
-    written there would be written elsewhere too. FileNotFoundError when it is not there."""
-    if os.path.islink(path):                      # (where the open cannot say so; elsewhere O_NOFOLLOW does)
-        raise OSError(errno.ELOOP, "it is a link")
-    fd = os.open(path, flags | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), 0o600)
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise OSError(errno.EINVAL, "it is not a regular file")
-        if info.st_nlink > 1:
-            raise OSError(errno.EMLINK, "it has another name (a hard link)")
-    except BaseException:
-        os.close(fd)
-        raise
-    return fd
-
-
 def clean_suggestions(values) -> list[str]:
     """What a narrator offered as the player's next actions (`TurnResult.choices`), as the API gives them: text alone,
     one line of at most SUGGESTION_CHARS characters with no control character, at most SUGGESTIONS_MAX, no repeats.
@@ -732,6 +706,7 @@ class PlayService:
         self.key = load_key(data)
         self.root = data.sub(PLAY_DIR, create=True)
         self._server_lock = None
+        self.outside: Outside | None = None         # the erasure log's directory, held open (`_need_the_erasure_log`)
         self.closing = False
         self._closed = False
         self._shut = False                          # the last write was made: no end of a turn is decided any more
@@ -817,6 +792,8 @@ class PlayService:
                     self._end_timer.cancel()
             if self.world is not None:
                 self.world.close()
+            if self.outside is not None:
+                self.outside.close()
             self.root.close()
             self._release_server_lock()
             raise
@@ -960,7 +937,7 @@ class PlayService:
         """The number beside the erasure log, 0 when there is none; StoreError when it is there and cannot be read."""
         def read() -> int:
             try:
-                with os.fdopen(_open_outside(self.cfg.erasure_log + ".generation", os.O_RDONLY), "rb") as handle:
+                with os.fdopen(self.outside.open(".generation", os.O_RDONLY), "rb") as handle:
                     return self._generation_in(json.loads(handle.read(256).decode("utf-8")))
             except FileNotFoundError:
                 return 0
@@ -1004,23 +981,28 @@ class PlayService:
         self.generation = max(self.generation, outside)
 
     def _need_the_erasure_log(self) -> None:
-        """(before anything else is read) StoreError when `play.erasure_log` is set and nothing could be written there: every
-        deletion, reset and consent withdrawn would fail on its last step, and a backup put back would not be told. A
-        container started without the directory's mount (SEED_ERASURE) is one: its own files are read only. A log that
+        """(before anything else is read) The directory of `play.erasure_log`, opened and held until the stop (`Outside`): what
+        is looked at now is what is written in then. StoreError when somebody else could put another in its place, or when
+        nothing could be written there: every deletion, reset and consent withdrawn would fail on its last step, and a backup
+        put back would not be told. A container started without the directory's mount (SEED_ERASURE) is one: its own files are read only. A log that
         is there is opened, and a file made beside it, as the generation's write will; it is gone again after. Its name is
         its own and nothing is there yet: what another process writes there meanwhile is never opened nor removed."""
-        log = self.cfg.erasure_log
-        probe, binary = f"{log}.{secrets.token_hex(8)}.probe", getattr(os, "O_BINARY", 0)
-        try:
+        log, probe = self.cfg.erasure_log, f".{secrets.token_hex(8)}.probe"
+        try:                                      # (not judged in a container whose run script looked at the host's: compose.erasure.yaml)
+            self.outside = Outside(log, judged=os.environ.get("SEED_ERASURE_CHECKED") != "1")
             try:
-                os.close(_open_outside(log, os.O_WRONLY | os.O_APPEND))
+                os.close(self.outside.open("", os.O_WRONLY | os.O_APPEND))
             except FileNotFoundError:             # none yet, or no directory: the next line tells
                 pass
-            made = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL | binary, 0o600)
+            made = self.outside.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
             try:
                 os.close(made)
             finally:
-                os.unlink(probe)
+                self.outside.remove(probe)
+        except OthersMayChange as found:
+            raise StoreError(f"play.erasure_log: on the way to it, {found.path} {found.why}, and whoever may change that can put "
+                             "another directory in the place of the log's. Keep the log in directories only the server's user "
+                             f"(uid {os.geteuid()}) or root may change. Nothing was changed") from None
         except OSError as failure:
             why = "is not there" if isinstance(failure, FileNotFoundError) else \
                 f"or the log in it cannot be written ({failure.strerror or type(failure).__name__})"
@@ -1045,29 +1027,20 @@ class PlayService:
         """What of `play.erasure_log` others can get to and have one of the permissions `bits` on, or, asked who may change it, is
         another user's (who may give themselves any), and which of the two: the directory (to change what is in it), the log or
         the number beside it. None when nobody else can: neither says anything below a directory they cannot enter, when that
-        one is the server's own or root's. Each is looked at itself, and a link passed over: the opening refuses it as one
-        (`_open_outside`), and what it leads to is no matter. Not asked on Windows, where access lists say it, nor in a container whose run script
-        looked at the host's directory (`SEED_ERASURE_CHECKED`, compose.erasure.yaml)."""
-        if os.name != "posix" or os.environ.get("SEED_ERASURE_CHECKED") == "1":
+        one is the server's own or root's. Each is looked at itself, in the directory that is held, and a link passed over: the
+        opening refuses it as one (`Outside.open`), and what it leads to is no matter. Not asked on Windows, where access lists
+        say it, nor in a container whose run script looked at the host's directory (`_need_the_erasure_log`)."""
+        outside = self.outside
+        if not outside.judged or outside.fd is None or outside.out_of_reach:
             return None
-        log = self.cfg.erasure_log
-        place = os.path.realpath(os.path.dirname(log) or ".")
-        ours = (0, os.geteuid())
-        for path in _way_to(place):
-            with contextlib.suppress(OSError):
-                info = os.lstat(path)
-                if info.st_uid in ours and not info.st_mode & 0o011:
-                    return None
-        for what, path in (("directory", place), ("log", log), ("number beside it", log + ".generation")):
-            with contextlib.suppress(FileNotFoundError):
-                info = os.lstat(path)
-                mode = stat.S_IMODE(info.st_mode)
-                if stat.S_ISLNK(info.st_mode):
-                    continue
-                if bits & 0o022 and info.st_uid not in ours:
-                    return what, f"is another user's (uid {info.st_uid})"
-                if mode & bits & (0o777 if what != "directory" else 0o022):        # (that they see its names tells nothing)
-                    return what, f"is one others may change (mode {mode:04o})"
+        for what, info in (("directory", outside.itself()), ("log", outside.look()), ("number beside it", outside.look(".generation"))):
+            if info is None or stat.S_ISLNK(info.st_mode):
+                continue
+            mode = stat.S_IMODE(info.st_mode)
+            if bits & 0o022 and info.st_uid not in (0, os.geteuid()):
+                return what, f"is another user's (uid {info.st_uid})"
+            if mode & bits & (0o777 if what != "directory" else 0o022):            # (that they see its names tells nothing)
+                return what, f"is one others may change (mode {mode:04o})"
         return None
 
     def _say_who_may_read_the_log(self) -> None:
@@ -1103,22 +1076,15 @@ class PlayService:
             number = self.generation + 1
             self.files.write(GENERATION, {"generation": number})
             self.generation = number
-            target = self.cfg.erasure_log + ".generation"
             with contextlib.suppress(FileNotFoundError):       # what a stop left, or somebody put there: it goes, and is not
-                os.unlink(target + ".new")                     # written into
-            fd = _open_outside(target + ".new", os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+                self.outside.remove(".generation.new")         # written into
+            fd = self.outside.open(".generation.new", os.O_WRONLY | os.O_CREAT | os.O_EXCL)
             try:
                 _write_whole(fd, encode({"generation": number}))
                 os.fsync(fd)
             finally:
                 os.close(fd)
-            os.replace(target + ".new", target)
-            if os.name == "posix":                # the new name too
-                fd = os.open(os.path.dirname(target), os.O_RDONLY)
-                try:
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
+            self.outside.replace(".generation.new", ".generation")
 
     def _sweep_temps_now(self) -> None:
         """(holding the lock) `Files.sweep_temps`, whatever it raises; not while the generation is being written, whose own
@@ -1807,6 +1773,9 @@ class PlayService:
             with self.lock:                       # no write is cut in half; and none comes after the next server may
                 self._next_generation()           # (a backup of this run is older than what it leaves)
                 self.usage.flush(last=True)
+                if self.outside is not None:
+                    with self.erasure_lock:
+                        self.outside.close()
                 self.root.close()                 # hold the directory
             self._release_server_lock()
             self.data.close()
@@ -2748,8 +2717,8 @@ class PlayService:
 
     def _append_erasure(self, entry: dict) -> None:
         """(holding `erasure_lock`) One line at the end of `play.erasure_log`, whole and on the disk, or none of it."""
-        path, line = self.cfg.erasure_log, json.dumps(entry, ensure_ascii=True) + "\n"
-        fd = _open_outside(path, os.O_RDWR | os.O_APPEND | os.O_CREAT)
+        line = json.dumps(entry, ensure_ascii=True) + "\n"
+        fd = self.outside.open("", os.O_RDWR | os.O_APPEND | os.O_CREAT)
         try:
             size = os.lseek(fd, 0, os.SEEK_END)
             if size and (os.lseek(fd, size - 1, os.SEEK_SET), os.read(fd, 1))[1] != b"\n":
@@ -2757,6 +2726,8 @@ class PlayService:
             try:
                 _write_whole(fd, line.encode("ascii"))
                 os.fsync(fd)
+                if not size:                      # it may have been made just now: its name too
+                    self.outside.sync()
             except BaseException:
                 with contextlib.suppress(OSError):
                     os.ftruncate(fd, size)        # no half of a line stays (the next would run into it)
@@ -2770,9 +2741,8 @@ class PlayService:
         (`set_consent`), so the lines of the whole day of `since` count for it: a later withdrawal of that day left no line
         of its own (and a consent given anew before the backup is asked for again, never taken for given). StoreError when the log cannot be read or holds a
         line that is not one."""
-        path = self.cfg.erasure_log
         try:
-            with os.fdopen(_open_outside(path, os.O_RDONLY), "rb") as handle:
+            with os.fdopen(self.outside.open("", os.O_RDONLY), "rb") as handle:
                 lines = handle.read(64 * 1024 * 1024 + 1)
         except FileNotFoundError:
             return []

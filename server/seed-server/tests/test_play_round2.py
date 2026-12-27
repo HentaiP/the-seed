@@ -1017,6 +1017,31 @@ class PersonaFileTests(unittest.TestCase):
         self.assertEqual(load_persona(None, str(self.path)), "外部人格")
         os.chmod(self.dir, 0o700)
 
+    def test_a_link_on_the_way_is_followed_where_nobody_else_may_put_another(self):
+        """Neither at the link nor on the way it leads: a directory is swapped by whoever may change the one it is in."""
+        ways = self.base / "ways"
+        ways.mkdir(mode=0o755)
+        (ways / "link").symlink_to(self.dir)
+        by_link = str(ways / "link" / "persona.md")
+        self.assertEqual(load_persona(None, by_link), "外部人格")
+        for path in (ways, self.base):                        # (what the link is in; what it leads through)
+            path.chmod(0o777)
+            with self.subTest(path.name), self.assertRaises(PersonaError) as caught:
+                load_persona(None, by_link)
+            self.assertIn(f"{path} is one others may change (mode 0777)", str(caught.exception))
+            path.chmod(0o755)
+        away = self.base / "away"
+        away.mkdir()
+        away.chmod(0o777)
+        (away / "inner").mkdir(mode=0o700)
+        self.path.rename(away / "inner" / "persona.md")
+        (ways / "link").unlink()
+        (ways / "link").symlink_to(away / "inner")            # each directory of the path as it is written is fine
+        with self.assertRaisesRegex(PersonaError, "away is one others may change"):
+            load_persona(None, by_link)
+        away.chmod(0o755)
+        self.assertEqual(load_persona(None, by_link), "外部人格")
+
 
 if __name__ == "__main__":
     unittest.main()
