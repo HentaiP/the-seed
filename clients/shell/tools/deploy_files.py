@@ -15,7 +15,8 @@ here, with the file and the line: inline scripts and handlers, workers, other si
 a kind that is not on the list (KINDS): what a browser opens as a page has to be .html, which has the policy in it.
 Pages, styles and programs have to be written in one plain way: whatever a browser could read otherwise than this tool is
 refused, harmless or not, and the line says how to write it (HTML, SVG and ISLANDS are the elements; <!-- in a script, a
-/> on anything but <br/> and its like or a shape of an SVG, a \\ in a style outside a string are examples).
+/> on anything but <br/> and its like or a shape of an SVG, a \\ in a style outside a string are examples). What is
+written out is read once more, and not changed after that.
 What works differently in the frame is said, and does not stop anything: IndexedDB, caches, cookies, locks.
 
 What LIST does not name but knows of is written `- docs/…  # why`: the page does without it, and an import of it fails there
@@ -521,6 +522,9 @@ def scene_files(docs: Path, three: Path, listed: list[str], without: list[str] =
     if wrong:
         raise Refused("this would not work in the shell:\n  " + "\n  ".join(wrong))
     out = {path: preloaded(path, out) if path.endswith(".html") else body for path, body in out.items()}
+    # What was looked at is what goes out, and nothing touches it after this (above it was looked at as it is written, for its lines)
+    if wrong := [why for path, body in out.items() for why in troubles(path, body)]:
+        raise Refused("this would not work in the shell, as it would be written out:\n  " + "\n  ".join(wrong))
     return out
 
 

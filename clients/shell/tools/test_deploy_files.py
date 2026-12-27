@@ -409,6 +409,12 @@ class DeployFiles(unittest.TestCase):
         three.write_text("export {};\n/* a", encoding="utf-8")
         self.assertIn("vendor/three/build/three.module.js:2: ", self.packed(index_html=PAGE)[1])
         three.write_bytes(kept)
+        real, d.prepared = d.prepared, lambda path, body: body + b"<form></form>" if path.endswith(".html") else body
+        try:                                                    # whatever is done to a page: its last form is the one that is looked at
+            code, err, made = self.packed(index_html=PAGE)
+        finally:
+            d.prepared = real
+        self.assertEqual((code, "as it would be written out" in err and "<form>" in err, made), (2, True, {}), err)
 
     def test_an_address_of_another_site_in_a_program(self):
         away = ["HTTPS://evil.example/x.js", " https://evil.example/x.js", " //evil.example/x.js", "\\x68ttps://evil.example/x.js", "\\u0068ttps://evil.example/x.js", "\\u{68}ttps://evil.example/x.js", "ht\\\ntps://evil.example/x.js",

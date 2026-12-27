@@ -150,7 +150,7 @@ python3 clients/shell/tools/deploy_files.py scene --docs 〈場景的靜態站�
 python3 clients/shell/tools/deploy_files.py check 〈….manifest.json〉 https://〈站〉/〈版本〉     # 部署後，以及之後定期
 ```
 
-`scene` 遇到框裡會壞的東西就拒絕，並指出檔案與行：行內程式、`onclick=`、`srcdoc`、`meta refresh`、Worker、別的網站的檔案（標籤的各種網址屬性、樣式裡任何一個網址或字串、程式的 `import`／`fetch`）、`three` 以外的裸 import，`dns-prefetch`、`preconnect`、`RTCPeerConnection`，以及不在允許清單裡的檔案種類、或副檔名不是小寫（`.svg`、`.htm`、`.xml`、`.pdf` 會自己開成一頁，沒有政策）。政策一定寫在每一頁 `<!DOCTYPE html>` 的正後面；寫完再讀一次確認。
+`scene` 遇到框裡會壞的東西就拒絕，並指出檔案與行：行內程式、`onclick=`、`srcdoc`、`meta refresh`、Worker、別的網站的檔案（標籤的各種網址屬性、樣式裡任何一個網址或字串、程式的 `import`／`fetch`）、`three` 以外的裸 import，`dns-prefetch`、`preconnect`、`RTCPeerConnection`，以及不在允許清單裡的檔案種類、或副檔名不是小寫（`.svg`、`.htm`、`.xml`、`.pdf` 會自己開成一頁，沒有政策）。政策一定寫在每一頁 `<!DOCTYPE html>` 的正後面；最後要寫出去的內容會整份再檢查一次，之後不再改動。
 
 **頁面、樣式與程式只收一種平常的寫法**：瀏覽器可能讀成別的意思的，不管有沒有害都拒絕，訊息會說哪一行、怎麼改。常碰到的：
 
