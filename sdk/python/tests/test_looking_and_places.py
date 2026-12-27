@@ -609,7 +609,7 @@ class PlaceListTests(unittest.TestCase):
         more than once: comments left open, bullets in bullets, blocks. And what stands after the limit is said to be lost."""
         from theseed.pack.places import README_CHARS, opening
         units = ("![", "[a\n", "[", "[a](", "<!--", "<!-- a -->", "<a b='", "<a\u3000b=c\u3000", "&a", "*a **b ", "`a", "- **甲乙** ", "- **甲乙**：x\n", "> - ", "> a\nb\n", "```\n", "1. **隱藏**：x\n",
-                 "## 地圖\n- **甲乙**\n", "<b>x</b>", "[a]: b\n", "".join("  " * k + "- **甲乙**：x\n" for k in range(40)), "".join("`" * k + "a" for k in range(1, 200)))
+                 "## 地圖\n- **甲乙**\n", "<b>x</b>", "[a]: b\n", "<li><dd>x</b>", "<div hidden>\n\n", "<x-a>\n\n</b>\n\n", "<x/>", "<style>x</style>", "<textarea>", "".join("  " * k + "- **甲乙**：x\n" for k in range(40)), "".join("`" * k + "a" for k in range(1, 200)))
         for unit in units:
             for before in ("", "## 地圖\n- **水井**："):
                 with self.subTest(unit[:20], before=before):
@@ -811,6 +811,88 @@ class PlaceListTests(unittest.TestCase):
                 for word in words:
                     self.assertIn(word, found[0])
         self.assertEqual(extract_places("## 地圖\n- **水井**：水。\n  - 深。\n  - 井底<b>有門</b>。\n  - [//]: # (x)\n\n  [//]: # (y)\n"), {"水井": "- **水井**：水。\n- 深。"})
+
+    SECRET = "暗號山海"
+
+    def told(self, body: str) -> dict:
+        """The places of a README; what is kept back in it (`SECRET`) is in none, and what was left out is said."""
+        places = extract_places(body)
+        self.assertNotIn(self.SECRET, repr(places), body)
+        self.assertNotIn("密室", repr(places), body)
+        self.assertTrue(notes_on_places(body), body)
+        return places
+
+    def test_an_item_that_holds_html_goes_with_all_that_stands_under_it(self):
+        """With a name in bold or none, counted or not, and whether its HTML is in its first line or in a block of its own above them."""
+        room, square, water = f"**密室**：{self.SECRET}。", "- **廣場**：石板。\n", "- **水井**：水。\n"
+        for html in ("<span hidden>GM</span>", "**<span hidden>GM</span>**", "GM <b>用</b>", "GM <!-- 用", "GM\\\\<!-- 用"):
+            for mark in ("-", "*", "+", "1.", "1)"):
+                pad = " " * (len(mark) + 1)
+                for under in (f"{pad}- {room}\n", f"{pad}1. {room}\n", f"{pad}- {self.SECRET}\n", f"{pad}- 甲\n{pad}  - {room}\n", f"\n{pad}{self.SECRET}\n\n{pad}- {room}\n"):
+                    item = f"{mark} {html}\n{under}"
+                    ends = {} if "<!--" in html else {"水井": "- **水井**：水。"}           # (one left open takes the rest; the next comment's end is its own)
+                    with self.subTest(item):
+                        self.assertEqual(self.told(f"## 地圖\n\n{square}\n<!-- -->\n\n{item}\n<!-- -->\n\n{water}"), {"廣場": "- **廣場**：石板。", "水井": "- **水井**：水。"})
+                        inner = "".join("  " + line + "\n" for line in item.splitlines())
+                        self.assertEqual(self.told(f"## 地圖\n\n{square}{inner}{water}"), {"廣場": "- **廣場**：石板。", **ends})
+        for between in ("<span hidden>GM</span>", "<div hidden>GM</div>", "GM <b>用</b>"):
+            for under in (f"  - {room}\n", f"  1. 甲\n     - {room}\n"):
+                with self.subTest(between, under=under):
+                    self.assertEqual(self.told(f"## 地圖\n\n{square}\n  {between}\n\n{under}{water}"), {"廣場": "- **廣場**：石板。", "水井": "- **水井**：水。"})
+        said = notes_on_places(f"## 地圖\n\n1. **<span hidden>GM</span>**\n   - {room}\n")                 # (nor is it said to be a place written wrongly)
+        self.assertEqual(said, ["the item at line 3 holds HTML: it is told to nobody, nor is what stands under it"])
+        body = f"## 地圖\n\n{square}\n  <!-- 註 -->\n\n  - **噴泉**：在中央。\n{water}"                 # (a comment is no HTML)
+        self.assertEqual((list(extract_places(body)), notes_on_places(body)), (["廣場", "噴泉", "水井"], []))
+
+    def test_what_stands_in_an_element_of_html_names_no_place(self):
+        """An empty line ends the block to the parser, not the element: what is folded or not shown there is told to nobody, wherever the
+        element began, and until its own end. The note says which one it was."""
+        item, square = f"- **密室**：{self.SECRET}。\n", "- **廣場**：石板。\n"
+        told = {"廣場": "- **廣場**：石板。"}
+        elements = (("<details><summary>GM 秘密</summary>", "</details>"), ("<details>", "</details>"), ("<div hidden>", "</div>"), ("<template>", "</template>"),
+                    ("<section style='display:none'>", "</section>"), ("<DETAILS\nopen>", "</Details >"), ("<x-gm>", "</x-gm>"), ("<ul><li hidden>", "</li></ul>"),
+                    ("<table><tr><td hidden>", "</table>"), ('<div title="</div>">', "</div>"), ("<div title='a>b' hidden>", "</div>"),
+                    ("<div hidden><div>", "</div></div>"), ("<div hidden><b>", "</b></div>"), ("<div hidden><!-- </div> -->", "</div>"), ("<div hidden><br><img src=x><p>", "</div>"),
+                    ("<details><svg><path/></svg>", "</details>"), ("<details><style>a</details></style>", "</details>"), ("文字 <span hidden>", "文字 </span>"),
+                    ("文字 <details>", "</details>"), ("<b hidden>", "</b>"), ("<span hidden>", "</span>"), ("<span hidden><p>甲</p>", "</span>"), ("<details>", "文字 </details>"))
+        for begin, end in elements:
+            with self.subTest(begin):
+                for body in (f"## 地圖\n\n{begin}\n\n{item}\n{end}\n\n{square}", f"{begin}\n\n## 地圖\n\n{item}\n{end}\n\n## 地標\n\n{square}",
+                             f"## 地圖\n\n{square}\n{begin}\n\n### 內部\n\n1. 甲\n   {item}\n文字\n\n{item}\n{end}\n",
+                             f"## 地圖\n\n{square}\n  {begin}\n\n  {item}\n  {end}\n"):
+                    self.assertEqual(self.told(body), told, body)
+        for unended in ("<details>", "<div hidden>\n\n</span>", "<div hidden><details>\n\n</div>", "<details>\n\n`</details>`", "<details>\n\n```\n</details>\n```",
+                        "<details>\n\n<!-- </details> -->", "<details>\n\n&lt;/details>", "<details title='", '<div title="\n\n</div>', "<textarea>\n\n</details>", "<details/>",
+                        "<span hidden>\n\n文字 </span>", "<span hidden>\n\n- 甲\n\n  </span>", "<span hidden><li>甲</span>", "<x-gm>\n\n### 甲 </x-gm>", "文字 <x-gm>\n\n<option>\n\n</x-gm>", "<b hidden>\n\n<li hidden>\n\n</b>", "<b hidden>\n\n<b>\n\n</b>", "<li hidden>\n\n- 甲</li>",
+                        "<noscript>\n<div hidden>\n\n</noscript>", "文字 <!-- 甲\n\n<div hidden>\n\n--> 乙"):
+            with self.subTest(unended):
+                self.assertEqual(self.told(f"## 地圖\n\n{square}\n{unended}\n\n{item}"), told)
+        said = notes_on_places(f"## 地圖\n\n<details><summary>GM</summary>\n\n{item}{item}\n</details>\n")
+        self.assertEqual(len(said), 1, said)
+        self.assertIn("2 item(s) of a map stand in the HTML that begins at line 3 (<details>), and are told to nobody", said[0])
+        for fine in ("<div>甲</div>", "<br>", "<img src=x>", "<p align=center>甲", "<!-- <details> -->", "`<details>`", "\\<details>", "&lt;details>", "```\n<details>\n```",
+                     "    <details>", "<b>甲", "<div hidden>甲</div>", "<details>甲</details>\n\n<details>乙</details>", "a < b", "<ul><li>甲<li>乙</ul>", "<style>a > b { } <div></style>", "<textarea><details></textarea>", "<https://example.org/>"):
+            with self.subTest(fine):
+                self.assertEqual(extract_places(f"## 簡介\n\n{fine}\n\n## 地圖\n\n{square}"), told)
+
+    def test_what_a_backslash_escapes_is_told_by_the_parser_alone(self):
+        """`\\\\<!--` is a backslash and a comment; `\\<!--` is none, nor is one in code or an entity: whichever else stands in the line."""
+        from theseed.pack.places import opening
+        rest = f"\n\n- **密室**：{self.SECRET}。\n"
+        for n in range(7):
+            for beside in ("", "`<!--` ", "`\\<!--` ", "&lt;!-- ", "\\<!-- "):
+                line = f"石板{beside}{chr(92) * n}<!-- 秘密"
+                with self.subTest(line):
+                    if n % 2:
+                        self.assertEqual(list(extract_places(f"## 地圖\n\n- **廣場**：{line}{rest}")), ["廣場", "密室"])
+                        self.assertEqual(opening(f"{line}\n\n> 海風。\n")[0], "海風。")
+                    else:
+                        self.assertEqual(self.told(f"## 地圖\n\n- **廣場**：{line}{rest}"), {})
+                        self.assertEqual(opening(f"{line}\n\n> 結局是白狼。\n")[0], "")
+                # and of the end of one: what only reads like it ends none
+                body = f"## 地圖\n\n- **廣場**：石板。\n\n文字 <!-- 甲\n\n乙 {beside.replace('<!--', '-->').replace('&lt;!--', '--&gt;')}{chr(92) * n}--> 丙\n\n- **密室**：{self.SECRET}。\n"
+                with self.subTest(body):
+                    self.assertEqual(list(extract_places(body)), ["廣場"] if n % 2 else ["廣場", "密室"])
 
     def test_a_place_that_speaks_of_someone_not_always_there_is_said_by_the_validation(self):
         import shutil

@@ -55,7 +55,33 @@ _DEFINITION_RE = re.compile(r"^[ >]*\[[^\[\]\n]{1,200}\]:", re.M)
 _MEANT_OTHERWISE_RE = re.compile(r"<!--|\][(\[]")
 #: what an opening may be made of: text, with emphasis and words in backquotes
 _TEXT_NODES = frozenset(("text", "softbreak", "hardbreak", "strong_open", "strong_close", "em_open", "em_close", "code_inline"))
+#: ... and what of the text of a line is a mark as it is written: what an escape or an entity stands for (`\<!--`, `&lt;!--`) only
+#: reads like one, and is left out (`token.meta["marks"]`) before the parser joins it to the text beside it
 _MARKDOWN = MarkdownIt("commonmark")
+
+
+def _marks(state) -> None:
+    for token in state.tokens:
+        if token.type == "inline":
+            token.meta["marks"] = [(c.type == "html_inline", c.content) for c in token.children or () if c.type in ("html_inline", "text")]
+
+
+_MARKDOWN.core.ruler.before("text_join", "marks", _marks)
+#: elements of HTML that hold nothing, or that are the page
+_NO_ELEMENT = frozenset("area base basefont bgsound br col embed frame hr img input keygen link meta param source track wbr html head body".split())
+#: ... that only say how letters look, and hide none when they say no more than their name
+_LETTERS = frozenset("a abbr b big cite code del em font i ins kbd mark q s samp small span strike strong sub sup tt u var".split())
+#: ... whose end may be left out, for the end of what they are in is theirs too
+_ENDS_WITH_ITS_PARENT = frozenset("li dt dd tr td th thead tbody tfoot colgroup caption option optgroup rb rp rt rtc".split())
+#: ... whose own end closes them from within a paragraph or a list too; that of any other is passed over there
+_REACHES_OUT = frozenset("""address article aside blockquote button center details dialog dir div dl fieldset figcaption figure footer form header hgroup
+    listing main menu nav ol pre search section summary ul h1 h2 h3 h4 h5 h6 applet marquee object template table select script style textarea title""".split())
+#: ... and so does that of these, which leaves open what was begun in them
+_FORMATTING = frozenset("a b big code em font i s small strike strong tt u".split())
+#: ... and in which nothing is a tag but their own end
+_RAW = {name: re.compile(f"</{name}", re.I) for name in "script style textarea title xmp iframe noembed noframes".split()}
+_TAG_RE = re.compile(r"<(/?)([A-Za-z][^\s/>]*)")
+_ATTRIBUTES_RE = re.compile(r"""[^"'>]*(?:"[^"]*"[^"'>]*|'[^']*'[^"'>]*)*""")
 
 
 @dataclass
@@ -82,37 +108,98 @@ class _Reading:
 _BEGUN = 2              # how far into `<!--` its end is looked for
 
 
-def _shown(tokens: list[Token], notes: list[str]) -> list[bool]:
-    """Of every token, whether a reader sees it: one that stands after a comment left open does not, until something closes it.
+@dataclass
+class _Element:
+    name: str
+    line: int
+    level: int = 0                                           # how deep the block stands that it began in, which one that is, and
+    block: int = -1                                          # whether it is one of HTML (a paragraph's end is that of what began in it)
+    whole: bool = True
+    drawing: bool = False                                    # whether it is a drawing's (`<path/>` is whole there)
+    paragraph: bool = False                                  # whether a <p> was left open in it
+    held: dict[str, "_Element"] = field(default_factory=dict)        # what is open in it and ends with it
+
+    def ends(self, level: int, block: int, whole: bool) -> bool:
+        """Whether its end, met in such a block, is its own: one that stands in a paragraph or a list is of what began there."""
+        return not self.whole or block == self.block or whole and level == self.level
+
+
+class _Elements:
+    """The elements of HTML that are open, as far as the text was read: an empty line ends a block of HTML to the parser, and no element.
+    An element is closed by its own end, where nothing is open in it but what ends with it (`_ENDS_WITH_ITS_PARENT`), and, unless
+    it is one whose end reaches out of a paragraph or a list (`_REACHES_OUT`), where it was begun: one that is written another way stays
+    open, and so does one whose tag has no end. What a browser would close then is told to nobody."""
+
+    def __init__(self):
+        self.open = [_Element("", 0)]
+
+    def outermost(self) -> tuple[str, int] | None:
+        """(the name, the line) of the first that is open."""
+        first = min((*self.open[0].held.values(), *self.open[1:2]), key=lambda one: one.line, default=None)
+        return (first.name, first.line) if first is not None else None
+
+    def read(self, text: str, line: int, level: int, block: int, whole: bool) -> None:
+        """The tags of a piece of HTML that holds no comment: of a block of it (`whole`), or of a line of text."""
+        at = 0
+        while tag := _TAG_RE.search(text, at):
+            end, name, last = _ATTRIBUTES_RE.match(text, tag.end()).end(), tag[2].lower(), self.open[-1]
+            at = end + 1
+            begun = _Element(name, line, level, block, whole, last.drawing or name in ("svg", "math"))
+            if text[end:at] != ">":                                  # (its tag goes on in the next block, whatever stands there)
+                begun.name = f"{tag[1]}{name} "
+                self.open.append(begun)
+                return
+            if tag[1]:
+                if name == "p":
+                    last.paragraph = False
+                elif name in last.held:
+                    if last.held[name].ends(level, block, whole):
+                        del last.held[name]
+                elif name == last.name and (name in _REACHES_OUT or name in _FORMATTING or last.ends(level, block, whole) and not (last.whole and (last.held or last.paragraph))):
+                    self.open.pop()
+                    if name not in _REACHES_OUT:
+                        self.open[-1].held = {**last.held, **self.open[-1].held}
+            elif name == "p":
+                last.paragraph = True
+            elif name in _NO_ELEMENT or last.drawing and text[end - 1] == "/" or name in _LETTERS and name != last.name and not text[tag.end():end].strip(" \n\t/"):
+                continue
+            elif name in _ENDS_WITH_ITS_PARENT:
+                last.held.setdefault(name, begun)
+            else:
+                self.open.append(begun)
+                if name in _RAW:
+                    if (ends := _RAW[name].search(text, at)) is None:
+                        return
+                    at = ends.start()
+
+
+def _shown(tokens: list[Token], notes: list[str]) -> tuple[list[bool], list[tuple[str, int] | None]]:
+    """Of every token, whether a reader sees it: one that stands after a comment left open does not, until something closes it;
+    and the element of HTML it stands in, (its name, its line), or None (`_Elements`).
     A comment that an empty line cuts in two is text to the parser; its author meant a comment, so it is one here. The end of
     one is looked for from the dashes it begins with (`<!-->` and `<!--->` are whole ones, in HTML and to the parser)."""
-    out, since = [], None
-    for token in tokens:
+    out, inside, since, dead, elements = [], [], None, False, _Elements()        # `dead`: the comment is one to a browser too, which sees no tag in it
+    for n, token in enumerate(tokens):
         out.append(since is None)
-        for text in _html(token, *(["text"] if _half_a_comment(token) else ())):
+        inside.append(elements.outermost())
+        whole = token.type == "html_block"
+        for html, text in [(True, token.content)] if whole else token.meta["marks"] if token.type == "inline" else ():
             while text:
                 at = text.find("<!--" if since is None else "-->")
+                if html and not (dead and since is not None):
+                    elements.read(text if at < 0 else text[:at], token.map[0] + 1 if token.map else 1, token.level, n, whole)
                 if at < 0:
                     break
+                dead = html
                 text, since = text[at + (_BEGUN if since is None else 3):], token.map[0] + 1 if since is None and token.map else None if since is not None else 1
     if since is not None:
         notes.append(f"the comment that begins at line {since} is closed by nothing: what stands after it is told to nobody")
-    return out
+    return out, inside
 
 
-def _html(token: Token, *more: str) -> list[str]:
-    """The pieces of HTML in a token (and of the types `more` in its line)."""
-    return [token.content] if token.type == "html_block" else [c.content for c in token.children or () if c.type in ("html_inline", *more)]
-
-
-def _half_a_comment(token: Token) -> bool:
-    """Whether the text of a line holds an end of a comment that is none to the parser, as it is written: what only reads like
-    one (`&lt;!--`, `--\\>`) is text."""
-    if token.type != "inline":
-        return False
-    text, other = ("\n".join(c.content for c in token.children or () if (c.type == "text") is told) for told in (True, False))
-    return any(mark in text and token.content.count(mark) - token.content.count("\\" + mark) * (mark == "<!--") > other.count(mark)
-               for mark in ("<!--", "-->"))
+def _html(token: Token) -> list[str]:
+    """The pieces of HTML in a token."""
+    return [token.content] if token.type == "html_block" else [c.content for c in token.children or () if c.type == "html_inline"]
 
 
 def _visible(nodes) -> str:
@@ -132,7 +219,7 @@ def _uncommented(text: str) -> str:
 def _tags(token: Token) -> bool:
     """Whether a token holds HTML other than whole comments, or the beginning of a comment that is none to the parser."""
     return any("<" in _uncommented(text) for text in _html(token)) \
-        or _half_a_comment(token) and any(c.type == "text" and "<!--" in c.content for c in token.children)
+        or token.type == "inline" and any("<!--" in text for html, text in token.meta["marks"] if not html)
 
 
 def _definition(lines: list[str], start: int, stop: int, notes: list[str]) -> None:
@@ -275,13 +362,17 @@ def _listed(names) -> str:
     return ", ".join(repr(name[:24]) for name in names[:4]) + (" ..." if len(names) > 4 else "")
 
 
-def _places(tokens: list[Token], shown: list[bool], lines: list[str], reading: _Reading) -> None:
+def _places(tokens: list[Token], shown: list[bool], inside: list[tuple[str, int] | None], lines: list[str], reading: _Reading) -> None:
     """The bullets under a map heading (`## `) that name a place, each with the lines of text below it (`_Below`), as they are
     written. What is hidden takes along all that stands under it, and the items after it that are further in, wherever it
-    stands itself; a list in a quotation names nothing."""
+    stands itself; a list in a quotation names nothing. Nor does an item in an element of HTML, which may be one that is folded or
+    not shown, nor one that holds HTML, or stands under such text: it goes with all that stands under it, named or not, whatever
+    kind of list it is in."""
     in_map, past, below, lists = False, -1, _Below(), []
     veil = None                                   # how far in the hidden item stands that what follows may be under
     numbered: list[tuple[int, str]] = []          # what reads like a place and is none, for its list counts
+    elements: dict[tuple[str, int], int] = {}     # the elements of HTML that items were passed over for, and how many
+    marked: set[int] = set()                      # how deep the items are that hold a paragraph or a block with HTML, so far
     ended: tuple[int, list[str]] | None = None    # the line of an underlined heading that ends the map or would begin it, the names after it
     for i, token in enumerate(tokens):
         if token.type == "heading_open" and token.level == 0:
@@ -297,6 +388,7 @@ def _places(tokens: list[Token], shown: list[bool], lines: list[str], reading: _
         elif token.type in ("bullet_list_close", "ordered_list_close"):
             lists.pop()
         elif token.type == "list_item_close" and below.open and below.open[-1][0] == token.level:
+            marked.discard(token.level)
             _, item, taken, _ = below.open.pop()
             if item is not None:
                 text = _uncommented("\n".join(lines[n] for n in taken))
@@ -313,8 +405,9 @@ def _places(tokens: list[Token], shown: list[bool], lines: list[str], reading: _
             under = shown[i] and veil is not None and inward > veil          # (whatever it says of itself, that one reaches on)
             veil = veil if under else inward if hides else None
             label = _label(text[0]) if text and shown[i] else None
-            item = _Item(_name(label[0]), line, lost=_tags(text[0])) if label else None
-            if hides or under or not shown[i] or item is not None and lists[-1] and item.lost:
+            html = bool(text) and shown[i] and _tags(text[0])
+            item = _Item(_name(label[0]), line, lost=html) if label else None
+            if hides or under or not shown[i] or html or inside[i] or marked:
                 past = _end_of(tokens, i)
                 below.take(lines, *token.map, keep=False)
                 if hides or under:
@@ -324,7 +417,14 @@ def _places(tokens: list[Token], shown: list[bool], lines: list[str], reading: _
                 if under and not hides:
                     reading.notes.append(f"the item at line {line + 1} is further in than the hidden one above it: it is taken for a part of that, and hidden too")
                 elif shown[i] and not hides:
-                    reading.notes.append(f"the bullet at line {line + 1} has HTML beside its name: it is no place, nor is what stands under it told")
+                    if inside[i]:
+                        elements[inside[i]] = elements.get(inside[i], 0) + 1
+                    elif not html:
+                        reading.notes.append(f"the item at line {line + 1} stands under a paragraph with HTML: it is told to nobody, nor is what stands under it")
+                    elif item is not None and lists[-1]:
+                        reading.notes.append(f"the bullet at line {line + 1} has HTML beside its name: it is no place, nor is what stands under it told")
+                    else:
+                        reading.notes.append(f"the item at line {line + 1} holds HTML: it is told to nobody, nor is what stands under it")
                 continue
             if item is not None and not lists[-1]:
                 numbered.append((line + 1, item.name))
@@ -342,6 +442,7 @@ def _places(tokens: list[Token], shown: list[bool], lines: list[str], reading: _
                     reading.notes.append(f"the paragraph at line {token.map[0] + 1} is further in than the hidden item above it: it is taken for a part of that, and hidden too")
             elif _tags(token):
                 if below.open:
+                    marked.add(below.open[-1][0])
                     reading.notes.append(f"line {token.map[0] + 1} holds HTML: that paragraph is told to nobody")
                 below.take(lines, *token.map, keep=False)
             else:
@@ -350,11 +451,16 @@ def _places(tokens: list[Token], shown: list[bool], lines: list[str], reading: _
                     _definition(lines, *token.map, reading.notes)
         elif token.type in ("fence", "code_block", "html_block", "hr"):
             below.end()
+            if token.type == "html_block" and below.open and _tags(token):
+                marked.add(below.open[-1][0])
             if token.type in ("code_block", "html_block") and shown[i] \
                     and (names := [m[1] for line in _uncommented(token.content).split("<!--")[0].split("\n") if (m := _BULLET_RE.match(line))]):
                 reading.notes.append(f"what begins at line {token.map[0] + 1} is {'HTML' if token.type == 'html_block' else 'code (four spaces in)'} to "
                                      f"Markdown, up to an empty line, and the bullets in it are no places: {_listed(names)}")
     _said_of(ended, reading)
+    for (name, line), count in elements.items():
+        reading.notes.append(f"{count} item(s) of a map stand in the HTML that begins at line {line} (<{name.strip()}>), and are told to nobody: close it "
+                             f"before them with a </{name.strip()}> of its own, or write the map without it")
     if numbered:
         reading.notes.append(f"the numbered list at line {numbered[0][0]} names no places, though it reads like it: "
                              f"{_listed(name for _, name in numbered)}; begin each with `- ` if they are places")
@@ -398,9 +504,9 @@ def _reading(body: str) -> _Reading:
     body = re.sub(r"[\v\f\x1c-\x1e\x85\u2028\u2029]", " ", re.sub(r"\r\n?", "\n", body))      # (none of these ends a line of Markdown)
     lines = [re.sub(r"^[^\S\n]+", lambda m: " " * len(m[0].expandtabs(4)), line) for line in body.split("\n")]
     tokens = _MARKDOWN.parse("\n".join(lines))
-    shown = _shown(tokens, reading.notes)
+    shown, inside = _shown(tokens, reading.notes)
     reading.opening, reading.read, reading.why = _opening(tokens, shown, lines, reading.notes)
-    _places(tokens, shown, lines, reading)
+    _places(tokens, shown, inside, lines, reading)
     reading.notes += _swallowed(tokens, lines)
     return reading
 
