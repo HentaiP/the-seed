@@ -307,12 +307,14 @@ def page_reasons(page: str):
 
 #: one piece of a program, but for templates and regular expressions: those depend on what is before them
 JS_STRING = r""""(?:[^"\\\n]|\\[\s\S])*"|'(?:[^'\\\n]|\\[\s\S])*'"""
-JS_PIECE = re.compile(rf"""(?P<comment>//[^\n\u2028\u2029]*|/\*[\s\S]*?\*/)|(?P<space>[\s\ufeff]+)|(?P<string>{JS_STRING})|(?P<word>\d[\w.]*|[\w$]+)|(?P<mark>(?!<!--|-->|\#!)(?:\.\.\.|\+\+|--|[-+*%&|^!~?:;,.=<>(){{}}\[\]@\#]))""")
+JS_PIECE = re.compile(rf"""(?P<comment>//[^\n\u2028\u2029]*|/\*[\s\S]*?\*/)|(?P<space>[\s\ufeff]+)|(?P<string>{JS_STRING})|(?P<word>\d\w*(?:\.\w*)?|[\w$]+)|(?P<mark>(?!<!--|-->|\#!)(?:\.\.\.|\+\+|--|[-+*%&|^!~?:;,.=<>(){{}}\[\]@\#]))""")
 JS_TEMPLATE = re.compile(r"[`}]((?:[^`\\$]|\\[\s\S]|\$(?!\{))*)(`|\$\{)")
 JS_REGEX = re.compile(r"/(?:[^/\\\[\n]|\\.|\[(?:[^\]\\\n]|\\.)*\])+/\w*")
 JS_ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|u\{([0-9a-fA-F]{1,6})\}|([0-7]{1,3})|([\s\S]))")
+#: what a / after it divides, but for the words of JS_BEFORE
+JS_VALUE = re.compile(r"[\w$]+|\)|\]")
 #: words an expression follows, so that a / after them begins a regular expression
-JS_BEFORE = set("return typeof case do else in instanceof new delete void throw".split())
+JS_BEFORE = set("return typeof case do else in instanceof new delete void throw default extends".split())
 
 
 class Said(NamedTuple):
@@ -338,9 +340,10 @@ def program(code: str) -> tuple[str, tuple[Said, ...]]:
             if char == "}":
                 open_.pop()
         elif char == "/" and code[at + 1:at + 2] not in ("/", "*"):
-            if before in ("}", "yield", "await") or (before == "of" and open_[-1:] == ["if("]):
+            of = last[-2][0] if before in ("++", "--") else before         # (what a ++ behind it counts up, on its line)
+            if of in ("}", "yield", "await") or of != before and (of in JS_BEFORE | {"of"} or not JS_VALUE.fullmatch(of) or re.search(r"[\n\u2028\u2029]", code[last[-2][1]:last[-1][1]])) or (before == "of" and open_[-1:] == ["if("]):
                 raise Unread(at, f"a / after {before}: put what it divides, or the regular expression, in brackets")
-            divides = re.fullmatch(r"[\w$]+|\)|\]|\+\+|--", before) and before not in JS_BEFORE
+            divides = JS_VALUE.fullmatch(of) and of not in JS_BEFORE
             piece, kind = (re.compile("/").match(code, at), "mark") if divides else (JS_REGEX.match(code, at), "regex")
         elif piece := JS_PIECE.match(code, at):
             kind = piece.lastgroup
@@ -359,13 +362,13 @@ def program(code: str) -> tuple[str, tuple[Said, ...]]:
                 open_.append("${")
                 now = "("                        # (an expression begins)
         elif kind == "mark" and now in "([{":
-            open_.append("if(" if now == "(" and before in ("if", "while", "for", "with") else now)
+            open_.append("if(" if now == "(" and (before in ("if", "while", "for", "with") or before == "await" and last[-2][0] == "for") else now)
         elif kind == "mark" and now in ")]}":
             if not open_ or open_[-1][-1] + now not in ("()", "[]", "{}"):
                 raise Unread(at, f"a {now} that closes nothing")
             if open_.pop() == "if(":
                 now = ";"                        # (a statement begins)
-        if kind == "word" and (before in (".", "#") or now[0].isdigit()) or kind == "regex" or (kind == "string" and now != "("):
+        if kind == "word" and (before in (".", "#") and now not in ("fetch", "importScripts") or now[0].isdigit()) or kind == "regex" or (kind == "string" and now != "("):
             now = "x"
         if kind not in ("comment", "space"):
             last = [last[-1], (now, at)]
@@ -481,6 +484,15 @@ def put(out: Path, name: str | None, files: dict[str, bytes], **more) -> tuple[P
     return target, manifest
 
 
+def unwritten(path: str, body: bytes) -> list[str]:
+    """What a program still asks for by the name `three`, when no import map is there to say where that is."""
+    if not path.endswith((".js", ".mjs")):
+        return []
+    text = text_of(body)
+    return [f"{path}:{line_of(text, said.at)}: write this import of {said.value} as 'three' or \"three/addons/…\", with no comment before it"
+            for said in program(text)[1] if said.how in ("from", "import", "import(") and re.fullmatch("three(/addons/.+)?", said.value)]
+
+
 def strangers(path: str, body: bytes, files: set[str], without: set[str]) -> tuple[bytes, list[str]]:
     """A program without the imports of what is left out on purpose, and what it asks for that nobody listed."""
     if path.startswith(THREE + "/") or not path.endswith((".js", ".mjs")):
@@ -523,7 +535,7 @@ def scene_files(docs: Path, three: Path, listed: list[str], without: list[str] =
         raise Refused("this would not work in the shell:\n  " + "\n  ".join(wrong))
     out = {path: preloaded(path, out) if path.endswith(".html") else body for path, body in out.items()}
     # What was looked at is what goes out, and nothing touches it after this (above it was looked at as it is written, for its lines)
-    if wrong := [why for path, body in out.items() for why in troubles(path, body)]:
+    if wrong := [why for path, body in out.items() for why in troubles(path, body) + unwritten(path, body)]:
         raise Refused("this would not work in the shell, as it would be written out:\n  " + "\n  ".join(wrong))
     return out
 

@@ -421,7 +421,7 @@ class DeployFiles(unittest.TestCase):
                 "ht\\ttps://evil.example/x.js", "Http:evil.example/x.js", "///evil.example/x.js", "https://evil.example/x.js", "\\x01//evil.example/x.js"]
         for url in away:
             for code, why in (("import '{}';", "a module"), ('import("{}");', "a module"), ("import(`{}`);", "a module"), ("import(`{}?${{1}}`);", "a module"), ("import a from '{}';", "a module"), ("export * from '{}';", "a module"),
-                              ("import /* a */ ( // b\n '{}');", "a module"), ("fetch('{}');", "a file"), ("fetch(`{}`);", "a file"), ("importScripts('{}');", "a file")):
+                              ("import /* a */ ( // b\n '{}');", "a module"), ("fetch('{}');", "a file"), ("fetch(`{}`);", "a file"), ("importScripts('{}');", "a file"), ("window.fetch('{}');", "a file"), ("self?.fetch(`{}`);", "a file"), ("globalThis . importScripts('{}');", "a file")):
                 code = code.format(url)
                 with self.subTest(code):
                     self.assertIn(f"{why} of another site", str(d.code_troubles(code)))
@@ -436,9 +436,24 @@ class DeployFiles(unittest.TestCase):
             with self.subTest(code):
                 self.assertIn("the bare import 'gsap'", str(d.code_troubles(code)))
 
+    def test_three_is_written_as_a_path_or_said(self):
+        """The import map is gone in what goes out: a `three` that was not rewritten is one nobody finds."""
+        for code in ("import(`three`);", "import/**/'three';", "import { a } from /* a */ 'three/addons/a.js';", "import('\\x74hree');"):
+            with self.subTest(code):
+                status, said, files = self.packed(main_js=f"const a = 1;\n{code}\n")
+                self.assertEqual((status, files), (2, {}))
+                self.assertIn("main.js:2: write this import of three", said)
+        for code in ("import('three');", "import 'three';", 'import { a } from "three";'):
+            with self.subTest(code):
+                status, said, files = self.packed(main_js=code)
+                self.assertEqual(status, 0, said)
+                self.assertIn(b"vendor/three/build/three.module", files["docs/one/main.js"])
+
     def test_a_comment_of_a_program_begins_outside_its_strings(self):
         for before in ('const a = "image/*";', "const a = 'image/*';", "const a = `image/*`;", 'const a = "x//";', 'const a = "\\"/*";', "const a = /[/*]/;", "const a = /[\"]/, b = '/*';", "const a = /\\/*/;", "const a = b / c; const e = '/*';",
-                       "const a = `${`/*`}/*`;", "const a = `${{b: '}'}}/*`;", "if (a) /['/*]/.test(b);", "return /['/*]/;", "const a = (b) / c, e = '//';", "const a = b[0] / 2 / 1, e = '/*';", "const a = b.return / 2, e = '/*' /1;", "const a = 1. / 2, e = '/*';"):
+                       "const a = `${`/*`}/*`;", "const a = `${{b: '}'}}/*`;", "if (a) /['/*]/.test(b);", "return /['/*]/;", "const a = (b) / c, e = '//';", "const a = b[0] / 2 / 1, e = '/*';", "const a = b.return / 2, e = '/*' /1;", "const a = 1. / 2, e = '/*';",
+                       "export default /['/*]/;", "for await (const a of b) /['/*]/.test(a);", "class A extends /['/*]/ {}", "const a = b.default / 2, e = '/*';", "const a = b.fetch / 2, e = '/*';",
+                       "const a = b++ / 2, e = '/*';", "const a = b[0]-- / 2, e = '/*';", "const a = (b.c++) / 2, e = '/*';", "const a = 1..in / 2, e = '/*';", "const a = 1.5.in / .5 / 2, e = '/*';"):
             code = f"{before} new RTCPeerConnection();\nimport './none.js'; /* a comment */\n"
             with self.subTest(before):
                 self.assertEqual(d.code_troubles(code), [(1, d.CODE[-1][1])])
@@ -446,7 +461,7 @@ class DeployFiles(unittest.TestCase):
         for fine in ("// new RTCPeerConnection()", "/* 'a\n new RTCPeerConnection() */", "const a = 1; // it's `new RTCPeerConnection()", "const a = /'/; /* new RTCPeerConnection() ' */"):
             with self.subTest(fine):
                 self.assertEqual(d.code_troubles(fine), [])
-        for odd in ("a\n<!-- /*\nb /* */", "a\n--> /*\nb /* */", "#!/*\na /* */", "const a = 'b\n';", "const a = `b", "/* a", "a }", "(a]", "f(", "new \\u0057orker('a')", "if (a) {} /'/*/.test(b)", "const a = {} / 2;", "const a = b ? {} / c : /d/;", "if (a) {} /\"/; '\"/*'; new RTCPeerConnection(); /* */", "// a\u2028/* new RTCPeerConnection() */ '", "a\r// b"):
+        for odd in ("a\n<!-- /*\nb /* */", "a\n--> /*\nb /* */", "#!/*\na /* */", "const a = 'b\n';", "const a = `b", "/* a", "a }", "(a]", "f(", "new \\u0057orker('a')", "if (a) {} /'/*/.test(b)", "const a = {} / 2;", "++/'/.a; b = '/*'; new RTCPeerConnection(); '*/'; // '", "--/a/.b;", "a\n++/a/.b;", "a = ++/a/.b;", "return ++/a/.b;", "if (a) ++/a/.b;", "const a = b ? {} / c : /d/;", "if (a) {} /\"/; '\"/*'; new RTCPeerConnection(); /* */", "// a\u2028/* new RTCPeerConnection() */ '", "a\r// b"):
             with self.subTest(odd):
                 self.assertTrue(d.code_troubles(odd))
         self.assertEqual(d.code_troubles("// a\u2028new RTCPeerConnection()")[0][1], d.CODE[-1][1])
