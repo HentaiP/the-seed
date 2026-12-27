@@ -10,6 +10,7 @@ import json
 import re
 import sys
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -203,6 +204,80 @@ class LeaseTests(QuickLocks):
             self.assertEqual((files_of(self.base / "x"), held.read_bytes("d/f", limit=9)), (before, b"1"))     # and still reads
             other.remove("d/g")
         self.assertIsNotNone(other.lease.ended)                       # the root is closed: so is what it gave
+
+    def test_a_handle_that_is_closed_while_the_save_is_handed_over_closes_nothing_of_the_next(self):
+        """Whose the root is may be told once the one who asks for it has it, or has not: not while they are asking."""
+        for refused in (False, True):
+            with self.subTest(refused=refused), SaveRoot.open(self.base / "x", create=True) as root:
+                lease = root.take_lease(".lock")
+                held, asked, answer, out = root.leased(lease), threading.Event(), threading.Event(), []
+
+                def ask(_before):
+                    asked.set()
+                    answer.wait(10)
+                    if refused:
+                        raise ValueError("not this one")
+
+                def take():
+                    try:
+                        out.append(root.hand_over(".lock", ask, instead="taken")[0])
+                    except ValueError:
+                        out.append(None)
+                taking = in_thread(take)
+                asked.wait(10)
+                closing = in_thread(held.close)
+                closing.join(0.3)
+                self.assertTrue(closing.is_alive())
+                answer.set()
+                taking.join(10), closing.join(10)
+                self.assertFalse(taking.is_alive() or closing.is_alive())
+                if refused:                                          # it is the last who had it
+                    self.assertEqual((out, root.closed, lease.closed), ([None], True, True))
+                    continue
+                self.assertEqual((root.closed, out[0].open, root.holds_lock(".lock")), (False, True, True))
+                root.leased(out[0]).write_atomic("f", b"1")
+                with SaveRoot.open(self.base / "x") as other, self.assertRaises(TimeoutError):
+                    other.take_lease(".lock", timeout=0.05)
+
+    def test_a_handle_that_is_closed_while_other_locks_come_and_go_asks_them_all(self):
+        with SaveRoot.open(self.base / "x", create=True) as root:
+            held, stop, out = root.leased(root.take_lease(".lock")), threading.Event(), []
+            for n in range(100):                                     # (over, and not let go of: each is asked)
+                root.take_lease(f".over-{n}").end("over")
+            kept = root.take_lease(".kept")
+            self.addCleanup(sys.setswitchinterval, sys.getswitchinterval())
+            sys.setswitchinterval(1e-6)
+
+            def come_and_go():
+                n = 0
+                while not stop.is_set():
+                    n += 1
+                    root.take_lease(f".{n % 50}", instead="taken")
+                    root.release_lock(f".{(n + 25) % 50}")
+            worker = in_thread(come_and_go)
+            try:
+                for _ in range(2000):
+                    held.close()
+            except RuntimeError as failure:                          # (the dictionary changed while it was read)
+                out.append(failure)
+            finally:
+                stop.set()
+                worker.join(10)
+            self.assertEqual((out, root.closed, kept.open), ([], False, True))
+
+    def test_a_handle_is_not_closed_from_inside_a_change_and_nobody_waits_for_it_for_good(self):
+        with SaveRoot.open(self.base / "x", create=True) as root:
+            lease = root.take_lease(".lock")
+            held, said = root.leased(lease), []
+            with lease.using():
+                taking = in_thread(lambda: said.append(root.take_lease(".lock", instead="taken")))
+                deadline = time.monotonic() + 10
+                while lease._paused is None and time.monotonic() < deadline:       # it waits for this one to leave
+                    time.sleep(0.01)
+                with self.assertRaisesRegex(RuntimeError, "from inside a change"):
+                    held.close()
+            taking.join(10)
+            self.assertEqual((len(said), root.closed), (1, False))
 
     def test_whatever_changes_a_save_or_a_memory_is_known_to(self):
         """A method added later that writes, and is not named among those that ask the lease, fails here."""

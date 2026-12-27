@@ -600,16 +600,20 @@ class SaveRoot(PackRoot):
         """End every lease and let go of every lock `hold_lock` holds, then give the descriptor (or handle) back, as
         `PackRoot.close`."""
         with self._giving:
-            for lease in self._leases.values():            # before any lock goes: nobody is inside a change by then
-                lease.end(GIVEN_BACK, closed=True)
-            self._leases.clear()
-            while self._held_locks:
-                _rel, context = self._held_locks.popitem()
-                try:
-                    context.__exit__(None, None, None)
-                except Exception:
-                    pass
-            super().close()
+            self._close()
+
+    def _close(self) -> None:
+        """(under `_giving`)"""
+        for lease in self._leases.values():                # before any lock goes: nobody is inside a change by then
+            lease.end(GIVEN_BACK, closed=True)
+        self._leases.clear()
+        while self._held_locks:
+            _rel, context = self._held_locks.popitem()
+            try:
+                context.__exit__(None, None, None)
+            except Exception:
+                pass
+        super().close()
 
     def kind(self, rel) -> str | None:
         """`look`: of a save, what cannot be looked at is never taken for what is not there."""
@@ -862,8 +866,14 @@ class _LeasedRoot(SaveRoot):
         return repr(self._root)
 
     def close(self) -> None:
-        if not any(lease is not self.lease and lease.open for lease in self._root._leases.values()):
-            self._root.close()
+        """The root, when nobody else has a lease of it: asked while none is being given, so that one asked for meanwhile is
+        given first and counts. RuntimeError from inside a change under this one (`Lease.end`): whoever is being given the next
+        may be waiting for that very change to be over."""
+        if self.lease.inside:
+            raise RuntimeError("a save is not given up from inside a change of it")
+        with self._root._giving:
+            if not any(lease is not self.lease and lease.open for lease in self._root._leases.values()):
+                self._root._close()
 
     def sub(self, rel, *, create: bool = False) -> SaveRoot:
         if not create:
