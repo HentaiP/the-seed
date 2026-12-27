@@ -32,7 +32,9 @@ ProtectHome=read-only
 ReadWritePaths=/srv/seed/data/play/admin/inbox
 ReadWritePaths=/srv/seed/data/play/admin/done
 ReadWritePaths=/srv/seed/gm-console
-# <- <data>/secrets: the token, the CSRF key, Discord's secrets; the console never needs them
+# <- <data>/secrets: the token, the CSRF key, Discord's secrets; the console never needs them. The server makes it at its first
+# start. Without a `-` before the path: a directory that is not there stops the unit, rather than being there unhidden later.
+# Removed and made again (new secrets) it is hidden no more: restart the console then.
 InaccessiblePaths=/srv/seed/data/secrets
 
 # it talks to this host alone: the proxy in front of it, and the server's /health

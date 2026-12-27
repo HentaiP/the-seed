@@ -329,6 +329,60 @@ class ConfinementTests(ConsoleCase):
             self.assertEqual(confine.problems(data), [said], path)
             path.chmod(was)
 
+    @unittest.skipIf(os.name != "posix" or os.geteuid() == 0, "modes are POSIX, and root reads everything")
+    def test_secrets_that_are_not_there_yet_are_not_hidden_ones(self):
+        """A server that never ran, or whose secrets were removed for new ones, makes them beside a console that runs: whether
+        the unit hides them is not known, and `refuse` does not start. Only what the system keeps from it is hidden."""
+        self.start()
+        self.player(STONE_DISCORD, "阿石")
+        self.stop_server()
+        data, secrets = self.base / "data", self.base / "data" / "secrets"
+        for name in ("inbox", "done"):
+            (data / "play" / "admin" / name).mkdir(parents=True, exist_ok=True)
+        modes = {p: p.stat().st_mode for p in [data, *data.rglob("*")] if secrets not in (p, p.parent)}
+        self.addCleanup(lambda: [p.chmod(m) for p, m in modes.items()])
+
+        def close():
+            for path in sorted(modes, reverse=True):
+                if path.parent.name != "admin":
+                    path.chmod(0o500 if path.is_dir() else 0o400)
+
+        def not_let_in(said):
+            self.assertEqual(confine.problems(data), [said])
+            with self.assertRaises(gm_settings.ConfigError):
+                self.console(confinement="refuse")
+            self.assertIn(said, self.gm_log.getvalue())
+        shutil.rmtree(secrets)
+        close()
+        not_let_in("secrets_missing")
+        self.assertIn("start seed-server once", self.gm_log.getvalue())
+        data.chmod(0o700)
+        secrets.symlink_to(self.base / "nowhere")              # (a link to nothing: what comes there later is read)
+        close()
+        not_let_in("secrets_missing")
+        data.chmod(0o700)
+        secrets.unlink()
+        secrets.write_text("", "utf-8")
+        close()
+        not_let_in("secrets_unknown")
+        data.chmod(0o700)
+        secrets.unlink()
+        secrets.mkdir()
+        secrets.chmod(0o100)                                   # its names cannot be listed, and one that is known is opened
+        close()
+        not_let_in("secrets_readable")
+        secrets.chmod(0)
+        self.addCleanup(secrets.chmod, 0o700)
+        self.assertEqual(confine.problems(data), [])
+        self.console(confinement="refuse")
+        with unittest.mock.patch.object(confine.os, "scandir", side_effect=OSError(5, "Input/output error")):
+            self.assertEqual(confine.problems(data), ["secrets_unknown"])
+
+    def test_the_page_has_words_for_each_limit_that_is_not_there(self):
+        words = (STATIC / "src" / "strings.js").read_text("utf-8")
+        said = re.findall(r"(\w+): '", re.search(r"export const UNCONFINED = \{(.*?)\};", words, re.S)[1])
+        self.assertEqual(sorted(said), sorted(confine.SAID))
+
     def test_the_units_are_the_systems_and_the_example_refuses(self):
         """A user unit's limits can be missing without a word (measured on a deployment's host): these are system units."""
         deploy = STATIC.parents[2] / "deploy"

@@ -37,7 +37,9 @@ export const RESULT = {
 
 /** What the service manager's limits do not keep the console from. */
 export const UNCONFINED = {
-  data_writable: '後台寫得進伺服器的資料目錄', secrets_readable: '後台讀得到伺服器的祕密檔', unknown: '這個系統無法確認',
+  data_writable: '後台寫得進伺服器的資料目錄', secrets_readable: '後台讀得到伺服器的祕密檔',
+  secrets_missing: '伺服器的祕密目錄還沒建立，無法確認有沒有擋住（先啟動一次伺服器，再啟動後台）',
+  secrets_unknown: '無法確認後台讀不讀得到伺服器的祕密目錄', unknown: '這個系統無法確認',
 };
 
 export const WHEN = { peak: '尖峰', off: '離峰' };

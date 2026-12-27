@@ -34,7 +34,7 @@
 
 ## 安裝（Linux）
 
-需要 Python 3.11 以上。用伺服器的使用者執行（`<data>` 是 `0700`，別人讀不到）：
+需要 Python 3.11 以上。**先啟動過一次 seed-server**：`<data>/secrets` 由它建立，還不在時後台無法確認 systemd 有沒有擋住它，預設不啟動。用伺服器的使用者執行（`<data>` 是 `0700`，別人讀不到）：
 
 ```bash
 APP=/srv/seed/gm-console-app                                          # 後台的程式與設定
@@ -62,6 +62,8 @@ $APP/venv/bin/seed-gm-console --config $APP/gm-console.json --check
 
 **不要改成 user unit（`systemctl --user`）。** 有些主機不讓一般使用者開 user namespace（例如 Ubuntu 24.04 的預設），這時 user unit 的檔案限制會無聲失效：程式照常啟動，結束碼是 0，但資料目錄照樣能寫、祕密照樣能讀。加 `PrivateUsers=yes` 也一樣。
 
+**刪掉 `<data>/secrets` 重新產生之後，重啟後台。** systemd 擋住的是它啟動時的那個目錄；執行中把目錄刪掉重建，新的那個沒有被擋住。
+
 #### 確認限制有生效
 
 後台啟動時會自己檢查，而且不改動任何檔案。範例設定是 `"confinement": "refuse"`：限制沒生效就不啟動。設成 `warn` 則照常啟動，並在日誌與總覽頁警告。
@@ -72,6 +74,7 @@ sudo systemctl is-active gm-console                  # 預期：active。不是�
 sudo journalctl _SYSTEMD_INVOCATION_ID="$(systemctl show -p InvocationID --value gm-console)" -g confined --no-pager
 #   預期只有：gm-console: confined: <data> cannot be written but for the command directory, and its secrets cannot be read
 #   失效：    WARNING: not confined: the service manager's limits are not in force (data_writable, secrets_readable)
+#   還有：    secrets_missing（<data>/secrets 還不在：先啟動一次 seed-server，再啟動後台）、secrets_unknown（它不是目錄，或看不了）
 #   都沒有：  不算通過，看完整的日誌
 
 # 再從外面驗一次：進到它的檔案系統，用它的使用者試（路徑與使用者換成你的）

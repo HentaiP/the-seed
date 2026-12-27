@@ -23,6 +23,8 @@ KNOWN = ("players.json", "sessions.json", "state.json", "world/world.json", "ann
 #: directories a stray write could land in
 PLACES = ("", PLAY_DIR, f"{PLAY_DIR}/world", f"{PLAY_DIR}/world/players", f"{PLAY_DIR}/turns", f"{PLAY_DIR}/support",
           f"{PLAY_DIR}/usage", f"{PLAY_DIR}/admin", f"{PLAY_DIR}/admin/taken")
+#: what `problems` says; the page has words for each (`UNCONFINED` of strings.js). `unknown`: a system where it cannot be told
+SAID = ("data_writable", "secrets_readable", "secrets_missing", "secrets_unknown", "unknown")
 
 
 def _opens(path: Path) -> bool:
@@ -35,23 +37,27 @@ def _opens(path: Path) -> bool:
     return True
 
 
-def _lists(path: Path) -> bool:
+def _secrets(path: Path) -> str | None:
+    """What is wrong with the directory of the secrets: None only when the system keeps it from this process. One that is not
+    there is kept from nobody: the server makes it when it starts, beside a console that runs by then."""
     try:
         with os.scandir(path) as entries:
             next(entries, None)
-        return True
+    except PermissionError:                       # (its names are not told; one that is known may be opened all the same)
+        return "secrets_readable" if os.access(path, os.X_OK) else None
+    except FileNotFoundError:
+        return "secrets_missing"
     except OSError:
-        return False
+        return "secrets_unknown"
+    return "secrets_readable"
 
 
 def problems(data: Path) -> list[str]:
-    """What this process can do and should not: `data_writable`, `secrets_readable`; `unknown` on a system where that
-    cannot be told."""
+    """What this process can do and should not, or what keeps that from being told, of `SAID`."""
     if os.name != "posix":
         return ["unknown"]
     out = []
     if any(os.access(data / place, os.W_OK) for place in PLACES) or any(_opens(data / PLAY_DIR / name) for name in KNOWN):
         out.append("data_writable")
-    if _lists(data / SECRETS):
-        out.append("secrets_readable")
-    return out
+    hidden = _secrets(data / SECRETS)
+    return out if hidden is None else [*out, hidden]

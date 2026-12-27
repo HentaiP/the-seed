@@ -80,7 +80,7 @@ seed-server --root kernel/runtime/examples/mistweir --data ./seed-data
 
 不是私有的就不啟動（結束碼 2），那一行說出哪裡不私有，以及這個 token 可能已經被別人讀過或換掉、不可以再用：刪掉出問題的那個——只是 token 檔不私有就刪 `<data>/secrets/token`，`secrets` 目錄本身不私有就刪掉整個目錄（只刪 token 還是會停在目錄）——下次啟動會重新產生一個私有的；它不會叫你把那個 token 改回私有後繼續用，也不印 token。
 
-0.2.0 起 `<data>/secrets/` 裡不只 token：還有 `play_key`（`/play` 的 CSRF 金鑰，刪掉會自動重做）、啟用 `/play` 時的 `discord_client_secret`、`discord_bot_token` 與客服人格檔（`play.support.persona_file`）。只刪 token 時它們不受影響、照樣留著；刪掉整個目錄時它們會一起消失，要先把用得到的放回去（Discord 兩個也可以用環境變數給），而且目錄可能被別人讀過時，要到 Discord 重新產生 client secret 與 bot token。
+0.2.0 起 `<data>/secrets/` 裡不只 token：還有 `play_key`（`/play` 的 CSRF 金鑰，刪掉會自動重做）、啟用 `/play` 時的 `discord_client_secret`、`discord_bot_token` 與客服人格檔（`play.support.persona_file`）。只刪 token 時它們不受影響、照樣留著；刪掉整個目錄時它們會一起消失，要先把用得到的放回去（Discord 兩個也可以用環境變數給），而且目錄可能被別人讀過時，要到 Discord 重新產生 client secret 與 bot token。同一台主機上跑著 GM 後台的話，目錄重建後也要重啟後台（systemd 只擋住它啟動時的那個目錄）。
 
 不私有的是 data 目錄本身時（不管 token 產生了沒有），一樣不啟動，那一行說的則是把 data 目錄改成只有伺服器的使用者能用（Linux／macOS 是屬於它、模式 0700，Windows 是只給它、`SYSTEM`、`Administrators` 的存取清單；啟動腳本的 `--protect-data`／`-ProtectData` 就是做這件事），改好再啟動：刪 `secrets` 幫不了它，私有的 token 會照常沿用。
 

@@ -152,6 +152,9 @@ class App:
         if unconfined:
             self.log(f"WARNING: not confined: the service manager's limits are not in force ({', '.join(unconfined)}): see the README, "
                      "`confinement`")
+            if "secrets_missing" in unconfined:
+                self.log("<data>/secrets is not there, so whether the unit hides it cannot be told: start seed-server once, which "
+                         "makes it, and then the console")
             if settings.confinement == "refuse":
                 raise ConfigError("the limits of the unit are not in force, and `confinement` is refuse")
         else:
