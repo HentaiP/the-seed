@@ -610,7 +610,7 @@ class SaveV2Tests(TwoZoneCase):
         self.assertEqual(data["shared_flags"], ["zone-a/relic_found"])
         self.assertEqual((self.base / "save" / "world.v1.json").read_bytes(), raw)
         self.assertEqual(sorted(p.name for p in (self.base / "save").iterdir()),
-                         [".lock", "index.json", "world.v1.json", "zones"])
+                         [".lock", "index.json", "world.json", "world.v1.json", "zones"])
         self.assertEqual(len(list((self.base / "save" / "zones").iterdir())), 1)
 
     def v1_save(self, action="翻找木箱。", minute=None) -> tuple[bytes, object, dict]:
@@ -634,7 +634,7 @@ class SaveV2Tests(TwoZoneCase):
         (save / "world.v1.json").write_bytes(b"what was kept the first time")
         self.migrate(root, zone, lock)
         self.assertEqual((save / "world.v1.json").read_bytes(), b"what was kept the first time")
-        kept = [p.name for p in save.glob("world*.json")]
+        kept = [p.name for p in save.glob("world.v*.json")]
         self.assertEqual(len(kept), 2, kept)
         [other] = [name for name in kept if name != "world.v1.json"]
         self.assertRegex(other, r"\Aworld\.v1\.[0-9a-f]{12}\.json\Z")
@@ -646,9 +646,86 @@ class SaveV2Tests(TwoZoneCase):
         put_save(save, None, raw=raw)
         (save / "world.v1.json").write_bytes(raw)
         self.migrate(root, zone, lock)
-        self.assertEqual([p.name for p in save.glob("world*.json")], ["world.v1.json"])
+        self.assertEqual([p.name for p in save.glob("world.v*.json")], ["world.v1.json"])
 
-    def test_a_world_json_that_could_not_be_removed_goes_with_a_later_write_and_another_one_stays(self):
+    def test_version_0_1_0_stops_at_a_save_of_this_one_and_does_not_begin_another_over_its_memory(self):
+        """It looks for a world.json: where there is none it begins a new game, and brings the memory in the directory back to turn 0; one
+        that is not of its four keys it refuses, and changes nothing. So there is one, of every save, from the first write on; it is
+        nobody's save here, and what it stands for is said when the index is gone."""
+        raw, zone, lock = self.v1_save()
+
+        def refused_by_0_1_0(save) -> bool:
+            held = json.loads((save / "world.json").read_text("ascii"))                 # (absent: it would begin a new game)
+            return set(held) - {"consolidated_day"} != {"schema", "pack", "world", "turn"} and held["schema"] != "the-seed/save/v1"
+        for begun in ("anew", "of a v1 save", "by a version that left none"):
+            with self.subTest(begun):
+                shutil.rmtree(self.base / "save", ignore_errors=True)
+                root, save = self.open_save(), self.base / "save"
+                session, game = Session(World(zone, seed=1), None), SaveGame(root)
+                if begun == "of a v1 save":
+                    put_save(save, None, raw=raw)
+                    game.resume(session, lock)
+                else:
+                    game.start(session)
+                game.write(session, lock)
+                if begun == "by a version that left none":
+                    (save / "world.json").unlink()
+                    game.write(session, lock)
+                self.assertTrue(refused_by_0_1_0(save))
+                self.assertEqual(json.loads((save / "world.json").read_text("ascii"))["index"], "index.json")
+                before = (save / "world.json").stat().st_ino
+                game.write(session, lock)
+                self.assertEqual((save / "world.json").stat().st_ino, before)              # (written once)
+                self.assertEqual(game.read()["current_zone"], "zone-a")
+                root.close()
+                (save / "index.json").unlink()
+                held, root = save_files(save), self.open_save()
+                again = SaveGame(root)
+                self.assertTrue(again.exists())
+                for ask in (again.read, lambda: again.resume(Session(World(zone, seed=1), None), lock), lambda: again.start(Session(World(zone, seed=1), None))):
+                    with self.assertRaises(SaveError):
+                        ask()
+                with self.assertRaisesRegex(SaveError, "the save is in index.json, as world.json says, and it is not there"):
+                    again.read()
+                self.assertEqual(save_files(save), held)
+                root.close()
+
+    def test_a_migration_that_stops_anywhere_leaves_a_save_each_version_reads_or_refuses(self):
+        """At each write of the first save, and right after it: what was there is there for 0.1.0 as it left it until the new save is
+        whole, and from then on this version goes by that; the next write does what was left."""
+        raw, zone, lock = self.v1_save()
+        steps = ["world.v1.json", "zones/", "index.json", "world.json"]
+        for step in steps:
+            for after in (False, True):
+                with self.subTest(step, after=after):
+                    shutil.rmtree(self.base / "save", ignore_errors=True)
+                    root, save = self.open_save(), self.base / "save"
+                    put_save(save, None, raw=raw)
+                    session, game, real = Session(World(zone, seed=1), None), SaveGame(root), SaveRoot.write_atomic
+                    game.resume(session, lock)
+
+                    def stopped(this, rel, data):
+                        if rel.startswith(step):
+                            if after:
+                                real(this, rel, data)
+                            raise KeyboardInterrupt
+                        return real(this, rel, data)
+                    with mock.patch.object(SaveRoot, "write_atomic", stopped), self.assertRaises(KeyboardInterrupt):
+                        game.write(session, lock)
+                    root.close()
+                    done = step == "world.json" and after
+                    self.assertEqual((save / "world.json").read_bytes() == raw, not done)
+                    committed = steps.index(step) > steps.index("index.json") or step == "index.json" and after
+                    self.assertEqual((save / "index.json").exists(), committed)
+                    if committed:
+                        self.assertEqual((save / "world.v1.json").read_bytes(), raw)
+                    root = self.open_save()
+                    self.migrate(root, zone, lock)
+                    self.assertEqual(json.loads((save / "world.json").read_text("ascii"))["index"], "index.json")
+                    self.assertEqual((save / "world.v1.json").read_bytes(), raw)
+                    root.close()
+
+    def test_a_world_json_that_could_not_be_replaced_goes_with_a_later_write_and_another_one_stays(self):
         raw, zone, lock = self.v1_save()
         for earlier in (None, b"another backup"):
             with self.subTest(earlier=earlier):
@@ -656,18 +733,18 @@ class SaveV2Tests(TwoZoneCase):
                 put_save(save, None, raw=raw)
                 if earlier is not None:
                     (save / "world.v1.json").write_bytes(earlier)
-                session, game, real = Session(World(zone, seed=1), None), SaveGame(root), SaveRoot.remove
+                session, game, real = Session(World(zone, seed=1), None), SaveGame(root), SaveRoot.write_atomic
                 game.resume(session, lock)
 
-                def busy(self_, rel):
+                def busy(self_, rel, data):
                     if rel == "world.json":
                         raise PermissionError(13, "in use")
-                    return real(self_, rel)
-                with mock.patch.object(SaveRoot, "remove", busy):
+                    return real(self_, rel, data)
+                with mock.patch.object(SaveRoot, "write_atomic", busy):
                     game.write(session, lock)
-                self.assertTrue((save / "world.json").is_file())
+                self.assertEqual((save / "world.json").read_bytes(), raw)
                 game.write(session, lock)
-                self.assertFalse((save / "world.json").exists())
+                self.assertEqual(json.loads((save / "world.json").read_text("ascii"))["index"], "index.json")
                 (save / "world.json").write_bytes(b"put there by somebody")               # none of ours: it stays
                 game.write(session, lock)
                 self.assertEqual((save / "world.json").read_bytes(), b"put there by somebody")
@@ -772,7 +849,7 @@ class SaveV2Tests(TwoZoneCase):
         self.assertEqual(data["shared_flags"], ["zone-a/relic_found"])
         self.assertIn("relic_found", data["zones"]["zone-a"]["world"]["flags"])
         self.assertEqual(data["zones"]["zone-a"]["turn"], 1)
-        self.assertEqual(sorted(p.name for p in (self.base / "save").iterdir()), [".lock", "index.json", "zones"])
+        self.assertEqual(sorted(p.name for p in (self.base / "save").iterdir()), [".lock", "index.json", "world.json", "zones"])
 
     def test_a_shared_list_that_disagrees_with_the_snapshots_is_never_written(self):
         root = self.open_save()
@@ -929,7 +1006,7 @@ class IndexLayoutTests(TwoZoneCase):
         self.assertEqual((s.turn, s.world.flags), (1, {"relic_found"}))
         game.write(s, lock_a)
         self.assertEqual(sorted(p.name for p in (self.base / "save").iterdir()),
-                         [".lock", "index.json", "world.v2.json", "zones"])
+                         [".lock", "index.json", "world.json", "world.v2.json", "zones"])
         self.assertEqual((self.base / "save" / "world.v2.json").read_bytes(), raw)
         self.assertEqual(read_save(self.base / "save")["zones"], data["zones"])
         self.assertEqual(len(list((self.base / "save" / "zones").iterdir())), 2)

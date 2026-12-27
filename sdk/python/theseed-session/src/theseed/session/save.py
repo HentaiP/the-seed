@@ -41,7 +41,10 @@ atomic replace. `current_zone` is the zone last played, for `seed play --save DI
 
 The SDK reads both v1 and v2: a v1 save (`world.json`) is wrapped in memory as a one-zone v2 (its zone id is the
 snapshot's `zone_id`, "" for a zone that states none, its `shared_flags` empty, its `consolidated_day` absent when the
-v1 save had none), and is written back as v2 on the first write, the v1 file renamed to `world.v1.json`. A v2 save of
+v1 save had none), and is written back as v2 on the first write, the v1 file kept as `world.v1.json`. Every v2 save has a
+`world.json` too, which says no more than that the save is in the index (`PLACEHOLDER`) and is read by nobody: version 0.1.0
+knows of no index, takes a directory without a `world.json` for a new game, and brings the memory in it back to turn 0;
+one that is no save of its own it refuses, and touches nothing. A v2 save of
 the earlier single-file layout (`world.json` holding every zone; never released) is read too, and the first write turns
 it into the index and zone files, keeping it as `world.v2.json`. A zone key is any text
 without NUL (a v1 zone id may hold `/`); a shared flag's owner never does. Every save written is checked as `read`
@@ -98,6 +101,10 @@ INDEX_FILE = "index.json"
 ZONES_DIR = "zones"
 #: a save of an earlier layout: v1, or the single-file v2 that came before the index (read, and converted on a write)
 WORLD_FILE = "world.json"
+#: what is there of a v2 save: for version 0.1.0, which stops at it (see the module docstring)
+PLACEHOLDER = (json.dumps({"schema": SAVE_SCHEMA, "index": INDEX_FILE, "note": "This save is in index.json and zones/. Keep this file: an "
+                           "earlier version of The Seed would take the directory for a new game without it, and empty its memory."},
+                          indent=2) + "\n").encode("ascii")
 V1_BACKUP_FILE = "world.v1.json"
 V2_BACKUP_FILE = "world.v2.json"
 #: The zones of a save read for one of them whose files could not be read, each with what the index says of it
@@ -462,6 +469,8 @@ def _is_kept(root: SaveRoot, limit: int) -> bool:
     try:
         data = root.read_bytes(WORLD_FILE, limit=limit)
     except OSError:
+        return False
+    if data == PLACEHOLDER:
         return False
     return any(_holds(root, name, data) for old in (V1_BACKUP_FILE, V2_BACKUP_FILE) for name in _backup_names(data, old))
 
@@ -1061,6 +1070,9 @@ class SaveGame:
         save = _parse(data)
         if not isinstance(save, dict):
             raise SaveError(f"{WORLD_FILE} is not a save of this format (one JSON object)")
+        if save.get("index") == INDEX_FILE:
+            raise SaveError(f"the save is in {INDEX_FILE}, as {WORLD_FILE} says, and it is not there: put the whole save back from a "
+                            "backup")
         if save.get("schema") == SAVE_SCHEMA_V1:
             wrapped = _from_v1(save)
             return _Found(wrapped, _digest(data), (data, V1_BACKUP_FILE), {})
@@ -1192,7 +1204,7 @@ class SaveGame:
         session's, and an older zone whose lock is given the manifest it was confirmed against; every zone of a save
         of an earlier layout) are written to zone files of new names, then index.json is replaced (the commit), then
         the files the index no longer points to are removed (and world.json of an earlier layout, kept as its
-        backup)."""
+        backup, says where the save is now)."""
         index_bytes, payloads, files, legacy, data, unread = self._prepared(session, lock, held.mark)
         limit = self._limit()
         if legacy is not None:                    # kept before anything replaces it
@@ -1308,14 +1320,15 @@ class SaveGame:
     @staticmethod
     def _sweep(root: SaveRoot, kept: set[str], legacy: bool, limit: int) -> None:
         """After a write: remove the zone files the index does not point to (those it pointed to before, and any a
-        write that stopped part way left), and world.json of an earlier layout once its backup is written, in this
-        write or in one before that could not remove it (any other world.json is somebody's: nothing reads it, and it
-        stays). What cannot be removed now is left for the next write: the save is committed whatever this does, so
+        write that stopped part way left), and see that world.json says where the save is (`PLACEHOLDER`): where there is
+        none, and in the place of one of an earlier layout once its backup is written, in this
+        write or in one before that could not replace it (any other world.json is somebody's: nothing reads it, and it
+        stays). What cannot be done now is left for the next write: the save is committed whatever this does, so
         nothing it raises goes further (a write that raises brings the memory back to the save before)."""
         try:
-            if legacy or _is_kept(root, limit):
+            if legacy or _there(root, WORLD_FILE) is None or _is_kept(root, limit):
                 with contextlib.suppress(OSError):         # (in use: the zone files go all the same)
-                    root.remove(WORLD_FILE)
+                    root.write_atomic(WORLD_FILE, PLACEHOLDER)
             for entry in root.listdir(ZONES_DIR):
                 rel = f"{ZONES_DIR}/{entry.name}"
                 if rel not in kept and entry.kind in ("file", "link"):

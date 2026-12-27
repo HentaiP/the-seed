@@ -268,6 +268,7 @@ drwx------ saves/one/zones
 | :--- | :--- |
 | `index.json` | the save (v2) and its one commit point: the manifest's pack lock, `current_zone`, `elapsed_minutes` (the played minutes of the save), the shared flag list (recomputed on every resume), and for each zone the file of its state, that file's `sha256` and its turn count; replaced atomically after every line |
 | `zones/<32 hex digits>.json` | one zone's state (`the-seed/zone-save/v1`): its pack lock, world snapshot, turn count and the last day whose end was handled; a write puts a zone that changed in a file of a new name (the engine draws it), so a line writes this zone's file and the index, two files whatever the number of zones |
+| `world.json` | a placeholder that says the save is in `index.json`: version 0.1.0 refuses it (exit 2) and changes nothing, where without it 0.1.0 would begin a new game over the memory. Keep it |
 | `world.v1.json` | the v1 `world.json` of a save read in the v1 format, kept when the first write turns it into v2 |
 | `world.v2.json` | a v2 `world.json` of the earlier single-file layout (never released), kept when the first write turns it into the index and zone files |
 | `memory/.lock` | what every directory below `memory/` is made under (never written) |

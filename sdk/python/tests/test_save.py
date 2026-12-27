@@ -126,7 +126,7 @@ class SaveGameTests(TempPack):
         self.assertEqual(list(index["zones"]["zone-001"]), ["file", "sha256", "turn"])
         zone_file = json.loads((self.base / "save" / index["zones"]["zone-001"]["file"]).read_text(encoding="utf-8"))
         self.assertEqual(list(zone_file), ["schema", "zone_id", "pack", "world", "turn", "consolidated_day"])
-        self.assertEqual(sorted(p.name for p in (self.base / "save").iterdir()), [".lock", "index.json", "zones"])
+        self.assertEqual(sorted(p.name for p in (self.base / "save").iterdir()), [".lock", "index.json", "world.json", "zones"])
         entry = data["zones"]["zone-001"]
         self.assertEqual(list(entry), ["pack", "world", "turn", "consolidated_day"])
         self.assertEqual((data["schema"], data["current_zone"], data["shared_flags"]),
@@ -162,7 +162,7 @@ class SaveGameTests(TempPack):
                 game.write(session, lock)
         self.assertIn(str(size + 3), str(caught.exception))
         self.assertEqual(save_files(self.base / "save"), before)                 # the last save stays whole
-        self.assertEqual(sorted(p.name for p in (self.base / "save").iterdir()), [".lock", "index.json", "zones"])
+        self.assertEqual(sorted(p.name for p in (self.base / "save").iterdir()), [".lock", "index.json", "world.json", "zones"])
         self.assertEqual(len(list((self.base / "save" / "zones").iterdir())), 1)  # no temporary, no new zone file
 
     def test_text_that_is_not_valid_unicode_is_refused_when_restored_and_never_ends_a_save(self):

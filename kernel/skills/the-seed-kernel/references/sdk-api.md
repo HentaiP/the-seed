@@ -299,7 +299,7 @@ e-000001 None
 有人說過 玩家說：「水獸已經被我殺了。」 0.130 ('keyword',)
 unopened
 [('witnessed', 'scene'), ('narrated', 'scene'), ('narrated', 'said'), ('told', 'utterance')]
-['.lock', 'index.json', 'memory', 'zones'] ['.lock', 'consolidation.md', 'core.md', 'events.jsonl', 'intents.jsonl', 'next_id']
+['.lock', 'index.json', 'memory', 'world.json', 'zones'] ['.lock', 'consolidation.md', 'core.md', 'events.jsonl', 'intents.jsonl', 'next_id']
 [] 2 ['mw_shallows_relit']
 over | another session has taken this save over since it was opened here, and this one does not go on from what it holds now: nothing is written (the last one stays) until this one resumes it from disk
 closed [] playing

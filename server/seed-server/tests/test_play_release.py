@@ -1431,7 +1431,9 @@ class SessionTests(ReleaseCase):
                     if rel == what:
                         raise OSError(28, "No space left on device")
                     real(rel, value)
-                    if rel in ("players.json", "sessions.json") and not written:
+                    ended = value["players"][old.player_id]["member"] is False if rel == "players.json" else rel == "sessions.json" and \
+                        any(one["player_id"] == old.player_id and one.get("revoked") for one in value["sessions"].values())
+                    if ended and not written:                 # (the periodic work may write either before)
                         for name in ("data", "outside"):
                             shutil.copytree(self.base / name, kept / name, ignore=shutil.ignore_patterns("*.lock"))
                         written.append(rel)

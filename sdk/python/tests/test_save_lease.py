@@ -537,7 +537,7 @@ class SessionLeaseTests(TwoZoneCase):
             with self.subTest(change):
                 change()
                 held = save_files(self.base / "save")
-                with self.assertRaisesRegex(SaveError, "not the one this session goes on from"):
+                with self.assertRaisesRegex(SaveError, "not the one this session goes on from" if path.exists() else "it is not there"):
                     game.write(session, lock)
                 self.assertEqual(save_files(self.base / "save"), held)
 

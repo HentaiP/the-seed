@@ -129,6 +129,7 @@ flag_rules:
   index.json          # the-seed/save/v2：提交點
   zones/<file>.json   # the-seed/zone-save/v1：一個區域的快照
   memory/             # NPC 記憶（§2.8）
+  world.json          # 佔位：只說存檔在 index.json，讓 0.1.0 停下來（§3）
   world.v1.json       # 從 v1 遷移時保留的原檔（只在遷移過的存檔裡）
 ```
 
@@ -238,9 +239,11 @@ flag_rules:
   1. 把 `world.json` 的原內容寫成 `world.v1.json`。已經有一份內容不同的 `world.v1.json` 時不覆寫它，改寫成 `world.v1.<內容 SHA-256 的前 12 碼>.json`；這個名字也被別的內容占用就加上編號（`.2` 到 `.9`），都占用時不寫入。
   2. 寫區域檔。
   3. 寫 `index.json`，這一步是提交。
-  4. 刪除 `world.json`。刪不掉就留到下一次寫入再刪；內容和備份不同的 `world.json` 不刪。
+  4. 把 `world.json` 換成佔位檔：`{"schema": "the-seed/save/v2", "index": "index.json", "note": …}`。換不掉就留到下一次寫入再換；內容和備份不同的 `world.json` 不動。
 
-  **`index.json` 存在時一律讀它**，`world.json` 即使還在也被忽略；不存在時才讀 `world.json`。所以在第 3 步之前中斷，下次仍讀 v1（`world.v1.json` 下次重寫）；第 3 步之後中斷，讀 v2。舊版 SDK 讀不懂 v2。
+  每一份 v2 存檔都有這個佔位檔，不只遷移來的：沒有 `world.json` 時（全新的 v2 存檔，或較早的試行版寫的），寫完 `index.json` 就補上。0.1.0 只認 `world.json`：找不到會當成新遊戲，把同一個目錄裡的 NPC 記憶退回第 0 回合；看到不是 v1 的 `world.json` 則拒絕開啟（結束碼 2），什麼都不改。
+
+  **`index.json` 存在時一律讀它**，`world.json` 是什麼都不看；不存在時才讀 `world.json`，讀到的是佔位檔就拒絕，說 `index.json` 不見了，不當成新遊戲。所以在第 3 步之前中斷，下次仍讀 v1（`world.v1.json` 下次重寫）；第 3 步之後中斷，讀 v2。舊版 SDK 讀不懂 v2。
 - **單區世界**：不使用 `shared_flags` 的世界包，存成 v2 後行為與 v1 相同。
 - **`nexus-avatar/v1`**：不受影響。共用旗標屬於世界內的進度，不隨角色轉移。
 
@@ -300,7 +303,8 @@ flag_rules:
 | 沒有 `shared_flags` 的兩區世界包，`zone-b` 已成立 `x`、`y`，新版讓兩者互斥 | 恢復 `zone-b` 被拒絕並指出那一對；`zone-a` 照常恢復；直接匯入多人世界被拒絕 |
 | 存檔裡 `zone-a/relic_found` 與 `zone-b` 的 `flag_b`（都是 `player`）都已成立，新版讓 `flag_b` 排斥 `zone-a/relic_found`；不先恢復，直接匯入多人世界 | 拒絕匯入並指出那一對，不寫任何多人存檔 |
 | 讀取既有的 v1 存檔 | 正常恢復，第一次寫回後變成 `index.json` 加區域檔，`world.v1.json` 保留；記憶不搬動、不遺失 |
-| 從 v1 遷移時，寫完 `index.json`、刪除 `world.json` 之前中斷；另一次在寫 `index.json` 之前中斷 | 前者下次讀 `index.json`，`world.json` 被忽略；後者下次仍讀 v1 |
+| 從 v1 遷移時，寫完 `index.json`、換掉 `world.json` 之前中斷；另一次在寫 `index.json` 之前中斷 | 前者下次讀 `index.json`，`world.json` 被忽略；後者下次仍讀 v1 |
+| 用 0.1.0 開啟 v2 存檔（遷移來的或全新的） | 拒絕，結束碼 2；存檔與 `memory/` 一個位元組都沒變 |
 | 兩個都沒有 `zone_id` 的區域（世界包沒有共用旗標）用同一份存檔 | 第二個區域的恢復與寫入被拒絕，指出存檔裡沒有 `zone_id` 的區域是另一個 |
 | 兩個遊玩工作階段同時恢復同一份存檔 | 第二個被拒絕，回報存檔正在使用中；第一個的寫入不受影響 |
 | 寫入中途失敗（區域檔已寫、索引未替換） | 存檔停在上一次提交；共用旗標清單與區域快照一致；比存檔新的記憶被丟棄 |

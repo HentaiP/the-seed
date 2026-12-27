@@ -3231,11 +3231,11 @@ class SharedWorld:
 def _check_place(save: SharedSave) -> None:
     """SharedWorldError when the directory of a world to be made holds a save already: a shared world's, or a
     single-player one, whose memory and files the world would write among."""
-    if save.has_world():
-        raise SharedWorldError("a shared world save already exists in that directory")
-    if _there(save.root, INDEX_FILE) is not None:
+    if _there(save.root, INDEX_FILE) is not None:         # (first: a single-player save has a world.json too, `save.PLACEHOLDER`)
         raise SharedWorldError("the directory already holds a single-player save (index.json): a shared world is made in a "
                                "directory of its own")
+    if save.has_world():
+        raise SharedWorldError("a shared world save already exists in that directory")
 
 
 def _check_new_place(save: SharedSave) -> None:
