@@ -28,6 +28,7 @@ for _src in sorted(HERE.parent.glob("*/src"), reverse=True):      # run from a c
     if str(_src) not in sys.path:
         sys.path.insert(0, str(_src))
 
+from theseed.fs import SaveRoot  # noqa: E402
 from theseed.llm import FakeDecision, FakeEmbedding, UnconfiguredDecision  # noqa: E402
 from theseed.memory import (FACT_IMPORTANCE, TIERS, InMemoryStore, MemoryConflict, MemoryEvent, MemoryRuleError,  # noqa: E402
                             MemoryStore,
@@ -2808,6 +2809,40 @@ class ForgetAudienceTests(Stores):
             fresh.forget_audience("player:alice")
         self.assertIn("removed 1 event(s)", str(caught.exception))
         self.assertEqual(fresh.events(FERRY), [])
+
+    def test_forget_audience_is_not_done_while_a_file_still_holds_the_words(self):
+        """The change is made, and one of its files cannot be written, or its record not be taken away: the NPCs after it are done all the
+        same, and the call says that not all of it was. Given again once the disk works, nothing of the words is left."""
+        secret, policy = "生鏽的鑰匙埋在燈塔下。", TierPolicy({FERRY: "COMPANION", WARDEN: "COMPANION"})
+        for failing in ("events.jsonl", "core.md", "intents.jsonl", "consolidation.md", ".change"):
+            with self.subTest(failing):
+                _, store = self.stores(policy)[1]
+                for npc in (FERRY, WARDEN):
+                    first = store.record(ev(f"玩家說：{secret}", npc=npc, importance=8, audience="player:alice"))
+                    store.record(ev("她記得那把鑰匙。", npc=npc, origin="inferred", kind="impression", minute=20, importance=5, evidence=(first.id,), audience="player:alice"))
+                    store.consolidate(npc, now_minute=50)
+                    (self.save / "memory" / npc / "intents.jsonl").write_text(secret, "utf-8")
+                root, first = self.save / "memory", sorted((FERRY, WARDEN))[0]
+                real_write, real_remove = SaveRoot.write_atomic, SaveRoot.remove
+
+                def write(this, rel, data):
+                    if rel == f"memory/{first}/{failing}" and failing != ".change":
+                        raise OSError(28, "No space left on device")
+                    return real_write(this, rel, data)
+
+                def remove(this, rel):
+                    if rel == f"memory/{first}/{failing}":
+                        raise OSError(13, "Permission denied")
+                    return real_remove(this, rel)
+                with mock.patch.object(SaveRoot, "write_atomic", write), mock.patch.object(SaveRoot, "remove", remove), \
+                        self.assertRaisesRegex(MemoryRuleError, r"removed 2 event\(s\), but .*1 place\(s\) unusable"):
+                    store.forget_audience("player:alice")
+                second = {FERRY, WARDEN}.difference((first,)).pop()
+                self.assertFalse([p.name for p in (root / second).iterdir() if secret.encode("utf-8") in p.read_bytes()])
+                self.assertEqual(store.events(FERRY) + store.events(WARDEN), [])                    # (nobody is shown them)
+                store.forget_audience("player:alice")
+                self.assertFalse([p.name for p in root.rglob("*") if p.is_file() and secret.encode("utf-8") in p.read_bytes()])
+                self.assertFalse(list(root.rglob(".change")))
 
     def test_forget_audience_refuses_world_and_no_audience(self):
         for kind, store in self.stores(self.COMPANION):

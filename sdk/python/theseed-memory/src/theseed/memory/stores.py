@@ -1048,9 +1048,9 @@ class _StoreLogic:
         file of the memory directory (`SqliteStore`); the id counter stays past every id removed. Other audiences'
         events are not changed. Returns how many events were removed. `world`, an audience that is none and any other
         not a player's are refused (MemoryRuleError, a ValueError). A place of the memory that could not be listed or
-        used (a directory that is none, cannot be read, or has a case twin; a listing past its bound) is never passed
-        over in silence: every place that could be is done first, then MemoryRuleError says how many events went and
-        that the memory could not all be reached (nothing was read there; make it readable and forget again).
+        used (a directory that is none, cannot be read, or has a case twin; a listing past its bound), or one of whose files
+        could not be written, is never passed over in silence: every place that could be is done first, then MemoryRuleError
+        says how many events went and that the memory could not all be reached (make it usable and forget again).
 
         In a shared world the player's group goes whole, in every NPC's memory (`_delete_groups`)."""
         self._writable()
@@ -1062,14 +1062,16 @@ class _StoreLogic:
         places, complete = self._places()
         removed = unreached = 0
         for place, usable in places:
-            if usable:
+            try:                                             # (the others are done whatever becomes of one)
+                if not usable:
+                    raise MemoryRuleError("an unusable directory")
                 removed += self._forget_audience_place(place, audience)
-            else:
+            except Exception:
                 unreached += 1
         if unreached or not complete:
             raise MemoryRuleError(f"forget_audience removed {removed} event(s), but the memory could not all be reached "
                                   f"({unreached} place(s) unusable{'' if complete else ', the listing incomplete'}): "
-                                  "nothing there was read; make it readable and forget again")
+                                  "what is there may still hold the player's words; make it usable and forget again")
         return removed
 
     def _delete_groups(self, group: str) -> int:
@@ -2634,7 +2636,9 @@ class SqliteStore(_StoreLogic):
         head = json.dumps([[name, len(data), hashlib.sha256(self._read_file(rel, name, MAX_LEDGER_BYTES)).hexdigest()]
                            for name, data, _ in files], separators=(",", ":"))
         self.root.write_atomic(f"{rel}/{CHANGE}", b"\n".join([head.encode("ascii"), b"".join(data for _, data, _ in files)]))
-        with contextlib.suppress(OSError):                   # the change is made: what is not written now is written later
+        # the change is made: what is not written now is written later. But where it takes words away for good (`replace_log`) it is
+        # not done before no file holds them
+        with contextlib.suppress(() if replace_log else OSError):
             self._finish(rel)
 
     def close(self) -> None:
