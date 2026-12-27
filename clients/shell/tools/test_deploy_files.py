@@ -19,6 +19,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import deploy_files as d  # noqa: E402
+from serve import STRICT  # noqa: E402
 
 PAGE = ('<!DOCTYPE html>\n<html><head>\n<meta charset="utf-8">\n<link rel="stylesheet" href="a.css">\n'
         '<script type="importmap">{"imports":{"three":"https://cdn.example/three.js"}}</script>\n'
@@ -364,6 +365,34 @@ class DeployFiles(unittest.TestCase):
                 self.assertIn("of another site", str(d.code_troubles(code)))
         self.assertEqual(d.code_troubles("import './a.js'; import x from '../b.js'; fetch('/c.json'); fetch('d//e.json');"), [])
         self.assertEqual(d.code_troubles(r"""fetch("\/assets\/data.json"); fetch('\/a.json'); import "\/b.js"; import x from '.\/c.js'; fetch("\\assets/d.json");"""), [])
+
+    def test_the_policy_is_what_we_send_and_nothing_beside_it(self):
+        made, manifest, policy = self.shell_pack("site-p")
+        base = {"Content-Security-Policy": policy, "Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"}
+        client = STRICT
+        pages = ("/", "/index.html", "/clients/shell/", "/clients/shell/index.html", "/clients/shell/signed-in.html")
+        sent = {}
+        url = self.serve(made, lambda path: sent.get(path, base))
+
+        def run(page, headers):
+            sent.clear()
+            sent[page] = headers
+            return self.run_it("check", manifest, url)[:2]
+
+        for page in pages:
+            with self.subTest(page):
+                for name in ("Content-Security-Policy", "X-Content-Type-Options", "Referrer-Policy"):
+                    code, said = run(page, {k: v for k, v in base.items() if k != name})
+                    self.assertEqual((code, all(line.endswith(page) or f" {page} has " in line for line in said.splitlines() if not line.startswith("Content-"))), (1, True), said)
+                more = ("script-src-elem 'unsafe-inline'", "script-src-attr 'unsafe-inline'", "style-src-elem *", "style-src-attr 'unsafe-inline'", "object-src *", "child-src *", "media-src https:", "Manifest-Src *",
+                        "fenced-frame-src https:", "report-uri https://evil.example/", "sandbox")
+                code, said = run(page, {**base, "Content-Security-Policy": "; ".join((policy, *more))})
+                self.assertEqual((code, sorted(said.splitlines())), (1, sorted(f"the header of {page} has {name.lower()} {value}, which is not in the policy it should have" for name, _, value in (one.partition(" ") for one in more))))
+                self.assertEqual(run(page, {**base, "Content-Security-Policy": f"{policy}; object-src 'none'; upgrade-insecure-requests; "}), (0, "as listed\n"))
+        for page in ("/", "/index.html"):                       # the text client's pages have its policy, or the shell's
+            self.assertEqual(run(page, {**base, "Content-Security-Policy": client}), (0, "as listed\n"))
+            for other in (client.replace("form-action 'self'", "form-action *"), f"{client}; frame-src https:", f"{client}; font-src *"):
+                self.assertEqual(run(page, {**base, "Content-Security-Policy": other})[0], 1, other)
 
     def shell_pack(self, name="site-h"):
         scenes = self.dir / f"scenes-{name}.json"

@@ -28,10 +28,11 @@ Both write DIR/<name>.manifest.json next to what they made: the size and sha256 
 again, in a directory or as the site gives it out, and fails when one differs, is missing, or (a directory) is too many.
 At an address it also reads the headers nobody would miss: Access-Control-Allow-Origin: * with a scene's files (without
 it the frame cannot load them); the policy of the shell page (default-src, script-src, style-src, font-src, img-src,
-connect-src, worker-src, form-action, base-uri, frame-ancestors, and frame-src where there is an iframe),
+connect-src, worker-src, form-action, base-uri, frame-ancestors, and frame-src where there is an iframe; and nothing
+beside them but 'none', as script-src-elem or object-src would go before those),
 Referrer-Policy: no-referrer and X-Content-Type-Options: nosniff; and Cache-Control: no-cache with everything of the
 shell's site (without it a browser may run an old file beside a new one; a font is kept for good with immutable).
-A header sent more than once is said. The addresses players open, / and /clients/shell/, are read as well: a site may
+A header sent more than once is said. The addresses players open, / and /clients/shell/, and their index.html are read as well: a site may
 give out something else there.
 Keep the manifest somewhere the site cannot change it.
 """
@@ -770,7 +771,7 @@ def check(manifest: Path, where: str, beside: list[str] = ()) -> list[str]:
         elif entry(body) != said:
             wrong.append(f"different  {path}")
     if remote and kind == "shell":
-        for page in ("", "clients/shell/", "clients/shell/index.html", "clients/shell/signed-in.html"):
+        for page in ("", "index.html", "clients/shell/", "clients/shell/index.html", "clients/shell/signed-in.html"):
             found = fetch(where, page)
             if found is None:
                 if not page.endswith(".html"):                    # (those were said above)
@@ -804,6 +805,11 @@ def check(manifest: Path, where: str, beside: list[str] = ()) -> list[str]:
             for directive, value in required:
                 if " ".join(sorted((policy.get(directive) or "").split())) != " ".join(sorted(value.split())):
                     wrong.append(f"the header of /{page} has {directive} {policy.get(directive, '(none)')}, not {value}")
+            # One beside those can loosen them, as script-src-elem goes before script-src: only what we send ourselves, and a 'none'
+            known = {*(() if shell_page else (*SHELL_REQUIRED, ("form-action", "'self'"), ("frame-src", " ".join(allowed(said_all, beside))))), ("upgrade-insecure-requests", "")}
+            for directive, value in policy.items():
+                if directive not in dict(required) and value != "'none'" and (directive, " ".join(sorted(value.split()))) not in known:
+                    wrong.append(f"the header of /{page} has {directive} {value}, which is not in the policy it should have")
     if not remote:
         there = {PurePosixPath(f.relative_to(where)).as_posix() for f in Path(where).rglob("*") if f.is_symlink() or not f.is_dir()}
         wrong += [f"not listed {path}" for path in sorted(there - set(files))]
