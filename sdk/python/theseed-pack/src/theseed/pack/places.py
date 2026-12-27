@@ -80,6 +80,10 @@ _REACHES_OUT = frozenset("""address article aside blockquote button center detai
 _FORMATTING = frozenset("a b big code em font i s small strike strong tt u".split())
 #: ... and in which nothing is a tag but their own end
 _RAW = {name: re.compile(f"</{name}", re.I) for name in "script style textarea title xmp iframe noembed noframes".split()}
+#: ... and every other. A name of none of them, and no more than a name, is a word in brackets (`<pack>`), if nothing ends it either
+_HTML = _NO_ELEMENT | _LETTERS | _ENDS_WITH_ITS_PARENT | _REACHES_OUT | _FORMATTING | _RAW.keys() | frozenset("""acronym audio bdi bdo canvas data datalist
+    dfn fencedframe frameset image label legend map math meter noscript output p picture plaintext portal progress ruby selectedcontent slot svg time
+    video""".split())
 _TAG_RE = re.compile(r"<(/?)([A-Za-z][^\s/>]*)")
 _ATTRIBUTES_RE = re.compile(r"""[^"'>]*(?:"[^"]*"[^"'>]*|'[^']*'[^"'>]*)*""")
 
@@ -130,8 +134,9 @@ class _Elements:
     it is one whose end reaches out of a paragraph or a list (`_REACHES_OUT`), where it was begun: one that is written another way stays
     open, and so does one whose tag has no end. What a browser would close then is told to nobody."""
 
-    def __init__(self):
+    def __init__(self, ended: set[str]):
         self.open = [_Element("", 0)]
+        self.ended = ended                                           # the names of which an end is written somewhere
 
     def outermost(self) -> tuple[str, int] | None:
         """(the name, the line) of the first that is open."""
@@ -161,6 +166,8 @@ class _Elements:
                         self.open[-1].held = {**last.held, **self.open[-1].held}
             elif name == "p":
                 last.paragraph = True
+            elif not (name in _HTML or "-" in name or name in self.ended or last.drawing or text[tag.end():end].strip(" \n\t/")):
+                continue
             elif name in _NO_ELEMENT or last.drawing and text[end - 1] == "/" or name in _LETTERS and name != last.name and not text[tag.end():end].strip(" \n\t/"):
                 continue
             elif name in _ENDS_WITH_ITS_PARENT:
@@ -178,7 +185,9 @@ def _shown(tokens: list[Token], notes: list[str]) -> tuple[list[bool], list[tupl
     and the element of HTML it stands in, (its name, its line), or None (`_Elements`).
     A comment that an empty line cuts in two is text to the parser; its author meant a comment, so it is one here. The end of
     one is looked for from the dashes it begins with (`<!-->` and `<!--->` are whole ones, in HTML and to the parser)."""
-    out, inside, since, dead, elements = [], [], None, False, _Elements()        # `dead`: the comment is one to a browser too, which sees no tag in it
+    ended = {tag[2].lower() for token in tokens for text in [token.content] * (token.type == "html_block") + [text for _, text in token.meta.get("marks", ())]
+             for tag in _TAG_RE.finditer(text) if tag[1]}
+    out, inside, since, dead, elements = [], [], None, False, _Elements(ended)        # `dead`: the comment is one to a browser too, which sees no tag in it
     for n, token in enumerate(tokens):
         out.append(since is None)
         inside.append(elements.outermost())

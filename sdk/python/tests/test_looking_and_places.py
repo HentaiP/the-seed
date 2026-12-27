@@ -864,14 +864,14 @@ class PlaceListTests(unittest.TestCase):
         for unended in ("<details>", "<div hidden>\n\n</span>", "<div hidden><details>\n\n</div>", "<details>\n\n`</details>`", "<details>\n\n```\n</details>\n```",
                         "<details>\n\n<!-- </details> -->", "<details>\n\n&lt;/details>", "<details title='", '<div title="\n\n</div>', "<textarea>\n\n</details>", "<details/>",
                         "<span hidden>\n\n文字 </span>", "<span hidden>\n\n- 甲\n\n  </span>", "<span hidden><li>甲</span>", "<x-gm>\n\n### 甲 </x-gm>", "文字 <x-gm>\n\n<option>\n\n</x-gm>", "<b hidden>\n\n<li hidden>\n\n</b>", "<b hidden>\n\n<b>\n\n</b>", "<li hidden>\n\n- 甲</li>",
-                        "<noscript>\n<div hidden>\n\n</noscript>", "文字 <!-- 甲\n\n<div hidden>\n\n--> 乙"):
+                        "<noscript>\n<div hidden>\n\n</noscript>", "<gm hidden>", "文字 <gm hidden>", "<gm-only>", "<gm>\n\n- 甲</gm>", "文字 <svg><pack>", "<dialog>", "<datalist>", "文字 <!-- 甲\n\n<div hidden>\n\n--> 乙"):
             with self.subTest(unended):
                 self.assertEqual(self.told(f"## 地圖\n\n{square}\n{unended}\n\n{item}"), told)
         said = notes_on_places(f"## 地圖\n\n<details><summary>GM</summary>\n\n{item}{item}\n</details>\n")
         self.assertEqual(len(said), 1, said)
         self.assertIn("2 item(s) of a map stand in the HTML that begins at line 3 (<details>), and are told to nobody", said[0])
         for fine in ("<div>甲</div>", "<br>", "<img src=x>", "<p align=center>甲", "<!-- <details> -->", "`<details>`", "\\<details>", "&lt;details>", "```\n<details>\n```",
-                     "    <details>", "<b>甲", "<div hidden>甲</div>", "<details>甲</details>\n\n<details>乙</details>", "a < b", "<ul><li>甲<li>乙</ul>", "<style>a > b { } <div></style>", "<textarea><details></textarea>", "<https://example.org/>"):
+                     "    <details>", "<b>甲", "<div hidden>甲</div>", "<details>甲</details>\n\n<details>乙</details>", "a < b", "<ul><li>甲<li>乙</ul>", "<style>a > b { } <div></style>", "<textarea><details></textarea>", "<https://example.org/>", "執行 seed play <pack> <zone>", "<pack>", "<PACK/>\n\n文字"):
             with self.subTest(fine):
                 self.assertEqual(extract_places(f"## 簡介\n\n{fine}\n\n## 地圖\n\n{square}"), told)
 
