@@ -5,7 +5,7 @@
 - **サイト**: https://waterdolphinkiller.github.io/the-seed/ja/
 - **リポジトリ**: https://github.com/waterdolphinkiller/the-seed
 - **ライセンス**: MIT（コード・SDK・サーバー・スキーマ・テスト）。`templates/`・`kernel/*.md`・`nexus/*.md` は CC BY-SA 4.0 でも利用可能
-- **スナップショット**: `2e53632` (2026-12-25) · 1 stars · SDK 11 パッケージ · 認定ワールド 2 件
+- **スナップショット**: `11444f6` (2026-12-26) · 1 stars · SDK 11 パッケージ · 認定ワールド 2 件
 
 ## 主要テクノロジー
 1. **11パッケージ Python SDK（`theseed`）**: Python 3.11+、標準ライブラリ＋PyYAML のみ、`O_NOFOLLOW` / Windows ハンドル固定の安全な I/O、重複キー拒否 JSON デコーダ、`INVARIANTS.md` で全不変量をテスト保証。
@@ -20,8 +20,8 @@
 - [PR #6: RFC-0001｜角色骨架與動畫格式（Humanoid / VRMA）](https://github.com/waterdolphinkiller/the-seed/pull/6)
 
 ## 最新コミット
+- `11444f6` (2026-12-26) chore(pages): auto-sync live telemetry, RFCs, llms.txt & sitemap [skip ci]
 - `2e53632` (2026-12-25) chore(pages): auto-sync live telemetry, RFCs, llms.txt & sitemap [skip ci]
 - `f5f8396` (2026-12-24) chore(pages): auto-sync live telemetry, RFCs, llms.txt & sitemap [skip ci]
 - `ae87cf3` (2026-12-23) chore(pages): auto-sync live telemetry, RFCs, llms.txt & sitemap [skip ci]
 - `d1a7725` (2026-12-22) chore(pages): auto-sync live telemetry, RFCs, llms.txt & sitemap [skip ci]
-- `5a2daa9` (2026-12-22) chore(pages): auto-sync live telemetry, RFCs, llms.txt & sitemap [skip ci]

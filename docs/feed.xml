@@ -5,12 +5,12 @@
   <subtitle>Automated feed of real commits and open RFC proposals for The Seed open-source virtual world kernel.</subtitle>
   <link rel="self" type="application/atom+xml" href="https://waterdolphinkiller.github.io/the-seed/feed.xml" />
   <link rel="alternate" type="text/html" href="https://waterdolphinkiller.github.io/the-seed/" />
-  <updated>2026-12-25T10:27:35Z</updated>
+  <updated>2026-12-26T09:54:39Z</updated>
   <entry>
     <id>tag:waterdolphinkiller.github.io,2026:the-seed:pr:14</id>
     <title>[PR #14] feat: 共用世界、玩家 API、網頁客戶端與 GM 後台（0.2.0）</title>
     <link rel="alternate" href="https://github.com/waterdolphinkiller/the-seed/pull/14" />
-    <updated>2026-12-25T14:10:06Z</updated>
+    <updated>2026-12-27T03:14:46Z</updated>
     <author><name>HentaiP</name></author>
     <summary type="text">Open RFC pull request by @HentaiP</summary>
   </entry>
@@ -29,6 +29,14 @@
     <updated>2026-12-20T07:45:04Z</updated>
     <author><name>CyberNovaPixelPulse</name></author>
     <summary type="text">Draft RFC pull request by @CyberNovaPixelPulse</summary>
+  </entry>
+  <entry>
+    <id>tag:waterdolphinkiller.github.io,2026:the-seed:commit:11444f6</id>
+    <title>[commit 11444f6] chore(pages): auto-sync live telemetry, RFCs, llms.txt &amp; sitemap [skip ci]</title>
+    <link rel="alternate" href="https://github.com/waterdolphinkiller/the-seed/commit/11444f6" />
+    <updated>2026-12-26T09:54:39Z</updated>
+    <author><name>github-actions[bot]</name></author>
+    <summary type="text">chore(pages): auto-sync live telemetry, RFCs, llms.txt &amp; sitemap [skip ci]</summary>
   </entry>
   <entry>
     <id>tag:waterdolphinkiller.github.io,2026:the-seed:commit:2e53632</id>
@@ -85,13 +93,5 @@
     <updated>2026-12-21T23:11:13Z</updated>
     <author><name>github-actions[bot]</name></author>
     <summary type="text">chore(pages): auto-sync live telemetry, RFCs, llms.txt &amp; sitemap [skip ci]</summary>
-  </entry>
-  <entry>
-    <id>tag:waterdolphinkiller.github.io,2026:the-seed:commit:ce8ee1e</id>
-    <title>[commit ce8ee1e] RFC-0003｜多人共用世界 (#9)</title>
-    <link rel="alternate" href="https://github.com/waterdolphinkiller/the-seed/commit/ce8ee1e" />
-    <updated>2026-12-22T07:10:34+08:00</updated>
-    <author><name>HentaiP</name></author>
-    <summary type="text">RFC-0003｜多人共用世界 (#9)</summary>
   </entry>
 </feed>
