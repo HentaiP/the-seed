@@ -12,6 +12,7 @@ keeps in a journal of its own): whoever may write this directory may change the 
 from __future__ import annotations
 
 import datetime
+import errno
 import json
 import os
 import re
@@ -33,6 +34,8 @@ class Audit:
     def __init__(self, path, now, echo=None):
         self.now, self.echo = now, echo or (lambda line: None)
         self.unsaid = 0                           # lines the journal did not get
+        self.unsynced = True                      # a month's file may be there whose name is not on the disk: one made here,
+                                                  # until a sync went through, or by a run that stopped before its own
         self.lock = threading.Lock()
         self.root = SaveRoot.open(path, create=True)
         try:
@@ -53,12 +56,13 @@ class Audit:
         said = safe_line(payload.decode("utf-8").rstrip("\n"))
         with self.lock:
             try:
-                new = not self.root.exists(name)
+                self.unsynced = self.unsynced or not self.root.exists(name)
                 if self._torn(name):               # a stop in the middle of a line: the next one starts its own
                     payload = b"\n" + payload
                 self.root.append(name, payload)
-                if new:
+                if self.unsynced:
                     self._sync_directory()        # (else a power cut may leave the command and not the month's file)
+                    self.unsynced = False
             except (OSError, ValueError) as failure:
                 raise AuditError(f"the audit log cannot be written: {type(failure).__name__}") from None
         try:
@@ -67,17 +71,17 @@ class Audit:
             self.unsaid += 1
 
     def _sync_directory(self) -> None:
-        if os.name != "posix":                    # (elsewhere a directory cannot be opened to be synced)
+        if self.root.fd is None:                  # (Windows: a directory cannot be opened to be synced)
             return
-        fd = os.open(self.root.path, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+            os.fsync(self.root.fd)
+        except OSError as failure:
+            if failure.errno not in (errno.EINVAL, errno.ENOTSUP):         # (a file system that syncs no directory)
+                raise
 
     def _torn(self, name: str) -> bool:
         try:
-            with open(self.root.path / name, "rb") as f:
+            with self.root.opened_alone(name) as f:
                 if f.seek(0, 2) == 0:
                     return False
                 f.seek(-1, 2)

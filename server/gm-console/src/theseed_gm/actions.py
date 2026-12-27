@@ -116,7 +116,8 @@ class Actions:
             if entry.get("event") == "outcome":
                 if op["state"] is None:
                     op["state"], op["code"] = entry.get("result"), entry.get("code")
-            elif entry.get("event") == "request":
+            elif entry.get("event") == "request" and "file" not in op:      # (an older one was never asked: its line could not
+                                                                            # be brought to the disk, and the page sent it again)
                 op.update(login=entry.get("login"), action=entry.get("action"), target=entry.get("target"),
                           print=entry.get("print"), file=entry.get("file"), at=self._age(entry), recorded=True,
                           until=number(entry.get("until")), bound=entry.get("bound") is True)

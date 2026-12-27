@@ -8,7 +8,9 @@ what must be recorded is recorded first.
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 import sys
 import threading
 import time
@@ -812,6 +814,100 @@ class ActionTests(ConsoleCase):
         with unittest.mock.patch.object(self.gm.audit, "_sync_directory", side_effect=OSError("no")):
             self.clock[0] += 31 * 86400
             self.assertEqual(self.ask("POST", "/api/world/pause", {"op": self.op()}), (503, {"error": "audit_unavailable"}))
+
+    def test_a_line_that_was_written_and_not_kept_for_certain_is_made_good_by_the_next(self):
+        """The disk fails after the line is in the file, at each step it may: the command is not left, and the page sends the same
+        id again. The name of the month's file is brought to the disk before anything is asked then; and a console started
+        again knows the command that was left, not the one that never was."""
+        from theseed.fs import saves
+        real_write, real_fsync = saves._write_all, os.fsync
+
+        def full(fd, data):
+            real_write(fd, data[:7])
+            raise OSError(28, "No space left on device")
+
+        def lost(fd):
+            real_fsync(fd)
+            raise OSError(5, "Input/output error")
+        steps = {"the directory's sync": (type(self.gm.audit), "_sync_directory", unittest.mock.Mock(side_effect=OSError(5, "no"))),
+                 "the file's sync": (saves.os, "fsync", lost), "the line, in part": (saves, "_write_all", full)}
+        self._stop_ticking()
+        for what, broken in steps.items():
+            with self.subTest(what):
+                self.clock[0] += 31 * 86400
+                audit = self.gm.audit
+                op, synced, real_sync = self.op(), [], audit._sync_directory
+                with unittest.mock.patch.object(*broken):
+                    self.assertEqual(self.ask("POST", "/api/world/pause", {"op": op}), (503, {"error": "audit_unavailable"}))
+                self.assertEqual(list((self.base / "data" / "play" / "admin" / "inbox").glob("*.json")), [])
+                with unittest.mock.patch.object(audit, "_sync_directory", lambda: (synced.append(1), real_sync())):
+                    self.assertEqual(self.ask("POST", "/api/world/pause", {"op": op})[1]["state"], "waiting")
+                self.assertEqual(synced, [1])
+                left, = (self.base / "data" / "play" / "admin" / "inbox").glob("*.json")
+                asked = [e["file"] for e in audit.lines() if e and e.get("op") == op]
+                self.assertEqual((asked[0], len(asked)), (left.name, 1 if what == "the line, in part" else 2))
+                self.close_console()
+                self.console()
+                known = self.gm.actions.ops[op]
+                self.assertEqual((known["file"], known["state"]), (left.name, "unknown"))
+                self.assertEqual([one["id"] for one in self.gm.actions.pending()], [op])
+                self.assertEqual(self.ask("POST", f"/api/actions/{op}/cancel", {})[1]["state"], "cancelled")
+                self.assertEqual(list(left.parent.glob("*.json")), [])
+
+    def test_the_first_line_of_a_run_brings_the_months_name_to_the_disk(self):
+        """Whether the run before did is not known: it may have stopped right after it made the file."""
+        self.do("/api/world/pause")
+        self.close_console()
+        self.console()
+        synced = []
+        with unittest.mock.patch.object(self.gm.audit, "_sync_directory", lambda: synced.append(1)):
+            self.do("/api/world/resume")
+        self.assertEqual(synced, [1])
+
+    @unittest.skipIf(sys.platform == "win32", "a directory has no descriptor there")
+    def test_the_log_is_looked_at_and_synced_where_it_was_opened(self):
+        """The directory is renamed under a console that runs, and something else is put at its name: what is written, looked at and
+        synced is the one it opened. A FIFO in the place of the file is refused, and holds nobody up."""
+        audit, state, away = self.gm.audit, self.base / "gm", self.base / "renamed"
+        self.do("/api/world/pause")
+        name = next(state.glob("audit-*.jsonl")).name
+        state.rename(away)
+        with open(away / name, "ab") as f:
+            f.write(b'{"at":"20')
+        state.mkdir()
+        (state / name).write_text("another's\n", "utf-8")
+        synced, real = [], os.fsync
+        audit.unsynced = True
+        with unittest.mock.patch.object(os, "fsync", lambda fd: (synced.append(os.fstat(fd).st_ino), real(fd))):
+            audit.write(event="view", login=GM, action="view-discord")
+        self.assertIn(away.stat().st_ino, synced)
+        self.assertNotIn(state.stat().st_ino, synced)
+        self.assertEqual(json.loads((away / name).read_text("utf-8").splitlines()[-1])["event"], "view")
+        self.assertEqual((state / name).read_text("utf-8"), "another's\n")
+        (away / name).unlink()
+        os.mkfifo(away / name)
+        done = []
+        thread = threading.Thread(target=lambda: done.append(self.ask("POST", "/api/world/pause", {"op": self.op()})), daemon=True)
+        thread.start()
+        thread.join(10)
+        self.assertEqual(done, [(503, {"error": "audit_unavailable"})])
+
+    def test_a_file_system_that_syncs_no_directory_is_no_failure_of_the_log(self):
+        """It says so (EINVAL), every time: the line itself is on the disk. Any other failure is one, as long as it lasts."""
+        audit, real = self.gm.audit, os.fsync
+        for number, kept in ((errno.EINVAL, True), (errno.EIO, False)):
+            def fsync(fd):
+                if fd == audit.root.fd:
+                    raise OSError(number, "no")
+                real(fd)
+            audit.unsynced = True
+            with self.subTest(number), unittest.mock.patch.object(os, "fsync", fsync):
+                if kept or audit.root.fd is None:
+                    audit.write(event="view", login=GM, action="view-discord")
+                else:
+                    for _ in range(2):
+                        with self.assertRaises(OSError):
+                            audit.write(event="view", login=GM, action="view-discord")
 
     def test_a_line_cut_short_by_a_stop_spoils_no_other(self):
         self.do("/api/world/pause")
