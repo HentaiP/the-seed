@@ -941,7 +941,7 @@ class _StoreLogic:
         for group in prepared.groups:
             report = None
             try:
-                with self._changing(group.place) as present:
+                with self._changing(self._ready(group.place)) as present:
                     if self._is_deleting(group.place):
                         continue
                     if not present or self._version(group.place) != group.version or (group.leans and not as_planned):

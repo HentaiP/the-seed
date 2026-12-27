@@ -1204,6 +1204,29 @@ class PreparedConsolidationTests(GroupCase):
                     texts = [r.text for r in store.recall(NPC, query, prepared=late)]
                     self.assertIn("玩家說：「霧又來了。」", texts)
 
+    def test_one_computed_of_what_never_happened_is_not_written_over_what_did(self):
+        """A turn the save does not hold said the same thing again; the consolidation folded the earlier event into its own, and before
+        that was written the memory was to be brought back to the save, and could not be yet. It is brought back first: what the
+        save holds is there afterwards, whichever of the two comes to it."""
+        for grouped in (True, False):
+            for kind, store in self.stores() if grouped else (("memory", InMemoryStore(policy=KEEPS)), ("sqlite", self.sqlite(grouped=False, save=self.save / "alone"))):
+                with self.subTest(kind, grouped=grouped):
+                    kept = store.record(saw("引擎確認成立：銅鐘。", WORLD if grouped else None, turn=1, minute=1, flags=("bell",)))
+                    store.record(saw("引擎確認成立：銅鐘。", WORLD if grouped else None, turn=2, minute=2, flags=("bell",)))
+                    prepared = store.prepare_consolidation(NPC, now_minute=30)
+                    self.assertNotIn(kept.id, [e.id for group in prepared.groups for e in group.plan.events])       # (folded into the later)
+                    with mock.patch.object(store, "_discard_place", side_effect=OSError(5, "Input/output error")), \
+                            self.assertRaises(MemoryRuleError):
+                        store.discard_after(1)
+                    with mock.patch.object(store, "_discard_place", side_effect=OSError(5, "Input/output error")):
+                        if grouped:                                   # still not: nothing is written there
+                            self.assertEqual(len(store.commit_consolidation(prepared).failures), 1)
+                        else:
+                            with self.assertRaises(MemoryRuleError):
+                                store.commit_consolidation(prepared)
+                    self.assertEqual(store.commit_consolidation(prepared).status, "conflict")
+                    self.assertEqual([e.id for e in store.events(NPC)], [kept.id])
+
     def test_a_group_written_or_deleted_meanwhile_keeps_what_it_holds(self):
         """The acceptance case: bob's turn read alice's group, she was deleted, a new turn of hers made the group
         again, and only then is the result written: it is dropped, and her old words are nowhere."""
