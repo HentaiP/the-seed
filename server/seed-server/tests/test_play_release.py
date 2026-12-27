@@ -1415,6 +1415,65 @@ class SessionTests(ReleaseCase):
             self.assertEqual(new.call("GET", "/play/v1/me")[0], 200)
             self.restart()
 
+    def test_a_membership_that_ended_is_on_the_disk_whichever_write_fails_or_is_the_last(self):
+        """The recheck finds that the player left; one of the two files cannot be written, or the process ends between them. The
+        player is let into the guild again meanwhile: the session of before stays over, whatever the disk was left with."""
+        self.start()
+        real = self.service.files.write
+        for user, what in (("1001", "players.json"), ("1002", "sessions.json"), ("1003", "a stop between the two")):
+            with self.subTest(what):
+                old = self.player(user, f"阿石{user}")
+                self.discord.members[user] = None
+                self.later(self.service.cfg.member_recheck_seconds + 1)
+                written, kept = [], self.base / f"kept-{user}"
+
+                def write(rel, value):
+                    if rel == what:
+                        raise OSError(28, "No space left on device")
+                    real(rel, value)
+                    if rel in ("players.json", "sessions.json") and not written:
+                        for name in ("data", "outside"):
+                            shutil.copytree(self.base / name, kept / name, ignore=shutil.ignore_patterns("*.lock"))
+                        written.append(rel)
+                with mock.patch.object(self.service.files, "write", write), mock.patch.object(self.service.lock, "notify_all") as told:
+                    self.service.recheck_members()
+                self.assertTrue(told.called)                                      # (a stream of theirs ends all the same)
+                self.assertEqual(self.service.sessions_unsaved, what == "sessions.json")
+                self.service.tick()                                               # the disk works again, and nobody else comes
+                self.assertFalse(self.service.sessions_unsaved)
+                self.stopper()
+                if what == "a stop between the two":
+                    for name in ("data", "outside"):
+                        shutil.rmtree(self.base / name)
+                        (kept / name).rename(self.base / name)
+                del self.discord.members[user]
+                self.start()
+                real = self.service.files.write
+                self.assert_error(old.call("GET", "/play/v1/me"), 403, "not_member")
+                new = self.login(user)
+                self.restart()
+                real = self.service.files.write
+                self.assert_error(old.call("GET", "/play/v1/me"), 403, "not_member")
+                self.assertEqual(new.call("GET", "/play/v1/me")[0], 200)
+
+    def test_sessions_that_end_unchecked_tell_their_streams_whatever_the_disk_says(self):
+        self.start()
+        a = self.player("1001", "阿石")
+        self.discord.unavailable = True
+        self.later(play_module.MAX_RECHECK_FAILURES * self.service.cfg.member_recheck_seconds + 1)
+        real = self.service.files.write
+
+        def full(rel, value):
+            if rel == "sessions.json":
+                raise OSError(28, "No space left on device")
+            return real(rel, value)
+        with mock.patch.object(self.service.files, "write", full), mock.patch.object(self.service.lock, "notify_all") as told:
+            due = self.service.players[a.player_id]["next_check"]
+            self.assertRaises(OSError, self.service._ask_membership, a.player_id, "1001", self.service.now(), due)
+        self.assertTrue(told.called)
+        self.assertIn("a player's sessions ended", self.log.getvalue())
+        self.assertTrue(self.service.sessions_unsaved)
+
     def test_a_member_again_is_not_said_before_the_sessions_that_ended_are(self):
         self.start()
         a = self.player("1001", "阿石")

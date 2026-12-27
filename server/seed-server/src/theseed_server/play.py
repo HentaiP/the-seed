@@ -2182,16 +2182,20 @@ class PlayService:
     def _mark_not_member(self, pid: str, now: float) -> None:
         """No member any more (RFC-0004 §2.3): every session of the player is invalid from now on. Each is kept as a
         revoked record until it would have expired, so a request that carries it is told `403 not_member` rather than
-        `401`; it is good for nothing else."""
+        `401`; it is good for nothing else. Either of the two files says it to the next start (`_read_sessions`), so each is
+        written though the other cannot be; the sessions come first: what cannot be written of them is written again
+        (`_save_sessions_again`), and nobody asks about a player again who is marked here already."""
         rec = self.players[pid]
         rec["member"] = False
         self._member_answer_due(rec, now + self.cfg.member_recheck_seconds)
         for session in self.sessions.values():
             if session.get("player_id") == pid:
                 session["revoked"] = "not_member"
-        self._save_players()
-        self._save_sessions()
-        self.lock.notify_all()                       # a stream of theirs ends
+        self.lock.notify_all()                       # a stream of theirs ends, whatever the disk says
+        try:
+            self._save_sessions()
+        finally:
+            self._save_players()
 
     def revoke_sessions(self, pid: str) -> int:
         """An operator's revocation of every session of one player (RFC-0004 §4): each is gone (`401`), and a stream
@@ -2492,10 +2496,10 @@ class PlayService:
                     rec["recheck_failures"] = 0
                     for k in [k for k, s in self.sessions.items() if s.get("player_id") == pid and not s.get("revoked")]:
                         del self.sessions[k]
-                    self._save_sessions()
+                    self.lock.notify_all()
                     self.log("a player's sessions ended: their membership could not be checked for "
                              f"{MAX_RECHECK_FAILURES} intervals")
-                    self.lock.notify_all()
+                    self._save_sessions()
                 self._save_players()
             elif member is None:
                 self._mark_not_member(pid, now)
