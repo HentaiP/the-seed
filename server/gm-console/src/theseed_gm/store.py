@@ -189,7 +189,7 @@ class Store:
     def __init__(self, data, *, tries: int = TRIES, pause: float = PAUSE):
         self.path = data
         self.tries, self.pause = tries, pause
-        self.lock = threading.Lock()
+        self.lock = threading.Lock()              # of `kept` alone: nothing is read, nor waited for, while it is held
         self.kept: dict[str, tuple[tuple, Read]] = {}
 
     def _stamp(self, rel: str) -> tuple | None:
@@ -198,6 +198,22 @@ class Store:
         except OSError:
             return None
         return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+    def _kept(self, rel: str, stamp: tuple) -> Read | None:
+        with self.lock:
+            kept = self.kept.get(rel)
+        return kept[1] if kept is not None and kept[0] == stamp and stamp[0] is not None else None
+
+    def _keep(self, rel: str, stamp: tuple, found: Read) -> Read:
+        """`found`, kept when it is whole and the file is still the one it was read of: what was read of one that is gone, or was
+        replaced meanwhile, is told this once."""
+        same = found.ok and stamp[0] is not None and self._stamp(rel) == stamp[0]
+        with self.lock:
+            if same:
+                self.kept[rel] = (stamp, found)
+            else:
+                self.kept.pop(rel, None)
+        return found
 
     def _look(self, rel: str, take, limit: int | None) -> Read:
         """One record, `take` applied to it; tried again while it cannot be read or is no whole record."""
@@ -222,17 +238,8 @@ class Store:
 
     def read(self, rel: str, take, *, limit: int | None = None) -> Read:
         """`_look`, or what it gave the last time when the file is still the same one."""
-        with self.lock:
-            stamp = self._stamp(rel)
-            kept = self.kept.get(rel)
-            if stamp is not None and kept is not None and kept[0] == stamp:
-                return kept[1]
-            found = self._look(rel, take, limit)
-            if found.ok and stamp is not None:
-                self.kept[rel] = (stamp, found)
-            else:
-                self.kept.pop(rel, None)
-            return found
+        stamp = (self._stamp(rel), None)
+        return self._kept(rel, stamp) or self._keep(rel, stamp, self._look(rel, take, limit))
 
     def usage_days(self) -> Read:
         """The days there is model usage of (`theseed_server.play_usage`), the oldest first."""
@@ -252,21 +259,16 @@ class Store:
         """What `take` makes of the bytes of one day's usage; kept while the file and `version` (of what `take` goes by)
         are the same. The server appends to it: a last line without its end is not there yet."""
         rel = f"{USAGE_DIR}/{day}.jsonl"
-        with self.lock:
-            stamp = (self._stamp(rel), version)
-            kept = self.kept.get(rel)
-            if stamp[0] is not None and kept is not None and kept[0] == stamp:
-                return kept[1]
-            try:
-                with PackRoot.open(self.path) as data, data.sub(PLAY_DIR) as root:
-                    raw = root.read_bytes(rel, limit=MAX_USAGE_BYTES)
-            except OSError as failure:
-                self.kept.pop(rel, None)
-                return Read(MISSING if isinstance(failure, FileNotFoundError) else UNREADABLE)
-            found = Read(OK, take(raw))
-            if stamp[0] is not None:
-                self.kept[rel] = (stamp, found)
-            return found
+        stamp = (self._stamp(rel), version)
+        kept = self._kept(rel, stamp)
+        if kept is not None:
+            return kept
+        try:
+            with PackRoot.open(self.path) as data, data.sub(PLAY_DIR) as root:
+                raw = root.read_bytes(rel, limit=MAX_USAGE_BYTES)
+        except OSError as failure:
+            return self._keep(rel, stamp, Read(MISSING if isinstance(failure, FileNotFoundError) else UNREADABLE))
+        return self._keep(rel, stamp, Read(OK, take(raw)))
 
     def names(self, rel: str) -> Read:
         """The players with a file in the directory `rel`."""

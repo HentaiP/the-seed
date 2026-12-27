@@ -523,6 +523,61 @@ class PageTests(ConsoleCase):
         self.get("/api/players")
         self.assertEqual([rel for rel in self.gm.store.kept if self.stone.player_id in rel], [])
 
+    def test_a_record_that_cannot_be_read_holds_up_no_other(self):
+        """While one is looked at again and again, or a day of usage is read, every other read goes on, one of the same file too."""
+        import threading
+
+        from theseed_gm import store as module
+        self.console()
+        store = self.gm.store
+        waiting, go = threading.Barrier(3), threading.Event()
+        reads = {"a record": lambda: store.read("state.json", take), "a day of usage": lambda: store.usage("2026-12-20", take, 1)}
+        (self.play / "state.json").write_text('{"paused": false}', "utf-8")
+        (self.play / "usage").mkdir(exist_ok=True)
+        (self.play / "usage" / "2026-12-20.jsonl").write_text("{}\n", "utf-8")
+
+        def take(value):
+            if threading.current_thread() is not threading.main_thread():
+                waiting.wait(10)
+                go.wait(10)
+            return "taken"
+        for what, ask in reads.items():
+            with self.subTest(what):
+                go.clear()
+                got = []
+                threads = [threading.Thread(target=lambda: got.append(ask()), daemon=True) for _ in range(2)]
+                for thread in threads:
+                    thread.start()
+                waiting.wait(10)                                   # both are inside, and hold nothing
+                self.assertTrue(store.lock.acquire(timeout=5))
+                store.lock.release()
+                self.assertTrue(store.players().ok)
+                go.set()
+                for thread in threads:
+                    thread.join(10)
+                self.assertEqual([one.value for one in got], ["taken"] * 2)
+                with unittest.mock.patch.object(module.PackRoot, "open", side_effect=AssertionError("read again")):
+                    self.assertEqual(ask().value, "taken")               # (kept, all the same)
+
+    def test_a_read_that_took_long_never_keeps_the_older_for_the_newer(self):
+        """Two reads of one file, the first of them begun before it was replaced and done last: what is told next is the file's."""
+        import threading
+        self.console()
+        store, path, between = self.gm.store, self.play / "state.json", []
+        path.write_text('{"paused": false}', "utf-8")
+
+        def slow(value):
+            path.write_text('{"paused": true }', "utf-8")
+            other = threading.Thread(target=lambda: between.append(store.read("state.json", lambda data: data["paused"]).value), daemon=True)
+            other.start()
+            other.join(5)
+            return value["paused"]
+        self.assertEqual((store.read("state.json", slow).value, between), (False, [True]))
+        self.assertEqual(store.read("state.json", lambda data: data["paused"]).value, True)
+        store.kept.clear()                                             # and of a file that is gone by then nothing is kept
+        self.assertEqual(store.read("state.json", lambda data: (path.unlink(), data["paused"])[1]).value, True)
+        self.assertNotIn("state.json", store.kept)
+
     def test_a_pack_that_does_not_match_is_read_again_less_and_less_often(self):
         from theseed_gm import world as module
         self.console()
