@@ -268,38 +268,21 @@ class DeployFiles(unittest.TestCase):
             ('<base href="https://elsewhere.example/">', "<base>"),
             ('<svg><image href="https://cdn.example/a.png"></image></svg>', "<image> loads from another site"),
             ('<svg><use xlink:href="https://cdn.example/s.svg#icon"></use></svg>', "<use> loads from another site"),
-            ('<svg><a xlink:href="javascript:alert(1)">x</a></svg>', "javascript:"),
+            ('<svg><a xlink:href="javascript:alert(1)">x</a></svg>', "<a> in <svg>"),
             ('<iframe srcdoc="&lt;script&gt;alert(1)&lt;/script&gt;"></iframe>', "<iframe>"),
             ('<style>@import "https://fonts.example/x.css";</style>', "a style loads from another site"),
             ('<style>@import"https://fonts.example/x.css";</style>', "a style loads from another site"),
             ("<style>@import/**/'https://fonts.example/x.css';</style>", "a style loads from another site"),
             ('<style>@import url(https://fonts.example/x.css);</style>', "a style loads from another site"),
             ('<style>\n.a { background: url("https://cdn.example/x.png") }</style>', "a style loads from another site"),
-            (r'<style>.a{background:url(\68 ttps://cdn.example/x.png)}</style>', "a style loads from another site"),
-            (r'<style>.a{background:url(https\3a \2f \2f cdn.example/x.png)}</style>', "a style loads from another site"),
-            (r'<style>@\69 mport "https://fonts.example/x.css";</style>', "a style loads from another site"),
+            (r'<style>.a{background:url("\68 ttps://cdn.example/x.png")}</style>', "a style loads from another site"),
+            (r'<style>.a{background:url(\68 ttps://cdn.example/x.png)}</style>', "in strings only"),
+            (r'<style>.a{background:url("https\3a \2f \2f cdn.example/x.png")}</style>', "a style loads from another site"),
+            (r'<style>@\69 mport "https://fonts.example/x.css";</style>', "in strings only"),
             ('<img src="https://cdn.example/x.png" src="ok.png">', "<img> loads from another site"),
             ('<a href="https://ok.example/" href="javascript:alert(1)">x</a>', "javascript:"),
             ('<link rel="stylesheet" href="&#47;&#47;cdn.example/x.css">', "<link> loads from another site"),
         ]
-        odd = "a reader may take another end for it"
-        behind = '<meta http-equiv="refresh" content="0;url=https://evil.example"><link rel="preconnect" href="https://evil.example">'
-        for tag in ("script", "style", "SCRIPT", "Style"):                       # closed in SVG, and not in HTML: said, and what follows is read
-            for html in (f"<{tag}/>", f"<{tag} />{behind}", f"<svg><{tag}/></svg>{behind}", f'<svg><{tag} type="application/json"/></svg>{behind}', f"<math><{tag}/></math>{behind}"):
-                troubles = [text for _, text in d.page_troubles(f"<!DOCTYPE html>\n<body>{html}")]
-                self.assertTrue(any(f"<{tag.lower()}/>" in text for text in troubles), f"{html}: {troubles}")
-                self.assertEqual((any("meta refresh" in text for text in troubles), any("preconnect" in text for text in troubles)), (behind in html,) * 2, html)
-        # what is text to one reader and tags to another: in SVG a style holds tags, and HTML has no CDATA; and comments that end where not all agree
-        bad += [(f"<svg><style>{behind}</style></svg>", odd), (f'<svg><script type="application/json">{behind}</script></svg>', odd),
-                (f'<svg><script href="a.js">{behind}</script></svg>', odd), (f"<![CDATA[>{behind}]]>", odd), (f"<!-->{behind}-->", odd), (f"<!--->{behind}-->", odd),
-                (f"<!-- x --!>{behind}-->", odd), ("<svg><![CDATA[x]]></svg>", odd), ('<script type="application/json">{}</script><![CDATA[x]]>', odd),
-                # still in it: not closed, or closed where a browser does not take it for the end
-                *((f"{within}<style>{behind}</style>", odd) for within in (
-                    "<svg>", "<svg></math>", "<svg><svg></svg>", "<math><mi>x</mi>", "<svg><g></g>", "</svg><svg>", "<svg/><svg>", "<svg><foreignObject><div></svg>",
-                    "<svg><foreignObject><div></foreignObject></svg></div></foreignObject>", "<svg><title><b></title></svg></b></title>")),
-                *((f"<{text}><style></{text}>{behind}{end}", odd) for text in ("title", "textarea", "noscript", "select") for end in ("", "</style>")),
-                (f"<title/><style></title>{behind}</style>", odd),
-                (f"<svg><title>{behind}</title></svg>", "meta refresh"), (f"<title>{behind}</title>", "meta refresh")]
         for html, why in bad:
             troubles = d.page_troubles(f"<!DOCTYPE html>\n<body>{html}")
             self.assertTrue(any(why in text for _, text in troubles), f"{html}: {troubles}")
@@ -313,16 +296,15 @@ class DeployFiles(unittest.TestCase):
             '<img srcset="a.png 1x, b.png 2x" src="ok.png">',
             '<a href="https://elsewhere.example/" ping="/local/collect">x</a>',
             '<button formaction="/local">go</button>',
-            '<svg><use href="#icon"></use><image xlink:href="local.png"></image></svg>',
+            '<svg><use href="#icon"></use><image xlink:href="local.png"/></svg>',
             '<link rel="icon" href="icon.png"><video src="a.mp4" poster="local.jpg"></video>',
             '<meta name="description" content="https://elsewhere.example/">',
             '<script type="application/ld+json">{"url":"https://elsewhere.example/"}</script>',
-            # a value's syntax in a style and HTML in data are no markup where no SVG is around them, whatever came before
-            *(before + text for before in ("", '<svg viewBox="0 0 1 1"><path d="M0 0"/></svg>', "<svg/>", "<svg><title/></svg>", "<svg><g><path d='M0 0'></g></svg>", "<SVG><title>a</title><desc>b</desc></SVG>",
-                                           "<svg><foreignObject><div>a<br></div></foreignObject></svg>", "<math><mi>x</mi></math>", "<svg><svg></svg></svg>",
-                                           "<title>a</title>", "<select><option>a<option>b</select>", "<noscript><style>.a{color:red}</style></noscript>", "<textarea><svg></textarea>")
+            # a value's syntax in a style and HTML in data are no markup, whatever came before
+            *(before + text for before in ("", '<svg viewBox="0 0 1 1"><path d="M0 0"/></svg>', "<svg/>", "<svg><g><path d='M0 0'></path></g></svg>", "<SVG><title>a</title><desc>b</desc><linearGradient id='a'/></SVG>",
+                                           "<title>a &lt; b</title>", "<select><optgroup label=a><option>a</option></optgroup><hr></select>", "<noscript><p>a <a href='https://x.example/'>b</a></p></noscript>", "<textarea>&lt;svg></textarea>", "<br/><p>a<p>b</div>")
               for text in ('<style>@property --a { syntax: "<color>"; inherits: false; initial-value: red }</style>', '<script type="application/json">{"a": "<b>x</b><br/>"}</script>',
-                           '<script type="application/json">{"a": "<![CDATA[text]]>", "b": "<!--> --!>"}</script>', "<style>/*<![CDATA[*/ .a{color:red} /*]]>*/</style>")),
+                           '<script type="application/json">{"a": "<![CDATA[text]]>", "b": "\\u003c!--> --!>"}</script>', "<style>/*<![CDATA[*/ .a{color:red} /*]]>*/</style >")),
         ]
         for html in good:
             self.assertEqual(d.page_troubles(f"<!DOCTYPE html>\n<body>{html}"), [], html)
@@ -337,10 +319,14 @@ class DeployFiles(unittest.TestCase):
                        "background:URL( a/*b );", "background:\\75 rl(x/*);", 'background:url(a"/*);', 'content:"*/" /* " */;'):
             css = f".a{{{before}}}\n.b{{{away}}}"
             with self.subTest(before):
-                self.assertEqual(d.troubles("docs/one/a.css", css.encode()), [f"docs/one/a.css:{css.count(chr(10)) + 1}: a style loads from another site"])
-                self.assertIn("a style loads from another site", str(d.page_troubles(f"<style>{css}</style>")))
-                self.assertIn("a style loads from another site", str(d.page_troubles(f'<p style="{html_escape(before + away)}">')))
-        for fine in (f"/* {away} */", f'/* " */ .a{{color:red}} /* {away} */', f'.a{{content:"a"}} /* it\'s {away} */', f"/* never closed {away}", f'.a{{content:"\\""}} /* {away} */'):
+                found = d.troubles("docs/one/a.css", css.encode())
+                if re.search(r"^[^\"']*\\|\n|a\"", before):      # (not as styles are written here: refused where it is)
+                    self.assertRegex(found[0], r"^docs/one/a\.css:1: .* in strings only")
+                else:
+                    self.assertEqual(found, ["docs/one/a.css:2: a style loads from another site"])
+                self.assertIn(found[0].split(": ", 1)[1], [why for _, why in d.page_troubles(f"<!DOCTYPE html><style>{css}</style>")])
+                self.assertTrue(d.page_troubles(f'<!DOCTYPE html><p style="{html_escape(before + away)}">'))
+        for fine in (f"/* {away} */", f'/* " */ .a{{color:red}} /* {away} */', f'.a{{content:"a"}} /* it\'s {away} */', f'.a{{content:"\\""}} /* {away} */'):
             with self.subTest(fine):
                 self.assertEqual(d.troubles("docs/one/a.css", fine.encode()), [])
 
@@ -351,7 +337,7 @@ class DeployFiles(unittest.TestCase):
         for url in away:
             with self.subTest(url):
                 self.assertTrue(d.is_external(url))
-                self.assertIn("loads from another site", str(d.page_troubles(f'<img src="{html_escape(url)}">')))
+                self.assertIn("loads from another site", str(d.page_troubles(f'<!DOCTYPE html><img src="{html_escape(url).replace(chr(1), "&#1;")}">')))
         for url in here:
             with self.subTest(url):
                 self.assertFalse(d.is_external(url))
@@ -365,6 +351,117 @@ class DeployFiles(unittest.TestCase):
                 self.assertIn("of another site", str(d.code_troubles(code)))
         self.assertEqual(d.code_troubles("import './a.js'; import x from '../b.js'; fetch('/c.json'); fetch('d//e.json');"), [])
         self.assertEqual(d.code_troubles(r"""fetch("\/assets\/data.json"); fetch('\/a.json'); import "\/b.js"; import x from '.\/c.js'; fetch("\\assets/d.json");"""), [])
+
+    def packed(self, **files):
+        """What `scene` says to docs/one with these files in it, and what it wrote."""
+        for name, text in files.items():
+            (self.dir / "docs/one" / name.replace("_", ".")).write_bytes(text.encode("utf-8"))
+        out = self.dir / f"packed{len(list(self.dir.iterdir()))}"
+        code, _, err = self.run_it("scene", "--docs", self.dir / "docs", "--three", self.dir / "three", "--files", self.list, "--out", out)
+        return code, err, {p.relative_to(out).as_posix().partition("/")[2]: p.read_bytes() for p in out.rglob("*") if p.is_file()} if out.exists() else {}
+
+    BEHIND = '<meta http-equiv="refresh" content="0;url=https://evil.example"><link rel="preconnect" href="https://evil.example">'
+
+    def test_a_page_that_can_be_read_in_two_ways_is_refused(self):
+        """Not one case after another: only what is written in the one plain way is taken."""
+        behind = self.BEHIND
+        own_end = [f"<svg><foreignObject><{tag}/></foreignObject></svg><style></{tag}>{behind}</style>" for tag in ("title", "textarea", "xmp", "noscript")]
+        own_end += [f"<svg>{out}<title/></svg><style></title>{behind}</style>" for out in ("<br>", "<div>", "<p>", "<img>", "<span>", "</p>", "</br>", "<desc>", '<font color="red">', "<desc><br></desc>")]
+        own_end += [f'<math><annotation-xml encoding="text/html"><title/></annotation-xml></math><style></title>{behind}</style>', f"<math><mi><title/></mi></math><style></title>{behind}</style>",
+                    f"<title/><style></title>{behind}</style>", "<svg><title/></svg>", "<svg><title/>a</title></svg>", "<div/>", "<p>a<textarea/>"]
+        script = [f"<script{more}><!--{gap}<{word}></script><style>--></script>{behind}</style>" for more in ("", ' type="application/json"', ' src="main.js"', ' type="module" src="main.js"')
+                  for gap in ("", " x ", "\n") for word in ("script", "SCRIPT", "script ", "script/")]
+        script += ['<script type="application/json">{"a": "<!-- b -->"}</script>', '<script type="application/json">{}</scripty></script>', "<script src='main.js'>", '<script src="main.js"></script x>',
+                   "<script src='main.js'></\u017fcript><style></script><img src='a.png' onerror='a()'></style>"]
+        inside = [f"<select><style></select>{behind}</style></select>", f"<noscript><style></noscript>{behind}</style></noscript>", f'<noscript><p title="</noscript>{html_escape(behind)}"></p></noscript>',
+                  f"<noscript><!-- </noscript>{behind} --></noscript>", "<noscript><svg></noscript>", f"<template><style></template>{behind}</style></template>", f"<title><style></title>{behind}</style>",
+                  f"<textarea><style></textarea>{behind}</style>", "<svg><g></svg>", "<svg><g></g>", "<svg></g></svg>", "<svg><style>a{}</style></svg>", "<svg><script></script></svg>", "<svg><desc><b>x</b></desc></svg>",
+                  "<svg><set attributeName='href' to='javascript:x'/></svg>", f"<plaintext>{behind}", f"<xmp>{behind}</xmp>", f"<frameset>{behind}</frameset>"]
+        tag = ["<a title='a'title='b'>x</a>", "<a/title='b'>x</a>", '<a ="b">x</a>', '<a title="b>x</a>', "<a title=a`b>x</a>", "<a title=\"<b>\">x</a>", "< a>", "a < b", "<3", "<", "</>", "</ a>", "<a title='a' title='b'>x</a>", '<link rel="pingback" href="a">', '<link href="a.css">', "<?php ?>", "<!ELEMENT a>", "<![CDATA[a]]>",
+               "<!doctype html>", "<!-- a", "<!-->a-->", "<!--->a-->", "<!-- a --!> b -->", "<!-- a <!-- b -->", "<a\x0ctitle='b'>x</a>", "<b\x00>", "a\x1b(B", '<script src="main.js" charset="shift_jis"></script>', "<b>\rx</b>", '<meta charset="shift_jis">', '<meta http-equiv="Content-Type" content="text/html; charset=big5">']
+        for html in (*own_end, *script, *inside, *tag):
+            with self.subTest(html):
+                found = d.page_troubles(f"<!DOCTYPE html>\n<body>\n{html}")
+                self.assertTrue(found)
+                self.assertGreaterEqual(min(line for line, _ in found), 3)
+        self.assertEqual(self.packed(index_html=PAGE.replace("<body>", f"<body>\n{own_end[0]}"))[0], 2)
+
+    def test_what_was_read_is_what_is_written_out(self):
+        """Taking the import map and the robots line away must not put something together that nobody read."""
+        for html in ('<me<meta name="robots" content="x">ta http-equiv="refresh" content="0;url=https://evil.example">', '<li<script type="importmap">{}</script>nk rel="preconnect" href="https://evil.example">',
+                     '<!-<meta name="robots" content="x">- a -->', "<script type='importmap'>{}</script\u00a0>"):
+            with self.subTest(html):
+                code, err, made = self.packed(index_html=PAGE.replace("<body>", f"<body>\n{html}"))
+                self.assertEqual((code, made), (2, {}))
+                self.assertIn("docs/one/index.html:8: ", err)
+        kept = '<!-- <meta name="robots" content="x"><script type="importmap">{}</script></head> --><p title=\'type="importmap"\'>x</p>'
+        code, err, made = self.packed(index_html=PAGE.replace("<head>", f"<head>{kept}"))
+        self.assertEqual(code, 0, err)
+        page = made["docs/one/index.html"].decode("utf-8")
+        self.assertIn(kept, page)                               # (what is a comment to a browser is one here)
+        self.assertEqual((page.count("importmap"), page.count('"robots"'), page.count("</head>")), (3 - 1, 2, 2))
+        self.assertGreater(page.index("modulepreload"), page.index(kept) + len(kept))
+        for path, body in made.items():
+            if not path.endswith(".manifest.json"):
+                self.assertEqual(d.troubles(path, body), [], path)
+        three = self.dir / "three/build/three.module.js"
+        kept = three.read_bytes()
+        three.write_text("export {};\n/* a", encoding="utf-8")
+        self.assertIn("vendor/three/build/three.module.js:2: ", self.packed(index_html=PAGE)[1])
+        three.write_bytes(kept)
+
+    def test_an_address_of_another_site_in_a_program(self):
+        away = ["HTTPS://evil.example/x.js", " https://evil.example/x.js", " //evil.example/x.js", "\\x68ttps://evil.example/x.js", "\\u0068ttps://evil.example/x.js", "\\u{68}ttps://evil.example/x.js", "ht\\\ntps://evil.example/x.js",
+                "ht\\ttps://evil.example/x.js", "Http:evil.example/x.js", "///evil.example/x.js", "https://evil.example/x.js", "\\x01//evil.example/x.js"]
+        for url in away:
+            for code, why in (("import '{}';", "a module"), ('import("{}");', "a module"), ("import(`{}`);", "a module"), ("import(`{}?${{1}}`);", "a module"), ("import a from '{}';", "a module"), ("export * from '{}';", "a module"),
+                              ("import /* a */ ( // b\n '{}');", "a module"), ("fetch('{}');", "a file"), ("fetch(`{}`);", "a file"), ("importScripts('{}');", "a file")):
+                code = code.format(url)
+                with self.subTest(code):
+                    self.assertIn(f"{why} of another site", str(d.code_troubles(code)))
+        for code in ("import('https://' + a);", "import(`https://${a}/x.js`);", "import(`//${a}`);", "fetch('https://' + a);", "fetch(`//${a}`);", "fetch(`HTTPS:${a}`);"):       # as far as it is written
+            with self.subTest(code):
+                self.assertIn("of another site", str(d.code_troubles(code)))
+        for url in away:                                        # anywhere else: written out, so that whoever reads the program sees it, or not at all
+            with self.subTest(url):
+                self.assertEqual(bool(d.code_troubles(f"const a = '{url}';")), url != "https://evil.example/x.js")
+        self.assertEqual(d.code_troubles("const a = 'http://www.w3.org/2000/svg', b = '// a shader\\nx', c = '//', e = 'https:', g = `https://x.example/${a}`; import('./a.js'); import(`./a/${a}.js`); fetch(a);"), [])
+        for code in ("import(`gsap`);", "import/**/'gsap';", "import(/* a */ 'gsap');"):
+            with self.subTest(code):
+                self.assertIn("the bare import 'gsap'", str(d.code_troubles(code)))
+
+    def test_a_comment_of_a_program_begins_outside_its_strings(self):
+        for before in ('const a = "image/*";', "const a = 'image/*';", "const a = `image/*`;", 'const a = "x//";', 'const a = "\\"/*";', "const a = /[/*]/;", "const a = /[\"]/, b = '/*';", "const a = /\\/*/;", "const a = b / c; const e = '/*';",
+                       "const a = `${`/*`}/*`;", "const a = `${{b: '}'}}/*`;", "if (a) /['/*]/.test(b);", "return /['/*]/;", "const a = (b) / c, e = '//';", "const a = b[0] / 2 / 1, e = '/*';", "const a = b.return / 2, e = '/*' /1;", "const a = 1. / 2, e = '/*';"):
+            code = f"{before} new RTCPeerConnection();\nimport './none.js'; /* a comment */\n"
+            with self.subTest(before):
+                self.assertEqual(d.code_troubles(code), [(1, d.CODE[-1][1])])
+                self.assertIn("main.js:2: imports ./none.js", self.packed(main_js=code.replace("new RTCPeerConnection();", ""))[1])
+        for fine in ("// new RTCPeerConnection()", "/* 'a\n new RTCPeerConnection() */", "const a = 1; // it's `new RTCPeerConnection()", "const a = /'/; /* new RTCPeerConnection() ' */"):
+            with self.subTest(fine):
+                self.assertEqual(d.code_troubles(fine), [])
+        for odd in ("a\n<!-- /*\nb /* */", "a\n--> /*\nb /* */", "#!/*\na /* */", "const a = 'b\n';", "const a = `b", "/* a", "a }", "(a]", "f(", "new \\u0057orker('a')", "if (a) {} /'/*/.test(b)", "const a = {} / 2;", "const a = b ? {} / c : /d/;", "if (a) {} /\"/; '\"/*'; new RTCPeerConnection(); /* */", "// a\u2028/* new RTCPeerConnection() */ '", "a\r// b"):
+            with self.subTest(odd):
+                self.assertTrue(d.code_troubles(odd))
+        self.assertEqual(d.code_troubles("// a\u2028new RTCPeerConnection()")[0][1], d.CODE[-1][1])
+
+    def test_a_style_is_read_in_one_way_or_refused(self):
+        away = 'background:url("https://evil.example/x.png")'
+        for css in (f'.a{{content:"a\\\r\n/*";}}\r\n.b{{{away}}}', f".a{{background:\\75\r\nrl(x/*);}}\r\n.b{{{away}}}", f'.a{{content:"a\\\n/*";}}\n.b{{{away}}}', f".a{{content:'a\n/*;}}\n.b{{{away}}}",
+                    f".a{{background:url(a\"/*)}}\n.b{{{away}}}", f".a{{background:url(a b/*)}}\n.b{{{away}}}", f".\U0001f600url(x/*){{}} /* */ .b{{{away}}}", '<!--url("//evil.example/x")', "a{} <!--url(//evil.example/x)-->", '#url(a/*) " */ .b{background:url(//evil.example/x)} /* " */', '@url(a/*) " */ .b{background:url(//evil.example/x)} /* " */', ".md\\:a{}", "a{} /* b", "a{content:'}", "a{}\x0c", "a{}\r", '@charset "shift_jis";a{}'):
+            with self.subTest(css):
+                self.assertTrue(d.troubles("docs/one/a.css", css.encode("utf-8")))
+                self.assertTrue(d.page_troubles(f"<!DOCTYPE html>\n<body><style>{css}</style>"))
+        for value in ("content:'a\\&#13;&#10;/*';" + html_escape(away), "content:'a&#12;/*';" + html_escape(away)):
+            self.assertTrue(d.page_troubles(f'<!DOCTYPE html>\n<body><p style="{value}">'))
+        for css in ('image-set("https://evil.example/x.png" 1x)', "-webkit-image-set('//evil.example/x.png' 1x)", 'image-set("a.png" 1x, "HTTPS:evil.example/x.png" 2x)', 'IMAGE-SET(/* a */"\\68 ttps://evil.example/x.png" 1x)',
+                    'src("https://evil.example/x.png")', 'image-set(url(https://evil.example/x.png) 1x)'):
+            with self.subTest(css):
+                self.assertEqual(d.troubles("docs/one/a.css", f"a{{}}\r\n.a{{background-image:{css}}}".encode()), ["docs/one/a.css:2: a style loads from another site"])
+        self.assertIn("another site", str(d.page_troubles('<!DOCTYPE html>\n<body><svg><path fill="url(https://evil.example/x.svg#a)"/></svg>')))
+        self.assertIn("another site", str(d.page_troubles('<!DOCTYPE html>\n<body><svg filter="URL(//evil.example/x.svg#a)"></svg>')))
+        self.assertEqual(d.page_troubles("<!DOCTYPE html>\n<body><svg aria-label=\"it's a door (red)\"><path transform='rotate(3)'/></svg>"), [])
+        self.assertEqual(d.troubles("docs/one/a.css", b'@charset "utf-8";\r\n.a::before{content:"\\201C \\"/*\\\\";background:url( a/*b.png ) , image-set("a.png" 1x)}\r\n/* url(//x.example) */ a>b{content:"// a"}'), [])
 
     def test_the_policy_is_what_we_send_and_nothing_beside_it(self):
         made, manifest, policy = self.shell_pack("site-p")

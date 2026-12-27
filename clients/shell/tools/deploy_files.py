@@ -11,10 +11,11 @@ relative paths, the import map (an inline script) goes, every module a page will
 (modulepreload), and the first things of every page are the scenes' policy,
 `noindex` and the storage the shell's frame does not have (kit/scene-storage.js). <version> is made of the contents, so
 the address in the shell's list always means the same files. What the policy would stop once it is deployed is refused
-here, with the file and the line: inline scripts and handlers, workers, other sites' files (also through entities, srcset,
-poster, ping, formaction, meta refresh, SVG href/xlink:href and srcdoc), styles in <style> that load from another site
-(escapes and comments read as a browser reads them), other bare imports, and files of a kind that is not on the list
-(KINDS): what a browser opens as a page has to be .html, which has the policy in it.
+here, with the file and the line: inline scripts and handlers, workers, other sites' files, other bare imports, and files of
+a kind that is not on the list (KINDS): what a browser opens as a page has to be .html, which has the policy in it.
+Pages, styles and programs have to be written in one plain way: whatever a browser could read otherwise than this tool is
+refused, harmless or not, and the line says how to write it (HTML, SVG and ISLANDS are the elements; <!-- in a script, a
+/> on anything but <br/> and its like or a shape of an SVG, a \\ in a style outside a string are examples).
 What works differently in the frame is said, and does not stop anything: IndexedDB, caches, cookies, locks.
 
 What LIST does not name but knows of is written `- docs/…  # why`: the page does without it, and an import of it fails there
@@ -42,7 +43,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import html
-import html.parser
 import http.client
 import json
 import posixpath
@@ -53,27 +53,28 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from functools import lru_cache, partial
 from pathlib import Path, PurePosixPath
+from typing import NamedTuple
 from urllib.parse import quote, urlsplit
 
 sys.dont_write_bytecode = True
 CLIENTS = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(CLIENTS / "bridge3d" / "dev"))
-from serve import IMPORT_MAP, SCENE_CSP, SHELL_CSP, rewrite_imports, with_storage  # noqa: E402
+from serve import SCENE_CSP, SHELL_CSP, rewrite_imports, with_storage  # noqa: E402
 
 STORAGE = CLIENTS / "shell" / "kit" / "scene-storage.js"
 STORAGE_AT = "scene-storage.js"
 THREE = "vendor/three"
-ROBOTS = re.compile(r"""[ \t]*<meta\s+name=["']robots["'][^>]*>\n?""", re.I)
 #: another site's address as a browser reads one: a backslash is a slash to it, and `http:name` needs none at all
-ELSEWHERE = re.compile(r"(?:https?|wss?|ftp|file):|[/\\]{2}", re.I)
+ELSEWHERE = re.compile(r"(?:(?:https?|wss?|ftp|file):[/\\]*|[/\\]{2,})[^\s/\\]", re.I)
 DATA_SCRIPTS = {"application/json", "application/ld+json", "importmap"}
-#: elements whose address is loaded, and by which attribute; a link by its rel
-LOADS = {"script": "src", "img": "src", "image": "src", "audio": "src", "video": "src", "source": "src", "iframe": "src",
-         "embed": "src", "object": "data", "input": "src", "track": "src"}
-LINKS = {"stylesheet", "icon", "preload", "modulepreload", "manifest", "apple-touch-icon", "shortcut", "prefetch", "prerender"}
-#: SVG elements whose href/xlink:href loads a file (an SVG a's href is an ordinary link, as HTML's)
-HREF_LOADS = {"image", "use", "feimage", "script"}
+#: attributes that are the address of something loaded or sent to, on whatever element (an a's href is not), and those with several
+ADDRESS = {"src", "href", "xlink:href", "poster", "background", "formaction"}
+ADDRESSES = {"srcset", "imagesrcset", "ping", "attributionsrc"}
+#: what a link may be: what only says something, and what loads a file
+LINKS_SAY = {"canonical", "alternate", "author", "license", "describedby"}
+LINKS = LINKS_SAY | {"stylesheet", "icon", "shortcut", "apple-touch-icon", "manifest", "preload", "modulepreload", "prefetch", "prerender"}
 #: the headers of the shell's pages (README clients/shell) and the text client's (README clients/web)
 SHELL_REQUIRED = (("default-src", "'none'"), ("script-src", "'self'"), ("style-src", "'self'"), ("font-src", "'self'"),
                   ("img-src", "'self'"), ("connect-src", "'self'"), ("worker-src", "'none'"), ("form-action", "'none'"),
@@ -85,12 +86,9 @@ C0_SPACE = "".join(chr(n) for n in range(0x21))
 CODE = [
     (re.compile(r"\bnew\s+(?:Shared)?Worker\s*\("), "a worker (the policy has worker-src 'none')"),
     (re.compile(r"\bserviceWorker\s*\.\s*register\b"), "a service worker"),
-    (re.compile(r"""\b(?:from|import)\s*\(?\s*['"](?:(?:https?|wss?|ftp|file):|[/\\]{2})"""), "a module of another site"),
-    (re.compile(r"""\b(?:fetch|importScripts)\s*\(\s*['"`](?:(?:https?|wss?|ftp|file):|[/\\]{2})"""), "a file of another site"),
     (re.compile(r"""\bnew\s+(?:EventSource|WebSocket)\s*\("""), "a connection to a server"),
     (re.compile(r"RTCPeerConnection\b"), "a WebRTC connection (no other part of the policy stops one where webrtc 'block' is not known)"),
 ]
-IMPORTED = re.compile(r"""(?:^|[;}\s])(?:import|export)\b[^'"`;()]*?\bfrom\s*['"]([^'"]+)['"]|(?:^|[;}\s])import\s*\(?\s*['"]([^'"]+)['"]""", re.M)
 #: files a scene may bring. Not .svg, .htm, .xhtml, .xml, .pdf: those open as pages of their own, without our policy
 KINDS = {".html", ".js", ".mjs", ".css", ".json", ".glb", ".gltf", ".bin", ".hdr", ".exr", ".ktx2", ".wasm", ".webp", ".png", ".jpg", ".jpeg", ".gif", ".avif",
          ".mp3", ".ogg", ".wav", ".m4a", ".woff2", ".woff", ".ttf", ".txt", ".glsl"}
@@ -146,21 +144,6 @@ def line_of(text: str, at: int) -> int:
     return text.count("\n", 0, at) + 1
 
 
-def blanked(code: str) -> str:
-    """JavaScript without its comments, line for line (roughly: a string that looks like one is taken for one)."""
-    keep = lambda m: re.sub(r"[^\n]", " ", m.group())  # noqa: E731
-    return re.sub(r"(?m)(?<![:'\"`\\])//[^\n]*$", keep, re.sub(r"/\*[\s\S]*?\*/", keep, code))
-
-
-#: a style sheet from left to right, as far as it takes to know where a comment begins (the one group): not after a backslash, in
-#: a string (one that is not closed ends with its line) or in an address without quotes, up to its bracket
-CSS_TOKEN = re.compile(r"""(?<![\w\\-])(?:\\?u|\\0{0,4}[57]5\s?)(?:\\?r|\\0{0,4}[57]2\s?)(?:\\?l|\\0{0,4}[46]c\s?)\(\s*(?!["'\s])(?:\\[\s\S]|[^)\\])*"""
-                       r"""|\\[\s\S]|"(?:\\[\s\S]|[^"\\\n\r\f])*"?|'(?:\\[\s\S]|[^'\\\n\r\f])*'?|(/\*[\s\S]*?(?:\*/|$))""", re.I)
-CSS_ESCAPE = re.compile(r"\\(?:([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?|(\r\n|[\n\r\f])|([\s\S]))")
-CSS_REF = re.compile(r"""(?:url\(\s*|@import\s*(?:url\(\s*)?)(?:"([^"]*)"|'([^']*)'|([^)\s"']+))""", re.I)
-SRCSET_WS = " \t\n\r\f"
-
-
 def clean_url(value: str) -> str:
     """A URL as a browser reads it before its scheme: outer C0 controls and spaces gone, tabs and line breaks removed."""
     return re.sub(r"[\t\n\r]", "", value).strip(C0_SPACE)
@@ -170,311 +153,290 @@ def is_external(value: str) -> bool:
     return bool(ELSEWHERE.match(clean_url(value)))
 
 
-def is_script_url(value: str) -> bool:
-    return clean_url(value)[:11].lower() == "javascript:"
+# Pages, styles and programs are not read as forgivingly as a browser reads them: whoever tries finds one more thing it does otherwise.
+# They are read in the one plain way ours are written, and what is not written that way is refused, harmless or not.
+
+class Unread(Refused):
+    """Something that is not written in the plain way: where, and how it would be."""
+
+    def __init__(self, at: int, why: str):
+        super().__init__(f"{why} (browsers and this tool have to read it the same way)")
+        self.at = at
 
 
-def css_read(text: str) -> str:
-    """A style sheet without its comments and with its escapes, as a browser has it (roughly)."""
-    text = CSS_TOKEN.sub(lambda m: re.sub(r"[^\n]", " ", m[1]) if m[1] else m[0], text)
-    def one(m):
-        if m.group(1):
-            cp = int(m.group(1), 16)
-            return "\ufffd" if cp == 0 or cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF else chr(cp)
-        if m.group(2):
-            return ""
-        return m.group(3)
-    return CSS_ESCAPE.sub(one, text)
+def text_of(body: bytes) -> str:
+    return body.decode("utf-8").replace("\r\n", "\n")
 
 
-def css_remote(text: str) -> list[int]:
-    """Where in `text` a style loads from another site (an index into its text with comments blanked and escapes read)."""
-    read = css_read(text)
-    found = []
-    for m in CSS_REF.finditer(read):
-        target = next((group for group in m.groups() if group is not None), "")
-        if is_external(target):
-            found.append(m.start())
-    return found
+def looked(reasons, text: str) -> list[tuple[int, str]]:
+    """What `reasons` finds in a text, each with its line, up to where it cannot be read."""
+    text, out = text.replace("\r\n", "\n"), []
+    try:
+        if odd := re.search(r"[\x00-\x08\x0b-\x1f\x7f]", text):
+            raise Unread(odd.start(), f"the character U+{ord(odd[0]):04X}: take it out")
+        out += ((line_of(text, at), why) for at, why in reasons(text))
+    except Unread as failure:
+        out.append((line_of(text, failure.at), str(failure)))
+    return out
 
 
-def srcset_urls(value: str) -> list[str]:
-    """The URLs of a srcset, as HTML reads them: a comma inside a URL (data:…) is part of it, not a separator."""
-    urls, i, n = [], 0, len(value)
-    while i < n:
-        while i < n and (value[i] in SRCSET_WS or value[i] == ","):
-            i += 1
-        if i >= n:
-            break
-        j = i
-        while j < n and value[j] not in SRCSET_WS:
-            j += 1
-        url, i = value[i:j], j
-        trailing = url.endswith(",")
-        while url.endswith(","):
-            url = url[:-1]
-        if url:
-            urls.append(url)
-        if trailing:
-            continue
-        depth = 0
-        while i < n:
-            ch = value[i]
-            if ch == "(":
-                depth += 1
-            elif ch == ")" and depth:
-                depth -= 1
-            elif ch == "," and depth == 0:
-                i += 1
-                break
-            i += 1
-    return urls
+#: one piece of a style: a comment, a string, an address without quotes (or the beginning of one with), or a character that begins none of them
+CSS_PIECE = re.compile(r"""/\*[\s\S]*?\*/|"((?:[^"\\\n]|\\[^\n])*)"|'((?:[^'\\\n]|\\[^\n])*)'|(?<![-\w#@\x80-\U0010ffff])url\((?:[ \t\n]*(?=["'])|[ \t\n]*([^\s"'()\\]*)[ \t\n]*\))"""
+                       r"""|(?:(?<=[-\w#@\x80-\U0010ffff])u|u(?!rl\()|/(?!\*)|<(?!!--)|[^"'\\/u<\x00-\x08\x0b-\x1f])""", re.I | re.A)
+CSS_ESCAPE = re.compile(r"\\(?:([0-9a-f]{1,6})[ \t]?|(.))", re.I)
 
 
-#: the elements whose text is no markup in HTML, and those that have no end there
-RAW = ("script", "style")
-VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
-#: what begins SVG and MathML, and what in them holds HTML again
-FOREIGN = ("svg", "math")
-HTML_WITHIN = {"foreignobject", "desc", "title", "annotation-xml", "mi", "mo", "mn", "ms", "mtext"}
-#: in HTML, where a tag may be text, or nothing
-NO_TAGS = ("title", "textarea", "noscript", "select", "xmp", "iframe", "noembed", "noframes", "plaintext")
-#: comments and sections that do not end at one place for every reader (HTML's own, SVG's, Python's of one version or another)
-ODD = re.compile(r"<!---?>|--!>|<!\[")
-ODD_END = "a reader may take another end for it, and what is behind would not be looked at"
+def style_reasons(text: str):
+    """Every address and every string of a style counts: url(), @import, image-set(), src(), and what will be thought of."""
+    if re.match(r'@charset(?! "utf-8";)', text, re.I):
+        yield 0, '@charset: every file is "utf-8"'
+    at = 0
+    while at < len(text):
+        piece = CSS_PIECE.match(text, at)
+        if not piece:
+            yield at, f"{text[at:at + 30]!r} in a style: end every comment, string (on its line) and url(…); write no <!--, and \\ in strings only"
+            return
+        value = next((group for group in piece.groups() if group is not None), "")
+        if is_external(CSS_ESCAPE.sub(lambda m: chr(min(int(m[1], 16), 0x10FFFF)) if m[1] else m[2], value)):
+            yield at, "a style loads from another site"
+        at = piece.end()
 
 
-class PageCheck(html.parser.HTMLParser):
-    """What in a page the scenes' policy would stop, with its line: read as a browser reads it (tags, attributes and
-    entities in any case or order; inline styles including escapes and comments; srcset, meta refresh, SVG links, srcdoc)."""
+#: the elements a page is made of. Not here: what browsers read by rules of its own (template, xmp, iframe, noembed, plaintext, frameset, object, MathML, …)
+HTML = set("""a abbr article aside audio b base bdi bdo blockquote body br button canvas caption cite code col colgroup dd del details dfn dialog div dl dt em fieldset
+    figcaption figure footer form h1 h2 h3 h4 h5 h6 head header hgroup hr html i img input ins kbd label legend li link main mark menu meta meter nav noscript ol output
+    p picture pre progress q rp rt ruby s samp script search section select small source span strong style sub summary sup svg table tbody td textarea tfoot th thead
+    time title tr track u ul var video wbr""".split())
+VOID = {"base", "br", "col", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+SVG = set("""circle clippath defs desc ellipse feblend fecolormatrix fecomposite feflood fegaussianblur femerge femergenode feoffset filter g image line lineargradient marker
+    mask path pattern polygon polyline radialgradient rect stop symbol text textpath title tspan use""".split())
+#: what may be in these, where other tags would be text, or nothing, or the end of it: there every element is closed, in order
+ISLANDS = {"svg": SVG, "select": {"option", "optgroup", "hr"}, "noscript": {"a", "b", "br", "code", "div", "em", "h1", "h2", "h3", "i", "li", "ol", "p", "span", "strong", "ul"}}
+#: what holds text and no tags (in SVG a title could)
+TEXT = {"script", "style", "title", "textarea", "desc"}
+DOCTYPE = re.compile(r"\ufeff?\s*<!doctype html[ \t\n]*>", re.I | re.A)
+ATTRIBUTE = r"""[ \t\n]+([a-z][\w:.-]*)(?:[ \t\n]*=[ \t\n]*(?:"([^"<]*)"|'([^'<]*)'|([^\s"'=<>`]+)))?"""
+HTML_PIECE = re.compile(rf"""[^<]+|(?P<comment><!--(?!-?>)(?:(?!--!?>|<!--)[\s\S])*-->)|</(?P<end>[a-z][\w-]*)[ \t\n]*>|<(?P<name>[a-z][\w-]*)(?P<attributes>(?:{ATTRIBUTE})*)[ \t\n]*(?P<closed>/?)>""", re.I | re.A)
 
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.out: list[tuple[int, str]] = []
-        self.script = None
-        self.style = None
-        self.within: list[str] = []               # what of FOREIGN or NO_TAGS is open, and what is open in it
-        self.raw: list[tuple[int, int]] = []      # where the text of a script or a style is
-        self.lines = [0]                          # where each line begins
 
-    def feed(self, data):
-        self.lines += [m.end() for m in re.finditer("\n", data)]
-        super().feed(data)
+class Tag(NamedTuple):
+    at: int
+    end: int                                     # of the whole element where it holds only text
+    name: str                                    # `/name` for the end of one
+    attributes: list[tuple[str, str]]
+    text: str = ""
+    text_at: int = 0
 
-    def at(self) -> int:
-        line, column = self.getpos()
-        return self.lines[line - 1] + column
 
-    def say(self, line: int, why: str):
-        self.out.append((line, why))
+def tags(page: str):
+    """The tags of a page in their order."""
+    if not (begin := DOCTYPE.match(page)):
+        raise Unread(0, "a page has to begin with <!DOCTYPE html>")
+    at, within = begin.end(), []                 # (what of ISLANDS is open, and what is open in it)
+    while at < len(page):
+        piece = HTML_PIECE.match(page, at)
+        if not piece or (piece["comment"] and within[:1] == ["noscript"]):
+            raise Unread(at, f"{page[at:at + 40]!r}: write < in a text or a value as &lt;, a space before each attribute, its value in quotes; a comment is <!-- … -->, without -- or another in it, and not in <noscript>")
+        name, ended = (piece["name"] or "").lower(), (piece["end"] or "").lower()
+        if name or ended:
+            if (name or ended) not in (ISLANDS[within[0]] if within else HTML) and not (within and ended == within[-1]):
+                raise Unread(at, f"<{'/' if ended else ''}{name or ended}>{f' in <{within[0]}>' if within else ''}: the policy does not allow it, or it is not an element our pages have (HTML, ISLANDS in this tool)")
+            if piece["closed"] and name not in VOID and name != "svg" and (within[:1] != ["svg"] or name in TEXT):
+                raise Unread(at, f"<{name}/>: write its end as a tag of its own, </{name}>")
+        if ended:
+            if within and within.pop() != ended:
+                raise Unread(at, f"</{ended}>: another element is open, and has to be closed before")
+            yield Tag(at, piece.end(), f"/{ended}", [])
+        elif name:
+            given = [(m[1].lower(), html.unescape(m[2] or m[3] or m[4] or "")) for m in re.finditer(ATTRIBUTE, piece["attributes"], re.I | re.A)]
+            if name in TEXT:
+                close = re.compile(rf"</{name}[ \t\n]*>", re.I | re.A).search(page, piece.end())
+                text = page[piece.end():close.start()] if close else ""
+                if not close or re.search(rf"<!--|</{name}" if name in ("script", "style") else "<", text, re.I | re.A):
+                    raise Unread(at, f"<{name}>: end it with </{name}>, and write no <!-- in a script or a style (in JSON: \\u003c!--) and no < in a {name} (&lt;)")
+                yield Tag(at, close.end(), name, given, text, piece.end())
+                at = close.end()
+                continue
+            if name not in VOID and not piece["closed"] and (within or name in ISLANDS):
+                within.append(name)
+            yield Tag(at, piece.end(), name, given)
+        at = piece.end()
+    if within:
+        raise Unread(len(page), f"<{within[-1]}> is not closed")
 
-    def handle_starttag(self, tag, attrs):
-        tag = tag.lower()
-        attrs = [(key.lower(), value or "") for key, value in attrs]
-        line = self.getpos()[0]
-        if (self.within or tag in FOREIGN or tag in NO_TAGS) and tag not in VOID:
-            self.within.append(tag)
-        rels = set()
-        for key, value in attrs:
-            if key == "rel":
-                rels.update(value.lower().split())
-        for key, value in attrs:
+
+def page_reasons(page: str):
+    """What in a page the scenes' policy would stop, and what no policy stops."""
+    for tag in tags(page):
+        name, at, given = tag.name, tag.at, dict(reversed(tag.attributes))
+        if len(given) < len(tag.attributes):
+            yield at, f"<{name}> has an attribute twice"
+        rels = {part for key, value in tag.attributes if key == "rel" for part in value.lower().split()} if name == "link" else set()
+        for key, value in tag.attributes:
             if re.fullmatch(r"on[a-z]+", key):
-                self.say(line, f"{key}=: use addEventListener in a script file")
-            if is_script_url(value):
-                self.say(line, f'{key}="javascript:…"')
+                yield at, f"{key}=: use addEventListener in a script file"
+            if clean_url(value)[:11].lower() == "javascript:":
+                yield at, f'{key}="javascript:…"'
             if key == "srcdoc":
-                self.say(line, "srcdoc=: an inline page")
-            if key == "style":
-                if css_remote(value):
-                    self.say(line, "a style loads from another site")
-            if name_loads(tag, key):
-                if is_external(value):
-                    self.say(line, f"<{tag}> loads from another site: {clean_url(value)[:80]}")
-            if tag == "link" and key == "href" and LINKS & rels:
-                if is_external(value):
-                    self.say(line, f"<link> loads from another site: {clean_url(value)[:80]}")
-            if (tag in ("img", "source") and key == "srcset") or (tag == "link" and key == "imagesrcset"):
-                for url in srcset_urls(value):
+                yield at, "srcdoc=: an inline page"
+            if key == "style" or (name in SVG | {"svg"} and re.search(r"url\(|\\", value, re.I)):
+                yield from ((at, why) for _, why in style_reasons(value))
+            if key in ADDRESSES or (key in ADDRESS and not (key == "href" and (name == "a" or (rels and rels <= LINKS_SAY)))):
+                for url in re.split(r"[\s,]+", value) if key in ADDRESSES else [value]:
                     if is_external(url):
-                        self.say(line, f"<{tag}> loads from another site: {clean_url(url)[:80]}")
-                        break
-            if tag == "video" and key == "poster":
-                if is_external(value):
-                    self.say(line, f"<{tag}> loads from another site: {clean_url(value)[:80]}")
-            if tag in ("a", "area") and key == "ping":
-                if any(is_external(part) for part in value.split()):
-                    self.say(line, f"<{tag}> loads from another site: {clean_url(value)[:80]}")
-            if tag in ("button", "input") and key == "formaction":
-                if is_external(value):
-                    self.say(line, f"<{tag}> loads from another site: {clean_url(value)[:80]}")
-            if tag in HREF_LOADS and key in ("href", "xlink:href"):
-                if is_external(value):
-                    self.say(line, f"<{tag}> loads from another site: {clean_url(value)[:80]}")
-            if key == "background" and is_external(value):
-                self.say(line, f"<{tag}> loads from another site: {clean_url(value)[:80]}")
+                        yield at, f"<{name}> loads from another site: {clean_url(url)[:80]}"
         if {"dns-prefetch", "preconnect"} & rels:
-            self.say(line, '<link rel="dns-prefetch|preconnect">: it tells another site\'s server something, and no policy stops it')
-        if tag == "meta" and any(key == "http-equiv" and value.strip().lower() == "refresh" for key, value in attrs):
-            self.say(line, "a meta refresh (<meta http-equiv=\"refresh\">): it can go where the policy does not stop it")
-        if tag in ("form", "iframe", "base"):
-            self.say(line, f"<{tag}>: the policy does not allow it")
-        if tag == "script":
-            kind = next((value.strip().lower() for key, value in attrs if key == "type"), "")
-            self.script = {"line": line, "at": self.at() + len(self.get_starttag_text()), "foreign": len(self.within) > 1, "src": any(key == "src" for key, _ in attrs), "type": kind, "text": []}
-        elif tag == "style":
-            self.style = {"line": line, "at": self.at() + len(self.get_starttag_text()), "foreign": len(self.within) > 1, "text": []}
-
-    def handle_startendtag(self, tag, attrs):
-        """`<script/>` closes nothing in HTML, where what follows is the script still, and is closed in SVG: nobody has to guess."""
-        if tag.lower() in RAW:
-            self.say(self.getpos()[0], f"<{tag.lower()}/>: write its end as a tag of its own, </{tag.lower()}>")
-        self.handle_starttag(tag, attrs)
-        if tag.lower() not in NO_TAGS or set(FOREIGN).intersection(self.within):
-            self.handle_endtag(tag)
-
-    def set_cdata_mode(self, elem, *args, **more):
-        """Only what these two hold is no markup. (Python takes more for text, a title too; in SVG that one holds tags.)"""
-        if elem.lower() in RAW:
-            super().set_cdata_mode(elem, *args, **more)
-
-    def handle_endtag(self, tag):
-        tag = tag.lower()
-        self.leave(tag)
-        if tag == "script" and self.script is not None:
-            script, self.script = self.script, None
-            self.odd(script)
-            if not script["src"] and script["type"] not in DATA_SCRIPTS and "".join(script["text"]).strip():
-                self.say(script["line"], "an inline script: put it in a file of its own")
-        elif tag == "style" and self.style is not None:
-            style, self.style = self.style, None
-            self.odd(style)
-            text = "".join(style["text"])
-            read = css_read(text)
-            for at in css_remote(text):
-                self.say(style["line"] + read[:at].count("\n"), "a style loads from another site")
-
-    def leave(self, tag: str):
-        """An end tag, in what is open. In SVG and MathML a browser passes over one that does not fit while HTML is open in there; so
-        does this, and is still inside then: rather too long than too short."""
-        if self.within and self.within[-1] == tag:
-            self.within.pop()
-        elif tag in FOREIGN and tag in self.within:
-            last = len(self.within) - 1 - self.within[::-1].index(tag)
-            if not HTML_WITHIN.intersection(self.within[last:]):
-                del self.within[last:]
-        elif tag in NO_TAGS and tag in self.within and not set(FOREIGN).intersection(self.within[:self.within.index(tag)]):
-            del self.within[self.within.index(tag):]
-
-    def odd(self, element: dict):
-        """In SVG a script and a style hold tags, and in a title there is none: there what looks like a tag is not left to be read in
-        two ways."""
-        self.raw.append((element["at"], self.at()))
-        if element["foreign"] and re.search(r"<[a-z!/?]", "".join(element["text"]), re.I):
-            self.say(element["line"], f"markup in a script or a style ({ODD_END})")
-
-    def handle_data(self, data):
-        if self.script is not None:
-            self.script["text"].append(data)
-        elif self.style is not None:
-            self.style["text"].append(data)
-
-    def close(self):
-        super().close()
-        if self.script is not None:
-            self.handle_endtag("script")
-        if self.style is not None:
-            self.handle_endtag("style")
+            yield at, '<link rel="dns-prefetch|preconnect">: it tells another site\'s server something, and no policy stops it'
+        elif name == "link" and not (rels and rels <= LINKS):
+            yield at, f"<link rel=\"{' '.join(sorted(rels))}\">: not one of {' '.join(sorted(LINKS))}"
+        if given.get("charset", "utf-8").lower() != "utf-8":
+            yield at, f'<{name} charset="{given["charset"]}">: every file is utf-8'
+        if name == "meta":
+            if (does := given.get("http-equiv", "").strip().lower()) == "refresh":
+                yield at, "a meta refresh (<meta http-equiv=\"refresh\">): it can go where the policy does not stop it"
+            elif "http-equiv" in given and does != "content-security-policy":
+                yield at, f'<meta http-equiv="{does}">: only a Content-Security-Policy (for the characters: <meta charset="utf-8">)'
+        if name in ("form", "base"):
+            yield at, f"<{name}>: the policy does not allow it"
+        if name == "script" and tag.text.strip() and "src" not in given and given.get("type", "").strip().lower() not in DATA_SCRIPTS:
+            yield at, "an inline script: put it in a file of its own"
+        if name == "style":
+            yield from ((tag.text_at + place, why) for place, why in style_reasons(tag.text))
 
 
-def name_loads(tag: str, key: str) -> bool:
-    return LOADS.get(tag) == key
+#: one piece of a program, but for templates and regular expressions: those depend on what is before them
+JS_STRING = r""""(?:[^"\\\n]|\\[\s\S])*"|'(?:[^'\\\n]|\\[\s\S])*'"""
+JS_PIECE = re.compile(rf"""(?P<comment>//[^\n\u2028\u2029]*|/\*[\s\S]*?\*/)|(?P<space>[\s\ufeff]+)|(?P<string>{JS_STRING})|(?P<word>\d[\w.]*|[\w$]+)|(?P<mark>(?!<!--|-->|\#!)(?:\.\.\.|\+\+|--|[-+*%&|^!~?:;,.=<>(){{}}\[\]@\#]))""")
+JS_TEMPLATE = re.compile(r"[`}]((?:[^`\\$]|\\[\s\S]|\$(?!\{))*)(`|\$\{)")
+JS_REGEX = re.compile(r"/(?:[^/\\\[\n]|\\.|\[(?:[^\]\\\n]|\\.)*\])+/\w*")
+JS_ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|u\{([0-9a-fA-F]{1,6})\}|([0-7]{1,3})|([\s\S]))")
+#: words an expression follows, so that a / after them begins a regular expression
+JS_BEFORE = set("return typeof case do else in instanceof new delete void throw".split())
 
 
-def page_troubles(text: str) -> list[tuple[int, str]]:
-    """What in a page the scenes' policy would stop, with its line."""
-    check = PageCheck()
-    check.feed(text)
-    check.close()
-    out = check.out
-    for m in ODD.finditer(text):
-        if not any(begin <= m.start() < end for begin, end in check.raw):        # (there it is text, or was looked at: `odd`)
-            out.append((line_of(text, m.start()), f"{m[0]} ({ODD_END})"))
-    return out
+class Said(NamedTuple):
+    """A string of a program (a template, up to what is put into it)."""
+    at: int
+    end: int
+    value: str
+    plain: bool                                  # nothing in it is escaped
+    whole: bool                                  # nothing is put into it
+    how: str                                     # "from", "import", "import(", "fetch(", or ""
+    begin: int                                   # of `import` or `fetch`
 
 
-def code_troubles(text: str) -> list[tuple[int, str]]:
-    code = re.sub(r"\\([\\/])", r"\1", blanked(text))        # (a string's `\/` is a slash, and `\\` one backslash)
-    out = [(line_of(code, m.start()), why) for pattern, why in CODE for m in pattern.finditer(code)]
-    for m in IMPORTED.finditer(code):
-        name = m.group(1) or m.group(2)
-        if not name.startswith((".", "/")) and not ELSEWHERE.match(name) and name != "three" and not name.startswith("three/addons/"):
-            out.append((line_of(code, m.start(1) if m.group(1) else m.start(2)), f"the bare import '{name}': only three and three/addons/… are written as paths"))
-    return out
+@lru_cache(maxsize=None)
+def program(code: str) -> tuple[str, tuple[Said, ...]]:
+    """A program without its comments, character for character, and its strings."""
+    out, said, open_, at = [], [], [], 0
+    last = [("", 0)] * 2                         # the last two words or marks; "x" for whatever a / after it divides
+    while at < len(code):
+        kind, before, char = "mark", last[-1][0], code[at]
+        if char == "`" or (char == "}" and open_[-1:] == ["${"]):
+            piece, kind = JS_TEMPLATE.match(code, at), "string"
+            if char == "}":
+                open_.pop()
+        elif char == "/" and code[at + 1:at + 2] not in ("/", "*"):
+            if before in ("}", "yield", "await") or (before == "of" and open_[-1:] == ["if("]):
+                raise Unread(at, f"a / after {before}: put what it divides, or the regular expression, in brackets")
+            divides = re.fullmatch(r"[\w$]+|\)|\]|\+\+|--", before) and before not in JS_BEFORE
+            piece, kind = (re.compile("/").match(code, at), "mark") if divides else (JS_REGEX.match(code, at), "regex")
+        elif piece := JS_PIECE.match(code, at):
+            kind = piece.lastgroup
+        if not piece:
+            raise Unread(at, f"{code[at:at + 30]!r} in a program: end every comment, string, template and regular expression; no <!--, --> or #!, and \\ in those only")
+        now = piece[0]
+        if kind == "string":
+            first, begin = last[-1] if before != "(" else (last[-2][0] + "(", last[-2][1])
+            inner = piece[1] if char in "`}" else now[1:-1]
+            whole = char in "\"'" or (char == "`" and piece[2] == "`")
+            how = first if char != "}" and (first in ("import(", "fetch(", "importScripts(") or (first in ("from", "import") and char != "`")) else ""
+            value = JS_ESCAPE.sub(lambda m: chr(min(int(m[1] or m[2] or m[3], 16), 0x10FFFF)) if m[1] or m[2] or m[3] else chr(int(m[4], 8)) if m[4]
+                                  else {"\n": "", **dict.fromkeys("nrtbfv", "\t")}.get(m[5], m[5]), inner)
+            said.append(Said(at, piece.end(), value, value == inner, whole, how, begin))
+            if char in "`}" and piece[2] == "${":
+                open_.append("${")
+                now = "("                        # (an expression begins)
+        elif kind == "mark" and now in "([{":
+            open_.append("if(" if now == "(" and before in ("if", "while", "for", "with") else now)
+        elif kind == "mark" and now in ")]}":
+            if not open_ or open_[-1][-1] + now not in ("()", "[]", "{}"):
+                raise Unread(at, f"a {now} that closes nothing")
+            if open_.pop() == "if(":
+                now = ";"                        # (a statement begins)
+        if kind == "word" and (before in (".", "#") or now[0].isdigit()) or kind == "regex" or (kind == "string" and now != "("):
+            now = "x"
+        if kind not in ("comment", "space"):
+            last = [last[-1], (now, at)]
+        out.append(re.sub(r"[^\n]", " ", piece[0]) if kind == "comment" else piece[0])
+        at = piece.end()
+    if open_:
+        raise Unread(len(code), f"a {open_[-1]} that is not closed")
+    return "".join(out), tuple(said)
+
+
+def code_reasons(code: str):
+    clean, strings = program(code)
+    for pattern, why in CODE:
+        yield from ((m.start(), why) for m in pattern.finditer(clean))
+    for said in strings:
+        if is_external(said.value + "x" * (said.how != "" or not said.whole)):       # (more may be put behind it)
+            if said.how:
+                yield said.at, f"a {'file' if said.how in ('fetch(', 'importScripts(') else 'module'} of another site"
+            elif not (said.plain and re.match("https?://", said.value)):
+                yield said.at, f"{clean_url(said.value)[:80]!r}: an address of another site is written out, https://…"
+        elif said.whole and said.how in ("from", "import", "import(") and not said.value.startswith((".", "/")) and not re.fullmatch("three(/addons/.+)?", said.value):
+            yield said.at, f"the bare import '{said.value}': only three and three/addons/… are written as paths"
+
+
+page_troubles, code_troubles = partial(looked, page_reasons), partial(looked, code_reasons)
 
 
 def troubles(path: str, body: bytes) -> list[str]:
     """What in a file of a scene would not work in the shell."""
-    if path.startswith(THREE + "/"):
-        return []
-    if path.endswith(".html"):
-        found = page_troubles(body.decode("utf-8"))
-    elif path.endswith((".js", ".mjs")):
-        found = code_troubles(body.decode("utf-8"))
-    elif path.endswith(".css"):
-        text = body.decode("utf-8")
-        read = css_read(text)
-        found = [(line_of(read, at), "a style loads from another site") for at in css_remote(text)]
-    else:
-        return []
-    return [f"{path}:{line}: {why}" for line, why in sorted(set(found))]
+    reasons = {".html": page_reasons, ".js": code_reasons, ".mjs": code_reasons, ".css": style_reasons}.get(PurePosixPath(path).suffix)
+    if path.startswith(THREE + "/"):                             # (not ours to judge; what it imports is read)
+        reasons = (lambda code: program(code)[1][:0]) if reasons is code_reasons else None
+    return [f"{path}:{line}: {why}" for line, why in sorted(set(looked(reasons, text_of(body))))] if reasons else []
 
 
 def differences(path: str, body: bytes) -> list[str]:
     """What in a scene's own code works differently in the shell, to be looked at."""
     if path.startswith(THREE + "/") or not path.endswith((".js", ".mjs")):
         return []
-    code = blanked(body.decode("utf-8"))
+    code = program(text_of(body))[0]
     return [f"{path}:{line_of(code, m.start())}: {why}" for pattern, why in DIFFERENT for m in pattern.finditer(code)]
 
 
 def page_ready(text: str, path: str) -> str:
     """A scene's page as a static host can give it out: its policy inside, before anything it applies to."""
-    text = ROBOTS.sub("", IMPORT_MAP.sub("", text))
+    for tag in reversed(list(tags(text))):
+        robots = tag.name == "meta" and dict(tag.attributes).get("name", "").lower() == "robots"
+        if robots or is_script(tag, "importmap"):
+            before, after = text[:tag.at], text[tag.end:]
+            text = before.rstrip(" \t") + after.removeprefix("\n") if robots else before + after
     head = f'<meta http-equiv="Content-Security-Policy" content="{SCENE_CSP}">\n<meta name="robots" content="noindex">\n'
     storage = posixpath.relpath(STORAGE_AT, posixpath.dirname(path) or ".")
     try:
         text = with_storage(text, storage, head)
     except ValueError as failure:
         raise Refused(f"{path}: {failure}") from None
-    first = First()
-    first.feed(text)
-    if first.seen[:3] != [("meta", {"http-equiv": "Content-Security-Policy", "content": SCENE_CSP}), ("meta", {"name": "robots", "content": "noindex"}),
-                          ("script", {"src": storage})]:
+    first = [(tag.name, dict(tag.attributes)) for tag, _ in zip(tags(text), range(3))]
+    if first != [("meta", {"http-equiv": "Content-Security-Policy", "content": SCENE_CSP}), ("meta", {"name": "robots", "content": "noindex"}), ("script", {"src": storage})]:
         raise Refused(f"{path}: the scenes' policy would not be the first thing of this page")
     return text
 
 
-class First(html.parser.HTMLParser):
-    """The elements of a page in the order a browser meets them (comments are none)."""
-
-    def __init__(self):
-        super().__init__()
-        self.seen: list[tuple[str, dict]] = []
-
-    def handle_starttag(self, tag, attrs):
-        self.seen.append((tag, dict(attrs)))
-
-
-MODULE = re.compile(r'''<script\b(?=[^>]*\btype\s*=\s*["']?module)[^>]*\bsrc\s*=\s*["']([^"']+)["']''', re.I)
-STATIC = re.compile(r"""(?:^|[;}\n])\s*(?:import|export)\b[^'"`;()]*?\bfrom\s*['"]([^'"]+)['"]|(?:^|[;}\n])\s*import\s*['"]([^'"]+)['"]""")
+def is_script(tag: Tag, kind: str) -> bool:
+    return tag.name == "script" and dict(tag.attributes).get("type", "").strip().lower() == kind
 
 
 def preloaded(page: str, files: dict[str, bytes]) -> bytes:
     """A page that names every module it will ask for: without that a browser learns of them level by level, a round trip each."""
     text, here = files[page].decode("utf-8"), posixpath.dirname(page)
+    parts = list(tags(text))
     found: dict[str, None] = {}                                  # as they are asked for, with their ?query, relative to the page
-    ahead = [(here, m.group(1)) for m in MODULE.finditer(text)]
+    ahead = [(here, src) for tag in parts if is_script(tag, "module") and (src := dict(tag.attributes).get("src"))]
     while ahead:
         base, name = ahead.pop(0)
         path = posixpath.normpath(posixpath.join(base, name.partition("?")[0]))
@@ -482,20 +444,19 @@ def preloaded(page: str, files: dict[str, bytes]) -> bytes:
         if path not in files or address in found:
             continue
         found[address] = None
-        code = blanked(files[path].decode("utf-8"))
-        ahead += [(posixpath.dirname(path), m.group(1) or m.group(2)) for m in STATIC.finditer(code)]
+        ahead += [(posixpath.dirname(path), said.value) for said in program(text_of(files[path]))[1] if said.how in ("from", "import")]
     links = "".join(f'<link rel="modulepreload" href="{html.escape(a if a.startswith(".") else "./" + a)}">\n' for a in found)
-    end = re.search(r"</head\s*>", text, re.I)
-    return (text[:end.start()] + links + text[end.start():] if end and links else text).encode("utf-8")
+    end = next((tag.at for tag in parts if tag.name == "/head"), None)
+    return (text[:end] + links + text[end:] if end and links else text).encode("utf-8")
 
 
 def prepared(path: str, body: bytes) -> bytes:
     if path.endswith((".js", ".mjs")):
         here = posixpath.dirname(path)
         three = posixpath.relpath(THREE, here)
-        return rewrite_imports(body.decode("utf-8"), three if three.startswith(".") else f"./{three}").encode("utf-8")
+        return rewrite_imports(text_of(body), three if three.startswith(".") else f"./{three}").encode("utf-8")
     if path.endswith(".html"):
-        return page_ready(body.decode("utf-8"), path).encode("utf-8")
+        return page_ready(text_of(body), path).encode("utf-8")
     return body
 
 
@@ -519,23 +480,22 @@ def put(out: Path, name: str | None, files: dict[str, bytes], **more) -> tuple[P
     return target, manifest
 
 
-DYNAMIC = re.compile(r"""\bimport\s*\(\s*(['"])([^'"]+)\1\s*\)""")
-
-
 def strangers(path: str, body: bytes, files: set[str], without: set[str]) -> tuple[bytes, list[str]]:
     """A program without the imports of what is left out on purpose, and what it asks for that nobody listed."""
     if path.startswith(THREE + "/") or not path.endswith((".js", ".mjs")):
         return body, []
-    text = body.decode("utf-8")
-    at = lambda name: posixpath.normpath(posixpath.join(posixpath.dirname(path), name.partition("?")[0]))
-    code = blanked(text)
-    for m in reversed(list(DYNAMIC.finditer(code))):
-        if m.group(2).startswith(".") and at(m.group(2)) in without:
-            text = text[:m.start()] + "Promise.reject(new Error('left out of this package'))" + text[m.end():]
-    code = blanked(text)
-    wrong = [f"{path}:{line_of(code, m.start())}: imports {m.group(1) or m.group(2)}, which is not in the list (or is left out, and this does not wait for it)"
-             for m in IMPORTED.finditer(code) if (m.group(1) or m.group(2)).startswith(".") and at(m.group(1) or m.group(2)) not in files]
-    return text.encode("utf-8"), wrong
+    text = text_of(body)
+    at = lambda said: posixpath.normpath(posixpath.join(posixpath.dirname(path), said.value.partition("?")[0]))  # noqa: E731
+    clean, strings = program(text)
+    wrong = []
+    for said in reversed(strings):                               # (what is behind a change stays where it is)
+        if said.whole and said.how in ("from", "import", "import(") and said.value.startswith(".") and at(said) not in files:
+            close = re.compile(r"\s*\)").match(clean, said.end)
+            if said.how == "import(" and close and at(said) in without:
+                text = text[:said.begin] + "Promise.reject(new Error('left out of this package'))" + text[close.end():]
+            else:
+                wrong.append(f"{path}:{line_of(clean, said.at)}: imports {said.value}, which is not in the list (or is left out, and this does not wait for it)")
+    return text.encode("utf-8"), wrong[::-1]
 
 
 def scene_files(docs: Path, three: Path, listed: list[str], without: list[str] = ()) -> dict[str, bytes]:
@@ -551,15 +511,17 @@ def scene_files(docs: Path, three: Path, listed: list[str], without: list[str] =
                 if PurePosixPath(path).suffix not in KINDS:       # (as it is written: x.HTML would be a page nobody looked into)
                     wrong.append(f"{path}: a file of this kind can be opened as a page, without the policy, or its ending is not in small letters; not one of {' '.join(sorted(KINDS))}")
                     break
-                body, unknown = strangers(path, body, set(listed), set(without))
-                wrong += troubles(path, body) + unknown
-                out[path] = prepared(path, body)
+                if not (found := troubles(path, body)):
+                    body, found = strangers(path, body, set(listed), set(without))
+                    out[path] = b"" if found else prepared(path, body)
+                wrong += found
                 break
         else:
             raise Refused(f"neither docs/ nor {THREE}/: {path}")
     if wrong:
         raise Refused("this would not work in the shell:\n  " + "\n  ".join(wrong))
-    return {path: preloaded(path, out) if path.endswith(".html") else body for path, body in out.items()}
+    out = {path: preloaded(path, out) if path.endswith(".html") else body for path, body in out.items()}
+    return out
 
 
 def kinship(a: str, b: str) -> str | None:
