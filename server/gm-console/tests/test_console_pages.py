@@ -567,7 +567,9 @@ class PageTests(ConsoleCase):
         path.write_text('{"paused": false}', "utf-8")
 
         def slow(value):
-            path.write_text('{"paused": true }', "utf-8")
+            beside = path.with_name("state.json.new")                   # (as the server does: another file in its place. One written over
+            beside.write_text('{"paused": true }', "utf-8")            # within a tick of a coarse clock, as long as before, looks the same)
+            os.replace(beside, path)
             other = threading.Thread(target=lambda: between.append(store.read("state.json", lambda data: data["paused"]).value), daemon=True)
             other.start()
             other.join(5)
