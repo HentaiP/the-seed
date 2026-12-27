@@ -3144,7 +3144,7 @@ class SharedWorld:
                 why = str(failure) if isinstance(failure, SaveError) else type(failure).__name__
                 notes = tuple(result.notes) + (f"（存檔：本回合沒有寫入（{why}），已依世界層版本回滾）",)
                 return TurnResult("discarded", "", (), notes, self._snapshot_after(txn.base_player, txn.prior_layer),
-                                  "refused")
+                                  "refused", reason=REASON_COMMIT, retries=result.retries)
             self.layer = txn.new_layer
             self.players[txn.player_id] = new_player
             self.unmigrated.discard(txn.player_id)

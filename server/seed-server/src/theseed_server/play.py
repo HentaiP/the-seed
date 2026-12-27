@@ -3905,7 +3905,7 @@ class PlayService:
                 self._void(turn, "internal")
                 self._schedule()
 
-    def _settle(self, turn: Turn) -> None:
+    def _settle(self, turn: Turn, retries: tuple[str, ...] = ()) -> None:
         """How a turn that was let commit ended, when the world did not answer `committed` (its save failed, its play
         raised). RFC-0004 §2.5: a record with a commit mark is voided only once world.json was read and does not hold
         the mark, and then as `internal`, whatever else ran out meanwhile (its time, the server). The world holding
@@ -3931,7 +3931,7 @@ class PlayService:
                 self.log("a turn the world committed failed afterwards; it is committed")
                 self._recover_commit(turn)
             else:
-                self._void(turn, "internal")
+                self._void(turn, "internal", retries=retries)
             self._schedule()
 
     @staticmethod
@@ -3984,7 +3984,7 @@ class PlayService:
             finally:
                 self._save_over(turn)             # however it ended: the world has in hand what it holds, or held before
             if not result.committed and isinstance(turn.rec.get("commit_mark"), str):
-                self._settle(turn)                  # let commit, and its save failed
+                self._settle(turn, result.retries)  # let commit, and its save failed
                 return
         if result is not None and (result.memory_left_out or result.memory_failed):
             self._log_memory_left_out(result.memory_left_out, result.memory_failed)

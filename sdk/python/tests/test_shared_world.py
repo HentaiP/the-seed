@@ -1751,6 +1751,15 @@ class MoveTests(SharedCase):
                     self.assertEqual(w.act("alice", "我再看看。", script(plan("看看", [], []), scene("天色暗了。"))).status,
                                      "committed")
 
+    def test_a_turn_whose_save_fails_says_that_it_was_the_commit_and_what_it_was_written_again_for(self):
+        w = self.played()
+        for failing in ("check_commit", "write_player", "write_world"):
+            with self.subTest(failing), mock.patch.object(w.save, failing, side_effect=OSError(28, "No space left on device")):
+                result = w.act("alice", "我看海。", script(plan("看海", [], []), "這不是 JSON", scene(f"浪打在石頭上，{failing}。")))
+                self.assertEqual((result.status, result.cause, result.reason, result.retries), ("discarded", "refused", "commit", ("format_json",)))
+        result = w.act("alice", "我看海。", script(plan("看海", [], []), "這不是 JSON", scene("浪打在石頭上。")))
+        self.assertEqual((result.status, result.reason, result.retries), ("committed", None, ("format_json",)))
+
     def test_a_zone_come_to_past_the_way_there_is_told_apart_until_the_player_comes_to_it_on_their_way(self):
         """`enter(direct=True)`: kept in the same write, through turns, a rollback and an open; a file says nothing of it
         when there is none, so one of before is as it was."""

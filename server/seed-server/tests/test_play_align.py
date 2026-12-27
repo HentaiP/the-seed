@@ -556,6 +556,22 @@ class VoidedByTheDisk(AlignCase):
                 self.stopper()
                 shutil.rmtree(self.base / "data")
 
+    def test_the_log_says_what_a_turn_whose_save_failed_was_written_again_for(self):
+        a = self.started()
+        real, asked = self.model.chat_json, []
+
+        def once_none(messages, schema, name, temperature=None):
+            asked.append(name)
+            if name != "turn_plan" and asked.count(name) == 1:
+                raise ValueError("no JSON")
+            return real(messages, schema, name, temperature)
+        self.model.chat_json = once_none
+        self.failing("write_world")
+        turn_id = self.act(a, "#bell 敲鐘")[3]["turn"]["id"]
+        self.assertEqual(self.wait_turn(a, turn_id)["error"]["code"], "internal")
+        self.assertRegex(self.log.getvalue(), rf"a turn was voided: internal \(internal, turn {turn_id}, .*, after format\w*\)")
+        self.assertEqual(self.service.turn_index[turn_id].rec["void_reason"], "internal")         # (no check refused it)
+
     def test_the_world_file_written_before_its_write_failed(self):
         a = self.started()
         self.failing("write_world", first=True)
