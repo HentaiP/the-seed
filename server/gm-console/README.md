@@ -108,7 +108,7 @@ $IN test -w /srv/seed/data/play/admin/inbox && echo ok          # 預期：ok
 | `backup.path`、`backup.max_age_hours` | 見上；超過時數以紅字顯示，預設 26 |
 | `confinement` | 啟動時發現 systemd 的檔案限制沒生效要怎麼辦：`refuse`（預設，不啟動）或 `warn`（警告並照常啟動，要自己寫明） |
 | `content_turns` | 「查看內容」一次給幾個回合，1～20，預設 5 |
-| `records` | 紀錄來源：`id`、`title`、`path`、`format`（`markdown` 或 `jsonl`）。路徑不可以在 `data` 裡，也不可以是符號連結。**只能放 GM 不必填理由就能看的東西**，見「隱私」 |
+| `records` | 紀錄來源：`id`、`title`、`path`、`format`（`markdown` 或 `jsonl`）。路徑不可以在 `data` 裡，也不可以是符號連結；目錄裡的連結，以及還有別的名字的檔案（硬連結）不列出，頁面會寫有幾個。**只能放 GM 不必填理由就能看的東西**，見「隱私」 |
 
 ### 費用
 

@@ -5,6 +5,7 @@ None of it is trusted to be anything but text, and none of it is written.
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import hashlib
 import http.client
@@ -56,11 +57,39 @@ def tail(path, limit: int) -> tuple[bytes, bool]:
                  | getattr(os, "O_BINARY", 0) | getattr(os, "O_CLOEXEC", 0))
     with os.fdopen(fd, "rb") as f:
         info = os.fstat(f.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
             raise OSError("not a regular file of one name")
-        start = max(0, info.st_size - limit)
-        f.seek(start)
-        return f.read(limit), start > 0
+        return _end_of(f, limit)
+
+
+def _end_of(f, limit: int) -> tuple[bytes, bool]:
+    start = max(0, os.fstat(f.fileno()).st_size - limit)
+    f.seek(start)
+    return f.read(limit), start > 0
+
+
+@contextlib.contextmanager
+def held(path):
+    """A configured place that is a directory itself, held open: what is listed and read below is reached from it, whatever its
+    name leads to by then. None for one that is no directory. FileNotFoundError when it is not there; a link is an OSError,
+    and so is what took its place between the look and the opening."""
+    info = os.lstat(path)
+    if stat.S_ISLNK(info.st_mode):
+        raise OSError("a link")
+    if not stat.S_ISDIR(info.st_mode):
+        yield None
+        return
+    with PackRoot.open(path) as root:
+        if root.identity() != (info.st_dev, info.st_ino):
+            raise OSError("replaced while it was opened")
+        yield root
+
+
+def look(root: PackRoot, name: str) -> os.stat_result:
+    """What an entry of a held directory is, itself."""
+    if root.fd is not None:
+        return os.stat(name, dir_fd=root.fd, follow_symlinks=False)
+    return os.lstat(root.path / name)             # (Windows: an entry of a listing says nothing of its other names)
 
 
 def is_directory(path) -> bool:
@@ -82,16 +111,20 @@ def read_log(path) -> dict:
     if path is None:
         return {"state": "off"}
     try:
-        if is_directory(path):
-            files = [e for e in os.scandir(path) if LOG_NAME_RE.search(e.name) and e.is_file(follow_symlinks=False)]
-            files = [e.path for e in sorted(files, key=lambda e: e.stat(follow_symlinks=False).st_mtime)[-LOG_FILES:]]
-        else:
-            files = [path]
-        if not files:
-            return {"state": "missing"}
-        lines, seen, newest = [], set(), max(os.lstat(f).st_mtime for f in files)
-        for one in files:
-            raw, cut = tail(one, LOG_TAIL)
+        with held(path) as root:
+            if root is None:
+                newest, ends = os.lstat(path).st_mtime, [tail(path, LOG_TAIL)]
+            else:
+                files = sorted((look(root, e.name).st_mtime, e.name) for e in root.listdir()
+                               if e.kind == "file" and LOG_NAME_RE.search(e.name))[-LOG_FILES:]
+                if not files:
+                    return {"state": "missing"}
+                newest, ends = files[-1][0], []
+                for _, name in files:
+                    with root.opened_alone(name) as f:
+                        ends.append(_end_of(f, LOG_TAIL))
+        lines, seen = [], set()
+        for raw, cut in ends:
             before = 0.0                          # a line without a time stands with the one before it
             for line in raw.decode("utf-8", "replace").splitlines()[1 if cut else 0:]:
                 found = LINE_RE.match(line.strip())
@@ -209,17 +242,25 @@ def _entry_id(name: str) -> str:
     return hashlib.sha256(name.encode("utf-8", "surrogatepass")).hexdigest()[:20]
 
 
-def _markdown_files(source: Source) -> list[tuple[str, float, int]]:
-    """(name, time, size) of each Markdown file of the source, the newest first."""
-    if is_directory(source.path):
-        entries = [e for e in os.scandir(source.path)
-                   if e.name.endswith(".md") and not e.name.startswith(".") and e.is_file(follow_symlinks=False)]
-        found = [(e.name, e.stat(follow_symlinks=False).st_mtime, e.stat(follow_symlinks=False).st_size)
-                 for e in entries]
-    else:
-        info = os.stat(source.path, follow_symlinks=False)
-        found = [(source.path.name, info.st_mtime, info.st_size)]
-    return sorted(found, key=lambda one: (one[1], one[0]), reverse=True)
+def _markdown_files(source: Source, root: PackRoot | None) -> tuple[list[tuple[str, float, int]], int]:
+    """((name, time, size) of each Markdown file of the source, the newest first; how many more there are that are none of
+    their own: a link, or a file with another name, which may be a player's record)."""
+    if root is None:
+        info = os.lstat(source.path)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+            raise OSError("not a regular file of one name")
+        return [(source.path.name, info.st_mtime, info.st_size)], 0
+    found, left_out = [], 0
+    for name, _ in root.listdir():
+        if not name.endswith(".md") or name.startswith("."):
+            continue
+        with contextlib.suppress(FileNotFoundError):              # (gone since it was listed)
+            info = look(root, name)
+            if stat.S_ISREG(info.st_mode) and info.st_nlink <= 1:
+                found.append((name, info.st_mtime, info.st_size))
+            else:
+                left_out += 1
+    return sorted(found, key=lambda one: (one[1], one[0]), reverse=True), left_out
 
 
 def _line_time(entry: dict) -> float | None:
@@ -238,10 +279,12 @@ def _line_time(entry: dict) -> float | None:
 
 def list_source(source: Source) -> dict:
     """What a source holds: its files (Markdown), or its newest lines (JSON Lines), as plain text."""
-    out = {"id": source.id, "title": source.title, "format": source.format, "state": "ok", "entries": [], "more": False}
+    out = {"id": source.id, "title": source.title, "format": source.format, "state": "ok", "entries": [], "more": False,
+           "left_out": 0}
     try:
         if source.format == "markdown":
-            files = _markdown_files(source)
+            with held(source.path) as root:
+                files, out["left_out"] = _markdown_files(source, root)
             out["more"] = len(files) > ENTRIES_SHOWN
             out["entries"] = [{"id": _entry_id(name), "title": one_line(name)[:200], "at": at, "size": size}
                               for name, at, size in files[:ENTRIES_SHOWN]]
@@ -272,9 +315,15 @@ def read_entry(source: Source, ident: str) -> dict | None:
     if source.format != "markdown":
         return None
     try:
-        name, at, size = next(one for one in _markdown_files(source) if _entry_id(one[0]) == ident)
-        with PackRoot.open(source.path if is_directory(source.path) else source.path.parent) as root:
-            raw = root.read_bytes(name, limit=ENTRY_BYTES)
+        with held(source.path) as root:
+            name, at, size = next(one for one in _markdown_files(source, root)[0] if _entry_id(one[0]) == ident)
+            if root is None:
+                raw, cut = tail(source.path, ENTRY_BYTES)
+            else:
+                with root.opened_alone(name) as f:
+                    raw, cut = _end_of(f, ENTRY_BYTES)
+        if cut:
+            raise OSError("larger than an entry is shown")
     except (StopIteration, FileNotFoundError):
         return None
     except OSError:

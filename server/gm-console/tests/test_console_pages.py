@@ -437,6 +437,82 @@ class PageTests(ConsoleCase):
         self.console(server={"logs": str(logs)})
         self.assertEqual(self.get("/api/overview")["log"]["state"], "missing")
 
+    def test_a_file_of_two_names_or_no_file_is_no_markdown_record(self):
+        """The other name may be a player's turns, which are shown with a reason that is recorded, and by no other way: neither
+        its name nor its text is told, of a file of a directory or one named itself. What is left out is said."""
+        self.play_turn(self.stone, "#secret 悄悄話")
+        reports, one = self.base / "reports", self.base / "one.md"
+        reports.mkdir()
+        (reports / "good.md").write_text("好的", "utf-8")
+        for name in ("turns", "support"):
+            private = self.play / name / f"p_{'0' * 20}.json"
+            private.parent.mkdir(exist_ok=True)
+            private.write_text('{"text": "悄悄話"}', "utf-8")
+            os.link(private, reports / f"{name}.md")
+        os.link(private, one)
+        self.console(records=[{"id": "dir", "title": "回報", "path": str(reports), "format": "markdown"},
+                              {"id": "one", "title": "單檔", "path": str(one), "format": "markdown"}])
+        from theseed_gm import sources as module
+        for kind in ("a hard link", "a directory", *(["a FIFO"] if hasattr(os, "mkfifo") else [])):
+            with self.subTest(kind):
+                if kind != "a hard link":
+                    one.unlink()
+                    os.mkfifo(one) if kind == "a FIFO" else one.mkdir()
+                folder, single = self.get("/api/records")["sources"]
+                self.assertEqual(([e["title"] for e in folder["entries"]], folder["left_out"], folder["state"]), (["good.md"], 2, "ok"))
+                self.assertEqual((single["entries"], single["state"]), ([], "ok" if kind == "a directory" else "unreadable"))
+                for source, name in (("dir", "turns.md"), ("dir", "support.md"), ("one", "one.md")):
+                    status, got = self.ask("GET", f"/api/records/{source}/{module._entry_id(name)}")
+                    self.assertTrue(status == 404 or got["state"] == "unreadable" and "text" not in got, (status, got))
+                if kind == "a directory":
+                    one.rmdir()
+                    one.touch()
+        # linked between the list and the read: what is opened is asked, not what was listed
+        real = module._markdown_files
+        good, ident = reports / "good.md", module._entry_id("good.md")
+
+        def then_linked(*given):
+            found = real(*given)
+            good.unlink()
+            os.link(private, good)
+            return found
+        with unittest.mock.patch.object(module, "_markdown_files", then_linked):
+            self.assertEqual(self.get(f"/api/records/dir/{ident}"), {"title": "", "state": "unreadable"})
+
+    @unittest.skipIf(sys.platform == "win32", "a link needs a privilege there")
+    def test_a_directory_replaced_while_it_is_opened_shows_nothing(self):
+        """It was a directory when it was looked at, and is a link to a private one, or another directory, when it is opened."""
+        from theseed_gm import sources as module
+        private, folder, away = self.base / "private", self.base / "reports", self.base / "away"
+        private.mkdir()
+        folder.mkdir()
+        (private / "x.md").write_text("悄悄話", "utf-8")
+        (private / "x.log").write_text("seed-server: 悄悄話 failed\n", "utf-8")
+        for name in ("x.md", "x.log"):
+            (folder / name).write_text("seed-server: 好的 failed\n", "utf-8")
+        source = module.Source("dir", "回報", folder, "markdown")
+        real, swaps = os.lstat, []
+
+        def lstat(path, **kw):
+            info = real(path, **kw)
+            if os.fspath(path) == str(folder) and not swaps:
+                swaps.append(1)
+                folder.rename(away)
+                put()
+            return info
+        for put in (lambda: folder.symlink_to(private), lambda: folder.mkdir()):
+            for ask in (lambda: module.list_source(source), lambda: module.read_entry(source, module._entry_id("x.md")), lambda: module.read_log(folder)):
+                with self.subTest(put=put, ask=ask):
+                    swaps.clear()
+                    with unittest.mock.patch.object(module.os, "lstat", lstat):
+                        got = ask()
+                    self.assertEqual((len(swaps), got["state"]), (1, "unreadable"))
+                    self.assertNotIn("悄悄話", json.dumps(got, ensure_ascii=False))
+                    folder.unlink() if folder.is_symlink() else folder.rmdir()
+                    away.rename(folder)
+        self.assertEqual(module.read_entry(source, module._entry_id("x.md"))["text"], "seed-server: 好的 failed\n")
+        self.assertEqual(module.read_log(folder)["troubles"][0]["text"], "好的 failed")
+
     def test_what_was_kept_of_a_player_goes_with_them(self):
         self.play_turn(self.stone, "#look 看看")
         self.console()

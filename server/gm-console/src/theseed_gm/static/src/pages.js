@@ -335,6 +335,7 @@ export async function records(main, { now, title }) {
     got.sources.map((s) => card(s.title,
       s.state !== 'ok' ? alert(s.state === 'missing' ? 'warn' : 'bad', `${STATE[s.state]}。`)
         : s.entries.length === 0 ? hint('目前沒有紀錄。') : h('ul', { class: 'log' }, s.entries.map((e) => entry(s, e))),
+      s.left_out > 0 && alert('warn', `另有 ${s.left_out} 個 .md 沒有列出：是連結，或同一個檔案還有別的名字。放複製的檔案就會列出。`),
       s.more && hint('只列最新的 200 筆。'))));
   now(null);
 }

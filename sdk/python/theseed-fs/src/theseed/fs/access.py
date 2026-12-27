@@ -17,6 +17,7 @@ for the one call.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
 import os
@@ -177,6 +178,30 @@ class PackRoot:
         if len(data) > limit:
             raise OSError(errno.EFBIG, f"larger than {limit} bytes")
         return data
+
+    @contextlib.contextmanager
+    def opened_alone(self, rel):
+        """The regular file `rel`, open to be read (a binary file, closed after the block), when it has no other name: for
+        whoever reads a part of it, or shows it to somebody who may not see what the other name is of. Reached and checked
+        as `read_bytes` does, and what is asked of it (`os.fstat`) is asked of the open file. OSError EMLINK for one with
+        other names (hard links)."""
+        self._live()
+        parts = _plain_parts(rel)
+        if self.fd is not None:
+            fd = open_beneath(self, parts)
+        elif self.handle is not None:
+            fd = _windows.as_fd(_windows.open_file(self.handle, parts), os.O_RDONLY)
+        else:
+            if kind_beneath(self, parts) not in (None, "file"):
+                raise OSError(errno.EINVAL, "not a regular file")
+            fd = _open_regular(self.path.joinpath(*parts))
+        try:
+            if os.fstat(fd).st_nlink > 1:
+                raise OSError(errno.EMLINK, "it has other names (hard links)", parts[-1])
+            with os.fdopen(fd, "rb", closefd=False) as f:
+                yield f
+        finally:
+            os.close(fd)
 
     def listdir(self, rel=".", *, limit: int | None = None, meter: Meter | None = None) -> list[Entry]:
         """The entries of the directory `rel`, sorted by name. Each is charged to `meter` (or, with `limit`, to a budget of
@@ -529,7 +554,12 @@ def _read_open(fd: int, limit: int) -> bytes:
 
 
 def _read_regular(path, limit: int) -> bytes:
-    """At most `limit + 1` bytes of the regular file at `path`, opened without blocking (a FIFO swapped in does not hold
+    """At most `limit + 1` bytes of the regular file at `path` (`_open_regular`)."""
+    return _read_open(_open_regular(path), limit)
+
+
+def _open_regular(path) -> int:
+    """A descriptor of the regular file at `path`, opened without blocking (a FIFO swapped in does not hold
     the read), never as a controlling terminal, without following a link at the end where the platform can say so, and
     checked with fstat before a byte is read (OSError EINVAL for anything but a regular file; the descriptor is given
     back either way)."""
@@ -542,7 +572,7 @@ def _read_regular(path, limit: int) -> bytes:
     except BaseException:
         os.close(fd)
         raise
-    return _read_open(fd, limit)
+    return fd
 
 
 class SharedWrite(PermissionError):
