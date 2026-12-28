@@ -327,7 +327,7 @@ class ServeTests(unittest.TestCase):
         self.assertEqual(self.call("POST", "/play/v1/turns", {"client_turn_id": "a", "action": "x"}, **other)[0], 403)
         go = threading.Event()                                  # the turn does not end before this
         self.addCleanup(go.set)
-        self.fake.world.nap = lambda seconds: go.wait(10)       # (every wait of the fake: its queue, its model, its pieces)
+        self.fake.world.nap = self.fake.world.think = lambda *_: go.wait(30)       # (every wait of the fake: its queue, its model, its pieces)
         turn_body = {"client_turn_id": "a", "action": "我對守門人說：「早」"}
         status, _, body = self.call("POST", "/play/v1/turns", turn_body, **who)
         self.assertEqual(status, 202)

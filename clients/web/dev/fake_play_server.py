@@ -297,6 +297,11 @@ class World:
     def nap(self, seconds):
         time.sleep(seconds * self.speed)
 
+    def think(self, turn: Turn, seconds):
+        """"The model" writes; the turn stops waiting for it when it is cancelled."""
+        with self.cond:
+            self.cond.wait_for(lambda: turn.cancel_requested, timeout=seconds * self.speed)
+
     def emit(self, stream: Stream, event: str, data: dict, eid: int | None = None):
         """Add an event; a turn's ids are fixed by what the event is (seed-server's scheme), a message's count up."""
         with self.cond:
@@ -328,8 +333,8 @@ class World:
                         turn.phantoms -= 1
             lowered = turn.action.lower()
             slow = any(w in lowered for w in SLOW_WORDS)
-            with self.cond:                            # "the model"; the turn stops waiting for it when it is cancelled
-                self.cond.wait_for(lambda: turn.cancel_requested, timeout=(50.0 if slow else 2.0) * self.speed)
+            self.think(turn, 50.0 if slow else 2.0)
+            with self.cond:
                 if turn.cancel_requested and self.linger:
                     self.lingers[turn.player] = time.monotonic() + self.linger * self.speed
             if any(w in lowered for w in CORRECT_WORDS) and not turn.cancel_requested:
