@@ -1371,16 +1371,18 @@ class PlayService:
     def _read_players(self) -> dict[str, dict]:
         data = self.files.read("players.json", {"players": {}})
         players = data.get("players")
-        if not isinstance(players, dict) or not all(
-                isinstance(pid, str) and isinstance(rec, dict) and isinstance(rec.get("discord_id"), str)
-                and (rec.get("character") is None or isinstance(rec["character"], dict)
-                     and isinstance(rec["character"].get("name"), str))
-                and (rec.get("visited") is None or isinstance(rec["visited"], list)
-                     and all(isinstance(z, str) for z in rec["visited"]))
-                and _consent_ok(rec.get("consent")) and _unfinished_ok(rec.get("unfinished"))
-                for pid, rec in players.items()):
-            # every player's record (and their character) hangs on it: one line, and no start, never a traceback
+        # every player's record (and their character) hangs on it: one line, and no start, never a traceback
+        if not isinstance(players, dict):
             raise StoreError(f"<data>/{PLAY_DIR}/players.json is not the play API's record")
+        fields = {"discord_id": lambda v: isinstance(v, str),
+                  "character": lambda v: v is None or isinstance(v, dict) and isinstance(v.get("name"), str),
+                  "visited": lambda v: v is None or isinstance(v, list) and all(isinstance(z, str) for z in v),
+                  "consent": _consent_ok, "unfinished": _unfinished_ok}
+        for n, (_, rec) in enumerate(sorted(players.items()), 1):
+            wrong = next((name for name, good in fields.items() if not good(rec.get(name))), None) if isinstance(rec, dict) else ""
+            if wrong is not None:
+                raise StoreError(f"<data>/{PLAY_DIR}/players.json is not the play API's record: " + (f"`{wrong}` of " if wrong else "")
+                                 + f"record {n} of {len(players)}, by player id, is not what it writes there")
         now, interval = self.now(), self.cfg.member_recheck_seconds
         for rec in players.values():              # a time or a count that is none, or not yet: asked about at once
             if not (_moment(rec.get("next_check", 0)) and rec.get("next_check", 0) <= now + interval):

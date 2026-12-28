@@ -295,8 +295,14 @@ class DeletionStepTests(StepCase):
             with self.subTest(bad):
                 held["players"][a.player_id]["unfinished"] = bad
                 self.write_play_file("players.json", held)
-                with self.assertRaisesRegex(play_module.StoreError, "players.json is not the play API's record"):
+                with self.assertRaises(play_module.StoreError) as caught:
                     self.start()
+                self.assertRegex(str(caught.exception), "players.json is not the play API's record: `unfinished` of record 1 of 1, by player id")
+                self.assertNotIn(a.player_id, str(caught.exception))
+        held["players"][a.player_id].update(unfinished={"delete": good}, consent="yes")
+        self.write_play_file("players.json", held)
+        with self.assertRaisesRegex(play_module.StoreError, "`consent` of record 1 of 1"):
+            self.start()
 
     def test_one_that_cannot_be_noted_is_not_begun(self):
         self.start()
