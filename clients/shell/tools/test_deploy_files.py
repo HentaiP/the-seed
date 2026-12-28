@@ -6,6 +6,7 @@ import http.server
 from email.message import Message
 import io
 import json
+import os
 import re
 import sys
 import tempfile
@@ -927,14 +928,18 @@ class DeployFiles(unittest.TestCase):
         for wrong in ({"instead": {"docs/one/main.js": {"body": b"evil()"}}}, {"instead": {"docs/one/main.js": {"status": 404}}}, {"headers": {}}):
             scenes.write_bytes(before)
             how.update({"headers": {"Access-Control-Allow-Origin": "*"}, "instead": {}, **wrong})
+            mode = scenes.stat().st_mode
             with scenes.open("rb") as reading:                   # whoever reads it meanwhile has all of the old one, never a part of the new
                 code, said, _ = self.watch(manifest, scenes)
                 self.assertEqual(reading.read(), before)
+            if os.name == "nt":                                  # (there nobody can put another file in the place of one that is read: said, and done the next time)
+                self.assertEqual((code, "NOT CLOSED" in said, scenes.read_bytes()), (1, True, before), said)
+                code, said, _ = self.watch(manifest, scenes)
             self.assertEqual((code, "closed: a" in said), (1, True), said)
             after, was = json.loads(scenes.read_text(encoding="utf-8")), json.loads(before)
             self.assertIs(after["scenes"]["a"].pop("closed"), True)
             self.assertEqual(after, was)
-            self.assertEqual(scenes.stat().st_mode & 0o777, 0o644)
+            self.assertEqual(scenes.stat().st_mode, mode)
             self.assertEqual([p.name for p in scenes.parent.iterdir()], ["scenes.json"])         # nothing is left beside it
             kept = scenes.read_bytes()
             code, said, _ = self.watch(manifest, scenes)        # closed already: said again, not written again

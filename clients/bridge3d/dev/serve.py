@@ -53,6 +53,7 @@ import http.client
 import mimetypes
 import re
 import secrets
+import socket
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -164,6 +165,19 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
         finally:
             self.connection.settimeout(self.timeout)            # for the next request on this connection
+
+    def finish(self):
+        """The end of a connection. What was sent and not read (a refused request's body) is taken in after our end is closed: closed over it,
+        the connection is cut, and on some systems the answer with it."""
+        super().finish()
+        try:
+            self.connection.shutdown(socket.SHUT_WR)
+            self.connection.settimeout(1)
+            left = 16 * MAX_BODY
+            while left > 0 and (got := self.connection.recv(65536)):
+                left -= len(got)
+        except OSError:
+            pass                                                 # gone, or silent
 
     def answer(self, status, body: bytes, kind="text/plain; charset=utf-8", headers=()):
         self.connection.settimeout(None)                        # the limit is on reading a request, not on a large file

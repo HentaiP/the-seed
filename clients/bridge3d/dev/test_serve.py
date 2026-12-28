@@ -33,7 +33,7 @@ class ServeTests(unittest.TestCase):
         self.docs, self.three = base / "docs", base / "three"
         (self.docs / "scene").mkdir(parents=True)
         (self.docs / "scene" / "index.html").write_text(PAGE)
-        (self.docs / "scene" / "main.js").write_text(CODE)
+        (self.docs / "scene" / "main.js").write_bytes(CODE.encode())        # (the same line ends on every system)
         (self.docs / ".hidden").write_text("no")
         self.list = base / "scenes.json"
         self.list.write_text('{"scenes": {"one": {"url": "{scenes}/docs/scene/"}}}')
@@ -58,7 +58,7 @@ class ServeTests(unittest.TestCase):
             threading.Thread(target=site.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
             self.addCleanup(site.server_close)
             self.addCleanup(site.shutdown)
-        self.there = there
+        self.here, self.there = here, there
         self.port, self.scenes = here.server_address[1], there.server_address[1]
         self.origin = f"http://127.0.0.1:{self.port}"
 
@@ -172,6 +172,30 @@ class ServeTests(unittest.TestCase):
         self.assertIn("from '/s/vendor/three/build/three.module.js'", code)
         self.assertIn("from '/s/vendor/three/examples/jsm/loaders/L.js'", code)
         self.assertIn("import('./three.js'); // from 'three-ish'", code)
+
+    def test_a_refusal_is_heard_whatever_was_not_read(self):
+        """A connection that is closed over bytes nobody read is cut: on some systems the answer goes with it."""
+        self.start()
+        body = b"x" * 300_000                                   # (more than is read ahead with the headers)
+        for port, line, status in ((self.scenes, "POST /s/docs/scene/ HTTP/1.1", b"413"), (self.port, "POST /play/v1/turns HTTP/1.1", b"403")):
+            host = "localhost" if port == self.scenes else "127.0.0.1"
+            origin = "http://elsewhere.test" if port == self.port else f"http://localhost:{port}"
+            server, left = self.there if port == self.scenes else self.here, []
+
+            def close(request, real=type(server).close_request):
+                request.setblocking(False)
+                try:
+                    left.append(request.recv(1, socket.MSG_PEEK))
+                except BlockingIOError:
+                    left.append(b"")
+                real(server, request)
+
+            server.close_request = close
+            answer = self.raw(line, f"Host: {host}:{port}", f"Origin: {origin}", f"Content-Length: {len(body)}", port=port, body=body)
+            self.assertEqual(answer.split()[1], status)
+            server.shutdown()                                   # (and waits for its threads, that one too)
+            server.server_close()
+            self.assertEqual(left, [b""])
 
     def test_of_a_file_that_changes_only_the_last_is_kept(self):
         """The site runs as long as somebody works on a scene, and each time it is saved it is another file."""

@@ -45,10 +45,8 @@ jobs:
           python clients/web/dev/test_fake_play_server.py
           node --test clients/bridge3d/tests/*.test.js
           for f in clients/bridge3d/src/*.js clients/bridge3d/tests/*.js; do node --check "$f"; done
-          python clients/bridge3d/dev/test_serve.py
           node --test clients/shell/tests/*.test.js
           for f in clients/shell/src/*.js clients/shell/kit/*.js clients/shell/tests/*.js clients/shell/dev/hostile/*.js; do node --check "$f"; done
-          python clients/shell/tools/test_deploy_files.py
       - name: Scene shell against a real seed-server (scripted model)
         run: |
           if [ ! -f server/seed-server/src/theseed_server/play.py ]; then
@@ -118,6 +116,10 @@ jobs:
           python server/gm-console/tests/test_console_actions.py
           python server/gm-console/tests/test_console_pages.py
           python server/gm-console/tests/test_console_usage.py
+      - name: The tool that packs scenes, and the development server
+        run: |
+          python clients/shell/tools/test_deploy_files.py
+          python clients/bridge3d/dev/test_serve.py
       - name: Golden turns
         run: python tests/golden/run_golden.py
       - name: The legacy command line against main
