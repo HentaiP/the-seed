@@ -168,7 +168,7 @@ seed-server --root kernel/runtime/examples/mistweir --data ./seed-data
 ```bash
 seed-server play admin --data DATA players                       # 玩家 id、Discord id、角色名
 seed-server play admin --data DATA consenting                    # 同意蒐集資料的玩家 id（目前版本；唯讀）
-seed-server play admin --data DATA unfinished                    # 還沒做完的刪除、重置與建角（唯讀；有的話結束碼 4）
+seed-server play admin --data DATA unfinished                    # 還沒做完的刪除、重置與建角（唯讀；確認沒有才是結束碼 0）
 seed-server play admin --data DATA notice "今晚十點維護"
 seed-server play admin --data DATA pause                         # 新回合、移動與建立角色 503 world_paused；重啟後仍暫停
 seed-server play admin --data DATA resume
@@ -182,7 +182,15 @@ seed-server play admin --data DATA delete-actions name:阿石      # 玩家要�
 
 **`reset` 與 `delete-actions` 例外**：它們不能復原，而下次啟動時，那位玩家可能已經是另一個角色。沒有伺服器在跑時，命令列會拒絕並說明原因（結束碼 1），什麼都不留下；確定要留到下次啟動才加 `--when-started`。伺服器啟動時，也會拒絕 inbox 裡沒有這樣註明的 `reset`、`delete-actions`（回覆 `left_over`），不管是誰留下的；伺服器正在啟動的那幾秒送出的也算，看到這個回覆就再下一次。拒絕時日誌會寫指令的種類與檔名（`… was left before this start …`，不寫玩家）；回覆檔一天後會清掉，日誌是之後唯一的紀錄。伺服器正在停止、已經不收指令時送出的，命令列會收回並說「沒有執行」（結束碼 1）；收不回的（已經被取走）說「不知道有沒有做」（結束碼 3）。
 
-**還有沒有沒做完的事**：`play admin … unfinished` 列出每一筆的玩家 id、種類（`delete`、`reset`、`create`）、識別碼、開始時間、卡住的步驟與錯誤。結束碼 0 是沒有，4 是還有，1 是讀不到。伺服器在跑時由它回答；沒有在跑時直接讀 `players.json`，什麼都不改。
+**還有沒有沒做完的事**：`play admin … unfinished` 列出每一筆的玩家 id、種類（`delete`、`reset`、`create`）、識別碼、開始時間、卡住的步驟與錯誤。伺服器在跑時由它回答；沒有在跑時直接讀 `players.json` 與世界裡每位玩家的檔（標著「移除中」的也算），什麼都不改。只有確認沒有才回 0，腳本可以照結束碼判斷：
+
+| 結束碼 | 意思 |
+| :--- | :--- |
+| 0 | 確認沒有沒做完的事 |
+| 4 | 還有，已列出 |
+| 1 | 讀不到，或這裡不是用過遊玩 API 的 `<data>`：不知道有沒有 |
+| 2 | 用法不對；`--wait 0` 也是，因為這個指令問的就是答案，不能不等 |
+| 3 | `--wait` 秒內沒有回答，或讀檔時伺服器剛好啟動：不知道有沒有，再問一次（不會留下指令） |
 
 **玩家要求連角色一起刪掉時，先 `delete-actions`、完成後再 `reset`。** 只做 `reset` 不會刪客服對話與 NPC 的記憶。
 
@@ -335,7 +343,7 @@ docker exec "$(docker ps -q --filter label=com.docker.compose.service=seed-serve
 - 以前建立失敗、還占著名稱的角色（世界裡有，`players.json` 沒有角色，也沒有玩過回合），第一次啟動時收掉。
 - 世界人數已滿時回 `503 world_full`，以前是 `409 name_taken`。自己寫的客戶端要補這個代碼的文字。
 - **退回舊版之前，先讓新版把沒做完的事做完。** 舊版看不懂 `unfinished`，不會接著做，也不會擋住那位玩家；之後再升級時，原本的刪除會從頭執行，連退版期間的新內容一起刪掉。步驟：
-  1. 新版還在跑時執行 `seed-server play admin --data DATA unfinished`。結束碼 0 才往下。
+  1. 新版還在跑時執行 `seed-server play admin --data DATA unfinished`。結束碼 0 才往下；1、2、3 都是「不知道」，不可以當成沒有。
   2. 結束碼 4 時，照列出的步驟與錯誤處理，等幾秒或重新啟動新版，再執行一次，直到是 0。
   3. 停止伺服器，再執行同一個指令一次（這時它直接讀檔），仍是 0 才換成舊版。
 

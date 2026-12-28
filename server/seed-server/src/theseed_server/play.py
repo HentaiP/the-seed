@@ -70,7 +70,7 @@ from theseed.session.save import PackChanged, SaveError
 from theseed.session.shared import (CAST_REVALIDATION_REFUSED, FLAGS_REVALIDATION_REFUSED, MAX_HISTORY_TURNS,
                                     MAX_PLAYERS, MIN_NAME_CHARS, READ_BACK_TRIES,
                                     CommitUnknown, PlayerBusy, PlayerFileUnknown, PlayerRemoving, PlayerState,
-                                    SharedWorld, SharedWorldError, UnknownPlayer, WorldNeedsReopen, reply_digest)
+                                    SharedSave, SharedWorld, SharedWorldError, UnknownPlayer, WorldNeedsReopen, reply_digest)
 from theseed.world import World, opening_text, zones_of_pack
 from theseed.world.state import begun_by, names_absent
 
@@ -583,13 +583,44 @@ def _unfinished_ok(value) -> bool:
         and _text_or_none(work.get("step")) and _text_or_none(work.get("error")) for kind, work in value.items())
 
 
-def unfinished_of(players) -> list[dict]:
+def unfinished_of(players, removing=()) -> list[dict]:
     """What the records of players.json say was begun and is not done, as an operator is told it (`seed-server play admin
-    unfinished`). StoreError when they are no such records."""
+    unfinished`), and the players the world alone says are being taken out of it (`removing`). StoreError when they are no
+    such records."""
     if not isinstance(players, dict) or not all(isinstance(rec, dict) and _unfinished_ok(rec.get("unfinished")) for rec in players.values()):
         raise StoreError(f"<data>/{PLAY_DIR}/players.json is not the play API's record")
-    return [{"player_id": pid, "kind": kind, "operation": work["id"], "begun": rfc3339(work["at"]), "step": work.get("step"), "error": work.get("error")}
-            for pid, rec in sorted(players.items()) for kind, work in sorted((rec.get("unfinished") or {}).items())]
+    out = [{"player_id": pid, "kind": kind, "operation": work["id"], "begun": rfc3339(work["at"]), "step": work.get("step"), "error": work.get("error")}
+           for pid, rec in sorted(players.items()) for kind, work in sorted((rec.get("unfinished") or {}).items())]
+    return out + [{"player_id": pid, "kind": "reset", "operation": None, "begun": None, "step": None, "error": None}
+                  for pid in sorted(set(removing) - {one["player_id"] for one in out})]
+
+
+def unfinished_on_disk(files: Files) -> list[dict]:
+    """`unfinished_of` what the files say, with no server running: players.json, and the `removing` of every player file of the
+    world. Read alone. StoreError when any of them cannot be read, or when there is neither a players record nor a world, which
+    is no play API's directory: that nothing is unfinished is never said of what was not looked at."""
+    where = f"<data>/{PLAY_DIR}"
+    try:
+        world = files.there("world/world.json") is not None
+        if files.there("players.json") is None and not world:
+            raise StoreError(f"{where} holds no players record and no world: it is not the data of a server that had the play API")
+        removing, ids = set(), []
+        if world:
+            save = SharedSave.open(files.root.path / "world", create=False)
+            try:
+                for pid, place in save.player_files():
+                    ids.append(pid)
+                    if save.read_player(pid, where=place).get("removing"):
+                        removing.add(pid)
+            finally:
+                save.close()
+    except SaveError as failure:                  # (it names a file by its place, never the player)
+        raise StoreError(f"{where}/world: {failure}") from None
+    except OSError as failure:
+        raise StoreError(f"{where}/world could not be read ({_word_of(failure)})") from None
+    if ids and files.there("players.json") is None:
+        raise StoreError(f"{where}/players.json is not there, though the world has players")
+    return unfinished_of(files.read("players.json", {"players": {}}).get("players"), removing)
 
 
 #: how every line of `play.erasure_log` begins (`PlayService._note_erasure`)
@@ -2012,10 +2043,8 @@ class PlayService:
         """What was begun of players and is not done (`unfinished_of`); a removal only the world knows of too, as an earlier version
         left it."""
         with self.lock:
-            noted = unfinished_of(self.players)
-            known = {one["player_id"] for one in noted}
-            return {"unfinished": noted + [{"player_id": pid, "kind": "reset", "operation": None, "begun": None, "step": None, "error": None}
-                                           for pid in sorted(self.world.removing - known)]}
+            removing = self.world.removing | {pid for pid, state in list(self.world.players.items()) if state.removing}
+            return {"unfinished": unfinished_of(self.players, removing)}
 
     def _owed(self, pid: str) -> list[str]:
         """(holding the lock) What is to be gone on with of the player as things are now, [] when nothing is: what their record

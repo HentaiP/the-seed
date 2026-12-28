@@ -15,10 +15,13 @@
     seed-server play admin --data DATA consenting             the player ids whose data may be collected (RFC-0004
                                                               §2.18: their last answer was yes, to the current notice)
     seed-server play admin --data DATA unfinished             the deletions, resets and characters made that were begun and
-                                                              are not done, with the step and the error each stopped at;
-                                                              exit status 4 when there are any. With no server running it
-                                                              reads players.json itself: before a step back to an earlier
-                                                              version, say, which would not go on with them
+                                                              are not done, with the step and the error each stopped at.
+                                                              Exit status 0 only when it is known that there are none, 4
+                                                              when there are; 1 when it cannot be read, 2 with `--wait 0`,
+                                                              3 when no answer came. With no server running it reads
+                                                              players.json and the world's player files itself: before a
+                                                              step back to an earlier version, say, which would not go on
+                                                              with them
 
 PLAYER is a player id (`p_...`), `discord:<Discord user id>` or `name:<character name>`.
 
@@ -150,16 +153,22 @@ def hold_server_lock(root: SaveRoot) -> ServerLock:
     return ServerLock(handle)
 
 
-def server_running(root: SaveRoot) -> bool:
-    """Whether a server holds the play directory now."""
+def _server_holds(root: SaveRoot) -> bool:
+    """Whether a server holds the play directory now; OSError when that cannot be told."""
     try:
         lock = hold_server_lock(root)
     except StoreError:
         return True
-    except OSError:
-        return False
     lock.release()
     return False
+
+
+def server_running(root: SaveRoot) -> bool:
+    """`_server_holds`, what cannot be told taken for no."""
+    try:
+        return _server_holds(root)
+    except OSError:
+        return False
 
 
 def drop_commands(root: SaveRoot) -> int:
@@ -481,13 +490,14 @@ def build_parser() -> argparse.ArgumentParser:
                     "with --when-started). PLAYER is a player id "
                     "(p_...), discord:<Discord user id> or name:<character name>.",
         epilog="Run it as the server's user, with the same --data the server has. Exit status: 0 carried out, 1 "
-               "refused (the reason is printed), 2 a usage error, 3 queued but not answered within --wait seconds, 4 "
-               "(`unfinished` alone) something is not done.")
+               "refused (the reason is printed), 2 a usage error, 3 queued but not answered within --wait seconds. Of "
+               "`unfinished`: 0 nothing is unfinished, and that is known; 4 something is; 1 it cannot be read; 3 no answer came "
+               "in time, so it is not known (nothing is left in the queue); 2 also for --wait 0, for it is an answer that is asked for.")
     parser.add_argument("--data", required=True, help="the server's data directory (the one --data of seed-server)")
     parser.add_argument("--wait", type=float, default=CLI_WAIT,
                         help=f"seconds to wait for the server's answer (default {CLI_WAIT:.0f}: a reset or delete-actions "
                              "waits for the player's turn to end first, others are answered within a second; 0 queues "
-                             "and returns)")
+                             "and returns, which `unfinished` does not take)")
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
     def removal(name: str, text: str) -> None:
         p = sub.add_parser(name, help=text, description=text)
@@ -517,15 +527,57 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("consenting", help="list the player ids whose data may be collected to improve the world (their "
                                       "last answer was yes, to the current play.consent.version); none while "
                                       "play.consent is off. Read only")
-    sub.add_parser("unfinished", help="list the deletions, resets and characters made that were begun and are not done: the player "
-                                      "id, the step and the error each stopped at (exit status 4 when there are any). With no "
-                                      "server running players.json is read. Read only")
+    text = ("list the deletions, resets and characters made that were begun and are not done: the player id, the step and the error "
+            "each stopped at. Exit status 0 only when it is known that there are none, 4 when there are, 1 when it cannot be read, "
+            "3 when no answer came, 2 with --wait 0. With no server running players.json and the world's player files are read. "
+            "Read only")
+    sub.add_parser("unfinished", help=text, description=text)
     return parser
 
 
-def _print_unfinished(found: dict, out) -> int:
-    print(json.dumps(found, ensure_ascii=False, indent=2), file=out)
-    return 4 if found["unfinished"] else 0
+def _unfinished(root: SaveRoot, wait: float, out, err) -> int:
+    """`unfinished`: the answer of the server that runs, or, with none, what the files say. Whoever steps back to an earlier version
+    goes by its exit status, so 0 is said of nothing but an answer that there are none."""
+    from .play import unfinished_on_disk
+
+    def told(found) -> int:
+        if not isinstance(found, dict) or not isinstance(found.get("unfinished"), list):
+            print("seed-server play admin: the server's answer is not one to this", file=err)
+            return 1
+        print(json.dumps(found, ensure_ascii=False, indent=2), file=out)
+        return 4 if found["unfinished"] else 0
+
+    def not_known(why: str) -> int:
+        print(f"{why}: whether anything is unfinished is not known. Ask again", file=err)
+        return 3
+    try:
+        if _server_holds(root):
+            root.makedirs(INBOX)
+            name = f"{int(time.time() * 1000):013d}-{secrets.token_hex(4)}.json"
+            root.write_atomic(f"{INBOX}/{name}", encode({"command": "unfinished"}))
+            deadline, runs = time.monotonic() + wait, True
+            while runs and time.monotonic() < deadline:
+                if root.kind(f"{DONE}/{name}") == "file":
+                    answer = json.loads(root.read_bytes(f"{DONE}/{name}", limit=MAX_FILE_BYTES).decode("utf-8"))
+                    root.remove(f"{DONE}/{name}")
+                    if isinstance(answer, dict) and answer.get("ok") is True:
+                        return told(answer.get("result"))
+                    print(f"refused: {answer.get('error') if isinstance(answer, dict) else 'no answer'}", file=err)
+                    return 1
+                time.sleep(0.1)
+                runs = _server_holds(root)
+            root.remove(f"{INBOX}/{name}")        # (an answer to it that comes yet is nobody's: it goes in a day)
+            if runs:
+                return not_known("the server did not answer in that time")
+        found = {"unfinished": unfinished_on_disk(Files(root))}
+        if _server_holds(root):
+            return not_known("a server started while the files were read")
+        return told(found)
+    except (StoreError, ValueError) as failure:
+        print(f"seed-server play admin: {failure}", file=err)
+    except OSError as failure:
+        print(f"seed-server play admin: it cannot be read: {type(failure).__name__}", file=err)
+    return 1
 
 
 def main(argv: list[str] | None = None, out=None, err=None) -> int:
@@ -538,6 +590,10 @@ def main(argv: list[str] | None = None, out=None, err=None) -> int:
     if not math.isfinite(args.wait) or args.wait < 0:
         print("seed-server play admin: --wait is a number of seconds, 0 or more", file=err)
         return 2
+    if args.command == "unfinished" and args.wait == 0:
+        print("seed-server play admin: --wait 0 asks for no answer, and `unfinished` is nothing but one: leave it out, or give the "
+              "seconds to wait", file=err)
+        return 2
     command = {"command": args.command}
     for key in COMMANDS[args.command]:
         command[key] = getattr(args, key)
@@ -549,15 +605,19 @@ def main(argv: list[str] | None = None, out=None, err=None) -> int:
         print(f"seed-server play admin: the data directory cannot be opened: {failure.strerror or failure}", file=err)
         return 2
     try:
+        if args.command == "unfinished":          # (it makes nothing where there is nothing)
+            try:
+                if data.kind(PLAY_DIR) != "dir":
+                    raise FileNotFoundError
+                root = data.sub(PLAY_DIR)
+            except OSError:
+                print(f"seed-server play admin: <data>/{PLAY_DIR} is not there or cannot be read: this is not the data of a server that "
+                      "had the play API, or not to be read by you", file=err)
+                return 1
+            with root:
+                return _unfinished(root, args.wait, out, err)
         root = data.sub(PLAY_DIR, create=True)
         try:
-            if args.command == "unfinished" and not server_running(root):       # nobody writes there: it is read as it is
-                from .play import unfinished_of
-                try:
-                    return _print_unfinished({"unfinished": unfinished_of(Files(root).read("players.json", {"players": {}}).get("players"))}, out)
-                except StoreError as failure:
-                    print(f"seed-server play admin: {failure}", file=err)
-                    return 1
             if args.command in WAITING and not args.when_started and not server_running(root):
                 print(f"refused: no server is running, and nothing was left. A {args.command} cannot be undone, and one left now "
                       "would be done at the next start, whoever that player is by then: give it once the server runs, or add "
@@ -593,8 +653,6 @@ def main(argv: list[str] | None = None, out=None, err=None) -> int:
                     raw = root.read_bytes(f"{DONE}/{name}", limit=MAX_FILE_BYTES)
                     root.remove(f"{DONE}/{name}")
                     answer = json.loads(raw.decode("utf-8"))
-                    if answer.get("ok") and args.command == "unfinished":
-                        return _print_unfinished(answer["result"], out)
                     if answer.get("ok"):
                         print(json.dumps(answer.get("result"), ensure_ascii=False, indent=2), file=out)
                         return 0

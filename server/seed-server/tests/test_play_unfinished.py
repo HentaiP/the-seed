@@ -8,6 +8,7 @@ opened again. Afterwards each is done whole or was never begun, and somebody kno
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -813,6 +814,75 @@ class ToldTests(StepCase):
         self.addCleanup(self.service.world.removing.clear)
         self.assertEqual([(one["player_id"], one["kind"], one["operation"]) for one in self.service.unfinished_work()["unfinished"]],
                          [("p_" + "0" * 20, "reset", None)])
+
+    def test_only_what_is_known_to_be_nothing_is_told_as_nothing(self):
+        """A step back to an earlier version goes by exit status 0."""
+        self.start()
+        self.talked()
+        world = self.data / "play" / "world" / "players" / f"{self.a.player_id}.json"
+        code, out, err = self.admin("--wait", "0", "unfinished")
+        self.assertEqual((code, out), (2, ""))                               # (with an answer nobody waits for there is none)
+        self.assertIn("--wait 0", err)
+        code, out, err = self.admin("--wait", "0.3", "unfinished")            # (nobody carries commands out in this test)
+        self.assertEqual((code, out), (3, ""))
+        self.assertIn("did not answer in that time: whether anything is unfinished is not known", err)
+        self.assertEqual(list((self.data / "play" / INBOX).glob("*.json")), [])
+        self.stopper()
+        self.assertEqual(self.admin("unfinished")[0], 0)
+        self.assertEqual(self.admin("--wait", "0", "unfinished")[0], 2)
+        held = json.loads(world.read_text("utf-8"))
+        world.write_text(json.dumps({**held, "removing": True}), "utf-8")
+        code, out, _ = self.admin("unfinished")
+        self.assertEqual((code, [(one["player_id"], one["kind"]) for one in json.loads(out)["unfinished"]]), (4, [(self.a.player_id, "reset")]))
+        for spoil in (lambda: world.write_text("{", "utf-8"), lambda: world.write_text(json.dumps({**held, "removing": "no"}), "utf-8"),
+                      lambda: (world.unlink(), world.mkdir()), lambda: shutil.rmtree(world.parent) or world.parent.write_text("", "utf-8")):
+            spoil()
+            code, out, err = self.admin("unfinished")
+            self.assertEqual((code, out), (1, ""), err)
+            self.assertNotIn(self.a.player_id, err)
+
+    def test_its_help_says_what_each_exit_status_means(self):
+        for args in (["--help"], ["--data", "x", "unfinished", "--help"]):
+            said = io.StringIO()
+            with contextlib.redirect_stdout(said):
+                self.assertEqual(play_admin.main(args), 0)
+            words = " ".join(said.getvalue().split())
+            self.assertRegex(words, "0 only when it is known that there are none, 4 when there are, 1 when it cannot be read, 3 when no answer came, 2 with")
+
+    def test_a_directory_that_is_none_of_a_servers_is_not_one_with_nothing_unfinished(self):
+        self.data.mkdir(mode=0o700)
+        code, out, err = self.admin("unfinished")
+        self.assertEqual((code, out, list(self.data.iterdir())), (1, "", []), err)
+        self.assertIn("play API", err)
+        (self.data / "play").mkdir(mode=0o700)
+        self.assertEqual(self.admin("unfinished")[:2], (1, ""))
+        self.start()
+        self.stopper()
+        self.assertEqual(self.admin("unfinished")[0], 0)                      # (a server's, with nobody in it yet)
+        self.start()
+        self.player("1001", "阿石")
+        self.stopper()
+        (self.data / "play" / "players.json").unlink()
+        self.assertEqual(self.admin("unfinished")[0], 1)                      # the world has players and nobody says whose they are
+
+    def test_a_server_that_starts_or_stops_meanwhile_is_not_taken_for_an_answer(self):
+        self.start()
+        self.stopper()
+        with mock.patch.object(play_admin, "_server_holds", side_effect=[False, True]):
+            self.assertEqual(self.admin("unfinished")[0], 3)                  # it began while the files were read
+        with mock.patch.object(play_admin, "_server_holds", side_effect=OSError(13, "Permission denied")):
+            code, out, err = self.admin("unfinished")
+        self.assertEqual((code, out), (1, ""), err)
+        with mock.patch.object(play_admin, "_server_holds", side_effect=[True, False, False]):
+            self.assertEqual(self.admin("--wait", "0.3", "unfinished")[0], 0)  # it stopped before it answered: the files are read
+        self.assertEqual(list((self.data / "play" / INBOX).glob("*.json")), [])
+
+    def test_a_removal_half_done_in_this_very_world_is_told(self):
+        self.start()
+        a = self.player("1001", "阿石")
+        with mock.patch.object(self.service.world, "_records_go", side_effect=OSError(5, "I/O error")), self.assertRaises(OSError):
+            self.service.world.remove_player(a.player_id, records=lambda pid: None)
+        self.assertEqual([(one["player_id"], one["kind"]) for one in self.service.unfinished_work()["unfinished"]], [(a.player_id, "reset")])
 
     def test_the_command_line_asks_the_server_that_runs(self):
         self.start()
