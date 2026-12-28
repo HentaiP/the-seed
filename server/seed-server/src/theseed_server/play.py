@@ -794,6 +794,10 @@ class PlayService:
                 self.closing = self._closed = self._shut = True
                 if self._end_timer is not None:
                     self._end_timer.cancel()
+                self.lock.notify_all()
+                reopening = getattr(self, "_reopen_thread", None)
+            if reopening is not None:             # what the start did last may have asked for it: no world is left open
+                reopening.join(SAVE_WAIT_AT_CLOSE)
             if self.world is not None:
                 self.world.close()
             if self.outside is not None:
@@ -1736,7 +1740,7 @@ class PlayService:
         while True:
             with self.lock:
                 saves = self._saves_under_way()
-                changes = set(self.busy) | set(self.trimming) | self.consenting | ({"memory backups"} if self.expiring else set())
+                changes = self._changes_under_way() | self.consenting
                 if self.inbox.working():          # it lets go of a player it waits for, and answers what it did not begin
                     changes.add("an operator's command")
                 # a world being opened again writes player files and ends turns: never under another server
@@ -1788,6 +1792,13 @@ class PlayService:
         """(holding the lock) The turns whose save may be under way: let commit and not ended, in the pool or past
         their time (`saving`)."""
         return set(self.saving) | {t for t in self.running if t.committing and not t.ended}
+
+    def _changes_under_way(self) -> set[str]:
+        """(holding the lock) What writes in the world outside the service lock, but for the turns: a player held for a change
+        of theirs (`busy`: a character made, a travel, an operator's move, reset or deletion) or for a sweep's trim
+        (`trimming`), and the removal of old backups (`expiring`). Whoever closes the world waits for all of it, the stop and
+        the reopen alike, and none of it begins once either has said that it is about to (`closing`, `world_down`)."""
+        return self.busy | self.trimming | ({"memory backups"} if self.expiring else set())
 
     def _release_server_lock(self) -> None:
         if self._server_lock is not None:
@@ -2493,16 +2504,19 @@ class PlayService:
         ticks = int((now - self.next_clock) // step) + 1
         self.next_clock += ticks * step
         minutes = ticks * self.cfg.world_clock_minutes
-        if minutes and not self.closing and self.world_down is None:
+        with self.lock:
+            world = self.world if not self.closing and self.world_down is None else None
+        if minutes and world is not None:
             try:
-                self.world.advance_clock(minutes)
+                world.advance_clock(minutes)
             except WorldNeedsReopen as failure:
-                self._world_failed(failure)
+                if world is self.world:           # (another by now: this one was closed meanwhile, and says no more than that)
+                    self._world_failed(failure)
             except Exception as failure:          # noqa: BLE001 - not written (the world says so): those minutes
                 self.log(f"the world clock could not be moved: {type(failure).__name__}")   # are not tried again
             except BaseException:
-                if self.world.needs_reopen is not None:     # an interrupt the world could not judge its write by
-                    self._world_failed(WorldNeedsReopen(self.world.needs_reopen))
+                if world is self.world and world.needs_reopen is not None:     # an interrupt the world could not judge its write by
+                    self._world_failed(WorldNeedsReopen(world.needs_reopen))
                 raise
 
     # ------------------------------------------------------------------ characters (RFC-0004 §2.4)
@@ -3473,19 +3487,17 @@ class PlayService:
         self._world_failed(unknown)
 
     def _reopen(self) -> None:
-        """Close the world and open it again from disk once no turn is running on it; then every turn whose commit was
+        """Close the world and open it again from disk once no turn is running on it and nothing else writes in it
+        (`_changes_under_way`: a deletion half done would stay so, and a character that could not be recorded would be taken
+        out of a world that is closed); then every turn whose commit was
         unknown is committed when the world holds its mark, voided `internal` otherwise. When it cannot be opened (the
-        disk cannot be read yet) it is tried again REOPEN_RETRY_SECONDS later (the periodic work)."""
+        disk cannot be read yet) it is tried again REOPEN_RETRY_SECONDS later (the periodic work). What it waits for never
+        waits for it: a command that holds a player and waits for a turn lets go once the world is down (`_stop_for`)."""
         deadline = time.monotonic() + self.cfg.turn_timeout_seconds + 5
-        while True:
-            with self.lock:
-                if self.closing or not self.running and not self.saving:
-                    break
-                if self._saves_under_way() or time.monotonic() < deadline:
-                    self.lock.wait(0.2)                 # a save under way is never closed under
-                    continue
-                break
-        with self.lock:
+        with self.lock:                                 # a save and a change under way are never closed under; a turn that
+            while not self.closing and (self._saves_under_way() or self._changes_under_way()      # still decides is, in the end
+                                        or self.running and time.monotonic() < deadline):
+                self.lock.wait(0.2)
             if self.closing or self.world_down is None:
                 return
         try:
@@ -4804,7 +4816,7 @@ class PlayService:
                     else:
                         for turn in old:
                             self.turn_index.pop(turn.id, None)
-                counts = None if self.closing else self._keep_counts(pid, action_cutoff)
+                counts = None if self.closing or self.world_down is not None else self._keep_counts(pid, action_cutoff)
                 if counts is not None:
                     self.trimming.add(pid)
                     trims.append((pid, counts))
@@ -5002,6 +5014,12 @@ class PlayService:
                     self.lock.notify_all()
                     raise NotStarted(503, "server_busy", f"伺服器正在停止，{word}沒有開始，請在重新啟動後再執行一次 "
                                                         f"{command}。", retry_after=5)
+                if self.world_down is not None:   # the reopen waits for this hold, and the turn may wait for the reopen
+                    self.deleting.discard(pid)
+                    self.busy.discard(pid)
+                    self.lock.notify_all()
+                    raise NotStarted(503, "server_busy", f"世界正在重新開啟，{word}沒有開始，請稍後再執行一次 {command}。",
+                                     retry_after=REOPEN_RETRY_SECONDS)
                 if self._active(pid) is None:
                     return
                 left = deadline - time.monotonic()

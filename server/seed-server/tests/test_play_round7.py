@@ -9,16 +9,25 @@ as the disk is, and nothing that failed once holds up what comes after it.
 from __future__ import annotations
 
 import sys
+import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import test_play  # noqa: E402,F401 - its SignInTests by the module, so they are not collected again here
 from test_play import PlayCase, header  # noqa: E402
+from test_play_round6 import wait_for  # noqa: E402
 from theseed.core.text import fold_name  # noqa: E402
+from theseed.session.shared import SharedWorld, WorldNeedsReopen  # noqa: E402
 from theseed_server import play as play_module  # noqa: E402
+from theseed_server.play import PlayError  # noqa: E402
 from theseed_server.play_http import client_address, trusted_peer  # noqa: E402
+from theseed_server.play_store import StoreError  # noqa: E402
+
+DAY = test_play.DAY
 
 # --------------------------------------------------------------------------- one rule for names
 
@@ -102,6 +111,172 @@ class MappedAddressTests(PlayCase):
         self.assertEqual({held["address"] for held in self.service.pending.values()}, {"1.2.3.4", "5.6.7.8"})
         self.assertNotIn("X-Forwarded-For", self.log.getvalue())
         self.assertEqual(play_module.rate_key("::ffff:1.2.3.4"), play_module.rate_key("1.2.3.4"))
+
+
+# --------------------------------------------------------------------------- a reopen waits for all that uses the world
+
+
+class ReopenWaitsTests(PlayCase):
+    """The world is closed under nobody: not under a turn's save, and as little under what a player is held for (`busy`), a
+    sweep's trim (`trimming`) or the removal of old backups (`expiring`)."""
+
+    def held_in(self, owner, name: str):
+        """The next call of `owner.name` waits for the second event, having set the first."""
+        inside, go, real = threading.Event(), threading.Event(), getattr(owner, name)
+        self.addCleanup(go.set)
+
+        def held(*args, **kw):
+            if not inside.is_set():
+                inside.set()
+                go.wait(20)
+            return real(*args, **kw)
+        setattr(owner, name, held)
+        return inside, go
+
+    def in_background(self, fn, *args):
+        box = {}
+
+        def run():
+            try:
+                box["result"] = fn(*args)
+            except BaseException as failure:      # noqa: BLE001 - looked at by the test
+                box["error"] = failure
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return box, thread
+
+    def reopen_meets(self, inside, go, box, thread, held) -> SharedWorld:
+        """The world fails while `thread` is `inside` what `held()` says of the service: it is closed only after."""
+        service, world = self.service, self.service.world
+        closed, real, waits = [], world.close, threading.Event()
+        world.close = lambda: (closed.append(set(held())), real())
+        self.assertTrue(inside.wait(10), box)
+        self.assertTrue(held())
+        wait = service.lock.wait
+
+        def waiting(timeout=None):
+            if threading.current_thread() is service._reopen_thread:
+                waits.set()
+            return wait(timeout)
+        with mock.patch.object(service.lock, "wait", waiting):
+            service._world_failed(WorldNeedsReopen("a test"))
+            self.assertTrue(waits.wait(10) or closed, "the reopen neither waits nor goes on")
+            self.assertEqual(closed, [], "the world was closed under a change")
+            go.set()
+            thread.join(20)
+        self.assertTrue(wait_for(lambda: service.world_down is None))
+        self.assertEqual(closed, [set()])
+        self.assertIsNot(service.world, world)
+        return service.world
+
+    def test_a_deletion_under_way_is_done_before_the_world_is_closed(self):
+        self.start()
+        a = self.player("1001", "阿石")
+        self.play_turn(a, "#secret 告訴船家")
+        inside, go = self.held_in(self.service, "_remove_set_aside")          # their message is failed, nothing else is gone yet
+        box, thread = self.in_background(self.service.delete_actions, a.player_id)
+        world = self.reopen_meets(inside, go, box, thread, lambda: self.service.busy)
+        self.assertEqual(box["result"]["turns"], 1)
+        self.assertEqual(world.players[a.player_id].history, [])
+        self.assertEqual(self.play_turn(a, "#look 看看")["status"], "committed")
+
+    def test_a_character_that_cannot_be_recorded_leaves_none_in_the_world_that_is_opened(self):
+        self.start()
+        a = self.login("1001")
+        inside, go = self.held_in(self.service.world, "remove_player")        # it is in the world, and is to be taken out again
+        with mock.patch.object(self.service, "_save_players", side_effect=OSError(28, "No space left on device")):
+            box, thread = self.in_background(self.service.create_character, a.player_id, {"name": "阿石"})
+            world = self.reopen_meets(inside, go, box, thread, lambda: self.service.busy)
+        self.assertEqual(box["error"].code, "server_busy")
+        self.assertEqual((world.players, self.service.players[a.player_id]["character"]), ({}, None))
+        self.assertEqual(a.call("POST", "/play/v1/character", {"name": "阿石"})[0], 201)
+
+    def test_a_sweep_and_the_removal_of_backups_are_done_before_it_is_closed_and_none_begins_meanwhile(self):
+        for owner, name, held in ((lambda: self.service, "_trim", "trimming"), (lambda: self.service.world, "expire_memory_backups", "expiring")):
+            with self.subTest(held):
+                self.start(action_retention_days=30)
+                a = self.player("1001", "阿石")
+                self.play_turn(a, "#look 看看")
+                self.clock[0] += 31 * DAY
+                inside, go = self.held_in(owner(), name)
+                box, thread = self.in_background(self.service.sweep_retention)
+                world = self.reopen_meets(inside, go, box, thread, lambda: {held} if getattr(self.service, held) else set())
+                self.assertEqual(box, {"result": None})
+                self.assertEqual(world.players[a.player_id].history, [])
+                self.play_turn(self.login("1001"), "#look 再看看")
+                self.clock[0] += 31 * DAY
+                self.service.world_down = "a test"
+                with mock.patch.object(self.service, "_trim", side_effect=AssertionError("trimmed while the world is down")):
+                    self.service.sweep_retention()
+                self.service.world_down = None
+                self.assertEqual(self.service.trimming, set())
+                self.stopper()
+                test_play.shutil.rmtree(self.base / "data")
+
+    def test_a_command_that_waits_for_a_turn_does_not_wait_for_the_reopen_that_waits_for_it(self):
+        """The turn is one whose commit is not known: it ends once the world was opened again, and the world is opened
+        again once nobody holds a player."""
+        self.start()
+        a = self.player("1001", "阿石")
+        for command in ("reset_character", "delete_actions"):
+            with self.subTest(command):
+                entered, let = self.model.hold("#look")
+                turn = self.act(a, "#look 看看")[3]["turn"]["id"]
+                self.assertTrue(entered.wait(10))
+                box, thread = self.in_background(getattr(self.service, command), a.player_id)
+                self.assertTrue(wait_for(lambda: a.player_id in self.service.busy))
+                world = self.service.world
+                self.service._commit_unknown(self.service.turn_index[turn], WorldNeedsReopen("a test"))
+                thread.join(10)
+                self.assertFalse(thread.is_alive(), "the command waits for the turn, the turn for the reopen, and the reopen for the command")
+                self.assertIsInstance(box["error"], play_module.NotStarted)
+                self.assertEqual(box["error"].code, "server_busy")
+                self.assertTrue(wait_for(lambda: self.service.world_down is None and self.service.world is not world))
+                let.set()
+                self.assertEqual(self.wait_turn(a, turn)["status"], "voided")
+                self.assertEqual((self.service.busy, self.service.deleting), (set(), set()))
+        self.assertEqual(self.service.delete_actions(a.player_id)["turns"], 2)
+
+    def test_what_a_world_that_was_closed_says_is_not_said_of_the_one_opened_since(self):
+        self.start()
+        service, now = self.service, self.service.world
+
+        class Closed:
+            needs_reopen = None
+
+            def advance_clock(self, minutes):
+                service.world = now
+                raise WorldNeedsReopen("it was closed")
+        service.world = Closed()
+        service.advance_clock(self.clock[0] + 120)
+        self.assertIsNone(service.world_down)
+        self.assertIs(service.world, now)
+
+    def test_a_start_that_fails_waits_for_the_world_being_opened_again(self):
+        """Nothing of it stays open: the same data directory is served by the next start."""
+        self.start()
+        self.stopper()
+        real, worlds, failed, reopening = play_module.PlayService._open_world, [], [], threading.Event()
+
+        def slow(service, *args, **kw):
+            reopen = service.world is not None
+            worlds.append(real(service, *args, **kw))
+            if reopen:                            # it goes on once the start has given up
+                reopening.set()
+                self.assertTrue(wait_for(lambda: service.closing))
+            return worlds[-1]
+
+        def fails(service, *args):
+            failed.append(service)
+            service._world_failed(WorldNeedsReopen("a test"))
+            self.assertTrue(reopening.wait(10))
+            raise StoreError("the start fails")
+        with mock.patch.object(play_module.PlayService, "_open_world", slow), \
+                mock.patch.object(play_module.PlayService, "_next_generation", fails), self.assertRaisesRegex(StoreError, "the start fails"):
+            self.start()
+        failed[0]._reopen_thread.join(10)
+        self.assertEqual([world._life.refusal() is not None for world in worlds], [True, True])
+        self.start()
 
 
 if __name__ == "__main__":
