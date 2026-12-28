@@ -1386,7 +1386,8 @@ class ShellScript(ScriptCase):
                 [command] = re.findall(r"^  (rm .*)$", err, re.M)
                 self.paste(command)
                 self.assertEqual(self.tree(secrets), kept)
-                self.clear_acl(kind, secrets / name)
+                if kind != "real":                                    # (a real one went with the file)
+                    self.clear_acl(kind, secrets / name)
 
     def test_the_command_that_makes_a_directory_yours_alone_is_of_that_directory(self):
         for name in (*self.AWKWARD, "back\\tslash\\c"):
