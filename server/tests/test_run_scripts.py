@@ -1372,6 +1372,30 @@ class ShellScript(ScriptCase):
                 self.assertEqual(code, 0, out + err)
                 self.assertIn(f"made {os.path.realpath(data)} yours alone: {command}\n", out)        # (as it is, no letter of it changed)
 
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root can list a directory its mode keeps others from")
+    def test_what_cannot_be_listed_is_not_taken_for_empty(self):
+        """Who may read what it holds is not known: nothing is started, and the directory is named. (An empty one is fine.)"""
+        secrets = self.dirs["data"] / "secrets"
+        inner = secrets / "personas" / "old"
+        inner.mkdir(parents=True)
+        secrets.chmod(0o700)
+        (inner / "persona.md").write_bytes(TOKEN)
+        (secrets / "empty").mkdir()
+        self.assertEqual(self.run_script(self.start_args(), image="present")[0], 0)
+        for place in (inner, secrets):
+            for mode in (0o111, 0o100, 0o400, 0o000):
+                for args in (self.start_args(), self.protect_args(self.start_args())):
+                    with self.subTest(place=place.name, mode=oct(mode), args=args[:1]):
+                        place.chmod(mode)
+                        try:
+                            code, out, err, calls = self.run_script(args)
+                        finally:
+                            place.chmod(0o700)
+                        self.assertEqual((code, calls), (2, []), out + err)
+                        self.assertIn(f"what {os.path.realpath(place)} holds cannot be listed", err)
+                        self.assertIn("nothing was started", err)
+        self.assertEqual(self.run_script(self.start_args(), image="present")[0], 0)
+
     def test_a_control_character_in_a_mount_path_starts_nothing(self):
         """A mount source, or a component of what it resolves to (a link followed), that holds a control character
         (U+0000 to U+001F, or U+007F) is refused: the shell would drop a trailing line feed and resolve the directory to

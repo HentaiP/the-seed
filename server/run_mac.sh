@@ -488,6 +488,11 @@ say_exposed() {     # say_exposed PATH WHAT
         "$NAME" "$1" "$2" >&2
 }
 look_below() {     # look_below DIR: everything DIR holds, whatever its name, and what that holds; a link itself, never what it leads to
+    if [ ! -x "$1" ] || ! ls "$1" >/dev/null 2>&1; then      # (the patterns below would find nothing, as in an empty one)
+        printf '%s: what %s holds cannot be listed, so who may read it is not known: it must be a directory you may read and enter (chmod 700 %s, by whoever owns it); nothing was started.\n' \
+            "$NAME" "$1" "$(quote "$1")" >&2
+        exit 2
+    fi
     for held in "$1"/* "$1"/.[!.]* "$1"/..?*; do
         if [ ! -e "$held" ] && [ ! -L "$held" ]; then continue; fi        # (a pattern that nothing matched)
         if has_control "$held"; then
@@ -512,7 +517,7 @@ if [ -e "$secrets" ] && has_acl "$secrets"; then
     say_exposed "$secrets" "the token"
     say_secrets_removed "$secrets" >&2
     exposed=1
-else
+elif [ -e "$secrets" ]; then
     look_below "$secrets"
     if [ "$exposed_token" = 1 ] && [ "$exposed" = 1 ]; then
         say_token_removed "$secrets/token" >&2

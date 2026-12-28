@@ -313,7 +313,8 @@ The directories can also come from `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` (
    scripts require `secrets` to be a directory and its token a regular file, neither a link: a link (to anywhere, or
    to nothing), a FIFO, a device or a directory there is refused too,
    `--protect-data` included, so what a link leads to is never judged, opened or repaired, and a FIFO is never
-   opened. Each is refused with the command that deletes the one that is wrong, and no more:
+   opened. A `secrets` folder, or a folder in it, that cannot be listed is not taken for empty: nothing is started. Each of
+   the others is refused with the command that deletes the one that is wrong, and no more:
    - the token alone: `rm -rf '<data>/secrets/token'`. The rest of the directory (`play_key`, the Discord secrets, the
      support persona) was not exposed and stays; the next start makes a new token.
    - the `secrets` directory itself: `rm -rf '<data>/secrets'`. The next start makes a new token and a new `play_key`.
