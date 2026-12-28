@@ -466,6 +466,19 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual((code, self.file.read_bytes()), (2, kept), number)
             self.assertIn(number, err)
 
+    def test_an_hour_that_is_written_as_one_now_is_a_change(self):
+        """`900.0` is no hour and `900` is one, though Python calls them equal; and so with `true` and 1. What only stands in another
+        order is the same."""
+        override = {"utc_start": 900.0, "utc_end": 1200, **HIGH}
+        self.answers["models"][0]["pricing"] = {**LOW, "overrides": [override]}
+        self.run_it("t=vendor/text")
+        self.assertFalse(read(self.file).entry("t", utc("2026-12-23 09:00")).timed)
+        for day, start, count in ((23, 900, 2), (24, 900, 2), (25, True, 3), (26, 1, 4), (27, 1, 4)):
+            self.answers["models"][0]["pricing"]["overrides"] = [dict(reversed({**override, "utc_start": start}.items()))]
+            self.assertEqual(self.run_it(day=f"2026-12-{day}")[0], 0)
+            self.assertEqual(len(self.kept()), count, day)
+        self.assertTrue(read(self.file).entry("t", utc("2026-12-23 09:00")).timed)
+
     def test_what_cannot_be_written_is_the_trouble_of_its_own_model(self):
         """Half a character is JSON (`\\ud800`) and no UTF-8, and a number may be too long to read: the others are looked up all the same."""
         for odd in ({"note": "\ud800"}, {"\udfff": 1}, {"min_prompt_tokens": up.parse_int("9" * 5000)}):

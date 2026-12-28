@@ -135,8 +135,10 @@ def _median(data) -> dict:
 
 
 def _same(entry: dict, given: dict) -> bool:
+    """Whether two entries say the same. Of the overrides, as they are written: `900.0` is no hour and `900` is one (`prices._minutes`),
+    and `true` is neither, though Python calls them equal."""
     return all(price_of(entry.get(k)) == price_of(given.get(k)) for k in FIELDS) \
-        and (entry.get("overrides") or []) == (given.get("overrides") or [])
+        and json.dumps(entry.get("overrides") or [], sort_keys=True) == json.dumps(given.get("overrides") or [], sort_keys=True)
 
 
 def _noon(day: str) -> float:
