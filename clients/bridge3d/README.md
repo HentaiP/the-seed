@@ -122,7 +122,7 @@ python3 clients/bridge3d/dev/serve.py --docs 〈靜態網站目錄〉 --scenes �
 
 `--return-path 〈路徑〉`（兩支都有，可重複）：登入可以結束在這一頁，用來試 `signInHere`。
 
-`--csp scene`、`--three 〈解開的 three 套件〉`、`--rewrite` 用來試場景部署時的 CSP：`script-src 'self'` 會擋掉行內 import map，所以 `--rewrite` 把裸的 `three` import 改寫成路徑，並放進框裡用的暫時儲存。場景站一律送 `Access-Control-Allow-Origin: *`，所以全部放在一段每次啟動都不同的隨機路徑下面。
+`--csp scene`、`--three 〈解開的 three 套件〉`、`--rewrite` 用來試場景部署時的 CSP：`script-src 'self'` 會擋掉行內 import map，所以 `--rewrite` 把裸的 `three` import 改寫成路徑（只動 `import`，別的字串與註解不動），並放進框裡用的暫時儲存；部署工具讀不成的程式，這裡也回 500，寫明哪一行。場景站一律送 `Access-Control-Allow-Origin: *`，所以全部放在一段每次啟動都不同的隨機路徑下面。
 
 ## 測試
 

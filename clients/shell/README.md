@@ -162,6 +162,7 @@ python3 clients/shell/tools/deploy_files.py check 〈….manifest.json〉 https:
 | SVG 裡放 HTML（`foreignObject`、`desc` 裡的標籤）、SVG 裡的 `<style>`／`<script>`、MathML、`<template>`、`<iframe>` | 不收；收哪些標籤見工具裡的 `HTML`、`SVG`、`ISLANDS` |
 | 樣式裡字串以外的 `\`、跨行的字串、沒關的註解 | 換個名字、寫在同一行、關好 |
 | 程式裡 `}` 後面接 `/`、`-->`、`#!` | 加括號、拆開寫、拿掉 |
+| `import('./a' + b)`、`import.source(…)`、`import.defer(…)` | `` import(`./a${b}`) ``、一般的 `import` |
 | 程式裡寫得不平常的外站網址（`HTTPS:`、`//…`、跳脫字元） | 直接寫 `https://…`（只能當連結；`import`、`fetch` 一律不收） |
 
 每一頁會用到的模組都寫成 `<link rel="modulepreload">`，瀏覽器一次就能全部開始下載，不必一層一層才發現。用到 IndexedDB、Cache、cookie、`navigator.locks` 時只提醒，不擋。程式 import 了清單沒有的檔案也拒絕；刻意不帶的寫 `- docs/…  # 原因`，那個 `import()` 會改成一定失敗。**只認得寫死的檔名**：`import(變數)` 看不出指到哪裡，要靠審的人看。`check` 對網址核對時，除了每個檔案的 sha256，還看少了也不會有人發現的標頭：場景檔案的 `Access-Control-Allow-Origin: *`；外殼頁的 `default-src 'none'`、`script-src 'self'`、`style-src 'self'`、`font-src 'self'`、`img-src 'self'`、`connect-src 'self'`、`worker-src 'none'`、`form-action 'none'`、`base-uri 'none'`、`frame-ancestors 'none'`、`frame-src`（`signed-in.html` 沒有 iframe，不強制），以及 `Referrer-Policy: no-referrer`、`X-Content-Type-Options: nosniff`；文字版的 `/` 核對兩份 README 共有的指令（不強制 `font-src` 或 `frame-src`）；本站每一頁與檔案核對 `Cache-Control`，字型更要有 `immutable` 且 `max-age` 夠長。同名的標頭送了兩次、同一份政策裡同一個指令寫了兩次，都會報出來（只讀第一個會漏掉後面那個）。政策裡多出來的指令，除了 `'none'` 和 `upgrade-insecure-requests` 都算不符：`script-src-elem`、`object-src` 這類會蓋過上面那些。玩家實際打開的 `/` 與 `/clients/shell/`，以及兩個 `index.html`，也各取一次，內容要和它們的 `index.html` 相同，並且有 `nosniff` 與上面各自的標頭。

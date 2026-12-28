@@ -62,6 +62,9 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from read_js import Unread, rewrite_imports  # noqa: E402
+
 CLIENTS = HERE.parents[1]
 WEB = CLIENTS / "web"
 SHELL = CLIENTS / "shell"
@@ -85,7 +88,6 @@ TYPES = {".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; char
 TEXT = {".js", ".mjs", ".html", ".css", ".json", ".svg", ".txt"}
 THREE_URL = re.compile(r"https://[a-z.]+/(?:npm/)?three@[0-9.]+/")
 IMPORT_MAP = re.compile(r'''<script\b[^>]*\btype\s*=\s*["']?importmap["']?[^>]*>.*?</script\s*>''', re.S | re.I)
-BARE = re.compile(r"""((?:\bfrom|\bimport)\s*\(?\s*)(['"])three(/addons/[^'"]+)?\2""")
 HOP = {"connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "proxy-authorization", "server", "date"}
 HOSTS = ("127.0.0.1", "localhost")
 MAX_BODY = 64 * 1024                        # more than any /play request; the play server has its own, smaller limit
@@ -104,15 +106,6 @@ def with_storage(page: str, src: str, before: str = "") -> str:
         raise ValueError("a page has to begin with <!DOCTYPE html>")
     end = at.end()
     return f'{page[:end]}\n{before}<script src="{src}"></script>{page[end:]}'
-
-
-def rewrite_imports(code: str, three: str) -> str:
-    """`from 'three'` and `'three/addons/...'` as paths below `three`."""
-    def path(m):
-        rest = m.group(3)
-        target = f"{three}/examples/jsm/{rest[len('/addons/'):]}" if rest else f"{three}/build/three.module.js"
-        return f"{m.group(1)}{m.group(2)}{target}{m.group(2)}"
-    return BARE.sub(path, code)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -204,7 +197,7 @@ class Handler(BaseHTTPRequestHandler):
         packed = "gzip" in (self.headers.get("Accept-Encoding") or "") and found.suffix in TEXT
         try:
             body = self.site.load(found, found.stat().st_mtime_ns, packed)
-        except ValueError as failure:                           # a page that could not be made ready
+        except ValueError as failure:                           # a page or a program that could not be made ready
             self.answer(500, f"{found.name}: {failure}\n".encode())
             return
         kind = TYPES.get(found.suffix) or mimetypes.guess_type(found.name)[0] or "application/octet-stream"
@@ -309,7 +302,11 @@ class Site:
                     else THREE_URL.sub(f"{self.below}/vendor/three/", text))
             body = text.encode("utf-8")
         elif self.rewrite and file.suffix in (".js", ".mjs") and WEB not in file.parents:
-            body = rewrite_imports(body.decode("utf-8"), f"{self.below}/vendor/three").encode("utf-8")
+            text = body.decode("utf-8")
+            try:
+                body = rewrite_imports(text, f"{self.below}/vendor/three").encode("utf-8")
+            except Unread as failure:                           # as deploy_files.py refuses it
+                raise ValueError(f"line {text.count(chr(10), 0, failure.at) + 1}: {failure}") from None
         return gzip.compress(body, 6, mtime=0) if packed else body
 
 

@@ -54,7 +54,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from functools import lru_cache, partial
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 from urllib.parse import quote, urlsplit
@@ -62,7 +62,8 @@ from urllib.parse import quote, urlsplit
 sys.dont_write_bytecode = True
 CLIENTS = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(CLIENTS / "bridge3d" / "dev"))
-from serve import SCENE_CSP, SHELL_CSP, rewrite_imports, with_storage  # noqa: E402
+from read_js import MODULE, THREE_NAME, Refused, Unread, alone, is_bare, program, rewrite_imports  # noqa: E402
+from serve import SCENE_CSP, SHELL_CSP, with_storage  # noqa: E402
 
 STORAGE = CLIENTS / "shell" / "kit" / "scene-storage.js"
 STORAGE_AT = "scene-storage.js"
@@ -85,9 +86,9 @@ CLIENT_REQUIRED = (("default-src", "'none'"), ("script-src", "'self'"), ("style-
 C0_SPACE = "".join(chr(n) for n in range(0x21))
 #: what a scene's own code may not do, as it is usually written. The policy has the last word; this says it in time.
 CODE = [
-    (re.compile(r"\bnew\s+(?:Shared)?Worker\s*\("), "a worker (the policy has worker-src 'none')"),
-    (re.compile(r"\bserviceWorker\s*\.\s*register\b"), "a service worker"),
-    (re.compile(r"""\bnew\s+(?:EventSource|WebSocket)\s*\("""), "a connection to a server"),
+    (re.compile(r"\bnew\s+(?:[\w$]+\s*\.\s*)*(?:Shared)?Worker\s*\("), "a worker (the policy has worker-src 'none')"),
+    (re.compile(r"\bserviceWorker\s*(?:\?\.|\.)\s*register\b"), "a service worker"),
+    (re.compile(r"\bnew\s+(?:[\w$]+\s*\.\s*)*(?:EventSource|WebSocket)\s*\("), "a connection to a server"),
     (re.compile(r"RTCPeerConnection\b"), "a WebRTC connection (no other part of the policy stops one where webrtc 'block' is not known)"),
 ]
 #: files a scene may bring. Not .svg, .htm, .xhtml, .xml, .pdf: those open as pages of their own, without our policy
@@ -113,10 +114,6 @@ KEPT_SECONDS = 30 * 86400
 #: of a scene: what runs, or says what runs. Looked at every time by `watch`, the rest once a day
 RUNS = (".html", ".js", ".mjs", ".css", ".json", ".wasm")
 DAY = 86400
-
-
-class Refused(Exception):
-    """Said to whoever runs this, in one line."""
 
 
 def safe(path: str) -> str:
@@ -156,14 +153,6 @@ def is_external(value: str) -> bool:
 
 # Pages, styles and programs are not read as forgivingly as a browser reads them: whoever tries finds one more thing it does otherwise.
 # They are read in the one plain way ours are written, and what is not written that way is refused, harmless or not.
-
-class Unread(Refused):
-    """Something that is not written in the plain way: where, and how it would be."""
-
-    def __init__(self, at: int, why: str):
-        super().__init__(f"{why} (browsers and this tool have to read it the same way)")
-        self.at = at
-
 
 def text_of(body: bytes) -> str:
     return body.decode("utf-8").replace("\r\n", "\n")
@@ -305,92 +294,22 @@ def page_reasons(page: str):
             yield from ((tag.text_at + place, why) for place, why in style_reasons(tag.text))
 
 
-#: one piece of a program, but for templates and regular expressions: those depend on what is before them
-JS_STRING = r""""(?:[^"\\\n]|\\[\s\S])*"|'(?:[^'\\\n]|\\[\s\S])*'"""
-JS_PIECE = re.compile(rf"""(?P<comment>//[^\n\u2028\u2029]*|/\*[\s\S]*?\*/)|(?P<space>[\s\ufeff]+)|(?P<string>{JS_STRING})|(?P<word>\d\w*(?:\.\w*)?|[\w$]+)|(?P<mark>(?!<!--|-->|\#!)(?:\.\.\.|\+\+|--|[-+*%&|^!~?:;,.=<>(){{}}\[\]@\#]))""")
-JS_TEMPLATE = re.compile(r"[`}]((?:[^`\\$]|\\[\s\S]|\$(?!\{))*)(`|\$\{)")
-JS_REGEX = re.compile(r"/(?:[^/\\\[\n]|\\.|\[(?:[^\]\\\n]|\\.)*\])+/\w*")
-JS_ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|u\{([0-9a-fA-F]{1,6})\}|([0-7]{1,3})|([\s\S]))")
-#: what a / after it divides, but for the words of JS_BEFORE
-JS_VALUE = re.compile(r"[\w$]+|\)|\]")
-#: words an expression follows, so that a / after them begins a regular expression
-JS_BEFORE = set("return typeof case do else in instanceof new delete void throw default extends".split())
-
-
-class Said(NamedTuple):
-    """A string of a program (a template, up to what is put into it)."""
-    at: int
-    end: int
-    value: str
-    plain: bool                                  # nothing in it is escaped
-    whole: bool                                  # nothing is put into it
-    how: str                                     # "from", "import", "import(", "fetch(", or ""
-    begin: int                                   # of `import` or `fetch`
-
-
-@lru_cache(maxsize=None)
-def program(code: str) -> tuple[str, tuple[Said, ...]]:
-    """A program without its comments, character for character, and its strings."""
-    out, said, open_, at = [], [], [], 0
-    last = [("", 0)] * 2                         # the last two words or marks; "x" for whatever a / after it divides
-    while at < len(code):
-        kind, before, char = "mark", last[-1][0], code[at]
-        if char == "`" or (char == "}" and open_[-1:] == ["${"]):
-            piece, kind = JS_TEMPLATE.match(code, at), "string"
-            if char == "}":
-                open_.pop()
-        elif char == "/" and code[at + 1:at + 2] not in ("/", "*"):
-            of = last[-2][0] if before in ("++", "--") else before         # (what a ++ behind it counts up, on its line)
-            if of in ("}", "yield", "await") or of != before and (of in JS_BEFORE | {"of"} or not JS_VALUE.fullmatch(of) or re.search(r"[\n\u2028\u2029]", code[last[-2][1]:last[-1][1]])) or (before == "of" and open_[-1:] == ["if("]):
-                raise Unread(at, f"a / after {before}: put what it divides, or the regular expression, in brackets")
-            divides = JS_VALUE.fullmatch(of) and of not in JS_BEFORE
-            piece, kind = (re.compile("/").match(code, at), "mark") if divides else (JS_REGEX.match(code, at), "regex")
-        elif piece := JS_PIECE.match(code, at):
-            kind = piece.lastgroup
-        if not piece:
-            raise Unread(at, f"{code[at:at + 30]!r} in a program: end every comment, string, template and regular expression; no <!--, --> or #!, and \\ in those only")
-        now = piece[0]
-        if kind == "string":
-            first, begin = last[-1] if before != "(" else (last[-2][0] + "(", last[-2][1])
-            inner = piece[1] if char in "`}" else now[1:-1]
-            whole = char in "\"'" or (char == "`" and piece[2] == "`")
-            how = first if char != "}" and (first in ("import(", "fetch(", "importScripts(") or (first in ("from", "import") and char != "`")) else ""
-            value = JS_ESCAPE.sub(lambda m: chr(min(int(m[1] or m[2] or m[3], 16), 0x10FFFF)) if m[1] or m[2] or m[3] else chr(int(m[4], 8)) if m[4]
-                                  else {"\n": "", **dict.fromkeys("nrtbfv", "\t")}.get(m[5], m[5]), inner)
-            said.append(Said(at, piece.end(), value, value == inner, whole, how, begin))
-            if char in "`}" and piece[2] == "${":
-                open_.append("${")
-                now = "("                        # (an expression begins)
-        elif kind == "mark" and now in "([{":
-            open_.append("if(" if now == "(" and (before in ("if", "while", "for", "with") or before == "await" and last[-2][0] == "for") else now)
-        elif kind == "mark" and now in ")]}":
-            if not open_ or open_[-1][-1] + now not in ("()", "[]", "{}"):
-                raise Unread(at, f"a {now} that closes nothing")
-            if open_.pop() == "if(":
-                now = ";"                        # (a statement begins)
-        if kind == "word" and (before in (".", "#") and now not in ("fetch", "importScripts") or now[0].isdigit()) or kind == "regex" or (kind == "string" and now != "("):
-            now = "x"
-        if kind not in ("comment", "space"):
-            last = [last[-1], (now, at)]
-        out.append(re.sub(r"[^\n]", " ", piece[0]) if kind == "comment" else piece[0])
-        at = piece.end()
-    if open_:
-        raise Unread(len(code), f"a {open_[-1]} that is not closed")
-    return "".join(out), tuple(said)
-
-
 def code_reasons(code: str):
     clean, strings = program(code)
     for pattern, why in CODE:
         yield from ((m.start(), why) for m in pattern.finditer(clean))
     for said in strings:
-        if is_external(said.value + "x" * (said.how != "" or not said.whole)):       # (more may be put behind it)
-            if said.how:
-                yield said.at, f"a {'file' if said.how in ('fetch(', 'importScripts(') else 'module'} of another site"
+        asks = said.how not in ("", "URL(")                      # (a URL may be made for a link)
+        if is_external(said.value + "x" * (asks or not said.whole)):       # (more may be put behind it)
+            if asks:
+                yield said.at, f"a {'module' if said.how in MODULE else 'file'} of another site"
             elif not (said.plain and re.match("https?://", said.value)):
                 yield said.at, f"{clean_url(said.value)[:80]!r}: an address of another site is written out, https://…"
-        elif said.whole and said.how in ("from", "import", "import(") and not said.value.startswith((".", "/")) and not re.fullmatch("three(/addons/.+)?", said.value):
-            yield said.at, f"the bare import '{said.value}': only three and three/addons/… are written as paths"
+        elif said.whole and said.how in MODULE:
+            if is_bare(said.value) and not THREE_NAME.fullmatch(said.value):
+                yield said.at, f"the bare import '{said.value}': only three and three/addons/… are written as paths"
+            elif not alone(clean, said):
+                yield said.at, f"import({said.value!r} and more: write the whole name, or `…${{a}}…`"
 
 
 page_troubles, code_troubles = partial(looked, page_reasons), partial(looked, code_reasons)
@@ -485,12 +404,12 @@ def put(out: Path, name: str | None, files: dict[str, bytes], **more) -> tuple[P
 
 
 def unwritten(path: str, body: bytes) -> list[str]:
-    """What a program still asks for by the name `three`, when no import map is there to say where that is."""
+    """What a program still asks for by a name, when no import map is there to say where that is."""
     if not path.endswith((".js", ".mjs")):
         return []
     text = text_of(body)
-    return [f"{path}:{line_of(text, said.at)}: write this import of {said.value} as 'three' or \"three/addons/…\", with no comment before it"
-            for said in program(text)[1] if said.how in ("from", "import", "import(") and re.fullmatch("three(/addons/.+)?", said.value)]
+    return [f"{path}:{line_of(text, said.at)}: the bare import {said.value!r}: only three and three/addons/… are written as paths"
+            for said in program(text)[1] if said.whole and said.how in MODULE and is_bare(said.value)]
 
 
 def strangers(path: str, body: bytes, files: set[str], without: set[str]) -> tuple[bytes, list[str]]:
@@ -502,7 +421,7 @@ def strangers(path: str, body: bytes, files: set[str], without: set[str]) -> tup
     clean, strings = program(text)
     wrong = []
     for said in reversed(strings):                               # (what is behind a change stays where it is)
-        if said.whole and said.how in ("from", "import", "import(") and said.value.startswith(".") and at(said) not in files:
+        if said.whole and said.how in ("from", "import", "import(") and not is_bare(said.value) and at(said) not in files:
             close = re.compile(r"\s*\)").match(clean, said.end)
             if said.how == "import(" and close and at(said) in without:
                 text = text[:said.begin] + "Promise.reject(new Error('left out of this package'))" + text[close.end():]

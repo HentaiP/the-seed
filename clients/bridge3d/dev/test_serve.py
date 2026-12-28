@@ -172,6 +172,16 @@ class ServeTests(unittest.TestCase):
         self.assertIn("from '/s/vendor/three/examples/jsm/loaders/L.js'", code)
         self.assertIn("import('./three.js'); // from 'three-ish'", code)
 
+    def test_the_rewrite_changes_imports_and_no_other_string(self):
+        self.start(three=self.three, rewrite=True)
+        other = "const a = \"loaded from 'three'\", b = `import 'three'`; // from 'three'\r\nconst c = 'import(\\'three/addons/a.js\\')', d = 'three', e = import('three' + d);\n"
+        write = lambda text: (self.docs / "scene" / "more.js").write_bytes(text.encode())  # noqa: E731
+        write(other + "import(`three`);\n")
+        self.assertEqual(self.call("GET", "/docs/scene/more.js", port=self.scenes)[2].decode(), other + "import('/s/vendor/three/build/three.module.js');\n")
+        (self.docs / "scene" / "odd.js").write_text("import 'three';\nconst a = 'b\n")
+        status, _, body = self.call("GET", "/docs/scene/odd.js", port=self.scenes)       # as it would be refused for a deployment, and where
+        self.assertEqual((status, body.startswith(b"odd.js: line 2: ")), (500, True), body)
+
     def test_only_its_own_name_and_its_own_pages(self):
         self.start()
         host = f"Host: 127.0.0.1:{self.port}"

@@ -417,11 +417,13 @@ class DeployFiles(unittest.TestCase):
         self.assertEqual((code, "as it would be written out" in err and "<form>" in err, made), (2, True, {}), err)
 
     def test_an_address_of_another_site_in_a_program(self):
-        away = ["HTTPS://evil.example/x.js", " https://evil.example/x.js", " //evil.example/x.js", "\\x68ttps://evil.example/x.js", "\\u0068ttps://evil.example/x.js", "\\u{68}ttps://evil.example/x.js", "ht\\\ntps://evil.example/x.js",
+        away = ["HTTPS://evil.example/x.js", " https://evil.example/x.js", " //evil.example/x.js", "\\x68ttps://evil.example/x.js", "\\u0068ttps://evil.example/x.js", "\\u{68}ttps://evil.example/x.js", "\\u{0000068}ttps://evil.example/x.js", "\\u{000000000000000000068}ttps://evil.example/x.js", "ht\\\u2028tps://evil.example/x.js", "ht\\\u2029tps://evil.example/x.js", "\\150ttps://evil.example/x.js", "ht\\\ntps://evil.example/x.js",
                 "ht\\ttps://evil.example/x.js", "Http:evil.example/x.js", "///evil.example/x.js", "https://evil.example/x.js", "\\x01//evil.example/x.js"]
         for url in away:
             for code, why in (("import '{}';", "a module"), ('import("{}");', "a module"), ("import(`{}`);", "a module"), ("import(`{}?${{1}}`);", "a module"), ("import a from '{}';", "a module"), ("export * from '{}';", "a module"),
-                              ("import /* a */ ( // b\n '{}');", "a module"), ("fetch('{}');", "a file"), ("fetch(`{}`);", "a file"), ("importScripts('{}');", "a file"), ("window.fetch('{}');", "a file"), ("self?.fetch(`{}`);", "a file"), ("globalThis . importScripts('{}');", "a file")):
+                              ("import /* a */ ( // b\n '{}');", "a module"), ("fetch('{}');", "a file"), ("fetch(`{}`);", "a file"), ("importScripts('{}');", "a file"), ("window.fetch('{}');", "a file"), ("self?.fetch(`{}`);", "a file"), ("globalThis . importScripts('{}');", "a file"),
+                              ("fetch?.('{}');", "a file"), ("fetch ?. /* a */ ( // b\n '{}');", "a file"), ("self?.fetch?.(`{}`);", "a file"), ("importScripts?.('{}');", "a file"), ("fetch((('{}')));", "a file"), ("import(('{}'));", "a module"),
+                              ("new Request('{}');", "a file"), ("navigator.sendBeacon?.('{}');", "a file")):
                 code = code.format(url)
                 with self.subTest(code):
                     self.assertIn(f"{why} of another site", str(d.code_troubles(code)))
@@ -432,22 +434,42 @@ class DeployFiles(unittest.TestCase):
             with self.subTest(url):
                 self.assertEqual(bool(d.code_troubles(f"const a = '{url}';")), url != "https://evil.example/x.js")
         self.assertEqual(d.code_troubles("const a = 'http://www.w3.org/2000/svg', b = '// a shader\\nx', c = '//', e = 'https:', g = `https://x.example/${a}`; import('./a.js'); import(`./a/${a}.js`); fetch(a);"), [])
+        for code in ("fetch('\\u{110000}');", "const a = `\\u{fffffffffffffffff}`;"):
+            with self.subTest(code):
+                self.assertIn("no character has such a number", str(d.code_troubles(code)))
+        for code in ("import.source('./a.wasm');", "import.defer('https://evil.example/x.js');", "import /* a */ . defer('./a.js');"):
+            with self.subTest(code):
+                self.assertIn("write import … from or import(…)", str(d.code_troubles(code)))
+        self.assertEqual(d.code_troubles("const a = b?.5:1, c = b?.d, e = b?.[0] / 2, f = b?.fetch / 2, g = b?.(1) / 2, h = 'import.html', i = import.meta.url, j = x.import.y;"), [])
+        for code in ("new window.Worker('./a.js');", "new globalThis . SharedWorker('./a.js');", "navigator.serviceWorker?.register('./a.js');", "new self.WebSocket(a);"):
+            with self.subTest(code):
+                self.assertEqual(len(d.code_troubles(code)), 1)
         for code in ("import(`gsap`);", "import/**/'gsap';", "import(/* a */ 'gsap');"):
             with self.subTest(code):
                 self.assertIn("the bare import 'gsap'", str(d.code_troubles(code)))
 
     def test_three_is_written_as_a_path_or_said(self):
         """The import map is gone in what goes out: a `three` that was not rewritten is one nobody finds."""
-        for code in ("import(`three`);", "import/**/'three';", "import { a } from /* a */ 'three/addons/a.js';", "import('\\x74hree');"):
+        for code in ("import('three' + a);", "import('three/addons/loaders/G' + '.js');", "import 'three/webgpu';", "import 'three/addons/';", "import 'three/addons//a.js';", "import 'three/addons/.a.js';", "import 'three/addons/a\\\\b.js';"):
             with self.subTest(code):
                 status, said, files = self.packed(main_js=f"const a = 1;\n{code}\n")
                 self.assertEqual((status, files), (2, {}))
-                self.assertIn("main.js:2: write this import of three", said)
-        for code in ("import('three');", "import 'three';", 'import { a } from "three";'):
+                self.assertRegex(said, r"main\.js:2: (the bare import|import\()")
+        self.assertIn("main.js:1: import('./main.js' and more: write the whole name", self.packed(main_js="import('./main.js' + a);")[1])
+        path = b"'../../vendor/three/build/three.module.js'"
+        for code, made in ((b"import('three');", b"import(" + path + b");"), (b'import "three";', b"import " + path.replace(b"'", b'"') + b";"), (b'import { a } from "three";', b"import { a } from " + path.replace(b"'", b'"') + b";"),
+                           (b"import(`three`);", b"import(" + path + b");"), (b"import/**/'three';", b"import/**/" + path + b";"), (b"import('\\x74hree', {});", b"import(" + path + b", {});"),
+                           (b"import { a } from /* 'three' */ 'three';", b"import { a } from /* 'three' */ " + path + b";"), (b"export * from 'three'", b"export * from " + path)):
             with self.subTest(code):
-                status, said, files = self.packed(main_js=code)
-                self.assertEqual(status, 0, said)
-                self.assertIn(b"vendor/three/build/three.module", files["docs/one/main.js"])
+                status, said, files = self.packed(main_js=code.decode())
+                self.assertEqual((status, files.get("docs/one/main.js")), (0, made), said)
+
+    def test_a_string_that_reads_like_an_import_stays_as_it_is(self):
+        kept = ("const a = \"loaded from 'three'\";", "const b = 'import \"three\"';", "const c = `from 'three' import('three/addons/a.js')`;", "// from 'three'", "/* import 'three'; */", "const d = /from 'three'/;",
+                "const e = { from: 'three' }, f = a.from ? 'three' : 'three/addons/a.js';", "x.import('three');")
+        code, said, files = self.packed(main_js="import * as T from 'three';\n" + "\n".join(kept) + "\n")
+        self.assertEqual(code, 0, said)
+        self.assertEqual(files["docs/one/main.js"].decode(), "import * as T from '../../vendor/three/build/three.module.js';\n" + "\n".join(kept) + "\n")
 
     def test_a_comment_of_a_program_begins_outside_its_strings(self):
         for before in ('const a = "image/*";', "const a = 'image/*';", "const a = `image/*`;", 'const a = "x//";', 'const a = "\\"/*";', "const a = /[/*]/;", "const a = /[\"]/, b = '/*';", "const a = /\\/*/;", "const a = b / c; const e = '/*';",
