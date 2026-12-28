@@ -167,6 +167,14 @@ def _write_all(fd: int, data: bytes) -> None:
         view = view[written:]
 
 
+def _let_go_of(fd: int) -> None:
+    """Close a descriptor that nothing hangs on any more: of a directory, of a lock, or of a file whose bytes are on the disk (fsync)
+    and which has its name. What a close may still complain of then is no failure of what was done: said to have failed, it would
+    be done again, or taken for undone."""
+    with contextlib.suppress(OSError):
+        os.close(fd)
+
+
 class SaveRoot(PackRoot):
     """A writable directory, opened once; everything below it is reached from it (see the module docstring).
 
@@ -272,7 +280,7 @@ class SaveRoot(PackRoot):
         if self.fd is None:
             self._fallback_dirs(parts, True)
             return
-        os.close(self._dir(parts, True))
+        _let_go_of(self._dir(parts, True))
 
     def mkdir(self, rel) -> None:
         """Make the directory `rel` exclusively (0700): FileExistsError when anything has that name already, a link
@@ -293,7 +301,7 @@ class SaveRoot(PackRoot):
         try:
             os.mkdir(parts[-1], DIR_MODE, dir_fd=dfd)
         finally:
-            os.close(dfd)
+            _let_go_of(dfd)
 
     def write_atomic(self, rel, data: bytes) -> None:
         """Replace the file `rel` (its directories made as needed) with `data`, atomically: a new file is created
@@ -346,7 +354,7 @@ class SaveRoot(PackRoot):
                     os.unlink(temporary, dir_fd=dfd)
                 except OSError:
                     pass
-            os.close(dfd)
+            _let_go_of(dfd)
 
     def _windows_write(self, parts: tuple[str, ...], data: bytes) -> None:
         """`write_atomic` on the windows backend: a temporary file created exclusively (private) in the directory's
@@ -381,7 +389,7 @@ class SaveRoot(PackRoot):
                         _windows.delete(_windows.fd_handle(fd))
                     except OSError:
                         pass
-                os.close(fd)
+                _let_go_of(fd)
 
     def _fallback_write(self, directory: Path, name: str, data: bytes) -> None:
         target = directory / name
@@ -438,13 +446,13 @@ class SaveRoot(PackRoot):
                         raise _refused(self._entry(dfd, name), name) from None
                     raise
             finally:
-                os.close(dfd)
+                _let_go_of(dfd)
         try:
             _single(fd, name)
             _write_all(fd, data)
             os.fsync(fd)
         finally:
-            os.close(fd)
+            _let_go_of(fd)
 
     @contextlib.contextmanager
     def lock(self, rel, *, timeout: float = LOCK_TIMEOUT):
@@ -482,7 +490,7 @@ class SaveRoot(PackRoot):
                         raise _refused(self._entry(dfd, name), name) from None
                     raise
             finally:
-                os.close(dfd)
+                _let_go_of(dfd)
         pid = os.getpid()
         try:
             _single(fd, name)
@@ -497,9 +505,10 @@ class SaveRoot(PackRoot):
                 yield
             finally:
                 if os.getpid() == pid:                        # (a forked process lets go of its copy, never of the lock)
-                    _unlock(fd)
+                    with contextlib.suppress(OSError):        # (closing the file lets go of it too)
+                        _unlock(fd)
         finally:
-            os.close(fd)
+            _let_go_of(fd)
 
     def hold_lock(self, rel, *, timeout: float = LOCK_TIMEOUT) -> None:
         """Take the exclusive lock on the file `rel` (as `lock` makes, reaches and checks it) and hold it until this
@@ -659,7 +668,7 @@ class SaveRoot(PackRoot):
                             _windows.delete(_windows.fd_handle(fd))
                         except OSError:
                             pass
-                    os.close(fd)
+                    _let_go_of(fd)
             return
         directory = None if self.fd is not None else self._fallback_dirs(parts[:-1], True)
         dfd = self._dir(parts[:-1], True) if self.fd is not None else None
@@ -690,7 +699,7 @@ class SaveRoot(PackRoot):
                     raise OSError(errno.ESTALE, "the file written was replaced before it got its name; nothing was "
                                   "published", name)
             finally:
-                os.close(fd)
+                _let_go_of(fd)
         finally:
             if temporary is not None:
                 try:
@@ -698,7 +707,7 @@ class SaveRoot(PackRoot):
                 except OSError:
                     pass
             if dfd is not None:
-                os.close(dfd)
+                _let_go_of(dfd)
 
     def read_private(self, rel, *, limit: int) -> bytes:
         """The bytes of the regular file `rel` (at most `limit`, EFBIG otherwise), when the save directory itself, every
@@ -744,12 +753,12 @@ class SaveRoot(PackRoot):
                 refuse(0, _posix_privacy(os.fstat(dfd)))
                 for depth, part in enumerate(parts[:-1], 1):
                     below = os.open(part, base | os.O_DIRECTORY, dir_fd=dfd)
-                    os.close(dfd)
+                    _let_go_of(dfd)
                     dfd = below
                     refuse(depth, _posix_privacy(os.fstat(dfd)))
                 fd = os.open(parts[-1], base | _NONBLOCK | NOCTTY, dir_fd=dfd)
             finally:
-                os.close(dfd)
+                _let_go_of(dfd)
             try:
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode):
@@ -806,7 +815,7 @@ class SaveRoot(PackRoot):
             os.unlink(name, dir_fd=dfd)
             return True
         finally:
-            os.close(dfd)
+            _let_go_of(dfd)
 
     def same_directory(self, other: "SaveRoot") -> bool:
         """Whether the two roots are one directory, whatever paths they were opened by (the directories themselves are
@@ -830,7 +839,7 @@ class SaveRoot(PackRoot):
         try:
             os.rmdir(parts[-1], dir_fd=dfd)
         finally:
-            os.close(dfd)
+            _let_go_of(dfd)
 
     def listdir(self, rel=".", *, limit: int | None = None, meter=None) -> list[Entry]:
         """The entries of the directory `rel`, sorted by name (see PackRoot.listdir); none when it is not there. One that
@@ -839,7 +848,12 @@ class SaveRoot(PackRoot):
         parts = _plain_parts(rel)
         if parts and self.look(rel) is None:
             return []
-        return super().listdir(rel, limit=limit, meter=meter)
+        try:
+            return super().listdir(rel, limit=limit, meter=meter)
+        except FileNotFoundError:                    # taken away since it was looked at?
+            if parts and self.look(rel) is None:
+                return []
+            raise
 
     def __repr__(self) -> str:
         state = "closed" if self.closed else "open" if self.fd is not None or self.handle is not None else "no descriptor"

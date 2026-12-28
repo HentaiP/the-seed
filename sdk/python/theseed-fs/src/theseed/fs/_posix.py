@@ -8,6 +8,7 @@ looked at cannot redirect an open. Where the platform lacks these calls (`HAVE_D
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import os
 import stat
@@ -91,8 +92,9 @@ def open_beneath(root, parts, directory: bool = False, create: bool = False, dir
                 except FileExistsError:     # made by someone else meanwhile: opened as found (a link is still refused)
                     pass
                 nxt = os.open(part, flags, dir_fd=fd)
-            os.close(fd)
-            fd = nxt
+            above, fd = fd, nxt
+            with contextlib.suppress(OSError):     # (it is closed, whatever closing it says; never a second time below)
+                os.close(above)
         if not directory and not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(errno.EINVAL, "not a regular file")
         return fd

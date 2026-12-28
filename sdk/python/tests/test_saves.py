@@ -200,6 +200,68 @@ with SaveRoot.open(sys.argv[1]) as save, save.lock(sys.argv[2]):
 """
 
 
+class DoneTests(unittest.TestCase):
+    def test_what_was_done_is_not_said_to_have_failed_for_what_a_close_says(self):
+        """Each close of the operating system in turn fails, once it has closed: the operation is done and says so, or it says that it
+        failed and nothing of it is there."""
+        real = os.close
+        for operation in ("write_atomic", "append", "mkdir", "remove", "publish", "lock"):
+            for at in range(50):
+                with self.subTest(operation, at=at), tempfile.TemporaryDirectory() as folder, SaveRoot.open(Path(folder) / "save", create=True) as root:
+                    root.mkdir("below")
+                    if operation in ("append", "remove", "write_atomic"):
+                        root.write_atomic("below/x", b"old")
+                    left = [at]
+
+                    def close(fd):
+                        real(fd)
+                        left[0] -= 1
+                        if left[0] == -1:
+                            raise OSError(errno.EIO, "I/O error")
+                    there = Path(folder) / "save" / "below"
+                    before = there.joinpath("x").read_bytes() if there.joinpath("x").exists() else None
+                    done = {"write_atomic": b"new", "append": b"oldnew", "publish": b"new", "remove": None}.get(operation)
+                    with mock.patch.object(os, "close", close):
+                        try:
+                            if operation == "lock":
+                                with root.lock("below/.lock"):
+                                    root.write_atomic("y", b"changed inside it")
+                            else:
+                                getattr(root, operation)("below/x", *([b"new"] if operation in ("write_atomic", "append", "publish") else []))
+                            failed = False
+                        except OSError as failure:
+                            self.assertEqual(failure.errno, errno.EIO)
+                            failed = True
+                    if operation == "mkdir":
+                        self.assertEqual((there / "x").is_dir(), not failed)
+                    elif operation == "lock":
+                        self.assertEqual((there.parent / "y").exists(), not failed)
+                    else:
+                        self.assertEqual(there.joinpath("x").read_bytes() if there.joinpath("x").exists() else None, before if failed else done)
+                    if left[0] >= 0:
+                        break
+            self.assertLess(at, 49)
+
+
+class ListingTests(unittest.TestCase):
+    def test_a_directory_that_goes_between_the_look_and_the_listing_is_one_that_is_not_there(self):
+        with tempfile.TemporaryDirectory() as folder, SaveRoot.open(folder) as root:
+            for at in (0, 1):                      # (looked at first, and again once the listing found nothing)
+                root.mkdir("below")
+                real, left = SaveRoot.look, [at]
+
+                def look(this, rel):
+                    said = real(this, rel)
+                    if not left[0]:
+                        os.rmdir(Path(folder) / "below")
+                    left[0] -= 1
+                    return said
+                with mock.patch.object(SaveRoot, "look", look):
+                    self.assertEqual(root.listdir("below"), [])
+                if (Path(folder) / "below").exists():
+                    root.rmdir("below") if root.backend != "windows" else os.rmdir(Path(folder) / "below")
+
+
 class LockTests(TempSave):
     def setUp(self):
         super().setUp()
