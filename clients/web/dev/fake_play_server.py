@@ -144,9 +144,21 @@ def now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+# What renders as nothing and is no format character (category Cf): theseed.core.text's table, copied for the same reason.
+INVISIBLE_RANGES = (
+    (0x0000, 0x0008), (0x000E, 0x001B), (0x007F, 0x0084), (0x0086, 0x009F), (0x034F, 0x034F), (0x115F, 0x1160),
+    (0x17B4, 0x17B5), (0x180B, 0x180D), (0x180F, 0x180F), (0x2065, 0x2065), (0x2800, 0x2800), (0x3164, 0x3164),
+    (0xFE00, 0xFE0F), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0xE0000, 0xE0FFF),
+)
+
+
 def name_key(name: str) -> str:
-    """NFKC, case-folded, NFKC again: two names are the same name when these are equal."""
-    return unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", name).casefold())
+    """The form two names are the same name in, as seed-server compares them (theseed.core.text.fold_name, copied: the tests
+    hold the two together): NFKC, without what nobody sees and without the marks no letter took, case-folded, each run of
+    spaces one and none around."""
+    seen = "".join(ch for ch in unicodedata.normalize("NFKC", name) if unicodedata.category(ch) not in ("Cf", "Mn", "Me")
+                   and not any(low <= ord(ch) <= high for low, high in INVISIBLE_RANGES))
+    return " ".join(seen.casefold().split())
 
 
 def name_letter(ch: str) -> bool:

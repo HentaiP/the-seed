@@ -19,7 +19,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fake_play_server import LAST_TURN, check_name, make_server  # noqa: E402
+from fake_play_server import LAST_TURN, check_name, make_server, name_key  # noqa: E402
 
 NAME_CASES = json.loads((Path(__file__).resolve().parent.parent / "tests" / "name-cases.json").read_text("utf-8"))
 
@@ -676,6 +676,31 @@ class FakePlayServerTest(unittest.TestCase):
         self.assertEqual(c.call("POST", "/play/v1/turns", {"client_turn_id": "y", "action": "1\n2\n3\n4\n5\n6"})[1]["error"]["code"],
                          "invalid_action")
         self.assertEqual(c.call("POST", "/play/v1/turns", {"client_turn_id": "z", "action": "x" * 9000})[0], 413)
+
+
+class NameKeyTest(unittest.TestCase):
+    """The fake compares names as seed-server does. It runs with nothing installed, so it holds a copy of the rule; here, in the
+    checkout, the copy is held to the rule itself."""
+
+    def test_it_is_the_servers_rule_for_every_character(self):
+        sources = str(Path(__file__).resolve().parents[3] / "sdk" / "python" / "theseed-core" / "src")
+        sys.path.insert(0, sources)
+        self.addCleanup(sys.path.remove, sources)
+        from theseed.core.text import fold_name
+        every = [chr(cp) for cp in range(0x110000) if not 0xD800 <= cp <= 0xDFFF]
+        for by in ("x", "カ", " "):                        # (alone, after a letter that takes a mark, and among spaces)
+            for start in range(0, len(every), 64):
+                text = by.join(every[start:start + 64]) + by
+                if name_key(text) != fold_name(text):
+                    self.fail([f"U+{ord(ch):04X}" for ch in every[start:start + 64] if name_key(by + ch + by) != fold_name(by + ch + by)])
+        for case in (*NAME_CASES["accept"], *NAME_CASES["reject"]):
+            self.assertEqual(name_key(case["name"]), fold_name(case["name"]), case)
+
+    def test_a_mark_that_belongs_to_no_letter_makes_no_other_name(self):
+        for name in ("Adminﾞ", "ＧＭﾟ", "Systemﾞ"):
+            self.assertEqual(check_name(name, ["GM", "Admin", "System"]), (None, "reserved"), name)
+        self.assertEqual(name_key("ｶﾞｲ"), name_key("ガイ"))
+        self.assertNotEqual(name_key("ｶﾞｲ"), name_key("カイ"))
 
 
 class FakeConsentTest(unittest.TestCase):
