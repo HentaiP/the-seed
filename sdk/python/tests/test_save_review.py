@@ -10,6 +10,7 @@ quests.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import sys
@@ -38,8 +39,9 @@ from theseed.pack.loader import load_zone_at  # noqa: E402
 from theseed.session import Session  # noqa: E402
 from theseed.session.engine import SessionHalted  # noqa: E402
 from theseed.session.save import PackChanged, SaveCommitUnknown, SaveError, SaveGame  # noqa: E402
-from theseed.session.shared import (IMPORT_MARK, PlayerRemoving, SharedSave, SharedWorld, SharedWorldError,  # noqa: E402
-                                    WorldNeedsReopen)
+from theseed.session import shared as shared_mod  # noqa: E402
+from theseed.session.shared import (IMPORT_MARK, PlayerBusy, PlayerRemoving, SharedSave, SharedWorld, SharedWorldError,  # noqa: E402
+                                    UnknownPlayer, WorldNeedsReopen)
 from theseed.world import World, zones_of_pack  # noqa: E402
 from theseed.world.state import quest_waits  # noqa: E402
 
@@ -335,6 +337,87 @@ class OwedRemovalTests(QuickLocks):
             path.write_text(json.dumps({**data, **wrong}), "utf-8")
             with self.subTest(wrong), self.assertRaisesRegex(SaveError, "host_owes"):
                 SharedWorld.open(self.zones, self.save_dir, memory=False)
+
+
+# --------------------------------------------------------------------------- beside what a removal left
+
+
+def one_file_for_two_cases():
+    """A save on a file system that tells no two names apart by their case (Windows, macOS): a player's file is found by any
+    spelling of its name, and written over by one that takes the name's new spelling with it."""
+    real = {name: getattr(SaveRoot, name) for name in ("write_atomic", "read_bytes", "remove")}
+
+    def there(root, rel: str) -> str:
+        folder, _, name = rel.rpartition("/")
+        names = [entry.name for entry in root.listdir(folder)] if folder == "players" else []
+        return next((f"{folder}/{n}" for n in names if n.casefold() == name.casefold()), rel)
+
+    def write(root, rel, data):
+        if (old := there(root, rel)) != rel:
+            real["remove"](root, old)
+        real["write_atomic"](root, rel, data)
+    return mock.patch.multiple(SaveRoot, write_atomic=write, read_bytes=lambda root, rel, **kw: real["read_bytes"](root, there(root, rel), **kw),
+                               remove=lambda root, rel: real["remove"](root, there(root, rel)))
+
+
+class LeftByARemovalTests(QuickLocks):
+    """Beside what a removal that stopped left: a new player, another removal, a deletion of what the player said."""
+
+    SECRET = "生鏽的鑰匙埋在燈塔下"
+    TOLD = [plan("把祕密告訴老船家", ["老船家"], []), scene("你湊近老船家，低聲說了一句話。", ["老船家"], [("老船家", "我記住了。")])]
+
+    def left(self, *, owed: bool, memory=False, line="我點亮燈籠。", told=LIT) -> SharedWorld:
+        """A world opened over the save in which alice's removal stopped (`owed`: at the host's part), and could not be finished by the
+        open either."""
+        w = SharedWorld.create(self.zones, self.save_dir, memory=memory, pack_lock=self.lock)
+        self.addCleanup(w.close)
+        w.add_player("alice", "阿石", "zone-a"), w.add_player("bob", "小滿", "zone-b")
+        self.assertEqual(w.act("alice", line, script(*told)).status, "committed")
+        with mock.patch.object(SharedWorld, "_drop_player", side_effect=DOWN), self.assertRaises(OSError):
+            w.remove_player("alice", records=mock.Mock(side_effect=DOWN) if owed else None)
+        w.close()
+        with mock.patch.object(SharedWorld, "_drop_player", side_effect=DOWN):
+            w = SharedWorld.open(self.zones, self.save_dir, memory=memory)
+        self.addCleanup(w.close)
+        self.assertEqual((w.removing, set(w.players)), ({"alice"}, {"bob"}))
+        return w
+
+    def names(self) -> list[str]:
+        return sorted(p.name for p in (self.save_dir / "players").iterdir())
+
+    def test_an_id_that_differs_only_in_case_takes_nobodys_file(self):
+        """On a file system of either kind: what is left of alice goes before Alice comes, or Alice does not come."""
+        for blind in (False, True):
+            for owed in (False, True):
+                with self.subTest(blind=blind, owed=owed), one_file_for_two_cases() if blind else contextlib.nullcontext():
+                    self.setUp()
+                    w = self.left(owed=owed)
+                    before = files_of(self.save_dir)
+                    if owed:
+                        with self.assertRaises(PlayerRemoving):
+                            w.add_player("Alice", "新來的", "zone-a")
+                        self.assertEqual(files_of(self.save_dir), before)
+                        w.remove_player("alice", records=mock.Mock())
+                    w.add_player("Alice", "新來的", "zone-a")
+                    self.assertEqual((w.removing, self.names(), self.ledger("world.json")["commits"]), (set(), ["Alice.json", "bob.json"], {}))
+                    self.assertEqual(w.act("Alice", "我看看。", script(*PLAIN)).status, "committed")
+                    w.close()
+                    again = SharedWorld.open(self.zones, self.save_dir, memory=False)
+                    self.addCleanup(again.close)
+                    self.assertEqual((set(again.players), again.players["Alice"].turns), ({"Alice", "bob"}, 1))
+
+    def test_a_world_that_is_full_is_opened_again_with_what_is_left_of_a_player(self):
+        """Their file is one of those a world is opened with: one more player beside them, and no open would take the save."""
+        with mock.patch.object(shared_mod, "MAX_PLAYERS", 2):
+            w = self.left(owed=True)
+            with self.assertRaisesRegex(SharedWorldError, "already holds 2 players"):
+                w.add_player("carol", "小花", "zone-a")
+            w.close()
+            w = SharedWorld.open(self.zones, self.save_dir, memory=False, finish_removal=mock.Mock())
+            self.addCleanup(w.close)
+            w.add_player("carol", "小花", "zone-a")
+            self.assertEqual(self.names(), ["bob.json", "carol.json"])
+
 
 
 # --------------------------------------------------------------------------- an import

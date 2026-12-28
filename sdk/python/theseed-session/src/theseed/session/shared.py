@@ -2511,17 +2511,19 @@ class SharedWorld:
         only in case; a name is at least MIN_NAME_CHARS characters once folded, and what else it may be is the host's
         policy). A player whose removal the host could not finish its part of is still being removed
         (PlayerRemoving): what it keeps of their committed turns would be taken for the new one's. Their turn count starts at 0, their cursor at the end of the world event log. A world holds at
-        most MAX_PLAYERS players."""
+        most MAX_PLAYERS players, one still being removed among them (their file is there until they are out). What is left of
+        such a one with this id, or with one that differs from it only in case, which is one file on some file systems, goes
+        first: their file is never written over."""
         _check_player_id(player_id)
         self._require_zone(zone_id)
         _check_player_name(name)
         with self._changing():
             if player_id in self.players:
                 raise SharedWorldError(f"player {player_id!r} is already in this world")
-            if player_id in self.removing:            # what is left of the one before goes first: never their mark
-                self._records_go(player_id, None)     # (nor what the host keeps of them: refused until that is gone)
-                self._drop_player(player_id)
-            if len(self.players) >= MAX_PLAYERS:
+            for left in sorted(pid for pid in self.removing if pid.casefold() == player_id.casefold()):
+                self._records_go(left, None)          # what is left of the one before goes first: never their mark (nor
+                self._drop_player(left)               # what the host keeps of them: refused until that is gone)
+            if len(self.players) + len(self.removing) >= MAX_PLAYERS:      # (as `player_files` counts them at the next open)
                 raise SharedWorldError(f"this world already holds {MAX_PLAYERS} players")
             clash = _clash(self.players.values(), player_id, name)
             if clash is not None:
