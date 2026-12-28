@@ -1258,8 +1258,8 @@ class RecallBudgetTests(Stores):
 
 class DirectoryRoomTests(Stores):
     """No directory of memory/ is ever made to hold more entries than a store lists (MAX_MEMORY_ENTRIES): a missing
-    directory of an NPC's place is made only under the lock that serializes the makers (memory/.lock, counted with the
-    rest), once its parent is listed again and holds fewer than that, and a record that would need one more is refused
+    directory of an NPC's place is made only under the lock that serializes the makers (memory/.lock, which is a
+    store's own and not counted), once its parent is listed again and holds fewer than that, and a record that would need one more is refused
     (MemoryRuleError) with nothing made. A store opened later, at the exact threshold, reads every NPC an earlier one
     made."""
 
@@ -1295,7 +1295,7 @@ class DirectoryRoomTests(Stores):
                     self.assertIsNotNone(refused, "a directory was made past the limit")
                     for top, _, files in os.walk(self.save / "memory"):
                         if not Path(top).name.startswith("npc-"):
-                            self.assertLessEqual(len(os.listdir(top)), limit, top)
+                            self.assertLessEqual(sum(not name.startswith(".") for name in os.listdir(top)), limit, top)
                     for policy, npc in made:                            # reopened at the exact threshold
                         self.assertEqual(len(self.reopened(policy, [npc])[npc]), 1, npc)
 
@@ -1338,7 +1338,7 @@ class DirectoryRoomTests(Stores):
                 results[npc] = "made"
             except MemoryRuleError:
                 results[npc] = "refused"
-        with mock.patch.object(STORES, "MAX_MEMORY_ENTRIES", 3), \
+        with mock.patch.object(STORES, "MAX_MEMORY_ENTRIES", 2), \
                 mock.patch.object(stores[0].root, "mkdir", side_effect=slowly(stores[0].root.mkdir)), \
                 mock.patch.object(stores[1].root, "mkdir", side_effect=slowly(stores[1].root.mkdir)):
             threads = [threading.Thread(target=make, args=(store, npc)) for store, npc in zip(stores, ("npc-b", "npc-c"))]
@@ -1347,10 +1347,79 @@ class DirectoryRoomTests(Stores):
             for thread in threads:
                 thread.join(60)
             self.assertEqual(sorted(results.values()), ["made", "refused"])
-            self.assertLessEqual(len(os.listdir(self.save / "memory")), 3)
+            self.assertEqual(sum(not name.startswith(".") for name in os.listdir(self.save / "memory")), 2)
             made = [npc for npc, result in results.items() if result == "made"]
             self.assertEqual(self.reopened(policy, ["npc-a"] + made),
                              {"npc-a": ["一件事。"], made[0]: ["另一件事。"]})
+
+
+    def test_what_a_store_writes_for_itself_shuts_nobody_out(self):
+        """memory/ is as full as it may be, and a return cannot be made for a while: what is still owed is written down there, and a
+        store opened later lists every place all the same, and settles it."""
+        self.stores()
+        npcs = [f"npc-{n}" for n in range(5)]
+        policy = TierPolicy(dict.fromkeys(npcs, "COMPANION"))
+        with mock.patch.object(STORES, "MAX_MEMORY_ENTRIES", 5):
+            with SqliteStore(self.save, policy=policy) as store:
+                for npc in npcs:
+                    for turn in (1, 2):
+                        store.record(replace(at(turn, "一件事。"), npc_id=npc))
+                with mock.patch.object(SqliteStore, "_discard_place", side_effect=TimeoutError(110, "lock")), self.assertRaises(MemoryRuleError):
+                    store.discard_after(1)
+            memory = self.save / "memory"
+            for n in range(20):                                             # and what writes that stopped left
+                (memory / f".seed-save-{n:012d}.tmp").write_bytes(b"")
+            self.assertEqual((sum(p.is_dir() for p in memory.iterdir()), (memory / ".return").exists()), (5, True))
+            with SqliteStore(self.save, policy=policy) as again:
+                self.assertEqual(again.discard_after(1), 5)
+                self.assertFalse((memory / ".return").exists())
+                self.assertEqual([e.turn for npc in npcs for e in again.events(npc)], [1] * 5)
+                with self.assertRaisesRegex(MemoryRuleError, "as many entries"):
+                    again.policy = TierPolicy({"npc-late": "COMPANION"})
+                    again.record(replace(at(1, "一件事。"), npc_id="npc-late"))
+
+    def test_a_group_is_made_for_an_npc_of_a_full_memory(self):
+        self.stores()
+        npcs = [f"npc-{n}" for n in range(3)]
+        for n in npcs:
+            (self.save / "memory" / n).mkdir(parents=True)
+        with mock.patch.object(STORES, "MAX_MEMORY_ENTRIES", 3), SqliteStore(self.save, policy=TierPolicy(dict.fromkeys(npcs, "COMPANION"))) as store:
+            store.group_by_audience()
+            self.assertIsNotNone(store.record(replace(at(1, "一件事。"), npc_id="npc-0", audience="player:alice")))
+
+    def test_a_memory_that_is_never_listed_whole_owes_no_more_with_every_start(self):
+        """More than a return lists: each start finds the same, and what is written down does not grow; what was used between two starts
+        still goes back to the later one alone, and what was not, to the earliest."""
+        self.stores()
+        policy = TierPolicy({FERRY: "COMPANION", WARDEN: "COMPANION"})
+        with SqliteStore(self.save, policy=policy) as store:
+            for npc in (FERRY, WARDEN):
+                store.record(replace(at(1, "一件事。"), npc_id=npc))
+        sizes, zones = [], {f"zone-{n}": n for n in range(50)}
+        with mock.patch.object(SqliteStore, "_bases", lambda _: ([], False)):
+            for start in range(30):
+                with SqliteStore(self.save, policy=policy) as store:
+                    with self.assertRaises(MemoryRuleError):
+                        store.discard_after(5 + start, now_minute=start, zone_minutes=zones)
+                    if start < 10:
+                        store.events(FERRY)
+                    sizes.append((self.save / "memory" / ".return").stat().st_size)
+        self.assertLess(max(sizes[11:]) - sizes[10], 100)
+        with SqliteStore(self.save, policy=policy) as store:
+            self.assertEqual((store._owed.due(FERRY)[0], store._owed.due(WARDEN)[0]), (15, 5))
+
+    def test_the_clocks_go_before_what_is_owed_does(self):
+        """Written with the clocks of the save it would not be read back: it is written without, and each place goes back all the same."""
+        self.stores()
+        policy, zones = TierPolicy({FERRY: "COMPANION"}), {f"zone-{n}": n for n in range(200)}
+        with SqliteStore(self.save, policy=policy) as store:
+            store.record(at(1, "一件事。")), store.record(at(2, "又一件事。"))
+            with mock.patch.object(STORES, "MAX_RETURN_BYTES", 400), mock.patch.object(SqliteStore, "_bases", lambda _: ([], False)), \
+                    self.assertRaises(MemoryRuleError):
+                store.discard_after(1, now_minute=5, zone_minutes=zones)
+        self.assertLessEqual((self.save / "memory" / ".return").stat().st_size, 400)
+        with SqliteStore(self.save, policy=policy) as again:
+            self.assertEqual([e.turn for e in again.events(FERRY)], [1])
 
 
 class BoundedFilesTests(Stores):

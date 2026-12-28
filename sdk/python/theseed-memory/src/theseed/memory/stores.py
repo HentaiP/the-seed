@@ -166,6 +166,7 @@ OLD_INDEX = "index.sqlite"       # what an earlier version kept in an NPC's dire
 MAX_GROUP_ENTRIES = 16 * MAX_MEMORY_ENTRIES     # directories of players' groups one listing of a whole memory reads
 MAX_INDEXES = 256                # private indexes held at once: the one unused longest goes first
 MAKERS = "memory/.lock"          # what every directory of memory/ is made under (never written)
+KEPT_BESIDE = 1024               # how many files of a store's own (`_places_among`) are listed beside the places memory/ may hold
 _FULL = ("{where} holds as many entries as a store lists ({limit}): no directory is made in it (a store opened later "
          "could not read it)")
 
@@ -374,6 +375,23 @@ def _not_json(name: str):
     raise ValueError(f"{name} is not JSON")
 
 
+def _places_among(rel: str, entries: list) -> list:
+    """The entries of the directory `rel` of a memory that count against how many it is listed up to. Of memory/ itself not a store's
+    own files, whose names begin with a dot as no id does (its lock, what it writes down for the next, `.return`, what a write
+    that stopped left): a store that wrote one would shut the next one out. It writes none beside the places of any other."""
+    return entries if rel != "memory" else [entry for entry in entries if not entry.name.startswith(".")]
+
+
+def listed_places(root: SaveRoot, rel: str, limit: int) -> tuple[list, int]:
+    """(the entries of the directory `rel` of a memory, how many of them count: `_places_among`): BudgetSpent when more than `limit`
+    do, or there are more than KEPT_BESIDE others; nothing more of it is read."""
+    entries = root.listdir(rel, limit=limit + (KEPT_BESIDE if rel == "memory" else 0))
+    places = len(_places_among(rel, entries))
+    if places > limit:
+        raise BudgetSpent(f"more than {limit} entries")
+    return entries, places
+
+
 def parse_ledger(npc_id: str, data: bytes) -> tuple[list[MemoryEvent], list[str]]:
     """(events, lines that are not events of `npc_id`) of an events.jsonl. A line ends at a line feed and nowhere else:
     a text may hold U+2028, U+2029 or U+0085, which JSON leaves as they are."""
@@ -438,7 +456,15 @@ class Owed:
                     self.unlisted, self.reached)
 
     def unlisted_too(self, due: tuple) -> "Owed":
-        return Owed(self.behind, (*self.unlisted, due), self.reached)
+        """One more return that could not list every place. Of those since which no place at all was brought back between one and the
+        next, the earliest says it for all: a memory that can never be listed whole owes no more with every start."""
+        unlisted, kept, now = (*self.unlisted, due), [], {}
+        cuts = sorted({0, *self.reached.values()})
+        for cut, end in zip(cuts, (*cuts[1:], len(unlisted))):
+            now[cut] = len(kept)
+            if cut < end:
+                kept.append(min(unlisted[cut:end], key=lambda due: due[0]))
+        return Owed(self.behind, tuple(kept), {place: now[n] for place, n in self.reached.items()})
 
     def of_these(self, places: set[str]) -> "Owed":
         """Every place there is was listed, and is one of `places`."""
@@ -1812,7 +1838,7 @@ class SqliteStore(_StoreLogic):
 
     def _keep_return(self, owed: Owed) -> None:
         def said(due: tuple, place: str | None = None) -> list:
-            now_minute, zone_minutes = due[2] if len(due) > 2 else (None, {})
+            now_minute, zone_minutes = due[2] if len(due) > 2 and clocks else (None, {})
             if place is not None:                            # the clock it is timed by, not that of every zone of the save, for each
                 zone = place.split("/")[1] if place.startswith(f"{ZONES_DIR}/") else None                    # (`_clock_at`)
                 zone_minutes = {zone: zone_minutes[zone]} if zone in zone_minutes else {}
@@ -1821,7 +1847,9 @@ class SqliteStore(_StoreLogic):
             return
         with self._mutex:
             data = b""
-            if owed.behind or owed.unlisted:
+            for clocks in (True, False):                     # without them, each is rebuilt at the newest minute it keeps: rather
+                if not owed.behind and not owed.unlisted or data and len(data) <= MAX_RETURN_BYTES:        # that than not at all
+                    break
                 data = (json.dumps({"behind": {place: said(due, place) for place, due in sorted(owed.behind.items())},
                                     "unlisted": [said(due) for due in owed.unlisted],
                                     "reached": dict(sorted(owed.reached.items())) if owed.unlisted else {}},
@@ -1855,20 +1883,19 @@ class SqliteStore(_StoreLogic):
         rel = self._walk(place, make=False)
         if rel is None and create:
             self._writable()
-            if self.root.kind(MAKERS) is None and len(self._listing("memory")) + 1 > MAX_MEMORY_ENTRIES:
-                raise MemoryRuleError(_FULL.format(where="memory", limit=MAX_MEMORY_ENTRIES))   # no room for the lock
+            self._walk(place, make=False, room=True)             # (where there is none, not even the lock is made)
             with self.root.lock(MAKERS):
                 rel = self._walk(place, make=True)
         if rel is not None:
             self._dirs[place] = rel
         return rel
 
-    def _walk(self, place: str, *, make: bool) -> str | None:
+    def _walk(self, place: str, *, make: bool, room: bool = False) -> str | None:
         """`memory/<place>`, each directory on the way listed and checked (`_dir`); a missing one None, or, with `make`
         (the caller holds the makers' lock, memory/.lock, so the listing it is made after stays true), made when the
-        directory it goes in holds fewer than MAX_MEMORY_ENTRIES entries, the lock file counted (MemoryRuleError
-        otherwise: a store opened later lists every directory of memory/ in full), and not what is left of players who
-        were deleted (`_left`). The NPC's files are made with its directory."""
+        directory it goes in holds fewer than MAX_MEMORY_ENTRIES entries, a store's own files not counted (`_places_among`;
+        MemoryRuleError otherwise: a store opened later lists every directory of memory/ in full), and not what is left of players
+        who were deleted (`_left`). `room`: that is asked, and nothing is made. The NPC's files are made with its directory."""
         parent, made = "memory", False
         base, group = place_parts(place)
         players = f"memory/{base}/{PLAYERS_DIR}" if group not in (None, WORLD_GROUP) else None
@@ -1878,13 +1905,16 @@ class SqliteStore(_StoreLogic):
                 raise MemoryRuleError("two ids that differ only in case cannot keep memories apart on every file system")
             found = next((e for e in entries if e.name == part), None)
             if found is None:
+                if not make and not room:
+                    return None
+                places = _places_among(parent, entries)
+                if len(places) + 1 > MAX_MEMORY_ENTRIES:
+                    limit = MAX_GROUP_ENTRIES if parent == players else MAX_MEMORY_ENTRIES
+                    if len(places) + 1 > limit or \
+                            sum(not self._left(f"{parent}/{e.name}") for e in places) + 1 > MAX_MEMORY_ENTRIES:
+                        raise MemoryRuleError(_FULL.format(where=parent, limit=limit))
                 if not make:
                     return None
-                if len(entries) + 1 > MAX_MEMORY_ENTRIES:
-                    limit = MAX_GROUP_ENTRIES if parent == players else MAX_MEMORY_ENTRIES
-                    if len(entries) + 1 > limit or \
-                            sum(not self._left(f"{parent}/{e.name}") for e in entries) + 1 > MAX_MEMORY_ENTRIES:
-                        raise MemoryRuleError(_FULL.format(where=parent, limit=limit))
                 try:
                     self.root.mkdir(f"{parent}/{part}")
                     made = True
@@ -2157,11 +2187,11 @@ class SqliteStore(_StoreLogic):
         def listed(rel: str):
             nonlocal room, complete
             try:
-                entries = self._listing(rel, min(MAX_MEMORY_ENTRIES, room))
+                entries, places = self._listed(rel, min(MAX_MEMORY_ENTRIES, room))
             except (MemoryRuleError, OSError):
                 complete = False
                 return []
-            room -= len(entries)
+            room -= places
             return entries
 
         def named(entries, is_id) -> list[tuple[str, bool]]:
@@ -2245,11 +2275,14 @@ class SqliteStore(_StoreLogic):
             return ledger, core
 
     def _listing(self, rel: str, limit: int | None = None):
-        """The entries of a directory of memory/, at most `limit` of them (MAX_MEMORY_ENTRIES unless given;
-        MemoryRuleError past that: the listing stops there, nothing more of it is read)."""
-        limit = MAX_MEMORY_ENTRIES if limit is None else limit
+        """The entries of a directory of memory/, at most `limit` of them beside a store's own files (`listed_places`;
+        MAX_MEMORY_ENTRIES unless given; MemoryRuleError past that: the listing stops there, nothing more of it is read)."""
+        return self._listed(rel, MAX_MEMORY_ENTRIES if limit is None else limit)[0]
+
+    def _listed(self, rel: str, limit: int) -> tuple[list, int]:
+        """`listed_places`, as a rule of the memory."""
         try:
-            return self.root.listdir(rel, limit=limit)
+            return listed_places(self.root, rel, limit)
         except BudgetSpent:
             raise MemoryRuleError(f"{rel} holds more than {limit} entries: it is not read") from None
 

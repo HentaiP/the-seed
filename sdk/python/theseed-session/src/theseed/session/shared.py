@@ -84,7 +84,7 @@ from theseed.memory.consolidation import dependents
 from theseed.memory.events import LINE_BREAKS, MAX_NUMBER
 from theseed.memory.events import MemoryRuleError
 from theseed.memory.stores import (MAX_LEDGER_BYTES, MAX_MEMORY_ENTRIES, MAX_RETURN_ENTRIES, WINDOWS_DEVICE_STEMS, ZONES_DIR,
-                                   _is_npc_id, _is_zone_id)
+                                   _is_npc_id, _is_zone_id, listed_places)
 from theseed.world.pack import main_cycle_lengths, public_npc_problems
 from theseed.world.state import (LAST_REPLY_CHARS, World, names_absent, people_of, player_layer_pairs, ref_scopes_of, speakable, world_key,
                                  world_layer_pairs)
@@ -1625,12 +1625,12 @@ def _source_listing(src: SaveRoot, rel: str, room: list[int]) -> list:
     """The entries of `rel` in a single-player save's memory, at most MAX_MEMORY_ENTRIES of them and MAX_RETURN_ENTRIES
     in all (`room`): SaveError past either, or when it cannot be listed."""
     try:
-        entries = src.listdir(rel, limit=MAX_MEMORY_ENTRIES)
+        entries, places = listed_places(src, rel, MAX_MEMORY_ENTRIES)
     except BudgetSpent:
         raise SaveError(f"{rel} holds more than {MAX_MEMORY_ENTRIES} entries: the save is not imported") from None
     except OSError as failure:
         raise SaveError(f"{rel} cannot be read ({failure.strerror or type(failure).__name__})") from None
-    room[0] -= len(entries)
+    room[0] -= places
     if room[0] < 0:
         raise SaveError(f"the memory holds more than {MAX_RETURN_ENTRIES} entries in all: the save is not imported")
     return entries

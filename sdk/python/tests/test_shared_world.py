@@ -2138,6 +2138,9 @@ class ImportReviewTests(SharedCase):
             deep = deep / "d"
         deep.mkdir(parents=True)
         with mock.patch.object(shared_mod, "MAX_MEMORY_ENTRIES", 1):
+            for name in (".lock", ".return"):                  # a store's own files are no entries of it
+                (legacy / "memory" / name).write_bytes(b"" if name == ".lock" else b'{"behind":{},"unlisted":[],"reached":{}}\n')
+            SharedWorld.import_save(self.zones, legacy, self.base / "shared-full", player_id="alice", memory=False).close()
             (legacy / "memory" / "npc-other").mkdir()
             with self.assertRaises(SaveError):
                 SharedWorld.import_save(self.zones, legacy, self.base / "shared-many", player_id="alice", memory=False)
