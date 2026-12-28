@@ -58,6 +58,7 @@ class ServeTests(unittest.TestCase):
             threading.Thread(target=site.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
             self.addCleanup(site.server_close)
             self.addCleanup(site.shutdown)
+        self.there = there
         self.port, self.scenes = here.server_address[1], there.server_address[1]
         self.origin = f"http://127.0.0.1:{self.port}"
 
@@ -171,6 +172,20 @@ class ServeTests(unittest.TestCase):
         self.assertIn("from '/s/vendor/three/build/three.module.js'", code)
         self.assertIn("from '/s/vendor/three/examples/jsm/loaders/L.js'", code)
         self.assertIn("import('./three.js'); // from 'three-ish'", code)
+
+    def test_of_a_file_that_changes_only_the_last_is_kept(self):
+        """The site runs as long as somebody works on a scene, and each time it is saved it is another file."""
+        self.start(three=self.three, rewrite=True)
+        site, file = self.there.RequestHandlerClass.site, self.docs / "scene" / "more.js"
+        for n in range(40):
+            new = file.with_name("new")                         # (another file in its place, whatever the clock of the disk tells apart)
+            new.write_text(f"import 'three'; const a = {'9' * n};\n")
+            new.replace(file)
+            for packed in ({}, {"Accept_Encoding": "gzip"}):
+                self.assertEqual(self.call("GET", "/docs/scene/more.js", port=self.scenes, **packed)[0], 200)
+            self.assertIn(f"const a = {'9' * n};", self.call("GET", "/docs/scene/more.js", port=self.scenes)[2].decode())
+        self.assertEqual(sorted((path.name, packed) for path, packed in site.loaded), [("more.js", False), ("more.js", True)])
+        self.assertFalse(hasattr(serve.rewrite_imports, "cache_info") or hasattr(sys.modules["read_js"].program, "cache_info"))
 
     def test_a_program_with_the_line_ends_of_windows(self):
         self.start(three=self.three, rewrite=True)

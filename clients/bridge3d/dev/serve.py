@@ -55,7 +55,6 @@ import re
 import secrets
 import sys
 import threading
-from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -196,7 +195,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         packed = "gzip" in (self.headers.get("Accept-Encoding") or "") and found.suffix in TEXT
         try:
-            body = self.site.load(found, found.stat().st_mtime_ns, packed)
+            body = self.site.load(found, packed)
         except ValueError as failure:                           # a page or a program that could not be made ready
             self.answer(500, f"{found.name}: {failure}\n".encode())
             return
@@ -267,7 +266,7 @@ class Site:
         self.hosts: set[str] = set()                            # what this server is called (`listen_as`)
         self.origins: set[str] = set()
         self.written: dict = {}                                 # file → what is done to it before it is sent
-        self.load = lru_cache(maxsize=4096)(self._load)
+        self.loaded: dict = {}                                  # (file, packed) → which one of it, and what is sent
 
     def listen_as(self, port: int):
         self.hosts |= {f"{host}:{port}" for host in HOSTS}
@@ -292,7 +291,16 @@ class Site:
             return target if target.is_relative_to(root) and target.is_file() else None
         return None
 
-    def _load(self, file: Path, _mtime: int, packed: bool) -> bytes:
+    def load(self, file: Path, packed: bool) -> bytes:
+        """What is sent of a file. Kept until it is another one: of each file the last, however often it is changed."""
+        now = file.stat()
+        now = (now.st_mtime_ns, now.st_size, now.st_ino)
+        kept = self.loaded.get((file, packed))
+        if kept is None or kept[0] != now:
+            self.loaded[file, packed] = kept = (now, self._load(file, packed))
+        return kept[1]
+
+    def _load(self, file: Path, packed: bool) -> bytes:
         body = file.read_bytes()
         if file in self.written:
             body = self.written[file](body)
