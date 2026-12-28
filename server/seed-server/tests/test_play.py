@@ -502,7 +502,7 @@ class SignInTests(PlayCase):
             self.assertNotIn(token.encode(), everything)
         players = json.loads((self.base / "data" / "play" / "players.json").read_text(encoding="utf-8"))["players"]
         self.assertEqual(set(next(iter(players.values()))),
-                         {"discord_id", "display_name", "member", "next_check", "character", "actions_deleted_at",
+                         {"discord_id", "display_name", "member", "membership", "next_check", "character", "actions_deleted_at",
                           "created_at", "recheck_failures", "member_seen", "member_due"})
 
     def callback(self, query: str, cookie: str | None):

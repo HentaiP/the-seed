@@ -773,6 +773,57 @@ class OtherStepTests(StepCase):
             self.assertEqual(a.call("GET", "/play/v1/me")[0], 200 if n == 0 else 403)
         self.assertGreaterEqual(len(self.restarts(ended, look)), 3)
 
+    def test_a_membership_that_ended_is_so_in_both_files_after_a_start_and_one_begun_anew_is_not_ended_by_the_old(self):
+        self.start()
+        a = self.player("1001", "阿石")
+
+        def ended():
+            with self.service.lock:
+                self.service._mark_not_member(a.player_id, self.clock[0])
+
+        def look(n, last):
+            self.service.tick()
+            self.assertEqual((self.service.players[a.player_id]["member"], self.play_file("players.json")["players"][a.player_id]["member"]), (n == 0,) * 2)
+        self.restarts(ended, look)
+        for _ in range(2):                                 # they come back (in the very same moment, by this clock), twice
+            self.assertEqual(a.call("GET", "/play/v1/me")[0], 403)
+            again = self.login("1001")
+            self.restart()
+            self.assertTrue(self.service.players[a.player_id]["member"])
+            self.assertEqual((again.call("GET", "/play/v1/me")[0], a.call("GET", "/play/v1/me")[0]), (200, 403))       # the old one stays ended
+            ended()
+            self.restart()
+            self.assertFalse(self.service.players[a.player_id]["member"])
+
+    def test_who_signed_in_since_with_a_version_that_tells_no_memberships_apart_stays_a_member(self):
+        """(a step back and up again) That version let them in and left the name of the membership as it was."""
+        self.start()
+        old, new = self.player("1001", "阿石"), self.login("1001")
+        self.stopper()
+        held = self.play_file("sessions.json")
+        first = held["sessions"][play_module._hash(old.cookie)]
+        first.update(revoked="not_member", ended=self.play_file("players.json")["players"][old.player_id]["membership"])
+        self.write_play_file("sessions.json", held)
+        self.start()
+        self.assertEqual((new.call("GET", "/play/v1/me")[0], old.call("GET", "/play/v1/me")[0]), (200, 403))
+
+    def test_a_record_of_before_memberships_were_told_apart_is_read_the_same_way(self):
+        self.start()
+        a = self.player("1001", "阿石")
+        self.stopper()
+        held = self.play_file("players.json")
+        del held["players"][a.player_id]["membership"]
+        self.write_play_file("players.json", held)
+        self.start()
+        with mock.patch.object(self.service, "_save_players", side_effect=OSError(28, "full")), self.service.lock, self.assertRaises(OSError):
+            self.service._mark_not_member(a.player_id, self.clock[0])
+        with mock.patch.object(self.service.files, "write", side_effect=OSError(28, "full")):      # (killed: the stop writes nothing either)
+            self.stopper()
+        self.assertTrue(self.play_file("players.json")["players"][a.player_id]["member"])
+        self.start()
+        self.assertFalse(self.service.players[a.player_id]["member"])
+        self.assertEqual(self.login("1001").call("GET", "/play/v1/me")[0], 200)
+
     def test_a_membership_whose_record_could_not_be_written_is_written_by_the_periodic_work(self):
         for by in ("the periodic work", "the stop"):
             with self.subTest(by):

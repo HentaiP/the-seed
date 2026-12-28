@@ -1459,6 +1459,13 @@ class PlayService:
         for session in kept.values():
             if not self.players[session["player_id"]].get("member"):
                 session.setdefault("revoked", "not_member")
+        # ... or the sessions say so, and players.json has not heard of it: of the very membership it still names (`ended`), and
+        # nobody signed in since (a version that names none may have let them)
+        live = {session["player_id"] for session in kept.values() if not session.get("revoked")}
+        for pid in {s["player_id"] for s in kept.values() if "ended" in s and s["ended"] == self.players[s["player_id"]].get("membership")} - live:
+            if self.players[pid].get("member"):
+                self.players[pid]["member"], self.players_unsaved = False, True
+                self.log("the end of a player's membership was in the sessions record alone; the players record is made to say it")
         return kept
 
     def _read_player_file(self, rel: str, where: str, default: dict, valid=None) -> dict:
@@ -2314,8 +2321,9 @@ class PlayService:
             try:
                 with _as_it_was((self.players, pid), (self.by_discord, user_id)):
                     # (the sessions that ended with their membership stay what they are, though they are a member again: RFC-0004 §2.3)
-                    rec = self.players[pid] = {**self.players.get(pid, {
-                        "discord_id": user_id, "character": None, "actions_deleted_at": None, "created_at": now}),
+                    known = self.players.get(pid, {"discord_id": user_id, "character": None, "actions_deleted_at": None, "created_at": now})
+                    # (`membership`: this one, for the sessions that end with it to say which it was: `_read_sessions`)
+                    rec = self.players[pid] = {**known, **({} if known.get("member") else {"membership": secrets.token_hex(8)}),
                         "display_name": member.display_name, "member": True, "recheck_failures": 0, "member_seen": now}
                     self._member_answer_due(rec, now + self.cfg.member_recheck_seconds)
                     self.by_discord[user_id] = pid
@@ -2365,7 +2373,7 @@ class PlayService:
         self._member_answer_due(rec, now + self.cfg.member_recheck_seconds)
         for session in self.sessions.values():
             if session.get("player_id") == pid:
-                session["revoked"] = "not_member"
+                session["revoked"], session["ended"] = "not_member", rec.get("membership")
         self.lock.notify_all()                       # a stream of theirs ends, whatever the disk says
         try:
             self._save_sessions()
