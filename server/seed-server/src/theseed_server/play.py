@@ -792,6 +792,7 @@ class PlayService:
                 if self.cfg.rate_limits.enabled else None
             self.sessions: dict[str, dict] = self._read_sessions()
             self.sessions_unsaved = False               # the last write of them failed
+            self.players_unsaved = False                # ... of players.json
             self.sessions_written = 0.0                 # when the use of a session was last written (or tried)
             self.sessions_used = False                  # one was used since they were written last
             self.turns: dict[str, list[Turn]] = {}      # player -> turns by seq
@@ -1790,13 +1791,13 @@ class PlayService:
                     # not on the disk now is judged by the next start, so no turn is ended or given back by halves
                     self._write_ends()
                     self._write_message_ends()
-                    self._save_sessions_at_stop()
+                    self._save_at_stop()
                     self._shut = True
                     break
                 if held and time.monotonic() >= started + SAVE_WAIT_AT_CLOSE:
                     self._write_ends()
                     self._write_message_ends()
-                    self._save_sessions_at_stop()
+                    self._save_at_stop()
                     self.log("a turn's save, a player's change or the world's opening is still under way at the stop: "
                              "the world and the "
                              "data directory are held until the process ends")
@@ -1868,7 +1869,28 @@ class PlayService:
         return timer
 
     def _save_players(self) -> None:
+        """(holding the lock) Raises what the write raises. What is in memory then is so all the same, or was put back by who
+        changed it (`_as_it_was`): the periodic work writes it, whichever (`_save_players_again`)."""
+        self.players_unsaved = True
         self.files.write("players.json", {"players": self.players})
+        self.players_unsaved = False
+
+    def _save_players_again(self) -> None:
+        """players.json, when its last write failed: that a player is no member any more, say, is so whatever the disk said."""
+        with self.lock:
+            if self.players_unsaved:
+                self._save_players()
+                self.log("the players record was written after all")
+
+    def _save_at_stop(self) -> None:
+        """(holding the lock) What a write that failed left in memory alone, tried once more."""
+        self._save_sessions_at_stop()
+        if self.announcements_unsaved:
+            self._save_announcements()
+        try:
+            self._save_players_again()
+        except Exception as failure:              # noqa: BLE001 - the stop goes on
+            self.log(f"the players record could not be written at the stop: {type(failure).__name__}")
 
     # What is begun of a player and not done (UNFINISHED). A step may fail, the world may have to be opened again, the process
     # may end: the record says so from before the first step, and whoever comes next goes on with it (`_finish_unfinished`): the
@@ -2434,6 +2456,7 @@ class PlayService:
         self._job("sessions", self._expire_sessions, now)
         self._job("support", self._expire_support, now)
         self._job("unsaved sessions", self._save_sessions_again)
+        self._job("unsaved players", self._save_players_again)
         self._job("unwritten ends", self._retry_unwritten)
         self._job("unfinished", self._finish_unfinished)
         self._job("queues", self._start_waiting)

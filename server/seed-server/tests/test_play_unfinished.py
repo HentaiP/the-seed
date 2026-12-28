@@ -497,6 +497,29 @@ class OtherStepTests(StepCase):
             self.assertEqual(a.call("GET", "/play/v1/me")[0], 200 if n == 0 else 403)
         self.assertGreaterEqual(len(self.restarts(ended, look)), 3)
 
+    def test_a_membership_whose_record_could_not_be_written_is_written_by_the_periodic_work(self):
+        for by in ("the periodic work", "the stop"):
+            with self.subTest(by):
+                shutil.rmtree(self.data, True)
+                self.start()
+                a = self.player("1001", "阿石")
+                real = self.service.files.write
+
+                def full(rel, value, real=real):
+                    if rel == "players.json":
+                        raise OSError(28, "No space left on device")
+                    return real(rel, value)
+                with mock.patch.object(self.service.files, "write", full), self.service.lock, self.assertRaises(OSError):
+                    self.service._mark_not_member(a.player_id, self.clock[0])
+                self.assertTrue(self.play_file("players.json")["players"][a.player_id]["member"])
+                if by == "the periodic work":
+                    self.service.tick()
+                    self.assertFalse(self.play_file("players.json")["players"][a.player_id]["member"])
+                    with mock.patch.object(self.service.files, "write", side_effect=AssertionError("written again though it is there")):
+                        self.service._save_players_again()
+                self.stopper()
+                self.assertFalse(self.play_file("players.json")["players"][a.player_id]["member"])
+
     def test_a_consent_withdrawn(self):
         """The log comes first, so a rollback never brings back one that was withdrawn; until the record says so too the player
         was told of nothing, and sends it again."""
