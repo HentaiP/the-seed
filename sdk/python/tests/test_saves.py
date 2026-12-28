@@ -262,6 +262,85 @@ class ListingTests(unittest.TestCase):
                     root.rmdir("below") if root.backend != "windows" else os.rmdir(Path(folder) / "below")
 
 
+class HeldWhileClosedTests(unittest.TestCase):
+    """A root that is closed holds nothing, and reaches nothing by its path, whatever was under way."""
+
+    def setUp(self):
+        self.folder = Path(os.path.realpath(tempfile.mkdtemp()))
+        self.addCleanup(shutil.rmtree, self.folder, True)
+        self.root = SaveRoot.open(self.folder / "save", create=True)
+        self.addCleanup(self.root.close)
+
+    def test_a_lock_that_is_given_while_the_root_is_closed_is_let_go_of(self):
+        real, closing = SAVES._try_lock, []
+
+        def given(fd):
+            said = real(fd)
+            if not closing:
+                closing.append(threading.Thread(target=self.root.close, daemon=True))
+                closing[0].start(), closing[0].join(20)
+                self.assertFalse(closing[0].is_alive())             # it waits for no lock that is waited for
+            return said
+        with mock.patch.object(SAVES, "_try_lock", given), self.assertRaisesRegex(ValueError, "closed root"):
+            self.root.hold_lock("a.lock")
+        with SaveRoot.open(self.folder / "save") as other:
+            other.hold_lock("a.lock", timeout=0)
+        self.assertFalse(self.root.holds_lock("a.lock"))
+
+    def test_two_threads_that_ask_for_one_lock_both_have_it(self):
+        real, second, said = SAVES._try_lock, [], []
+
+        def given(fd):
+            if not second:                                         # the other asks while this one is being given it
+                second.append(threading.Thread(target=lambda: said.append(self.root.hold_lock("a.lock", timeout=20)), daemon=True))
+                second[0].start()
+            return real(fd)
+        with mock.patch.object(SAVES, "_try_lock", given):
+            self.root.hold_lock("a.lock")
+            second[0].join(20)
+        self.assertEqual((said, self.root.holds_lock("a.lock")), ([None], True))
+        self.root.release_lock("a.lock")
+        with SaveRoot.open(self.folder / "save") as other:
+            other.hold_lock("a.lock", timeout=0)
+
+    def test_what_is_under_way_when_the_root_is_closed_does_not_go_on_by_its_path(self):
+        """Closed right after each time an operation asked whether it is open: it fails, or was done already, and nothing is read or
+        written by the path."""
+        self.root.write_atomic("x", b"old")
+        live = SaveRoot._live
+        operations = {"write_atomic": ("x", b"new"), "append": ("x", b"new"), "publish": ("y", b"new"), "remove": ("x",), "mkdir": ("d",),
+                      "makedirs": ("d",), "listdir": (".",), "look": ("x",)}
+        for operation, arguments in {**operations, "read_bytes": ("x",)}.items():
+            for at in range(20):
+                with self.subTest(operation, at=at):
+                    root, left = SaveRoot.open(self.folder / "save"), [at]
+                    self.addCleanup(root.close)
+
+                    def open_until_now(this):
+                        live(this)
+                        if this is root:
+                            left[0] -= 1
+                            if left[0] == -1:
+                                root.close()
+                    by_path = mock.patch.object(os, "lstat", side_effect=AssertionError("by its path"))
+                    with mock.patch.object(SaveRoot, "_live", open_until_now), by_path:
+                        try:
+                            getattr(root, operation)(*arguments, **({"limit": 10} if operation == "read_bytes" else {}))
+                        except (ValueError, OSError):
+                            pass
+                        else:
+                            self.assertGreaterEqual(left[0], 0)
+                if left[0] >= 0:
+                    break
+                self.assertEqual({p.name: p.read_bytes() for p in (self.folder / "save").iterdir()}, {"x": b"old"})
+            for name in ("y", "d"):
+                if (self.folder / "save" / name).is_dir():
+                    (self.folder / "save" / name).rmdir()
+                elif (self.folder / "save" / name).exists():
+                    (self.folder / "save" / name).unlink()
+            (self.folder / "save" / "x").write_bytes(b"old")
+
+
 class LockTests(TempSave):
     def setUp(self):
         super().setUp()

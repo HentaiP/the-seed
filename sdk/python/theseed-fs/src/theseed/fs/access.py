@@ -297,7 +297,14 @@ def _live(root) -> None:
 
 
 def _pinned(root) -> bool:
-    return isinstance(root, PackRoot) and (root.fd is not None or root.handle is not None)
+    """Whether `root` holds its directory open. One that holds nothing was opened by path alone, or closed since it was asked:
+    ValueError then, for its path is no stand-in."""
+    if not isinstance(root, PackRoot):
+        return False
+    if root.fd is not None or root.handle is not None:
+        return True
+    root._live()
+    return False
 
 
 def _descriptors(root) -> bool:

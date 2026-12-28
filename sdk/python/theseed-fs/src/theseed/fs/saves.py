@@ -190,6 +190,8 @@ class SaveRoot(PackRoot):
         self._lockers: dict[str, int] = {}            # and the process that took it
         self._leases: dict[str, Lease] = {}           # lock file -> who may write what it guards (`take_lease`)
         self._giving = threading.Lock()
+        self._taking = threading.Lock()               # one thread at a time takes a lock to hold (`hold_lock`)
+        self._keeping = threading.RLock()             # held while it is said which are held, and while the root is closed
 
     @classmethod
     def open(cls, path, *, create: bool = False) -> "SaveRoot":
@@ -242,7 +244,9 @@ class SaveRoot(PackRoot):
         return _windows.walk(self.handle, parts, create=create, private=True)
 
     def _fallback_dirs(self, parts: tuple[str, ...], create: bool) -> Path:
-        """The path of the directory `parts` below the root, every component looked at with lstat (made when `create`)."""
+        """The path of the directory `parts` below the root, every component looked at with lstat (made when `create`). Of a root that
+        was opened by path alone: one that was closed since it was asked has no descriptor either, and is refused."""
+        self._live()
         here = self.path
         for part in parts:
             here = here / part
@@ -514,13 +518,28 @@ class SaveRoot(PackRoot):
         """Take the exclusive lock on the file `rel` (as `lock` makes, reaches and checks it) and hold it until this
         root is closed (or `release_lock(rel)`): another root that asks for it meanwhile waits at most its own
         timeout. (LeaseEnded in a process that was forked since: the lock is the parent's, and so is this root.) A root that already holds `rel` keeps it (the lock is not reentrant: a second `lock` of the same root would
-        wait for itself). Of the users of one root, `take_lease` says who may write."""
+        wait for itself; of two threads that ask at once the second finds what the first took). A root that is closed while the lock is
+        waited for holds none: it is let go of, and that is ValueError. Of the users of one root, `take_lease` says who may
+        write."""
         self._live()
         self._not_inherited(rel)
-        if rel not in self._held_locks:
-            context = self.lock(rel, timeout=timeout)
+        deadline = time.monotonic() + timeout
+        if not self._taking.acquire(timeout=max(0.0, timeout)):
+            raise TimeoutError(errno.ETIMEDOUT, f"the lock was not given within {timeout:g} seconds", rel)
+        try:
+            if rel in self._held_locks:
+                return
+            context = self.lock(rel, timeout=max(0.0, deadline - time.monotonic()))
             context.__enter__()
-            self._held_locks[rel], self._lockers[rel] = context, os.getpid()
+            try:
+                with self._keeping:
+                    self._live()                           # (closed since: nobody would let go of it any more)
+                    self._held_locks[rel], self._lockers[rel] = context, os.getpid()
+            except BaseException:
+                context.__exit__(None, None, None)
+                raise
+        finally:
+            self._taking.release()
 
     def _not_inherited(self, rel) -> None:
         """LeaseEnded when another process took the lock this root holds."""
@@ -600,8 +619,9 @@ class SaveRoot(PackRoot):
         self._unhold(rel)
 
     def _unhold(self, rel) -> None:
-        self._lockers.pop(rel, None)
-        context = self._held_locks.pop(rel, None)
+        with self._keeping:
+            self._lockers.pop(rel, None)
+            context = self._held_locks.pop(rel, None)
         if context is not None:
             context.__exit__(None, None, None)
 
@@ -616,13 +636,14 @@ class SaveRoot(PackRoot):
         for lease in self._leases.values():                # before any lock goes: nobody is inside a change by then
             lease.end(GIVEN_BACK, closed=True)
         self._leases.clear()
-        while self._held_locks:
-            _rel, context = self._held_locks.popitem()
-            try:
-                context.__exit__(None, None, None)
-            except Exception:
-                pass
-        super().close()
+        with self._keeping:
+            while self._held_locks:
+                _rel, context = self._held_locks.popitem()
+                try:
+                    context.__exit__(None, None, None)
+                except Exception:
+                    pass
+            super().close()
 
     def kind(self, rel) -> str | None:
         """`look`: of a save, what cannot be looked at is never taken for what is not there."""
