@@ -1306,6 +1306,10 @@ class _StoreLogic:
         come by then: ReturnNotKept when that cannot be done either, and then no turn may be played. A read-only store writes
         nothing: from then on it shows every NPC as it would be once brought back.
 
+        A known limit, of a store that is closed and is still being read: when whoever holds the save by then records the memory
+        of a turn, and that turn's save fails and is brought back here, a read that is under way meanwhile may show that turn's
+        memory. It is written nowhere, and the next read is right.
+
         `now_minute` is the clock of that save (its `elapsed_minutes`) and `zone_minutes` the minute of each of its zones
         (for the memories a zone owns): what the core impressions are rebuilt at (RFC-0002 §2.8). Without them, each
         NPC's are rebuilt at the newest minute it keeps."""
