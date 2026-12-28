@@ -1147,6 +1147,17 @@ class ProbeWorldTests(unittest.TestCase):
         self.assertEqual([n.id for n in S.speakable(world)], ["npc-mw-ferry-girl"])
         self.assertIn("mw_shallows_relit", world.flags)
 
+    def test_shared_requirements_admit_the_npc_without_becoming_local_flags(self):
+        required = ["zone-a/relic_found", "mw_shallows_relit"]
+        ferry = next(n for n in self.zone.npcs if n.id == "npc-mw-ferry-girl")
+        npc = replace(ferry, requires_flags=required)
+        world, forced = B.probe_world(self.zone, npc)
+        self.assertEqual(forced, required)
+        self.assertEqual(world.shared_flags, {"zone-a/relic_found"})
+        self.assertEqual(world.flags, {"mw_shallows_relit"})
+        self.assertEqual(S.speakable(world), [npc])
+        self.assertEqual([entry["名字"] for entry in S.npc_roster(world)], [npc.name])
+
     def test_phase_with_routine_entry(self):
         ferry = next(n for n in self.zone.npcs if n.id == "npc-mw-ferry-girl")
         world, _ = B.probe_world(self.zone, ferry)

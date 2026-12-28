@@ -283,8 +283,9 @@ def probe_world(zone: Zone, npc: Npc, seed: int = 0,
     world.minute = _routine_minute(world, npc)
     forced = []
     for flag in npc.requires_flags or []:
-        if flag not in world.flags:
-            world.flags.add(flag)
+        target = world.shared_flags if "/" in flag else world.flags
+        if flag not in target:
+            target.add(flag)
             forced.append(flag)
     world.npcs = [npc]      # forced single-NPC cast: nobody else can appear or speak
     return world, forced
