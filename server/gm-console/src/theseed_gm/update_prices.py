@@ -161,7 +161,8 @@ def update(data: dict, mapped: dict[str, str], today: str, get=fetch, *, since: 
         if given is None:
             wrong.append(f"{model}: {missing[ident]}")
             continue
-        if before is not None and before["id"] == ident and price_of(before["input"]) and not price_of(given["input"]):
+        if before is not None and before["id"] == ident and price_of(before["input"]) and not price_of(given["input"]) \
+                and model not in mapped:          # (whoever maps it was told so, and takes it)
             wrong.append(f"{model}: {ident} is suddenly free; the price is left as it was (point the model at it with "
                          "--map to take it)")
             continue

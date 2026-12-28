@@ -428,6 +428,20 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual((code, [p["input"] for p in self.kept() if p["model"] == "t"]), (1, [LOW["prompt"], "0.0000004"]))
         self.assertIn("d: models/vendor/decide/endpoints: IncompleteRead", err)
 
+    def test_a_model_that_is_suddenly_free_is_taken_when_it_is_mapped_as_the_message_says(self):
+        self.run_it(*self.MAPS)
+        self.answers["models"][0]["pricing"] = usd(input="0", output="0")
+        before = self.kept()
+        code, _, err = self.run_it(day="2026-12-23")
+        self.assertEqual((code, self.kept()), (1, before))
+        self.assertIn("--map", err)
+        self.assertEqual(self.run_it("e=vendor/embed", day="2026-12-24")[0], 1)               # another one mapped takes nothing for it
+        self.assertEqual(self.run_it("t=vendor/text", day="2026-12-24")[0], 0)
+        taken = self.kept()
+        self.assertEqual([(p["from"], p["input"]) for p in taken if p["model"] == "t"], [("2026-12-22", LOW["prompt"]), ("2026-12-24", "0")])
+        self.assertEqual(self.run_it(day="2026-12-25")[0], 0)                                 # and is one price from then on
+        self.assertEqual(self.kept(), taken)
+
 
     def test_a_model_mapped_late_gets_the_price_for_the_days_before(self):
         self.assertEqual(self.run_it("t=vendor/text", "--from", "2026-12-19")[0], 0)
