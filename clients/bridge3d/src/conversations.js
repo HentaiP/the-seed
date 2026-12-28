@@ -195,6 +195,7 @@ export function createConversations({ names = [], zone, keep = 40, kept = null, 
       held = held.filter((h) => h.id !== id);
       if (e.resumed) sent(id);
       else if (taking?.name === name && untouched(taking)) r.origins = taking.from.ids;     // sent again as it was given back
+      if (e.settled) return name;                              // only the record: another turn may be under way
       taking = null;
       waiting = { id, name, received: false };
       return name;

@@ -637,9 +637,9 @@ export function createBridge({
     e.placed = true;
   }
 
-  function start(e, times = { sent: now() }) {
-    Object.assign(e, { started: true, parts: [], times });
-    emit('turn-start', about(e));
+  function start(e, settled = false) {
+    Object.assign(e, { started: true, parts: [], times: { sent: now() } });
+    emit('turn-start', { ...about(e), settled });
   }
 
   function step(c, e, ev) {
@@ -844,7 +844,7 @@ export function createBridge({
     describe(e, turn.action);
     Object.assign(e, { resumed: true, voided: false, parts: [] });
     e.machine = turnReducer(initialTurnState(), { type: 'attach', turnId: turn.id });
-    if (!corrected) start(e);
+    if (!corrected) start(e, true);
     step(c, e, { type: 'snapshot', turn });
     settle(c, e, corrected);
   }
@@ -865,7 +865,8 @@ export function createBridge({
       m.open.delete(e.turnId);
       if (c.me) {
         const here = t.state?.location?.zone === c.me.location?.zone;
-        c.me = { ...withTurnState(c.me, t.state), active_turn: null, opening: here ? null : c.me.opening };
+        const active_turn = c.me.active_turn === e.turnId ? null : c.me.active_turn;
+        c.me = { ...withTurnState(c.me, t.state), active_turn, opening: here ? null : c.me.opening };
         if (here) suggest(c, t);
       }
       const { sent, accepted = null, firstPart = null, done } = e.times;

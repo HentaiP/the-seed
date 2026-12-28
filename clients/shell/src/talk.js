@@ -212,6 +212,7 @@ export function createTalk({ $, player, cast, think, say, hush, toast, signIn, s
     if (old?.textContent !== text) { const beat = p(text, 'wait'); beat.setAttribute('aria-hidden', 'true'); if (old) { old.after(beat); old.remove(); } else line.append(beat); }
   }
   let note = null;
+  let accepted = null;                                        // last submission taken by the server, not merely retried
   let noted = null;                                           // { id, text }: what `note` says of a turn that is awaited, also while nobody looks
   function remark(text) { if (note.textContent !== text) { note.textContent = text; drawBeat(); } }
   function waiting(mine) {
@@ -338,7 +339,7 @@ export function createTalk({ $, player, cast, think, say, hush, toast, signIn, s
   const ended = () => mineOut === null && waitedFor() !== name;
   /** Whether an answer can be read out now. Without a connection it can: it is here, and theirs. */
   const hears = () => [null, 'offline', 'connecting'].includes(player.need);
-  const lastSaid = (who) => { const l = book.lines(who).findLast((x) => x.type === 'said' || x.type === 'did'); return { name: who, mode: l?.type === 'did' ? 'act' : 'talk', text: l?.text ?? '' }; };
+  const lastSaid = (who) => { const l = book.lines(who).find((x) => x.key === `${book.waiting.id}:you`); return { name: who, mode: l?.type === 'did' ? 'act' : 'talk', text: l?.text ?? '' }; };
   function close() {
     if (name === null) return;
     const who = name;
@@ -382,9 +383,15 @@ export function createTalk({ $, player, cast, think, say, hush, toast, signIn, s
     changed();
   }
   const then = {
-    'turn-start': (e, who) => { if (who === null) return; if (cast.has(who)) thinks(who, e.submissionId); if (e.resumed) onward(); },
+    'turn-start'(e, who) {
+      if (e.settled) return;
+      if (e.resumed) { accepted = e.submissionId; cutOff.clear(); }  // taken up from the server, possibly already over
+      if (who === null) return;
+      if (cast.has(who)) thinks(who, e.submissionId);
+      if (e.resumed) onward();
+    },
     'turn-progress'(e, who) {
-      if (e.phase !== 'submitting') cutOff.clear();              // (the server took another one: the last is over)
+      if (e.phase !== 'submitting') { accepted = e.submissionId; cutOff.clear(); }              // (the server took another one: the last is over)
       if (thinker?.id !== e.submissionId && who !== name) return;
       queue = e.phase === 'queued' && e.position > 0 ? e.position : 0;
       drawBeat();
@@ -404,10 +411,11 @@ export function createTalk({ $, player, cast, think, say, hush, toast, signIn, s
     'turn-void'(e, who) {
       if (who === null) return;
       if (e.error?.code === 'cancelled') {
+        if (another(who, e) || (e.resumed && accepted !== null && accepted !== e.submissionId)) return;   // the next answer may already be on display
         const why = describeDelivery('void', e);
         if (e.began && name === who && phase === 'compose') { trouble = why; drawInput(); }             // (they write already)
         else if (e.began) cutOff.set(who, { why, at: now() });
-        if (name === who && !another(who, e) && phase === 'wait') compose();
+        if (name === who && phase === 'wait') compose();
         return;
       }
       problem(who, describeDelivery('void', e), e);

@@ -286,6 +286,33 @@ test('an answer of nothing at all: that is said, and the talk goes on', async ()
   assert.match(text(p, 'foot'), /沒有回覆/);
 });
 
+test('a late answer goes into the record without interrupting the next question to the same person', async () => {
+  const p = await inside();
+  const { bridge, book } = p.shell;
+  const lost = p.api.rule('POST /turns', { after: 'network', hold: true });
+  p.api.rule('POST /turns', { before: 'network', times: 4 });
+  await say(p, '在嗎');
+  p.api.commit('t_1', '在。');
+  lost.release(); await pass(300);
+  assert.equal(bridge.remember().unsettled.length, 1);
+  await say(p, '門開著嗎？');
+  const waiting = book.waiting;
+  assert.ok(waiting);
+  const acts = thinking(p);
+  await bridge.connect(); await pass(160);
+  assert.ok(book.lines('守門人').some((l) => l.text === '在。'));
+  assert.deepEqual(book.waiting, waiting);
+  assert.equal(phase(p), 'wait');
+  assert.match(text(p, 'foot'), /取消/);
+  assert.deepEqual(thinking(p), acts);
+  await p.press('talk', '離開'); await meet(p);
+  assert.match(text(p, 'line'), /^你：「門開著嗎？」/);
+  assert.deepEqual(book.waiting, waiting);
+  await answer(p);
+  assert.equal(book.waiting, null);
+  assert.equal(phase(p), 'compose');
+});
+
 test('said not to count, and then it did, while the player still stands there: the answer is read, unless they write something else', async () => {
   for (const other of [false, true]) {
     const p = await inside({ player: { bridge: { recheckDelays: [1e6] } } });
@@ -400,6 +427,59 @@ test('cancelled while they were signed out: back again, it is said there too, al
     assert.equal(phase(p), 'compose'); assert.equal(text(p, 'foot'), t('void.cancelled.began'), String(slow));
     p.shell.dispose();
   }
+});
+
+async function lateCancellation() {
+  const p = await inside({ scenes: HERE, talk: { letterMs: 1e6 } });
+  await say(p, '甲'); await began(p, 't_1');
+  p.api.signOut(); p.shell.bridge.connect(); await pass(160);
+  p.api.void('t_1', 'cancelled');
+  const old = p.api.rule(/^GET \/turns(\/t_1)?(\?|$)/, { hold: true, times: 9 });
+  p.api.signIn('p_a'); p.shell.bridge.connect(); await pass(200);
+  return { p, old };
+}
+
+test('a turn taken up without progress can still report its cancellation', async () => {
+  const p = await inside();
+  await say(p, '甲'); await answer(p);
+  const { book, talk } = p.shell;
+  const e = { submissionId: 'other', resumed: true, npc: '守門人', kind: 'talk', words: '乙', zone: p.api.turn('t_1').zone };
+  talk.turn('turn-start', e, book.event('turn-start', e));
+  assert.equal(phase(p), 'wait');
+  const end = { ...e, began: true, error: { code: 'cancelled' } };
+  talk.turn('turn-void', end, book.event('turn-void', end));
+  assert.equal(phase(p), 'compose');
+  assert.equal(text(p, 'foot'), t('void.cancelled.began'));
+  p.shell.dispose();
+});
+
+test('a cancellation delivered after the next send was refused is still said', async () => {
+  const { p, old } = await lateCancellation();
+  p.api.rule('POST /turns', { before: LAST_TURN, times: 5 });
+  await say(p, '乙'); await pass(200);
+  assert.equal(phase(p), 'compose');
+  assert.equal(p.api.turnsOf('p_a').length, 1);
+  old.release(); await pass(160);
+  assert.equal(text(p, 'foot'), t('void.cancelled.began'));
+  p.shell.dispose();
+});
+
+for (const committed of [false, true]) test(`a cancellation delivered during another answer leaves no notice for it (committed: ${committed})`, async () => {
+  const { p, old } = await lateCancellation();
+  await say(p, '乙'); await began(p, 't_2');
+  p.api.streams.at(-1).send(1003, 'narration', { segment: 0, text: '乙的回答。' }); await pass();
+  if (committed) { p.api.commit('t_2', '乙的回答。'); p.api.streams.at(-1).now(); await pass(160); }
+  assert.equal(phase(p), committed ? 'read' : 'wait');
+  old.release(); await pass(160);
+  assert.equal(phase(p), committed ? 'read' : 'wait');
+  assert.equal(p.shell.talk.own().cutOff.has('守門人'), false);
+  if (committed) {
+    p.shell.talk.advance(); await pass();
+    assert.equal(phase(p), 'compose');
+    assert.match(text(p, 'line'), /乙的回答/);
+    assert.doesNotMatch(text(p, 'foot'), /取消/);
+  }
+  p.shell.dispose();
 });
 
 test('the answer to a cancellation comes when the next words are waited for: it says nothing about those', async () => {

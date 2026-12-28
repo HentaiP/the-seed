@@ -104,6 +104,28 @@ test('gave up sending but the server had it: a newer server says so, and it is t
   }
 });
 
+test('a correction leaves the active turn from /me to be taken up when its last send fails', async () => {
+  const w = page({ recheckDelays: [] });
+  await w.bridge.connect();
+  await w.bridge.act('走');
+  await settle();
+  w.api.void('t_1', 'server_restarted'); w.api.streams[0].now(); await settle();
+  w.api.rule('POST /turns', { after: 'network' });
+  w.api.rule('POST /turns', { before: 'network', times: 3 });
+  const last = w.api.rule('POST /turns', { before: 'network', hold: true });
+  const sending = w.bridge.act('看');
+  await settle(160);
+  assert.equal(last.held.length, 1);
+  w.api.commit('t_1');
+  w.bridge.on('turn-done', () => w.api.rule('GET /me', { hold: true }));    // before the refresh can restore active_turn
+  await w.bridge.connect(); await settle();
+  assert.equal(w.of('turn-done')[0].corrected, true);
+  last.release(); await assert.rejects(sending); await settle();
+  assert.equal(w.api.streams.at(-1).turnId, 't_2');
+  w.api.releaseAll();
+  w.bridge.close();
+});
+
 test('the server had it but cannot say so: it is not guessed; the same words again are the same request, and no second turn', async () => {
   const w = page(older());
   await w.bridge.connect();
