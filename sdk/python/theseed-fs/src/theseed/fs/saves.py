@@ -163,7 +163,8 @@ def _not_private(where: str, problem: str) -> NotPrivate:
 def _write_all(fd: int, data: bytes) -> None:
     view = memoryview(data)
     while view:
-        written = os.write(fd, view)
+        if (written := os.write(fd, view)) <= 0:
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
         view = view[written:]
 
 

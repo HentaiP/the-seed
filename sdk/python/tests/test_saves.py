@@ -98,6 +98,11 @@ class SaveRootTests(TempSave):
             self.assertEqual(mode(self.base / "memory" / "npc-a"), 0o700)
             self.assertEqual(mode(self.base / "memory" / "npc-a" / "core.md"), 0o600)
 
+    def test_a_disk_that_takes_nothing_is_a_failure_and_no_wait_without_end(self):
+        with mock.patch.object(SAVES.os, "write", side_effect=[2, 0]) as write, self.assertRaises(OSError) as caught:
+            SAVES._write_all(-1, b"after")
+        self.assertEqual((caught.exception.errno, write.call_count), (errno.ENOSPC, 2))
+
     def test_a_failed_write_leaves_the_old_file_and_no_temporary(self):
         save = self.opened(self.base, create=True)
         save.write_atomic("world.json", b"old")
