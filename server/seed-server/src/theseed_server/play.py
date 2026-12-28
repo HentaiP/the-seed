@@ -133,6 +133,7 @@ END_ID = UNKNOWN_ID + 1                 # `voided`, or the first narration segme
 CORRECTED_ID = END_ID + 1               # `corrected`: a turn recorded voided that the world had committed
 END_RETRY_SECONDS = 1.0                 # how often a turn's end that could not be written is written again
 REOPEN_RETRY_SECONDS = 5                # how often a world that could not be opened again is tried again
+UNFINISHED_RETRY_SECONDS = 5            # how often what is begun of a player and could not be finished is tried again
 SAVE_WAIT_AT_CLOSE = 120.0              # how long a stop waits for a save under way (the world is never closed under one)
 COMMIT_UNKNOWN = ("commit_unknown", "提交狀態未知：伺服器正在重新讀取世界存檔，確認後會更新這個回合。")
 CORRECTED = ("corrected", "這個回合先前顯示為作廢，伺服器確認世界已經寫入，現在改為已提交。")
@@ -567,6 +568,17 @@ def _whole(value, least: int) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= least
 
 
+#: What is done to a player in several steps, each a write of another file, and is to be done whole wherever it stops
+#: (RFC-0004 §2.5): a character made, a deletion, a reset. Their record in players.json says which was begun and when
+#: (`unfinished`) from before the first step until the write of the last (`PlayService._begin_work`, `_end_work`).
+UNFINISHED = ("create", "delete", "reset")
+
+
+def _unfinished_ok(value) -> bool:
+    """A player record's `unfinished`: absent (nothing is), or what was begun -> when."""
+    return value is None or isinstance(value, dict) and all(kind in UNFINISHED and _moment(at) for kind, at in value.items())
+
+
 #: what one committed turn adds to the planner's history at most (an action and its plan)
 PLANNER_TURN = 2
 
@@ -833,6 +845,8 @@ class PlayService:
         self.busy: set[str] = set()
         self.deleting: set[str] = set()             # players whose data a deletion is removing: no new turn or message
         self.trimming: set[str] = set()             # players whose layer a retention sweep is writing
+        self._unfinished_after = 0.0                # when what could not be finished of a player is tried again, and what was
+        self._unfinished_said: dict[str, str] = {}  # said of it last (`_finish_unfinished`)
         self.expiring = False                       # a retention sweep is removing old backups of the NPC memory
         # records
         self.by_discord, self.discord_twice = self._discord_ids()
@@ -903,6 +917,7 @@ class PlayService:
         elif self.cfg.erasure_log is None:
             self.log("play.erasure_log is not set: a manual rollback could not do again the deletions and resets made "
                      "after its backup (RFC-0004 §2.5)")
+        self._finish_unfinished()                   # what the process that ended was in the middle of, before anybody is back
         self._next_generation()
         from .play_admin import Inbox
         self.inbox = Inbox(self.root)
@@ -1340,7 +1355,7 @@ class PlayService:
                      and isinstance(rec["character"].get("name"), str))
                 and (rec.get("visited") is None or isinstance(rec["visited"], list)
                      and all(isinstance(z, str) for z in rec["visited"]))
-                and _consent_ok(rec.get("consent"))
+                and _consent_ok(rec.get("consent")) and _unfinished_ok(rec.get("unfinished"))
                 for pid, rec in players.items()):
             # every player's record (and their character) hangs on it: one line, and no start, never a traceback
             raise StoreError(f"<data>/{PLAY_DIR}/players.json is not the play API's record")
@@ -1855,6 +1870,82 @@ class PlayService:
     def _save_players(self) -> None:
         self.files.write("players.json", {"players": self.players})
 
+    # What is begun of a player and not done (UNFINISHED). A step may fail, the world may have to be opened again, the process
+    # may end: the record says so from before the first step, and whoever comes next goes on with it (`_finish_unfinished`): the
+    # start, the reopen, the periodic work, or the same thing asked for again. Each step does nothing more when done twice.
+
+    def _begun(self, pid: str, kind: str) -> float | None:
+        """(holding the lock) When this was begun of the player, None when it is not under way."""
+        return ((self.players.get(pid) or {}).get("unfinished") or {}).get(kind)
+
+    def _begin_work(self, pid: str, kind: str, **changes) -> None:
+        """(holding the lock) Say in the player's record, in one write with `changes`, that this is begun; nothing when it says
+        so already (it is gone on with, as of when it was begun). Raises what the write raises: then nothing was."""
+        if self._begun(pid, kind) is None:
+            rec = self.players[pid]
+            with _as_it_was((self.players, pid)):
+                self.players[pid] = {**rec, **changes, "unfinished": {**(rec.get("unfinished") or {}),
+                                                                     kind: self._redoing or self.now()}}
+                self._save_players()
+
+    def _end_work(self, pid: str, *kinds: str, **changes) -> None:
+        """(holding the lock) The last step: `changes`, and that these are done, in one write."""
+        rec = {**self.players[pid], **changes}
+        left = {kind: at for kind, at in (rec.pop("unfinished", None) or {}).items() if kind not in kinds}
+        if left:
+            rec["unfinished"] = left
+        if rec != self.players[pid]:
+            with _as_it_was((self.players, pid)):
+                self.players[pid] = rec
+                self._save_players()
+
+    def _finish_unfinished(self, reopening: bool = False) -> None:
+        """Go on with what was begun of a player and is not done: at a start and once the world was opened again, before anybody
+        plays (`reopening`: `world_down` is still set), and by the periodic work, UNFINISHED_RETRY_SECONDS after one that
+        failed. What fails stays as it is noted, is said once, and is tried again. A player held for something else is
+        left for the next round. One the world has and whose record knows no character is a creation an earlier version could
+        not take back, when they never took a turn: nobody can play them, and their name is nobody's. (With a turn it may be
+        a file put back alone: that is left as it is, until they make a character.)"""
+        with self.lock:
+            never_made = {pid for pid, state in self.world.players.items() if state.commit is None and not state.removing
+                          and pid not in self.busy and pid in self.players and self.players[pid].get("character") is None}
+            waiting = sorted({pid for pid, rec in self.players.items() if rec.get("unfinished")} | never_made
+                             | {pid for pid in self.world.removing if pid in self.players})
+            if not waiting or time.monotonic() < self._unfinished_after and not reopening:
+                return
+        for pid in waiting:
+            with self.lock:
+                if self.closing or self.world_down is not None and not reopening:
+                    return
+                if pid in self.busy or pid in self.trimming or self._active(pid) is not None:
+                    continue
+                kinds = [kind for kind in UNFINISHED if self._begun(pid, kind) is not None] \
+                    or ["create" if pid in never_made else "reset"]
+                self.busy.add(pid)
+            what = " and ".join(kinds)
+            try:
+                if pid in never_made:
+                    with self.lock:
+                        self._begin_work(pid, "create")
+                if "delete" in kinds:
+                    self._delete(pid)
+                if kinds != ["delete"]:
+                    with self.names_lock:
+                        self._take_out(pid)
+            except Exception as failure:          # noqa: BLE001 - one line of its type; tried again
+                if isinstance(failure, WorldNeedsReopen):
+                    self._world_failed(failure)
+                cause = failure.__cause__ if isinstance(failure, PlayError) and failure.__cause__ is not None else failure
+                self._unfinished_after = time.monotonic() + UNFINISHED_RETRY_SECONDS
+                if self._unfinished_said.get(pid) != type(cause).__name__:
+                    self._unfinished_said[pid] = type(cause).__name__
+                    self.log(f"a player's {what} is not done yet: {type(cause).__name__} (tried again)")
+            else:
+                self._unfinished_said.pop(pid, None)
+                self.log(f"a player's {what} that was not finished is done")
+            finally:
+                self._let_go(pid)
+
     def _save_sessions(self) -> None:
         """(holding the lock) Raises what the write raises; the sessions as they are in memory are then written by the
         next one, the periodic work's at the latest (`_save_sessions_again`): one that ended does not come back."""
@@ -2344,6 +2435,7 @@ class PlayService:
         self._job("support", self._expire_support, now)
         self._job("unsaved sessions", self._save_sessions_again)
         self._job("unwritten ends", self._retry_unwritten)
+        self._job("unfinished", self._finish_unfinished)
         self._job("queues", self._start_waiting)
         self._job("clock", self.advance_clock, now)
         self._job("announcements", self._sync_announcements, True)
@@ -2630,51 +2722,68 @@ class PlayService:
                 if wait is not None:
                     raise PlayError(429, "rate_limited", "建立角色太頻繁，請稍後再試。", retry_after=wait)
             self._hold(pid)
-            left = self.players[pid].get("character")
+        character = {"name": name, "appearance": text, "created_at": now, "view": secrets.token_urlsafe(24)}
         try:
             try:
-                if pid in self.world.players:          # a player layer without a character: an old reset, or a creation
-                    self.world.remove_player(pid, records=self._forget_character)      # that could not be recorded; the
-                elif left is not None:                 # a character the world does not hold: its records go too
-                    try:
-                        self._forget_character(pid)
-                    except BaseException:
-                        with self.lock:                # sent again, all of it is done again
-                            self.players[pid]["character"] = left
-                        raise
-                self.world.add_player(pid, name, self.start_zone)                      # records first (RFC-0003 §2.7)
-            except WorldNeedsReopen as failure:
-                raise self._reopen_error(failure) from None
-            except PlayerRemoving:                     # a reset that stopped part way: it is done first, then this goes through
-                raise self._being_reset() from None
-            except PlayerFileUnknown:
-                raise self._layer_unknown() from None
-            except SharedWorldError:
-                raise PlayError(409, "name_taken", "這個名稱已經有人使用。") from None
-            except Exception as failure:          # noqa: BLE001 - no character: sent again, it is made
-                raise self._character_not_kept(failure) from None
-            character = {"name": name, "appearance": text, "created_at": now, "view": secrets.token_urlsafe(24)}
-            try:
+                with self.lock:                        # what is left of one before goes first: a reset or a creation that
+                    left = pid in self.world.players or pid in self.world.removing \
+                        or self.players[pid].get("character") is not None \
+                        or any(self._begun(pid, kind) is not None for kind in ("create", "reset"))
+                if left:                               # stopped, or a character the world does not hold (of a backup)
+                    self._take_out(pid)
                 with self.lock:
-                    rec = self.players[pid]
-                    before = rec.get("view")
-                    rec["character"], rec["view"] = character, character["view"]
-                    try:
-                        self._save_players()
-                    except BaseException:
-                        rec["character"], rec["view"] = None, before     # nobody may play one the next start would not know
-                        raise
+                    self._begin_work(pid, "create")
+                self.world.add_player(pid, name, self.start_zone)
+                with self.lock:                        # nobody plays one the next start would not know
+                    self._end_work(pid, "create", character=character, view=character["view"])
                     if self.limits_on:
                         self.characters.take(pid, now)
-                    made = {"character": self._character_object(character),
+                    return {"character": self._character_object(character),
                             **({} if session_hash is None else {"view": self._view_of(pid, session_hash)})}
-            except Exception as failure:          # noqa: BLE001
-                with contextlib.suppress(Exception):       # what stays is taken out by the next creation
-                    self.world.remove_player(pid)
+            except BaseException as failure:
+                self._undo_creation(pid)
+                if isinstance(failure, PlayError) or not isinstance(failure, Exception):
+                    raise
+                if isinstance(failure, WorldNeedsReopen):
+                    raise self._reopen_error(failure) from None
+                if isinstance(failure, PlayerRemoving):
+                    raise self._being_reset() from None
+                if isinstance(failure, PlayerFileUnknown):
+                    raise self._layer_unknown() from None
+                if type(failure) is SharedWorldError:       # (what it says of a name; its kinds say other things)
+                    raise PlayError(409, "name_taken", "這個名稱已經有人使用。") from None
                 raise self._character_not_kept(failure) from None
         finally:
             self._let_go(pid)
-        return made
+
+    def _undo_creation(self, pid: str) -> None:
+        """A creation that failed: what there is of it goes, so the name is anybody's. What cannot be done now is noted
+        (`_begun`), and done once the world was opened again, by the periodic work or by the next start."""
+        with self.lock:
+            if self._begun(pid, "create") is None:
+                return
+        try:
+            self._take_out(pid)
+        except WorldNeedsReopen as failure:
+            self._world_failed(failure)
+        except Exception as failure:              # noqa: BLE001 - as above
+            self.log(f"what is left of a character that was not made could not be taken out yet: {type(failure).__name__}")
+
+    def _take_out(self, pid: str) -> None:
+        """(holding `names_lock` and the player, `busy`) Whatever the world and the service hold of the player's character goes: a
+        reset, or a creation that was not done, which never was a character and is noted in no log. Raises what a step
+        raises; noted until all of it is done, so what is left is done by whoever comes next."""
+        with self.lock:
+            rec = self.players[pid]
+            if rec.get("character") is not None or self._begun(pid, "create") is None:
+                self._begin_work(pid, "reset", **({} if rec.get("character") is None else
+                                                  {"character": None, "view": secrets.token_urlsafe(24)}))
+        if pid in self.world.players or pid in self.world.removing:
+            self.world.remove_player(pid, records=self._forget_character)
+        else:
+            self._forget_character(pid)
+        with self.lock:
+            self._end_work(pid, "reset", "create")
 
     def _character_not_kept(self, failure: Exception) -> PlayError:
         self.log(f"a character could not be recorded: {type(failure).__name__}")
@@ -2685,33 +2794,33 @@ class PlayService:
         player file as being removed, then what the service keeps of the character goes (`_forget_character`), then the
         world lets go of their commit mark and their file, and they may create a character again. The mark comes first and
         the records before the world's, so wherever a stop comes the next start passes over the player in its rollback
-        check and does the rest (`SharedWorld.open`'s `finish_removal`); the command given again does it too. As a deletion
+        check and does the rest (`SharedWorld.open`'s `finish_removal`). Before all of that the player's record says that it
+        is begun, and that they have no character (`_take_out`): what is not done is gone on with (`_finish_unfinished`); the
+        command given again does it too. As a deletion
         does, it first takes no new turn of theirs and waits for the one in progress to end (`_stop_for`): a player who
         keeps sending turns cannot put it off. PlayError 500 `reset_incomplete` when a step could not be done. `still`: as
         `_stop_for` takes it."""
         self._stop_for(pid, "reset", still)
         with self.names_lock:
             try:
-                if pid in self.world.players or pid in self.world.removing:
-                    self.world.remove_player(pid, records=self._forget_character)
-                else:
-                    self._forget_character(pid)
+                self._take_out(pid)
             except PlayerBusy:
                 raise PlayError(409, "turn_in_progress", "這位玩家還有進行中的回合。") from None
-            except WorldNeedsReopen as failure:
-                raise self._reopen_error(failure) from None
-            except Exception as failure:          # noqa: BLE001 - never reported as done: the command is given again
+            except Exception as failure:          # noqa: BLE001 - never reported as done
+                if isinstance(failure, WorldNeedsReopen):
+                    self._world_failed(failure)
                 self.log(f"a reset stopped part way: {type(failure).__name__}")
-                raise PlayError(500, "reset_incomplete", f"重置沒有完成（{type(failure).__name__}），請處理後再執行一次 "
-                                                         "reset；重新啟動伺服器也會把它做完。") from None
+                raise PlayError(500, "reset_incomplete", f"重置沒有完成（{type(failure).__name__}）。伺服器會自己再試，也可以處理後"
+                                                         "再執行一次 reset；重新啟動伺服器也會把它做完。") from None
             finally:
                 self._let_go(pid)
 
     def _forget_character(self, pid: str) -> None:
         """What the service keeps of a character being reset goes, each step written before the next: their turn records
         (with them the `client_turn_id`s they were matched by, and what the start's rollback check compares with the
-        world), a turn record a start could not read included; the character in players.json; and the reset is noted in
-        the erasure log. Called by the world between marking the player's file and dropping their commit mark (it holds
+        world), a turn record a start could not read included; the character in players.json (gone already, but for a removal
+        an earlier version began); and the reset is noted in
+        the erasure log, unless it is of a creation that was not done. Called by the world between marking the player's file and dropping their commit mark (it holds
         its lock: the service lock is taken inside it, LOCK ORDER), by the command or by an open that finds the mark;
         done twice it changes nothing more. What their turns counted today stays counted (settled first, for a start would
         give back a count without a record). Raises what a write raises: the removal then waits for the next try, and what is
@@ -2729,7 +2838,9 @@ class PlayService:
                 with _as_it_was((rec, "character"), (rec, "view")):
                     rec["character"], rec["view"] = None, secrets.token_urlsafe(24)
                     self._save_players()
-        self._note_erasure(pid, "reset")
+            begun, never_was = self._begun(pid, "reset"), self._begun(pid, "create") is not None
+        if begun is not None or not never_was:
+            self._note_erasure(pid, "reset", begun)
 
     def _forget_turns(self, pid: str) -> int:
         """(holding the lock) Every turn record of the player goes; how many. All of them stay when that cannot be written."""
@@ -2742,14 +2853,16 @@ class PlayService:
             self.turn_index.pop(turn.id, None)
         return len(turns)
 
-    def _note_erasure(self, pid: str, kind: str) -> None:
+    def _note_erasure(self, pid: str, kind: str, begun: float | None = None) -> None:
         """Note a completed deletion (`delete`), character reset (`reset`) or a consent to data collection withdrawn
         (`withdraw`, RFC-0004 §2.18) in `play.erasure_log`, the record kept outside <data> and its backups (RFC-0004
         §2.5, §2.12): one JSON line of the player id, the kind and the time, appended and flushed to the disk (a file
         made here is the server user's alone). Nothing is noted without the setting. OSError when it cannot be
         written: the caller reports the work as not done, to be given again. The generation goes up first, in both
         places: once the line is there, every <data> of before it is told for an older one, wherever a stop comes. One
-        line at a time, whoever writes it (`erasure_lock`): what a failed write takes back is its own.
+        line at a time, whoever writes it (`erasure_lock`): what a failed write takes back is its own. The time is
+        that of now, when it is done: a backup made while it was under way may hold what went after that file was copied, and is
+        to have it done again. `begun`: when it was begun (`_begun`); a line since then says that the stop came right after it.
         What a rollback does again has its line already, with the time it was asked for (`_redoing`; `_reset_since`, for a
         reset the backup was in the middle of, which the open of the world finishes): one of today would have a newer
         backup, put back later, lose what the player did since."""
@@ -2758,6 +2871,10 @@ class PlayService:
         if self.cfg.erasure_log is not None:
             with self.erasure_lock:
                 self._raise_generation()
+                if begun is not None:
+                    with contextlib.suppress(StoreError):         # (a log somebody wrote in: the line is added)
+                        if any((whose, what) == (pid, kind) for _, whose, what, _ in self._erasures_since(parse_rfc3339(rfc3339(begun)))):
+                            return
                 self._append_erasure({"player_id": pid, "kind": kind, "at": rfc3339(self.now())})
 
     def _append_erasure(self, entry: dict) -> None:
@@ -2866,10 +2983,11 @@ class PlayService:
         for pid in sorted(self.world.removing):   # begun before the backup and noted nowhere: finished now, and noted as any
             with contextlib.suppress(PlayError):
                 self.reset_character(pid)
-        if self.world.removing:
-            raise StoreError("after the rollback, a reset the backup was in the middle of could not be finished (a player's file "
-                             f"below <data>/{PLAY_DIR}/world/players could not be removed): put it right and start with "
-                             "--after-restore again")
+        self._finish_unfinished()                 # (and what the backup's own records say was begun)
+        if self.world.removing or any(rec.get("unfinished") for rec in self.players.values()):
+            raise StoreError("after the rollback, a reset, a deletion or a character the backup was in the middle of could not be "
+                             f"finished (something of a player below <data>/{PLAY_DIR} could not be written or removed; the log says "
+                             "what went wrong): put it right and start with --after-restore again")
         self._reset_since = frozenset()
         step(f"<data>/{PLAY_DIR}/{RESTORED} could not be written", lambda: self.files.write(RESTORED, {"since": rfc3339(begun)}))
         step(f"all was done but <data>/{PLAY_DIR}/{RESTORE} could not be removed", lambda: self.files.remove(RESTORE))
@@ -2995,7 +3113,7 @@ class PlayService:
         (503), then whether there is a character (404), then what is told of it (`_told_layer`). It is looked up once: a
         reset takes it out under the world's lock alone."""
         state = self.world.players.get(pid)
-        if pid in self.world.removing or state is not None and state.removing:
+        if self._under_reset(pid):
             raise self._being_reset()
         if self.players[pid].get("character") is None or state is None:
             raise PlayError(404, "no_character", "你還沒有角色。")
@@ -3008,6 +3126,11 @@ class PlayService:
         if turn is not None and turn.ending is not None and not self._shut:
             self._write_end(turn)
         return self._untold(pid) is None
+
+    def _under_reset(self, pid: str) -> bool:
+        """(holding the lock) Whether a reset of the player's character is under way, or was begun and is not done."""
+        state = self.world.players.get(pid)
+        return self._begun(pid, "reset") is not None or pid in self.world.removing or state is not None and state.removing
 
     @staticmethod
     def _being_reset() -> PlayError:
@@ -3239,6 +3362,8 @@ class PlayService:
             if still is not None:
                 still()
             rec = self.players[pid]
+            if self._under_reset(pid):
+                raise self._being_reset()
             if rec.get("character") is None or pid not in self.world.players:
                 raise PlayError(409, "no_character", "請先建立角色。")
             if self.paused:
@@ -3521,9 +3646,9 @@ class PlayService:
 
     def _reopen(self) -> None:
         """Close the world and open it again from disk once no turn is running on it and nothing else writes in it
-        (`_changes_under_way`: a deletion half done would stay so, and a character that could not be recorded would be taken
-        out of a world that is closed); then every turn whose commit was
-        unknown is committed when the world holds its mark, voided `internal` otherwise. When it cannot be opened (the
+        (`_changes_under_way`); then every turn whose commit was
+        unknown is committed when the world holds its mark, voided `internal` otherwise, and what the old world refused to take
+        part in is done (`_finish_unfinished`), before anybody plays on. When it cannot be opened (the
         disk cannot be read yet) it is tried again REOPEN_RETRY_SECONDS later (the periodic work). What it waits for never
         waits for it: a command that holds a player and waits for a turn lets go once the world is down (`_stop_for`)."""
         deadline = time.monotonic() + self.cfg.turn_timeout_seconds + 5
@@ -3568,6 +3693,11 @@ class PlayService:
                     self._recover_commit(turn)
                 else:
                     self._void(turn, "internal")
+        self._finish_unfinished(reopening=True)
+        with self.lock:
+            if world.needs_reopen is not None:    # this one too, by now: the periodic work begins anew
+                self._reopen_after = time.monotonic() + REOPEN_RETRY_SECONDS
+                return
             self.world_down = None
             self.log("the shared world was opened again")
             self._schedule()
@@ -3673,6 +3803,8 @@ class PlayService:
                          and now - turn.rec["created_at"] < IDEMPOTENCY_SECONDS), None)
             if same is None and not plainly:
                 raise refused
+            if self._under_reset(pid):
+                raise self._being_reset()
             if self.players[pid].get("character") is None or pid not in self.world.players:
                 raise PlayError(409, "no_character", "請先建立角色。")
             if same is not None:
@@ -3686,12 +3818,10 @@ class PlayService:
             wait = self.voids.retry_after(pid, now)
             if wait is not None:
                 raise PlayError(429, "rate_limited", "最近作廢的回合太多，請稍後再送。", retry_after=wait)
-            if pid in self.busy or pid in self.deleting:
+            if pid in self.busy or self._being_deleted(pid):
                 raise PlayError(503, "server_busy", "正在處理你的另一個請求，請稍後再試。", retry_after=1)
             if not known:
                 raise self._layer_unknown()
-            if self.world.players[pid].removing:
-                raise self._being_reset()
             if "zone" in body and shown != self.world.players[pid].zone_id:
                 raise PlayError(409, "zone_changed", "你已經在另一個區域，行動沒有送出，請重新整理後再決定。")
             if self.paused:
@@ -4493,7 +4623,7 @@ class PlayService:
                         raise PlayError(409, "idempotency_conflict", "同一個 client_message_id 送了不同的內容。")
                     return 200, {"message": {"id": message["id"], "status": message["status"]}}, \
                         self._limit_headers(pid, "support", now)
-            if pid in self.deleting:              # RFC-0004 §2.12: none taken while their data is being deleted
+            if self._being_deleted(pid):          # RFC-0004 §2.12: none taken while their data is being deleted
                 raise PlayError(503, "server_busy", "正在處理你的另一個請求，請稍後再試。", retry_after=1)
             waiting = next((m for m in box["messages"] if m["status"] == "pending"), None)
             if waiting is not None:
@@ -4950,7 +5080,9 @@ class PlayService:
         for them
         (`SharedWorld.forget_player_memory`). What was committed to the world stays (their flags, the world's events,
         which never say who caused them). Returns what went. Anything that could not be written or removed is never
-        reported as done: `PlayError delete_incomplete` names the step, and the command may simply be given again.
+        reported as done: `PlayError delete_incomplete` names the step. It is gone on with (`_finish_unfinished`), for the
+        player's record says that it was begun; until it is done nothing new of theirs is taken, which would go with it. The
+        command may be given again too.
 
         In-flight work is stopped first (RFC-0004 §2.12): no new turn or support message of the player is taken
         (`deleting`), and the deletion waits for the player's turn in progress (queued or running, its NPC memory
@@ -4959,11 +5091,28 @@ class PlayService:
         writes only a pending message), then the rest is removed, and new work is taken again once it is done or reported
         incomplete. One that does not begin (`_stop_for`) changed nothing."""
         self._stop_for(pid, "delete-actions", still)
+        try:
+            return self._delete(pid)
+        finally:
+            with self.lock:
+                self.deleting.discard(pid)
+            self._let_go(pid)
+
+    def _being_deleted(self, pid: str) -> bool:
+        """(holding the lock) Whether a deletion of the player's data is under way, or was begun and is not done."""
+        return pid in self.deleting or self._begun(pid, "delete") is not None
+
+    def _delete(self, pid: str) -> dict:
+        """(holding the player, `busy`; no turn of theirs in progress) The steps of `delete_actions`, from the first whatever was
+        done of them before."""
         step = "correction"
         try:
             with self.lock:
                 if not self._all_told(pid):       # RFC-0004 §2.16: written first, or nothing is deleted (a try
                     raise StoreError("a correction is not written yet")       # left over would write it back)
+                step = "players"
+                self._begin_work(pid, "delete")
+                begun = self._begun(pid, "delete")
                 # from here on it is done. A message that waits ends first (a reply that comes later is dropped: `_reply`),
                 # with what it counted, before nothing of theirs is counted any more
                 step = "support"
@@ -4992,7 +5141,7 @@ class PlayService:
                     self.message_index.pop(message["id"], None)
                 step, rec = "players", self.players[pid]
                 with _as_it_was((rec, "actions_deleted_at")):
-                    rec["actions_deleted_at"] = self._redoing or self.now()
+                    rec["actions_deleted_at"] = begun
                     self._save_players()
                 step = "temporary files"          # a write that stopped may have left their words in one
                 self._sweep_temps_now()
@@ -5009,21 +5158,21 @@ class PlayService:
             if forget is not None:
                 forgotten = forget(pid)
             step = "erasure log"
-            self._note_erasure(pid, "delete")
-        except PlayerBusy:                        # held by the world meanwhile: what came before this step is gone
-            self.log(f"a deletion of a player's data stopped at {step}: PlayerBusy")
-            raise PlayError(500, "delete_incomplete", f"刪除沒有完成（{step}：這位玩家正被另一項處理佔用），"
-                                                      "請稍後再執行一次 delete-actions。") from None
-        except WorldNeedsReopen as failure:
-            raise self._reopen_error(failure) from None
-        except Exception as failure:              # noqa: BLE001 - never reported as done
-            self.log(f"a deletion of a player's data stopped at {step}: {type(failure).__name__}")
-            raise PlayError(500, "delete_incomplete", f"刪除沒有完成（{step}：{type(failure).__name__}），"
-                                                      "請處理後再執行一次 delete-actions。") from None
-        finally:
+            self._note_erasure(pid, "delete", begun)
+            step = "players"
             with self.lock:
-                self.deleting.discard(pid)
-            self._let_go(pid)
+                self._end_work(pid, "delete")
+        except Exception as failure:              # noqa: BLE001 - never reported as done
+            if isinstance(failure, WorldNeedsReopen):         # (once it was opened again the rest is done)
+                self._world_failed(failure)
+            why = {PlayerBusy: "這位玩家正被另一項處理佔用", WorldNeedsReopen: "世界正在重新開啟"}.get(type(failure), type(failure).__name__)
+            with self.lock:
+                goes_on = self._begun(pid, "delete") is not None
+                if goes_on and pid not in self._unfinished_said:
+                    self.log(f"a deletion of a player's data stopped at {step}: {type(failure).__name__}")
+            raise PlayError(500, "delete_incomplete", f"刪除沒有完成（{step}：{why}）" + (
+                "。伺服器會自己再試；一直沒有完成時，請處理後再執行一次 delete-actions。" if goes_on else
+                "，什麼都還沒有刪除，請處理後再執行一次 delete-actions。")) from failure
         return {"turns": gone_turns, "messages": gone_messages, "set_aside": set_aside, "memories": forgotten}
 
     def _stop_for(self, pid: str, command: str, still=None) -> None:

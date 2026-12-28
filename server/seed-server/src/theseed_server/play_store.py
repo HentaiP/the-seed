@@ -1,6 +1,7 @@
 """What the play API keeps below `<data>/play/` (RFC-0004 §3), and the optional rate limits (§2.8).
 
-    players.json         player id -> Discord user id, display name, membership, character (the id table); where a player
+    players.json         player id -> Discord user id, display name, membership, character (the id table), and what was
+                         begun of them and is not done (`unfinished`); where a player
                          is and has been is the shared world's (world/players/)
     sessions.json        SHA-256 of each session value -> player, created, last used (never the value itself)
     turns/<player>.json  that player's turn records (action, narration once, state once, the commit mark of a turn

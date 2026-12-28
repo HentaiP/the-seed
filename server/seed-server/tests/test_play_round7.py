@@ -195,7 +195,13 @@ class ReopenWaitsTests(PlayCase):
         self.start()
         a = self.login("1001")
         inside, go = self.held_in(self.service.world, "remove_player")        # it is in the world, and is to be taken out again
-        with mock.patch.object(self.service, "_save_players", side_effect=OSError(28, "No space left on device")):
+        real, world = self.service._save_players, self.service.world
+
+        def full():
+            if a.player_id in world.players:
+                raise OSError(28, "No space left on device")
+            real()
+        with mock.patch.object(self.service, "_save_players", full):
             box, thread = self.in_background(self.service.create_character, a.player_id, {"name": "阿石"})
             world = self.reopen_meets(inside, go, box, thread, lambda: self.service.busy)
         self.assertEqual(box["error"].code, "server_busy")

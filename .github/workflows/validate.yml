@@ -103,6 +103,7 @@ jobs:
           python server/seed-server/tests/test_play_round5.py
           python server/seed-server/tests/test_play_round6.py
           python server/seed-server/tests/test_play_round7.py
+          python server/seed-server/tests/test_play_unfinished.py
           python server/seed-server/tests/test_play_consent.py
           python server/seed-server/tests/test_play_align.py
           python server/seed-server/tests/test_play_world.py

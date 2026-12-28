@@ -409,7 +409,8 @@ class ResetTests(PlayCase):
                 self.stopper()
                 if left[0] >= 0:
                     break
-        self.assertEqual(nothing, 1)                                      # the write of the mark that never came
+        # the write that says it is begun never came; or it came and said that it had not, and was taken back by the stop
+        self.assertEqual(nothing, 2)
         self.assertGreater(finished, 8)
 
     def test_a_reset_that_could_not_be_done_is_done_by_the_command_given_again(self):

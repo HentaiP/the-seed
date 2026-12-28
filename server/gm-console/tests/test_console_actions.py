@@ -360,12 +360,12 @@ class ActionTests(ConsoleCase):
         self.do(f"{self.base_path}/revoke-sessions")
         self.assert_error(self.me(), 401, "unauthenticated")
 
-    def test_a_deletion_stopped_by_the_world_is_said_to_be_perhaps_half_done(self):
+    def test_a_deletion_stopped_by_the_world_is_said_to_be_half_done(self):
         self.play_turn(self.stone, "#look 看看")
         from theseed.session.shared import WorldNeedsReopen
         with unittest.mock.patch.object(self.service.world, "trim_history", side_effect=WorldNeedsReopen("x")):
-            answer = self.do(f"{self.base_path}/delete-actions", confirm="阿石", reason=REASON, until=("unknown",))
-        self.assertEqual(answer["code"], "maybe_half")
+            answer = self.do(f"{self.base_path}/delete-actions", confirm="阿石", reason=REASON, until=("incomplete",))
+        self.assertEqual(answer["code"], "delete_incomplete")
         self.assertEqual(self.get(self.base_path)["player"]["records"], 0)          # half of it was done indeed
 
     # -- what cannot be undone: done to the character that was shown, by the server that was there, soon, or not at all

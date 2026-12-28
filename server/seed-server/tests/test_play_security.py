@@ -927,7 +927,7 @@ class UnwrittenTests(SecurityCase):
             for _ in range(2):
                 self.assert_error(self.create(a, "晨星"), 503, "server_busy")
                 self.assertIsNone(self.service.players[a.player_id]["character"])
-                self.assertNotIn(a.player_id, self.service.world.players)
+                self.assertEqual(self.service.world.players[a.player_id].name, "阿石")       # nothing is begun that is not noted
         self.assert_error(a.call("GET", "/play/v1/me"), 404, "no_character")
         self.assertEqual(self.create(a, "晨星")[0], 201)
         self.assertEqual(a.call("GET", "/play/v1/turns")[3]["items"], [])       # none of the one before
@@ -1887,8 +1887,8 @@ class WithdrawalLogTests(SecurityCase):
                 view = a.call("GET", "/play/v1/session")[3]["session"]["view"]
                 real = self.service._note_erasure
 
-                def meanwhile(pid, kind):
-                    real(pid, kind)
+                def meanwhile(pid, kind, *begun):
+                    real(pid, kind, *begun)
                     if kind == "withdraw":
                         self.service.reset_character(pid)
                         if anew:

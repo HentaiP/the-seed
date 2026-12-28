@@ -521,11 +521,16 @@ class ViewWhenNoCharacterIsKept(ViewCase):
         self.start_all()
         a = self.login("1001")
         view, real = self.view(a), self.service._save_players
+
+        def full():                                  # from when the world has it
+            if a.player_id in self.service.world.players:
+                raise OSError("full")
+            real()
         for taken_out in (True, False):              # the layer made for it is taken out at once; or that fails too
             with self.subTest(taken_out):
                 gone = contextlib.nullcontext() if taken_out else unittest.mock.patch.object(
                     self.service.world, "_drop_player", side_effect=OSError("no"))
-                with unittest.mock.patch.object(self.service, "_save_players", side_effect=OSError("full")), gone:
+                with unittest.mock.patch.object(self.service, "_save_players", full), gone:
                     answer = self.ask(a, "POST", "/play/v1/character", {"name": "阿石"}, views=[view])
                 self.assertEqual((answer[0], json.loads(answer[2])["error"]["code"]), (503, "server_busy"))
                 self.assertEqual(self.view(a), view)

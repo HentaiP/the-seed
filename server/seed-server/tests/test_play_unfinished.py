@@ -1,0 +1,535 @@
+#!/usr/bin/env python3
+"""What the play API does in several steps, each a write of another file, stopped at every one of them: by the process ending
+there (a server is started on what the disk held at that moment), by a disk that takes no more, and by a world that must be
+opened again. Afterwards each is done whole or was never begun, and somebody knows which.
+
+    python server/seed-server/tests/test_play_unfinished.py
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+import unittest
+import uuid
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import test_play  # noqa: E402,F401 - its SignInTests by the module, so they are not collected again here
+from test_play import DAY, EchoSupport, header  # noqa: E402
+from test_play_release import ReleaseCase  # noqa: E402
+from test_play_round6 import wait_for  # noqa: E402
+from theseed.fs import SaveRoot  # noqa: E402
+from theseed.session import shared as shared_module  # noqa: E402
+from theseed_server import play as play_module, play_admin  # noqa: E402
+from theseed_server.play import PlayError  # noqa: E402
+from theseed_server.play_admin import DONE, INBOX, TAKEN  # noqa: E402
+from theseed_server.play_outside import Outside  # noqa: E402
+from theseed_server.settings import RateLimits  # noqa: E402
+
+SECRET = "祕密甲乙丙"
+
+
+class StepCase(ReleaseCase):
+    def setUp(self):
+        super().setUp()
+        self.support = EchoSupport()
+        self.play_overrides["rate_limits"] = RateLimits(enabled=True)
+
+    # ------------------------------------------------------------------ the process ends at a step
+
+    def every_moment(self, do) -> list[Path]:
+        """What the disk held right before each write, removal or renaming of `do`, and after the last: where a process may
+        have ended. (`<data>` and the erasure log's directory.)"""
+        moments: list[Path] = []
+
+        def keep():
+            place = self.base / "moments" / f"{len(moments):03d}"
+            shutil.copytree(self.data, place / "data", ignore=shutil.ignore_patterns("*.lock"))
+            shutil.copytree(self.log_path.parent, place / "outside")
+            moments.append(place)
+
+        def seen(owner, name):
+            real = getattr(owner, name)
+
+            def step(*args, **kw):
+                keep()
+                return real(*args, **kw)
+            return mock.patch.object(owner, name, step)
+        shutil.rmtree(self.base / "moments", True)
+        steps = [seen(SaveRoot, name) for name in ("write_atomic", "append", "remove", "publish")]
+        steps += [seen(play_module, "_write_whole"), seen(Outside, "replace")]
+        for step in steps:
+            step.start()
+        try:
+            do()
+        finally:
+            for step in steps:
+                step.stop()
+        keep()
+        return moments
+
+    def as_it_was_at(self, moment: Path) -> None:
+        self.stopper()
+        for kept, place in ((moment / "data", self.data), (moment / "outside", self.log_path.parent)):
+            shutil.rmtree(place)
+            shutil.copytree(kept, place)
+
+    def restarts(self, do, look) -> list:
+        """`do`, and then a server started on each moment of it and looked at: `look(n, last)`, the number of the moment and of
+        the last one, where `do` was done. What each look gave."""
+        moments, found = self.every_moment(do), []
+        for n, moment in enumerate(moments):
+            self.as_it_was_at(moment)
+            with self.subTest(stopped_before_write=n, of=len(moments) - 1):
+                self.start()
+                found.append(look(n, len(moments) - 1))
+        self.assertEqual(len(found), len(moments))
+        return found
+
+    # ------------------------------------------------------------------ the world must be opened again
+
+    def break_world(self) -> None:
+        """A write of world.json fails and cannot be read back: the SDK's own word is that the world must be opened again."""
+        save = self.service.world.save
+
+        def broken(*args, **kw):
+            raise OSError(5, "I/O error")
+        save.write_world = save.write_world_bytes = save.read_world = broken
+        with self.assertRaises(shared_module.CommitUnknown):
+            self.service.world.advance_clock(1)
+        self.assertIsNotNone(self.service.world.needs_reopen)
+
+    def opened_again(self, before) -> None:
+        self.service._world_failed(shared_module.WorldNeedsReopen("said by whoever meets it next"))
+        self.assertTrue(wait_for(lambda: self.service.world_down is None), self.log.getvalue())
+        self.assertIsNot(self.service.world, before)
+        self.assertIsNone(self.service.world.needs_reopen)
+
+    def broken_at_each_step(self, prepare, do, look) -> int:
+        """`do` with the world broken right before the service's first write of it, then its second...; `look` once the world was
+        opened again and nobody did anything about it."""
+        for n in range(1, 40):
+            if self.stopper is not None:
+                self.stopper()
+            shutil.rmtree(self.data, True)
+            shutil.rmtree(self.log_path.parent)
+            self.log_path.parent.mkdir()
+            self.start()
+            prepare()
+            root, count, world = self.service.root, [0], self.service.world
+            real = root.write_atomic
+
+            def write(rel, data, n=n, real=real, count=count):
+                count[0] += 1
+                if count[0] == n:
+                    self.break_world()
+                real(rel, data)
+            root.write_atomic = write
+            try:
+                found = do()
+            except PlayError as failure:
+                found = failure
+            finally:
+                root.write_atomic = real
+            if count[0] < n:
+                return n - 1
+            with self.subTest(world_broken_before_write=n):
+                self.opened_again(world)
+                look(found)
+        self.fail("it never came to an end")
+
+    # ------------------------------------------------------------------ what is there
+
+    def unfinished(self) -> dict:
+        self.assertEqual(self.service.players, self.play_file("players.json")["players"])
+        return {pid: rec["unfinished"] for pid, rec in self.service.players.items() if rec.get("unfinished")}
+
+    def holding(self, word: str) -> list[str]:
+        """The files of <data> that hold a word (written plainly or as JSON escapes it)."""
+        words = (word.encode("utf-8"), json.dumps(word)[1:-1].encode("ascii"))
+        return sorted(str(p.relative_to(self.data)) for p in self.data.rglob("*") if p.is_file() and any(w in p.read_bytes() for w in words))
+
+    def in_the_log(self, pid: str) -> list[str]:
+        lines = self.erasures()
+        self.assertEqual(len({json.dumps(line, sort_keys=True) for line in lines}), len(lines), "a line is there twice")
+        return [line["kind"] for line in lines if line["player_id"] == pid]
+
+    def talked(self) -> None:
+        """A player whose words are in a turn, in the world, in an NPC's memory and in a message to support."""
+        self.a = a = self.player("1001", "阿石")
+        self.model.scripts["#secret"] = (test_play.SCRIPTS["#secret"][0], dict(
+            test_play.SCRIPTS["#secret"][1], narration=f"你壓低聲音說：{SECRET}。船家點點頭。"))
+        self.assertEqual(self.play_turn(a, f"#secret {SECRET}")["status"], "committed")
+        body = self.message(a, f"我的{SECRET}在哪裡？")
+        self.read_until(a, f"/play/v1/support/messages/{body['message']['id']}", lambda got: got["message"]["status"] == "answered", "the message")
+        self.assertTrue(wait_for(lambda: not self.service.support_running))
+        self.assertTrue(any("memory" in name for name in self.holding(SECRET)), self.holding(SECRET))
+
+    def message(self, client, text: str) -> dict:
+        status, _, _, body = client.call("POST", "/play/v1/support/messages", {"client_message_id": str(uuid.uuid4()), "text": text})
+        self.assertEqual(status, 202, body)
+        return body
+
+    def create(self, client, name: str):
+        return client.call("POST", "/play/v1/character", {"name": name})
+
+
+# --------------------------------------------------------------------------- a deletion
+
+
+class DeletionStepTests(StepCase):
+    def deleted(self) -> None:
+        self.assertEqual(self.holding(SECRET), [])
+        self.assertEqual((self.unfinished(), self.in_the_log(self.a.player_id)), ({}, ["delete"]))
+        self.assertIsNotNone(self.service.players[self.a.player_id]["actions_deleted_at"])
+        self.assertEqual(self.a.call("GET", "/play/v1/me")[3]["me"]["character"]["name"], "阿石")          # the character stays
+        self.assertEqual(self.play_turn(self.a, "#look 看看")["status"], "committed")
+
+    def test_a_process_that_ends_anywhere_in_it_leaves_all_or_nothing_once_a_server_starts(self):
+        self.start()
+        self.talked()
+        whole, begun = self.holding(SECRET), []
+
+        def look(n, last):
+            if n == 0 or not begun and self.holding(SECRET) == whole:
+                self.assertEqual((self.holding(SECRET), self.unfinished(), self.in_the_log(self.a.player_id)), (whole, {}, []))
+                self.assertLessEqual(n, 1, "something was done before it was noted that it is to be")
+            else:
+                begun.append(n)
+                self.deleted()
+            return last
+        [last, *_] = self.restarts(lambda: self.service.delete_actions(self.a.player_id), look)
+        self.assertEqual(begun[-1], last)
+        self.assertGreater(len(begun), 8)
+
+    def test_a_world_that_must_be_opened_again_anywhere_in_it_does_not_leave_a_half(self):
+        def look(found):
+            if isinstance(found, PlayError):
+                self.assertEqual(found.code, "delete_incomplete")
+                self.assertRegex(found.message, "（[a-z ]+：")                    # (the step it stopped at)
+            self.deleted()
+        self.assertGreater(self.broken_at_each_step(self.talked, lambda: self.service.delete_actions(self.a.player_id), look), 5)
+
+    def test_while_it_is_not_done_the_player_adds_nothing_and_the_periodic_work_goes_on_with_it(self):
+        """What came after it was asked for would go too, or stay in its place: nothing comes."""
+        self.start()
+        self.talked()
+        pid, service = self.a.player_id, self.service
+        with mock.patch.object(service.world, "forget_player_memory", side_effect=OSError(28, "full")):
+            with self.assertRaises(PlayError) as caught:
+                service.delete_actions(pid)
+            self.assertIn("memory", caught.exception.message)
+            for _ in range(2):
+                service._unfinished_after = 0
+                service.tick()
+            self.assertEqual(self.log.getvalue().count("a player's delete is not done yet: OSError"), 1)
+            for status, _, _, body in (self.act(self.a, "#look 看看"), self.a.call("POST", "/play/v1/support/messages", {
+                    "client_message_id": str(uuid.uuid4()), "text": "在嗎"})):
+                self.assertEqual((status, body["error"]["code"]), (503, "server_busy"))
+        self.assertEqual(set(self.unfinished()[pid]), {"delete"})
+        service.tick()                                                   # (not every second: the disk is given a moment)
+        self.assertEqual(set(self.unfinished()[pid]), {"delete"})
+        service._unfinished_after = 0
+        service.tick()
+        self.deleted()
+
+    def test_one_that_cannot_be_noted_is_not_begun(self):
+        self.start()
+        self.talked()
+        whole = self.holding(SECRET)
+        with mock.patch.object(self.service, "_save_players", side_effect=OSError(28, "full")), self.assertRaises(PlayError) as caught:
+            self.service.delete_actions(self.a.player_id)
+        self.assertEqual((caught.exception.code, self.holding(SECRET), self.unfinished()), ("delete_incomplete", whole, {}))
+        self.assertEqual(self.play_turn(self.a, "#look 看看")["status"], "committed")
+
+
+# --------------------------------------------------------------------------- a reset
+
+
+class ResetStepTests(StepCase):
+    def reset(self) -> None:
+        pid = self.a.player_id
+        self.assertEqual((self.unfinished(), self.in_the_log(pid)), ({}, ["reset"]))
+        self.assertEqual((self.service.players[pid]["character"], self.service.turns.get(pid)), (None, []))
+        self.assertFalse(pid in self.service.world.players or pid in self.service.world.removing)
+        self.assertEqual(self.create(self.player_b(), "阿石")[0], 201)                                      # the name is free
+
+    def player_b(self):
+        return self.login("1002")
+
+    def test_a_process_that_ends_anywhere_in_it_leaves_all_or_nothing_once_a_server_starts(self):
+        self.start()
+        self.talked()
+        begun = []
+
+        def look(n, last):
+            if not begun and self.service.players[self.a.player_id]["character"] is not None:
+                self.assertLessEqual(n, 1)
+                self.assertEqual((self.unfinished(), self.in_the_log(self.a.player_id)), ({}, []))
+                self.assertEqual(self.play_turn(self.a, "#look 看看")["status"], "committed")
+            else:
+                begun.append(n)
+                self.reset()
+            return last
+        [last, *_] = self.restarts(lambda: self.service.reset_character(self.a.player_id), look)
+        self.assertEqual(begun[-1], last)
+        self.assertGreater(len(begun), 6)
+
+    def test_a_world_that_must_be_opened_again_anywhere_in_it_does_not_leave_a_half(self):
+        def look(found):
+            if isinstance(found, PlayError):
+                self.assertEqual(found.code, "reset_incomplete")
+            self.reset()
+        self.assertGreater(self.broken_at_each_step(self.talked, lambda: self.service.reset_character(self.a.player_id), look), 3)
+
+    def test_a_character_made_anew_notes_the_reset_of_the_one_before_wherever_it_stops(self):
+        """A character the world does not hold (as a backup leaves it) goes when another is made: that is a reset, and an older
+        backup put back later is to have it done again, though the server ended between the two files."""
+        self.start()
+        a = self.player("1001", "阿石")
+        self.stopper()
+        (self.data / "play" / "world" / "players" / f"{a.player_id}.json").unlink()
+        self.start()
+
+        def look(n, last):
+            held, ended = self.character(a.player_id), self.in_the_log(a.player_id)
+            self.assertIn((held, ended), (("阿石", []), (None, ["reset"]), ("新石", ["reset"])))
+            if held != "新石":
+                self.assertEqual(self.create(a, "新石")[0], 201)
+            self.assertEqual((self.in_the_log(a.player_id), self.unfinished()), (["reset"], {}))
+            self.assertEqual(self.play_turn(a, "#look 看看")["status"], "committed")
+            return held is None
+        self.assertGreater(sum(self.restarts(lambda: self.assertEqual(self.create(a, "新石")[0], 201), look)), 3)
+
+    def test_a_log_that_takes_nothing_and_a_restart_between_two_tries_lose_no_line(self):
+        """(as the review found it)"""
+        self.start()
+        a = self.player("1001", "阿石")
+        self.stopper()
+        (self.data / "play" / "world" / "players" / f"{a.player_id}.json").unlink()
+        self.start()
+        with mock.patch.object(self.service, "_append_erasure", side_effect=OSError(28, "full")):
+            self.assertEqual(self.create(a, "新石")[0], 503)
+        self.assertEqual(set(self.unfinished()[a.player_id]), {"reset"})
+        self.later()
+        self.restart()
+        self.assertEqual([(e["kind"], e["at"]) for e in self.erasures()], [("reset", play_module.rfc3339(self.clock[0]))])   # when it was done
+        self.assertEqual(self.create(a, "新石")[0], 201)
+        self.assertEqual(len(self.erasures()), 1)
+
+
+    def test_a_backup_copied_while_a_deletion_was_under_way_has_it_done_again(self):
+        """Its copy of the player's words is of before they went, and its copy of players.json of after: nothing in it says that
+        anything was begun. The line of the log does, for its time is when it was done."""
+        self.start()
+        self.talked()
+        self.later()
+        real, copied, service = self.service._note_erasure, self.base / "copied", self.service
+
+        def copy_the_rest(*args):
+            self.later()
+            return real(*args)
+        since = self.clock[0]                              # the backup begins, and the world is copied first
+        shutil.copytree(self.data, copied, ignore=shutil.ignore_patterns("*.lock"))
+        with mock.patch.object(service, "_note_erasure", copy_the_rest):
+            service.delete_actions(self.a.player_id)
+        shutil.copy(self.data / "play" / "players.json", copied / "play" / "players.json")
+        self.stopper()
+        shutil.rmtree(self.data)
+        shutil.copytree(copied, self.data)
+        self.assertTrue(self.holding(SECRET))
+        self.assertIn("1 deletion(s)", self.after_restore(since))
+        self.assertEqual(self.holding(SECRET), [])
+
+
+# --------------------------------------------------------------------------- a character made
+
+
+class CreationStepTests(StepCase):
+    def none_or_whole(self, a, b) -> str | None:
+        """The character is there and plays, or there is none and its name is anybody's."""
+        name = self.character(a.player_id)
+        self.assertEqual((self.unfinished(), self.in_the_log(a.player_id)), ({}, []))
+        self.assertEqual(a.player_id in self.service.world.players, name is not None)
+        if name is None:
+            self.assertEqual(self.create(b, "阿石")[0], 201)
+        else:
+            self.assertEqual(self.create(b, "阿石")[3]["error"]["code"], "name_taken")
+            self.assertEqual(self.play_turn(a, "#look 看看")["status"], "committed")
+        return name
+
+    def test_a_process_that_ends_anywhere_in_it_leaves_a_character_or_none(self):
+        self.start()
+        a, b = self.login("1001"), self.login("1002")
+        found = self.restarts(lambda: self.assertEqual(self.create(a, "阿石")[0], 201), lambda n, last: self.none_or_whole(a, b))
+        self.assertEqual((found[0], found[-1], found.count("阿石")), (None, "阿石", 1))
+        self.assertGreaterEqual(len(found), 4)
+
+    def test_a_world_that_must_be_opened_again_anywhere_in_it_leaves_a_character_or_none(self):
+        def prepare():
+            self.a, self.b = self.login("1001"), self.login("1002")
+
+        def do():
+            status, _, _, body = self.create(self.a, "阿石")
+            self.assertIn(status, (201, 503), body)
+            return status
+
+        def look(status):
+            self.assertEqual(self.none_or_whole(self.a, self.b) is not None, status == 201)
+        self.assertGreaterEqual(self.broken_at_each_step(prepare, do, look), 2)
+
+    def test_a_full_disk_and_a_world_that_must_be_opened_again_leave_nobodys_name_taken(self):
+        """(as the review found it) It is in the world, the record of it cannot be written, and by then the world takes nothing
+        any more: it cannot be taken out again either."""
+        self.start()
+        a, b = self.login("1001"), self.login("1002")
+        real, world = self.service._save_players, self.service.world
+
+        def full():
+            if a.player_id in world.players:
+                self.break_world()
+                raise OSError(28, "No space left on device")
+            real()
+        with mock.patch.object(self.service, "_save_players", full):
+            self.assertEqual(self.create(a, "阿石")[0], 503)
+        self.assertIn(a.player_id, world.players)
+        self.assertTrue(wait_for(lambda: self.service.world_down is None and self.service.world is not world), "nobody opened it again")
+        self.assertIsNone(self.none_or_whole(a, b))
+
+    def test_a_disk_that_stays_full_is_made_good_by_the_periodic_work(self):
+        self.start()
+        a, b = self.login("1001"), self.login("1002")
+        real, world = self.service._save_players, self.service.world
+
+        def full():
+            if a.player_id in world.players:
+                raise OSError(28, "No space left on device")
+            real()
+        with mock.patch.object(self.service, "_save_players", full), \
+                mock.patch.object(world, "remove_player", side_effect=OSError(28, "No space left on device")):
+            self.assertEqual(self.create(a, "阿石")[0], 503)
+        self.assertEqual((set(self.unfinished()[a.player_id]), a.player_id in world.players), ({"create"}, True))
+        self.service._unfinished_after = 0
+        self.service.tick()
+        self.assertIsNone(self.none_or_whole(a, b))
+
+    def test_one_an_earlier_version_left_in_the_world_goes_with_the_next_start_and_one_that_played_stays(self):
+        """That version noted nothing. Who took a turn is no creation that failed: a file may have been put back alone."""
+        self.start()
+        a, b, c = self.player("1001", "阿石"), self.player("1002", "小滿"), self.login("1003")
+        self.assertEqual(self.play_turn(b, "#look 看看")["status"], "committed")
+        self.stopper()
+        held = self.play_file("players.json")
+        for client in (a, b):
+            held["players"][client.player_id]["character"] = None
+        self.write_play_file("players.json", held)
+        self.start()
+        self.assertEqual((set(self.service.world.players), self.unfinished(), self.erasures()), ({b.player_id}, {}, []))
+        self.assertEqual(self.create(c, "小滿")[3]["error"]["code"], "name_taken")
+        self.assertEqual(self.create(c, "阿石")[0], 201)
+
+
+
+# --------------------------------------------------------------------------- the others that write more than one file
+
+
+class OtherStepTests(StepCase):
+    """Nothing notes that these are under way: what each step leaves is judged by the files themselves."""
+
+    def test_a_turn(self):
+        self.start()
+        a = self.player("1001", "阿石")
+        left = lambda: a.call("GET", "/play/v1/session")[3]["session"]["limits"]["turns_remaining_today"]  # noqa: E731
+        full, seen = left(), set()
+
+        def look(n, last):
+            turns = a.call("GET", "/play/v1/turns")[3]["items"]
+            status = turns[0]["status"] if turns else None
+            rung = "harbor_bell_rung" in self.service.world.committed_layer().world_flags["zone-a"]
+            self.assertEqual((rung, full - left()), (status == "committed", int(status == "committed")), status)
+            self.assertEqual(len(a.call("GET", "/play/v1/announcements")[3]["items"]), int(rung))
+            seen.add(status)
+            self.assertEqual(self.play_turn(a, "#look 看看")["status"], "committed")
+        self.restarts(lambda: self.play_turn(a, f"#bell {SECRET}"), look)
+        self.assertEqual(seen, {None, "voided", "committed"})
+
+    def test_a_message_to_support(self):
+        self.start()
+        a = self.player("1001", "阿石")
+        left = lambda: a.call("GET", "/play/v1/session")[3]["session"]["limits"]["support_remaining_today"]  # noqa: E731
+        full, seen = left(), set()
+
+        def ask():
+            self.message(a, "我在哪裡？")
+            self.assertTrue(wait_for(lambda: not self.service.support_running))
+
+        def look(n, last):
+            items = a.call("GET", "/play/v1/support/messages")[3]["items"]
+            status = items[0]["status"] if items else None
+            self.assertEqual(full - left(), int(status == "answered"), status)
+            seen.add(status)
+        self.restarts(ask, look)
+        self.assertEqual(seen, {None, "failed", "answered"})
+
+    def test_a_sign_in_and_the_end_of_a_membership(self):
+        self.start()
+        a = self.player("1001", "阿石")
+
+        def sign_in():
+            self.new = self.login("1002", "新人")
+
+        def look(n, last):
+            known = "1002" in self.service.by_discord
+            status = self.new.call("GET", "/play/v1/session")[0]
+            self.assertIn((known, status), ((False, 401), (True, 401), (True, 200)))
+            self.assertEqual(self.login("1002").call("GET", "/play/v1/session")[0], 200)
+        self.restarts(sign_in, look)
+
+        def ended():
+            with self.service.lock:
+                self.service._mark_not_member(a.player_id, self.clock[0])
+
+        def look(n, last):
+            self.assertEqual(a.call("GET", "/play/v1/me")[0], 200 if n == 0 else 403)
+        self.assertGreaterEqual(len(self.restarts(ended, look)), 3)
+
+    def test_a_consent_withdrawn(self):
+        """The log comes first, so a rollback never brings back one that was withdrawn; until the record says so too the player
+        was told of nothing, and sends it again."""
+        from theseed_server.settings import PlayConsent
+        self.play_overrides["consent"] = PlayConsent(enabled=True)
+        self.start()
+        a = self.player("1001", "阿石")
+        self.service.set_consent(a.player_id, {"collect": True})
+
+        def look(n, last):
+            state = a.call("GET", "/play/v1/me")[3]["me"]["consent"]["state"]
+            self.assertIn((state, "withdraw" in self.in_the_log(a.player_id)), (("granted", False), ("granted", True), ("declined", True)))
+            self.assertEqual(state == "declined", n == last)
+            self.service.set_consent(a.player_id, {"collect": False})
+            self.assertEqual(a.call("GET", "/play/v1/me")[3]["me"]["consent"]["state"], "declined")
+        self.restarts(lambda: self.service.set_consent(a.player_id, {"collect": False}), look)
+
+    def test_a_retention_sweep(self):
+        self.start(action_retention_days=30)
+        a = self.player("1001", "阿石")
+        self.play_turn(a, f"#look {SECRET}")
+        self.clock[0] += 31 * DAY
+        self.play_overrides["action_retention_days"] = 30
+
+        def look(n, last):
+            self.service.sweep_retention()                # (every start makes one, with its first round)
+            self.assertEqual([name for name in self.holding(SECRET) if "memory" not in name], [])
+            self.assertEqual(self.play_turn(self.login("1001"), "#look 看看")["status"], "committed")
+        self.restarts(self.service.sweep_retention, look)
+
+
+assert DAY and header
+
+
+if __name__ == "__main__":
+    unittest.main()
