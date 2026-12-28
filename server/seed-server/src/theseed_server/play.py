@@ -1921,18 +1921,27 @@ class PlayService:
                 self.players[pid] = rec
                 self._save_players()
 
+    def _owed(self, pid: str) -> list[str]:
+        """(holding the lock) What is to be gone on with of the player as things are now, [] when nothing is: what their record
+        says was begun; a removal the world alone knows of; or (`never made`) one the world has, who never took a turn, and whose
+        record knows no character: a creation an earlier version could not take back. Nobody can play them, and their name
+        is nobody's. (With a turn it may be a file put back alone: that is left as it is, until they make a character.)"""
+        if pid not in self.players:
+            return []
+        state = self.world.players.get(pid)
+        return [kind for kind in UNFINISHED if self._begun(pid, kind) is not None] \
+            or ["reset"] * (pid in self.world.removing) \
+            or ["never made"] * (state is not None and state.commit is None and not state.removing
+                                 and self.players[pid].get("character") is None)
+
     def _finish_unfinished(self, reopening: bool = False) -> None:
         """Go on with what was begun of a player and is not done: at a start and once the world was opened again, before anybody
         plays (`reopening`: `world_down` is still set), and by the periodic work, UNFINISHED_RETRY_SECONDS after one that
         failed. What fails stays as it is noted, is said once, and is tried again. A player held for something else is
-        left for the next round. One the world has and whose record knows no character is a creation an earlier version could
-        not take back, when they never took a turn: nobody can play them, and their name is nobody's. (With a turn it may be
-        a file put back alone: that is left as it is, until they make a character.)"""
+        left for the next round. What there is to do of one is asked when they are held, never before (`_owed`): while the round
+        was at another it may have been done, and they have gone on, with a character that is theirs."""
         with self.lock:
-            never_made = {pid for pid, state in self.world.players.items() if state.commit is None and not state.removing
-                          and pid not in self.busy and pid in self.players and self.players[pid].get("character") is None}
-            waiting = sorted({pid for pid, rec in self.players.items() if rec.get("unfinished")} | never_made
-                             | {pid for pid in self.world.removing if pid in self.players})
+            waiting = sorted(pid for pid in self.players if self._owed(pid))
             if not waiting or time.monotonic() < self._unfinished_after and not reopening:
                 return
         for pid in waiting:
@@ -1941,12 +1950,13 @@ class PlayService:
                     return
                 if pid in self.busy or pid in self.trimming or self._active(pid) is not None:
                     continue
-                kinds = [kind for kind in UNFINISHED if self._begun(pid, kind) is not None] \
-                    or ["create" if pid in never_made else "reset"]
+                kinds = self._owed(pid)
+                if not kinds:
+                    continue
                 self.busy.add(pid)
             what = " and ".join(kinds)
             try:
-                if pid in never_made:
+                if kinds == ["never made"]:
                     with self.lock:
                         self._begin_work(pid, "create")
                 if "delete" in kinds:

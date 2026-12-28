@@ -512,6 +512,74 @@ class CreationStepTests(StepCase):
             self.assertEqual(self.create(b, "小滿")[0], 201)
 
 
+# --------------------------------------------------------------------------- whose turn it is by then
+
+
+class TwoWaitTests(StepCase):
+    """The periodic work comes to one player after another. What it saw of the second when it began is not what is so when it
+    comes to them: they, or an operator, may have done it meanwhile, and gone on."""
+
+    def second_goes_on_while_the_first_is_done(self, prepare, meanwhile):
+        """Two players with `prepare(client)` left of them; while the round is at the first, `meanwhile(second)`. The second."""
+        self.start()
+        for user in ("1001", "1002"):
+            prepare(self.login(user))
+        clients = {client.player_id: client for client in (self.login("1001"), self.login("1002"))}
+        first, second = (clients[pid] for pid in sorted(clients))
+        service, seen = self.service, []
+        real = service._let_go
+
+        def let_go(pid):
+            real(pid)
+            if pid == first.player_id and not seen:
+                seen.append(pid)
+                meanwhile(second)
+        with mock.patch.object(service, "_let_go", let_go):
+            service._unfinished_after = 0
+            service._finish_unfinished()
+        self.assertEqual((seen, self.unfinished()), ([first.player_id], {}))
+        return second
+
+    def begun(self, kind: str, in_the_world: bool):
+        def prepare(client):
+            with self.service.lock:
+                self.service._begin_work(client.player_id, kind)
+            if in_the_world:
+                self.service.world.add_player(client.player_id, f"半個{client.user}", "zone-a")
+        return prepare
+
+    def test_a_character_made_since_stays(self):
+        def unnoted(client):                                  # (as an earlier version left it)
+            self.service.world.add_player(client.player_id, f"半個{client.user}", "zone-a")
+        for what, prepare in (("a creation", self.begun("create", True)), ("a reset", self.begun("reset", True)),
+                              ("a reset of one the world has not", self.begun("reset", False)), ("one nobody noted", unnoted)):
+            with self.subTest(what):
+                second = self.second_goes_on_while_the_first_is_done(prepare, lambda client: self.assertEqual(self.create(client, "晨星")[0], 201))
+                pid, noted = second.player_id, self.in_the_log(second.player_id)
+                self.assertEqual((self.character(pid), pid in self.service.world.players), ("晨星", True))
+                self.assertEqual(self.play_turn(second, "#look 看看")["status"], "committed")
+                self.service._unfinished_after = 0
+                self.service.tick()
+                self.assertEqual((self.character(pid), self.in_the_log(pid)), ("晨星", noted))
+                self.stopper()
+                shutil.rmtree(self.data)
+                shutil.rmtree(self.log_path.parent)
+                self.log_path.parent.mkdir()
+
+    def test_what_a_player_did_after_a_deletion_that_was_given_again_stays(self):
+        def prepare(client):
+            self.assertEqual(self.create(client, f"玩家{client.user}")[0], 201)
+            with self.service.lock:
+                self.service._begin_work(client.player_id, "delete")
+
+        def meanwhile(client):
+            self.service.delete_actions(client.player_id)
+            self.assertEqual(self.play_turn(client, "#look 刪除之後")["status"], "committed")
+        second = self.second_goes_on_while_the_first_is_done(prepare, meanwhile)
+        self.assertEqual([t["action"] for t in second.call("GET", "/play/v1/turns")[3]["items"]], ["#look 刪除之後"])
+        self.assertEqual(self.in_the_log(second.player_id), ["delete"])
+
+
 # --------------------------------------------------------------------------- the others that write more than one file
 
 
