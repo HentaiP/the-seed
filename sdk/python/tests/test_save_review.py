@@ -503,6 +503,34 @@ class LeftByARemovalTests(QuickLocks):
         self.assertEqual([turn.status for turn in turns], ["committed"])
         self.assertGreater(w.forget_player_memory("alice"), 0)
 
+    def test_what_is_said_of_a_player_is_of_one_moment(self):
+        """They are looked up under the very hold of the lock that what is said of them is read under: one who is gone as soon as it is
+        let go of is told of as they were, not as a KeyError, nor as somebody who never played a turn."""
+        for ask in ("unseen_events", "flags_for", "committed_mark"):
+            with self.subTest(ask):
+                self.setUp()
+                w = self.make_world(memory=False)
+                self.assertEqual(w.act("alice", "我點亮燈籠。", script(*LIT)).status, "committed")
+                before, lock = getattr(w, ask)("alice"), w._state_lock
+
+                class GoneOnceLetGoOf:
+                    deep = 0
+
+                    def __enter__(self):
+                        self.deep += 1
+                        return lock.__enter__()
+
+                    def __exit__(self, *exc):
+                        self.deep -= 1
+                        lock.__exit__(*exc)
+                        if not self.deep:
+                            w._state_lock = lock
+                            w.remove_player("alice")
+                w._state_lock = GoneOnceLetGoOf()
+                self.assertTrue(before)
+                self.assertEqual(getattr(w, ask)("alice"), before)
+                with self.assertRaises(UnknownPlayer):
+                    getattr(w, ask)("alice")
 
 
 # --------------------------------------------------------------------------- an import

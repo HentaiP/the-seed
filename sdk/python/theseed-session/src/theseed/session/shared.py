@@ -2808,8 +2808,8 @@ class SharedWorld:
         """The commit mark of the player's last committed turn (the one the world layer's `commits` names), or None
         before their first: a host that noted the mark `commit_check` was given tells by it whether a turn it did not
         see finish reached the world (after a stop, once the world is opened again)."""
-        self._require_player(player_id)
         with self._state_lock:
+            self._require_player(player_id)
             return self.layer.commits.get(player_id)
 
     def committed_layer(self) -> WorldLayer:
@@ -2881,18 +2881,16 @@ class SharedWorld:
 
     def unseen_events(self, player_id: str) -> list[dict]:
         """The world events the player has not read yet: the visible events past their cursor."""
-        self._require_player(player_id)
         audience = f"player:{player_id}"
         with self._state_lock:
-            cursor = self.players[player_id].cursor
+            cursor = self._require_player(player_id).cursor
             return [_public_event(e) for e in self.layer.events
                     if e["seq"] > cursor and audience_visible(e["audience"], audience)]
 
     def flags_for(self, player_id: str) -> set[str]:
         """The flags one player currently sees in their zone: its world-scope flags and their own personal flags."""
-        self._require_player(player_id)
         with self._state_lock:
-            state = self.players[player_id]
+            state = self._require_player(player_id)
             zid = state.zone_id
             return set(self.layer.world_flags.get(zid, ())) | set(state.personal_flags.get(zid, ()))
 
