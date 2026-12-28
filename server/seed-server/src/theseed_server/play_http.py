@@ -23,7 +23,6 @@ headers of its kind.
 from __future__ import annotations
 
 import hmac
-import ipaddress
 import json
 import re
 import time
@@ -31,7 +30,7 @@ import urllib.parse
 
 from theseed.core.text import json_nesting_exceeds
 
-from .play import LOGIN_ERRORS, OAUTH_COOKIE, OAUTH_SECONDS, SESSION_COOKIE, PlayError, PlayService
+from .play import LOGIN_ERRORS, OAUTH_COOKIE, OAUTH_SECONDS, SESSION_COOKIE, PlayError, PlayService, plain_address
 
 PREFIX = "/play/v1"
 JSON_TYPE = "application/json; charset=utf-8"
@@ -125,33 +124,19 @@ def cookie(name: str, value: str, max_age: int, same_site: str) -> str:
 
 def trusted_peer(peer: str, trusted: tuple[str, ...]) -> bool:
     """Whether `peer` is one of the `trusted` proxies (compared as addresses)."""
-    try:
-        address = ipaddress.ip_address(peer.strip())
-    except ValueError:
-        return False
-    for value in trusted:
-        try:
-            if ipaddress.ip_address(value.strip()) == address:
-                return True
-        except ValueError:
-            continue
-    return False
+    address = plain_address(peer)
+    return address is not None and any(plain_address(value) == address for value in trusted)
 
 
 def client_address(peer: str, forwarded: list[str], trusted: tuple[str, ...]) -> str:
     """The client's address (RFC-0004 §2.14): X-Forwarded-For is read only when the peer is a trusted proxy, and then
     its rightmost address that is not a trusted proxy is the client; anything else is the peer."""
-    def ip(value: str):
-        try:
-            return ipaddress.ip_address(value.strip())
-        except ValueError:
-            return None
-    proxies = {ip(t) for t in trusted} - {None}
-    if ip(peer) not in proxies or not forwarded:
+    proxies = {plain_address(t) for t in trusted} - {None}
+    if plain_address(peer) not in proxies or not forwarded:
         return peer
     hops = [h for header in forwarded for h in header.split(",")]
     for hop in reversed(hops):
-        address = ip(hop)
+        address = plain_address(hop)
         if address is None:
             return peer
         if address not in proxies:

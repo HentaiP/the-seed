@@ -449,18 +449,23 @@ def clean_suggestions(values) -> list[str]:
     return out
 
 
+def plain_address(value: str):
+    """The address `value` writes, None when it is none: the one way an address is read, wherever two are compared. An IPv4
+    peer of a socket that takes IPv6 too is written `::ffff:a.b.c.d`, and is that IPv4 address."""
+    try:
+        ip = ipaddress.ip_address(value.strip())
+    except ValueError:
+        return None
+    return getattr(ip, "ipv4_mapped", None) or ip
+
+
 def rate_key(address: str) -> str:
     """The key an address's failures count under: an IPv6 address by its /64 (one host holds a whole /64), any other
     address as it is."""
-    try:
-        ip = ipaddress.ip_address(address)
-    except ValueError:
+    ip = plain_address(address)
+    if ip is None:
         return address
-    if ip.version == 6:
-        if ip.ipv4_mapped is not None:
-            return str(ip.ipv4_mapped)
-        return str(ipaddress.ip_network(f"{ip}/64", strict=False))
-    return str(ip)
+    return str(ipaddress.ip_network(f"{ip}/64", strict=False)) if ip.version == 6 else str(ip)
 
 
 def _hash(value: str) -> str:

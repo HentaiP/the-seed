@@ -634,7 +634,7 @@ Discord 的 client secret 與機器人憑證不屬於這個物件（見 §2.3）
 ### 2.14 反向代理與部署
 
 - **拓撲。** 對外的 TLS 終止於 VM 上的通道端點；通道把請求轉給本機的反向代理；反向代理再轉給 seed-server。seed-server 只收來自本機反向代理的連線。`/mcp` 不經反向代理對外。
-- **`trusted_proxies` 只信任 `127.0.0.1`。** 用戶端位址只從 `trusted_proxies` 送來的 `X-Forwarded-For` 取（取最右邊一個不屬於 `trusted_proxies` 的位址）；其他來源的 `X-Forwarded-For` 一律忽略。
+- **`trusted_proxies` 只信任 `127.0.0.1`。** 用戶端位址只從 `trusted_proxies` 送來的 `X-Forwarded-For` 取（取最右邊一個不屬於 `trusted_proxies` 的位址）；其他來源的 `X-Forwarded-For` 一律忽略。同時收 IPv4 與 IPv6 的 socket 會把 IPv4 對端寫成 `::ffff:127.0.0.1`，比對時與 `127.0.0.1` 是同一個位址。
 - **通道要用自己看到的對端位址設定 `X-Forwarded-For`**：覆寫用戶端送來的值，或把對端位址附加在最後；反向代理再附加它看到的對端。只原樣轉發用戶端自帶的 `X-Forwarded-For`，位址就可以偽造，「每個位址」的上限（§2.3、§2.8）就不成立。
 - **位址的計算單位**：IPv4 是一個位址；IPv6 以 `/64` 為一個位址（一個主機通常擁有整個 `/64`）；IPv4 對映的 IPv6 位址當作它的 IPv4。
 - **取不到可信的用戶端位址時**（`X-Forwarded-For` 裡沒有不屬於 `trusted_proxies` 的位址），用戶端位址就是反向代理的位址，所有請求算同一個位址，伺服器記一行警告。這樣只會變嚴，不會變寬。
