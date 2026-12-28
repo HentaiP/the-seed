@@ -53,6 +53,15 @@ class OneNameRuleTests(PlayCase):
                 self.assertEqual((status, body["error"]["code"], body["error"]["details"]), (422, "invalid_name", {"reason": "reserved"}))
         self.assertEqual(self.service.world.players, {})
 
+    def test_what_is_reserved_is_read_by_the_same_rule(self):
+        """However an operator, or the pack's author, wrote it."""
+        self.start(reserved_names=("Ｆｅｎｗｉｃｋ", "ｶﾞｲ", "Warden\u200b", "引路人ﾟ"))
+        a = self.login("1001")
+        for name in ("fenwick", "ガイ", "warden", "引路人"):
+            with self.subTest(name):
+                status, _, _, body = self.create(a, name)
+                self.assertEqual((status, body.get("error", {}).get("details")), (422, {"reason": "reserved"}))
+
     def test_a_mark_that_makes_another_letter_makes_another_name(self):
         self.start(reserved_names=("カイ", "ハナ"))
         for user, name in (("1", "ｶﾞｲ"), ("2", "ﾊﾞﾅ"), ("3", "ﾊﾟﾅ")):
@@ -375,10 +384,12 @@ class StoppedTests(PlayCase):
                 written, quota = self.shut(), (self.service.root.path / "quota.json").read_bytes()
                 self.clock[0] += play_module.SUPPORT_REPLY_SECONDS
                 self.service._expire_support(self.clock[0])
+                self.assertEqual((self.service.support_running, self.service.support_late), (1, set()))
                 self.support.hold[1].set()
                 self.assertTrue(wait_for(lambda: not self.service.support_running))
                 self.assertEqual((written, (self.service.root.path / "quota.json").read_bytes()), ([], quota))
-                self.assertEqual((self.service.message_ends, [q for q in self.service.support_failures.events.values() if q]), ({}, []))
+                counted = [q for window in (self.service.support_failures, self.service.support_refunds) for q in window.events.values() if q]
+                self.assertEqual((self.service.message_ends, counted), ({}, []))
                 self.service.closing = self.service._shut = False             # (so that the stop below is one)
                 self.stopper()
                 self.start(rate_limits=test_play.RateLimits(enabled=True))
@@ -494,6 +505,10 @@ class FailedWriteTests(PlayCase):
             for kind, held in (("turns", [t.rec for t in service.turns.get(pid, [])]), ("support", service.messages.get(pid, {}).get("messages", []))):
                 there = (service.root.path / kind / f"{pid}.json").exists()
                 self.assertEqual(held, self.on_disk(f"{kind}/{pid}.json")["turns" if kind == "turns" else "messages"] if there else [], kind)
+            if (service.root.path / "turns" / f"{pid}.json").exists():        # ... and what the file says beside the turns
+                beside = self.on_disk(f"turns/{pid}.json")
+                self.assertEqual((service.earlier.get(pid) or [], service.withheld.get(pid) or []),
+                                 (beside.get("earlier", []), beside.get("withheld", [])))
             for turn in service.turns.get(pid, []):
                 self.assertIs(service.turn_index.get(turn.id), turn)
             for message in service.messages.get(pid, {}).get("messages", []):
@@ -582,7 +597,11 @@ class FailedWriteTests(PlayCase):
         self.assertTrue(wait_for(lambda: not self.service.support_running))
         with self.service.lock:
             self.service._save_players()          # (what a session's use changes in memory alone is none of this)
-            self.service.withheld[a.player_id] = []
+            [turn] = self.service.turns[a.player_id]
+            self.service.withheld[a.player_id] = [turn.rec["commit_mark"]]
+            self.service.earlier[a.player_id] = [{"zone": "zone-a", "created_at": self.clock[0], "planner_added": 2}]
+            self.service._write_turns(a.player_id)
+        self.assertEqual(set(self.on_disk(f"turns/{a.player_id}.json")), {"seq", "turns", "withheld", "earlier"})
 
     def test_a_deletion_that_cannot_be_written_deleted_nothing_that_the_disk_still_holds(self):
         def failed(found):
