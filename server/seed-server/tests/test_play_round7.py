@@ -8,6 +8,7 @@ as the disk is, and nothing that failed once holds up what comes after it.
 
 from __future__ import annotations
 
+import json
 import sys
 import threading
 import time
@@ -473,6 +474,162 @@ class InterruptedCommandTests(PlayCase):
         self.restart()
         self.assertIn("interrupted", self.place(DONE).read_text("utf-8"))
         self.assertEqual(sum(i["kind"] == "notice" for i in self.service.announcements["items"]), 1)
+
+
+# --------------------------------------------------------------------------- a write that fails
+
+
+class FailedWriteTests(PlayCase):
+    """What a write that fails was to say is not so in memory either: the memory is what the disk holds, and the same thing
+    asked for again is done whole."""
+
+    def on_disk(self, rel: str) -> dict:
+        return json.loads((self.service.root.path / rel).read_text("utf-8"))
+
+    def as_the_disk_says(self) -> None:
+        service = self.service
+        self.assertEqual(service.players, self.on_disk("players.json")["players"])
+        self.assertEqual(service.by_discord, {rec["discord_id"]: pid for pid, rec in service.players.items()})
+        for pid in service.players:
+            for kind, held in (("turns", [t.rec for t in service.turns.get(pid, [])]), ("support", service.messages.get(pid, {}).get("messages", []))):
+                there = (service.root.path / kind / f"{pid}.json").exists()
+                self.assertEqual(held, self.on_disk(f"{kind}/{pid}.json")["turns" if kind == "turns" else "messages"] if there else [], kind)
+            for turn in service.turns.get(pid, []):
+                self.assertIs(service.turn_index.get(turn.id), turn)
+            for message in service.messages.get(pid, {}).get("messages", []):
+                self.assertIs(service.message_index[message["id"]][1], message)
+
+    def at_each_write(self, prepare, do, failed, done) -> int:
+        """`do` with its first write failing, then its second, until none does; `failed` and `done` look at what it gave (or
+        raised) and at what is there."""
+        for n in range(1, 30):
+            prepare()
+            root, count = self.service.root, [0]
+            real = root.write_atomic
+
+            def write(rel, data, n=n, real=real, count=count):
+                count[0] += 1
+                if count[0] == n:
+                    raise OSError(28, "No space left on device")
+                real(rel, data)
+            root.write_atomic = write
+            try:
+                with self.subTest(fails=n):
+                    try:
+                        found = do()
+                    except PlayError as failure:
+                        found = failure
+                    if count[0] < n:
+                        done(found)
+                        return n - 1
+                    failed(found)
+                    self.as_the_disk_says()
+            finally:
+                root.write_atomic = real
+            with self.subTest(again=n):
+                done(do())
+                self.as_the_disk_says()
+        self.fail("it never came to an end")
+
+    def signed_in(self, user: str, nick: str):
+        """What a callback of `user` gives: (error, session value)."""
+        self.discord.members[user] = nick
+        url, binding = self.service.begin_login()
+        state = test_play.urllib.parse.parse_qs(test_play.urllib.parse.urlsplit(url).query)["state"][0]
+        self.discord.codes["code"] = user
+        return self.service.finish_login({"state": [state], "code": ["code"]}, binding)[:2]
+
+    def test_a_sign_in_that_cannot_be_written_leaves_no_player_and_no_membership_behind(self):
+        self.start()
+        self.player("1001", "阿石")
+        pid, users = self.service.by_discord["1001"], iter(range(2000, 2100))
+        user, known = [""], [()]
+
+        def new():
+            user[0], known[0] = str(next(users)), set(self.service.players)
+
+        def refused(found):
+            self.assertEqual(found, ("unavailable", None))
+
+        def let_in(found):
+            self.assertIsNone(found[0])
+            self.assertEqual(self.service.players[self.service.by_discord[user[0]]]["display_name"], "新人")
+            self.assertEqual(len(set(self.service.players) - known[0]), 1)
+        self.assertEqual(self.at_each_write(new, lambda: self.signed_in(user[0], "新人"), refused, let_in), 2)
+
+        def away():
+            with self.service.lock:
+                self.service._mark_not_member(pid, self.clock[0])
+            user[0], known[0] = "1001", set(self.service.players)
+
+        def back(found):
+            self.assertIsNone(found[0])
+            self.assertEqual((self.service.players[pid]["member"], self.service.players[pid]["display_name"]), (True, "回來的人"))
+        self.assertEqual(self.at_each_write(away, lambda: self.signed_in("1001", "回來的人"), refused, back), 3)
+
+    def conversation(self):
+        """A server with a player who took a turn and wrote to support."""
+        if self.stopper is not None:
+            self.stopper()
+            test_play.shutil.rmtree(self.base / "data", True)
+        self.support = test_play.EchoSupport()
+        self.start(rate_limits=test_play.RateLimits(enabled=True))
+        self.a = a = self.player("1001", "阿石")
+        self.play_turn(a, "#secret 告訴船家")
+        status, _, _, body = a.call("POST", "/play/v1/support/messages", {"client_message_id": str(test_play.uuid.uuid4()), "text": "我在哪裡？"})
+        self.assertEqual(status, 202, body)
+        self.read_until(a, f"/play/v1/support/messages/{body['message']['id']}", lambda got: got["message"]["status"] == "answered", "the message")
+        self.assertTrue(wait_for(lambda: not self.service.support_running))
+        with self.service.lock:
+            self.service._save_players()          # (what a session's use changes in memory alone is none of this)
+            self.service.withheld[a.player_id] = []
+
+    def test_a_deletion_that_cannot_be_written_deleted_nothing_that_the_disk_still_holds(self):
+        def failed(found):
+            self.assertIsInstance(found, PlayError)
+            self.assertEqual(found.code, "delete_incomplete")
+
+        def done(found):
+            self.assertNotIsInstance(found, PlayError)
+            pid = self.a.player_id
+            self.assertEqual((self.service.turns[pid], self.service.messages[pid]["messages"]), ([], []))
+            self.assertIsNotNone(self.service.players[pid]["actions_deleted_at"])
+            self.assertEqual(self.service.world.players[pid].history, [])
+        self.assertGreaterEqual(self.at_each_write(self.conversation, lambda: self.service.delete_actions(self.a.player_id), failed, done), 3)
+
+    def test_a_reset_that_cannot_be_written_took_nothing_that_the_disk_still_holds(self):
+        def failed(found):
+            self.assertEqual(found.code, "reset_incomplete")
+
+        def done(found):
+            self.assertIsNone(found)
+            pid = self.a.player_id
+            self.assertEqual((self.service.turns[pid], self.service.players[pid]["character"]), ([], None))
+            self.assertNotIn(pid, self.service.world.players)
+        self.assertGreaterEqual(self.at_each_write(self.conversation, lambda: self.service.reset_character(self.a.player_id), failed, done), 2)
+
+    def test_an_announcement_that_could_not_be_written_is_written_by_the_periodic_work(self):
+        """Not at the next event alone: the world keeps its newest events, and one it dropped by then would never be told."""
+        self.start()
+        a = self.player("1001", "阿石")
+        real, failures = self.service.files.write, [2]
+
+        def full(rel, value):
+            if rel == "announcements.json" and failures[0]:
+                failures[0] -= 1
+                raise OSError(28, "No space left on device")
+            return real(rel, value)
+        self.service.files.write = full
+        self.play_turn(a, "#bell 敲鐘")
+        for _ in range(3):
+            self.assertEqual(len(a.call("GET", "/play/v1/announcements")[3]["items"]), 1)
+        self.assertEqual(failures, [1])           # (whoever reads waits for no disk that just failed)
+        self.service.tick()
+        self.service.tick()
+        self.assertEqual(self.on_disk("announcements.json"), self.service.announcements)
+        self.assertEqual(self.log.getvalue().count("the announcements could not be written"), 1)
+        self.service.files.write = lambda rel, value: self.fail(f"{rel} is written again though it is there")
+        self.service.tick()
 
 
 if __name__ == "__main__":

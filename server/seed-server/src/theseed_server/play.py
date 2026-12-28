@@ -635,6 +635,23 @@ def _messages_ok(data: dict, pid: str) -> bool:
                and _error_ok(m.get("error")) for m in messages) and _storable(data)
 
 
+@contextlib.contextmanager
+def _as_it_was(*places):
+    """(holding the lock) A block that changes what some mappings hold (each place: the mapping and a key of it) and writes it:
+    when it raises, each holds again what it held, or nothing. So what the memory says is what the disk does. A value is put
+    in the place of another, never changed itself."""
+    before = [(held, key, key in held, held.get(key)) for held, key in places]
+    try:
+        yield
+    except BaseException:
+        for held, key, there, value in before:
+            if there:
+                held[key] = value
+            else:
+                held.pop(key, None)
+        raise
+
+
 class Turn:
     """One turn: its record (what is kept: `rec`) and what only a running process has (timers, the cancellation)."""
 
@@ -830,6 +847,7 @@ class PlayService:
                               self.log)
         self.calls = ModelCalls(self.cfg.max_model_calls)     # the turns' model calls running upstream
         self.announcements = announcements
+        self.announcements_unsaved = False          # the last write of them failed
         # the queues
         self.queues: dict[str, list[Turn]] = {zid: [] for zid in self.zones}
         self.running: set[Turn] = set()
@@ -2116,19 +2134,16 @@ class PlayService:
                 pid = "p_" + secrets.token_hex(10)
                 while pid in self.players:
                     pid = "p_" + secrets.token_hex(10)
-                self.players[pid] = {"discord_id": user_id, "display_name": "", "member": True, "next_check": 0,
-                                     "character": None, "actions_deleted_at": None, "created_at": now}
-                self.by_discord[user_id] = pid
-            rec = self.players[pid]
-            # (the sessions that ended with their membership stay what they are, though they are a member again: RFC-0004 §2.3)
-            rec["display_name"] = member.display_name
-            rec["member"] = True
-            rec["recheck_failures"] = 0
-            rec["member_seen"] = now
-            self._member_answer_due(rec, now + self.cfg.member_recheck_seconds)
             before = dict(self.sessions)
             try:
-                self._save_players()
+                with _as_it_was((self.players, pid), (self.by_discord, user_id)):
+                    # (the sessions that ended with their membership stay what they are, though they are a member again: RFC-0004 §2.3)
+                    rec = self.players[pid] = {**self.players.get(pid, {
+                        "discord_id": user_id, "character": None, "actions_deleted_at": None, "created_at": now}),
+                        "display_name": member.display_name, "member": True, "recheck_failures": 0, "member_seen": now}
+                    self._member_answer_due(rec, now + self.cfg.member_recheck_seconds)
+                    self.by_discord[user_id] = pid
+                    self._save_players()          # (written, it stands, whatever becomes of the session)
                 value = secrets.token_urlsafe(32)
                 for ended, most in ((False, MAX_SESSIONS_PER_PLAYER - 1), (True, REVOKED_SESSIONS_KEPT)):
                     mine = sorted((k for k, v in self.sessions.items() if v.get("player_id") == pid
@@ -2325,7 +2340,7 @@ class PlayService:
         self._job("unwritten ends", self._retry_unwritten)
         self._job("queues", self._start_waiting)
         self._job("clock", self.advance_clock, now)
-        self._job("announcements", self._sync_announcements)
+        self._job("announcements", self._sync_announcements, True)
         self._job("commands", lambda: self.inbox.run(self))
         self._job("usage", self.usage.tick, now)
         if now >= self.next_retention:
@@ -2693,28 +2708,33 @@ class PlayService:
         the erasure log. Called by the world between marking the player's file and dropping their commit mark (it holds
         its lock: the service lock is taken inside it, LOCK ORDER), by the command or by an open that finds the mark;
         done twice it changes nothing more. What their turns counted today stays counted (settled first, for a start would
-        give back a count without a record). Raises what a write raises: the removal then waits for the next try."""
+        give back a count without a record). Raises what a write raises: the removal then waits for the next try, and what is
+        on the disk still is in memory too (`_as_it_was`), so that try writes it and does not pass it over."""
         with self.lock:
             if self.daily is not None:
                 self.daily.close(pid, ("turns",))
-            for turn in self.turns.get(pid, []):
-                self.turn_index.pop(turn.id, None)
-            self.turns[pid] = []
-            self.earlier.pop(pid, None)
-            self.withheld.pop(pid, None)
-            self._write_turns(pid)
+            with _as_it_was((self.withheld, pid)):
+                self.withheld.pop(pid, None)
+                self._forget_turns(pid)
             self._sweep_temps_now()
             self.unreadable = [held for held in self.unreadable if held[0] != f"turns/{pid}.json"]
             rec = self.players.get(pid)
             if rec is not None and rec.get("character") is not None:
-                before = {key: rec.get(key) for key in ("character", "view")}
-                rec["character"], rec["view"] = None, secrets.token_urlsafe(24)
-                try:
+                with _as_it_was((rec, "character"), (rec, "view")):
+                    rec["character"], rec["view"] = None, secrets.token_urlsafe(24)
                     self._save_players()
-                except BaseException:             # it is on the disk still: the next try is to write it, not to pass it over
-                    rec.update(before)
-                    raise
         self._note_erasure(pid, "reset")
+
+    def _forget_turns(self, pid: str) -> int:
+        """(holding the lock) Every turn record of the player goes; how many. All of them stay when that cannot be written."""
+        turns = self.turns.get(pid, [])
+        with _as_it_was((self.turns, pid), (self.earlier, pid)):
+            self.turns[pid] = []
+            self.earlier.pop(pid, None)
+            self._write_turns(pid)
+        for turn in turns:
+            self.turn_index.pop(turn.id, None)
+        return len(turns)
 
     def _note_erasure(self, pid: str, kind: str) -> None:
         """Note a completed deletion (`delete`), character reset (`reset`) or a consent to data collection withdrawn
@@ -3326,10 +3346,11 @@ class PlayService:
         known = [name for name in self._zone_name.values() if text.startswith(name + "：「")]
         return f"{max(known, key=len) if known else text.partition('：「')[0]}發生了變化"
 
-    def _sync_announcements(self) -> None:
+    def _sync_announcements(self, again: bool = False) -> None:
         """Publish the world events past the last one published, read from the committed world layer alone (a turn
         whose save fails never leaves an announcement), by their sequence numbers (the world keeps only its newest
-        events: a gap is skipped)."""
+        events: a gap is skipped). `again` (the periodic work): write them too when the last write failed, for the world may
+        have dropped the event by the time the next one comes."""
         try:
             events = self.world.committed_layer().events
         except Exception as failure:              # noqa: BLE001 - the next read tries again
@@ -3350,7 +3371,7 @@ class PlayService:
                 if text is None:
                     continue
                 self._announce("world_event", text)
-            if changed:
+            if changed or again and self.announcements_unsaved:
                 self._save_announcements()
 
     def _announce(self, kind: str, text: str) -> dict:
@@ -3362,10 +3383,14 @@ class PlayService:
         return item
 
     def _save_announcements(self) -> None:
+        known, self.announcements_unsaved = self.announcements_unsaved, True
         try:
             self.files.write("announcements.json", self.announcements)
-        except Exception as failure:              # noqa: BLE001 - kept in memory; the next one writes it
-            self.log(f"the announcements could not be written: {type(failure).__name__}")
+        except Exception as failure:              # noqa: BLE001 - kept in memory; the periodic work writes it
+            if not known:
+                self.log(f"the announcements could not be written: {type(failure).__name__}")
+        else:
+            self.announcements_unsaved = False
 
     def post_notice(self, text: str) -> dict:
         """An operator's notice (`kind: notice`) in the announcements. One that cannot be written did not happen: it raises,
@@ -3382,6 +3407,7 @@ class PlayService:
             except BaseException:
                 data.update(before)
                 raise
+            self.announcements_unsaved = False
             return item
 
     def _announcement(self, item: dict) -> dict:
@@ -4947,24 +4973,21 @@ class PlayService:
                 step = "quota"
                 if self.daily is not None:        # first: a count whose record is gone would be given back at a start
                     self.daily.close(pid)
-                step = "turns"
-                turns = self.turns.get(pid, [])
-                for turn in turns:
-                    self.turn_index.pop(turn.id, None)
-                gone_turns = len(turns)
-                self.turns[pid] = []
-                self.earlier.pop(pid, None)
-                self._write_turns(pid)
+                step = "turns"                    # (each of the three is as the disk has it when it cannot be written)
+                gone_turns = self._forget_turns(pid)
                 step = "support"
                 box = self._messages_of(pid)
-                gone_messages = len(box["messages"])
-                for message in box["messages"]:
+                messages = box["messages"]
+                with _as_it_was((box, "messages")):
+                    box["messages"] = []
+                    self._write_messages(pid)
+                gone_messages = len(messages)
+                for message in messages:
                     self.message_index.pop(message["id"], None)
-                box["messages"] = []
-                self._write_messages(pid)
-                step = "players"
-                self.players[pid]["actions_deleted_at"] = self._redoing or self.now()
-                self._save_players()
+                step, rec = "players", self.players[pid]
+                with _as_it_was((rec, "actions_deleted_at")):
+                    rec["actions_deleted_at"] = self._redoing or self.now()
+                    self._save_players()
                 step = "temporary files"          # a write that stopped may have left their words in one
                 self._sweep_temps_now()
                 self.lock.notify_all()
