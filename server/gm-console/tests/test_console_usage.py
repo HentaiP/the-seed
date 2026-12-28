@@ -399,6 +399,35 @@ class UpdateTests(unittest.TestCase):
                     up.fetch("models")
                 self.assertLess(time.monotonic() - began, 5)
                 said.update(kept)
+    def test_an_answer_that_is_cut_off_is_one_that_did_not_come(self):
+        """In chunks, the last of them cut short: `http.client.IncompleteRead`, which is no OSError. What else was looked up is kept."""
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                self.close_connection = True
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(b'40\r\n{"data": ')
+
+            def log_message(self, *args):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.run_it(*self.MAPS)
+        given = self.get
+        self.get = lambda route: up.fetch(route) if route.endswith("/endpoints") else given(route)
+        self.answers["models"][0]["pricing"]["prompt"] = "0.0000004"
+        with unittest.mock.patch.object(up, "API", f"http://127.0.0.1:{server.server_address[1]}/v1/"):
+            code, out, err = self.run_it(day="2026-12-23")
+        self.assertEqual((code, [p["input"] for p in self.kept() if p["model"] == "t"]), (1, [LOW["prompt"], "0.0000004"]))
+        self.assertIn("d: models/vendor/decide/endpoints: IncompleteRead", err)
+
 
     def test_a_model_mapped_late_gets_the_price_for_the_days_before(self):
         self.assertEqual(self.run_it("t=vendor/text", "--from", "2026-12-19")[0], 0)

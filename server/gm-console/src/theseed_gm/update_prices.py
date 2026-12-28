@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime
+import http.client
 import json
 import os
 import re
@@ -66,7 +67,7 @@ def fetch(route: str) -> object:
                     raise TimeoutError
     except PriceError:
         raise
-    except (OSError, urllib.error.URLError, ValueError) as failure:
+    except (OSError, http.client.HTTPException, ValueError) as failure:       # (a URLError is an OSError)
         if isinstance(failure, urllib.error.HTTPError):
             failure.close()
         raise PriceError(f"{route}: {type(failure).__name__}") from None
