@@ -100,6 +100,35 @@ $Image = if ($env:SEED_IMAGE) { $env:SEED_IMAGE } else { "the-seed/seed-server:0
 $Compose = Join-Path $Here "compose.yaml"
 $EnvFile = Join-Path $Here "compose.env"      # the only env file compose reads: never a .env beside compose.yaml
 
+function ConvertTo-Literal([string]$Text) {
+    # $Text as PowerShell reads it back: every path of a command that is printed for somebody to paste goes through here.
+    # In single quotes nothing is expanded; in double quotes a file named $old would be read as no name at all, and the
+    # command that deletes it would delete the directory it is in. PowerShell takes the typographic single quotes for ' too,
+    # and each inside is written twice. A character the window cannot show as it is (Windows writes a near one instead, a
+    # prime as a quote) or shows as nothing is given by its number.
+    $encoding = [Console]::Error.Encoding
+    $quoted = "'"
+    $numbered = $false
+    foreach ($character in $Text.ToCharArray()) {
+        $one = [string]$character
+        if ($one -cmatch '[\p{C}\p{Zl}\p{Zp}]' -or
+                -not [string]::Equals($encoding.GetString($encoding.GetBytes($one)), $one, [System.StringComparison]::Ordinal)) {
+            $quoted += "' + [char]0x{0:X4} + '" -f [int]$character
+            $numbered = $true
+        } elseif ($one -cmatch "['\u2018-\u201B]") {
+            $quoted += $one + $one
+        } else {
+            $quoted += $one
+        }
+    }
+    if ($numbered) { return "($quoted')" }
+    return "$quoted'"
+}
+
+function Get-LogsCommand {
+    return "docker compose -f $(ConvertTo-Literal $Compose) --env-file $(ConvertTo-Literal $EnvFile) logs"
+}
+
 function ConvertTo-NativeText($Item) {
     # One line a native command printed, as text. Windows PowerShell 5.1 hands each stderr line back as an error record
     # whose exception's message is the line; the record's ToString() of an empty line would be the exception's type name.
@@ -426,6 +455,13 @@ function Get-SecretPaths {
     return ,(@($SecretsPath) + (Get-Held $SecretsPath))
 }
 
+function Get-LinkRemovalOf([string]$Path, $Attributes) {
+    # The command that takes away a junction or a link and nothing of what it leads to: a directory that is none and holds
+    # anything is refused by it. (Never through cmd, which reads a path once more by rules of its own: & and % in it.)
+    $kind = if ($null -eq $Attributes -or ($Attributes -band [System.IO.FileAttributes]::Directory)) { "Directory" } else { "File" }
+    return "[System.IO.$kind]::Delete($(ConvertTo-Literal $Path))"
+}
+
 function Assert-NoReparsePoint {
     # On the way from Data to the token, the data directory itself, the secrets directory and everything in it must be what
     # they say: a junction or a link (any reparse point) at any of them could send the look at an access list, or its
@@ -438,7 +474,7 @@ function Assert-NoReparsePoint {
             if ($path -eq $DataGiven -or $path -eq $DataPath) {
                 Stop-Script "$path is a junction or a link (a reparse point): what it leads to is neither looked at nor changed. Give the data directory as a directory of its own; nothing was started"
             }
-            Stop-Script "$path is a junction or a link (a reparse point): what it leads to is neither looked at nor changed. Take away the link itself (a directory: cmd /c rmdir `"$path`"; a file: cmd /c del `"$path`"), which leaves what it leads to as it is (the server makes what it needs there); nothing was started"
+            Stop-Script "$path is a junction or a link (a reparse point): what it leads to is neither looked at nor changed. Take away the link itself (in PowerShell: $(Get-LinkRemovalOf $path $attributes)), which leaves what it leads to as it is (the server makes what it needs there); nothing was started"
         }
     }
 }
@@ -472,7 +508,8 @@ function Get-AccountName([string]$Sid) {
 }
 
 function Format-Command([string[]]$Arguments) {
-    return "icacls " + (($Arguments | ForEach-Object { if ($_ -like "/*") { $_ } else { "`"$_`"" } }) -join " ")
+    # (for PowerShell: `ConvertTo-Literal`)
+    return "icacls " + (($Arguments | ForEach-Object { if ($_ -like "/*") { $_ } else { ConvertTo-Literal $_ } }) -join " ")
 }
 
 function Get-Exposure {
@@ -508,7 +545,7 @@ function Get-FileAdvice([string]$Path) {
 
 function Get-RemovalOf([string]$Path) {
     $below = if ((Get-Attributes $Path) -band [System.IO.FileAttributes]::Directory) { " -Recurse" } else { "" }
-    return "Remove-Item -LiteralPath `"$Path`"$below -Force"
+    return "Remove-Item -LiteralPath $(ConvertTo-Literal $Path)$below -Force"
 }
 
 function Assert-Owners {
@@ -523,15 +560,15 @@ function Assert-Owners {
         if ($Trusted -notcontains $owner) {
             $account = Get-AccountName $owner
             if ($path -eq $DataPath) {
-                Stop-Script "$path is owned by $account ($owner), who can let anyone in whatever its access list says: make it yours (takeown /F `"$path`") and run again; nothing was started"
+                Stop-Script "$path is owned by $account ($owner), who can let anyone in whatever its access list says: make it yours (in PowerShell: takeown /F $(ConvertTo-Literal $path)) and run again; nothing was started"
             }
             if ($path -eq $TokenPath) {
-                Stop-Script "$path is owned by $account ($owner), who may have read or replaced the token: delete the token file (Remove-Item -LiteralPath `"$TokenPath`" -Force); a new token, yours alone, is made on the next start, and the rest of the secrets directory (play_key, the Discord secrets, the support persona) is not exposed and stays; nothing was started"
+                Stop-Script "$path is owned by $account ($owner), who may have read or replaced the token: delete the token file (Remove-Item -LiteralPath $(ConvertTo-Literal $TokenPath) -Force); a new token, yours alone, is made on the next start, and the rest of the secrets directory (play_key, the Discord secrets, the support persona) is not exposed and stays; nothing was started"
             }
             if ($path -ne $SecretsPath) {
                 Stop-Script "$path is owned by $account ($owner), who may have read or replaced what it holds. $(Get-FileAdvice $path)`n  $(Get-RemovalOf $path)`nnothing was started"
             }
-            Stop-Script "$path is owned by $account ($owner), who may have read or replaced the token: delete the secrets directory (Remove-Item -LiteralPath `"$SecretsPath`" -Recurse -Force); the next start makes a new token and a new play_key. It also holds the Discord secrets (discord_client_secret, discord_bot_token) and the support persona: put those back (or give the Discord secrets in the environment) before starting with the play API, and rotate the Discord client secret and bot token at Discord if others could read them; nothing was started"
+            Stop-Script "$path is owned by $account ($owner), who may have read or replaced the token: delete the secrets directory (Remove-Item -LiteralPath $(ConvertTo-Literal $SecretsPath) -Recurse -Force); the next start makes a new token and a new play_key. It also holds the Discord secrets (discord_client_secret, discord_bot_token) and the support persona: put those back (or give the Discord secrets in the environment) before starting with the play API, and rotate the Discord client secret and bot token at Discord if others could read them; nothing was started"
         }
     }
 }
@@ -565,7 +602,7 @@ if ($known.Count -gt 0) {
     [Console]::Error.WriteLine("A secrets directory, or anything in it, that lets others in is never repaired or used again, -ProtectData included.")
     if (@($known | Where-Object { $_.Path -eq $SecretsPath }).Count -gt 0) {
         [Console]::Error.WriteLine("Delete the secrets directory with this command; the next start makes a new token and a new play_key. It also holds the Discord secrets (discord_client_secret, discord_bot_token) and the support persona: put those back (or give the Discord secrets in the environment) before starting with the play API, and rotate the Discord client secret and bot token at Discord if others could read them:")
-        [Console]::Error.WriteLine("  Remove-Item -LiteralPath `"$SecretsPath`" -Recurse -Force")
+        [Console]::Error.WriteLine("  Remove-Item -LiteralPath $(ConvertTo-Literal $SecretsPath) -Recurse -Force")
     } elseif (@($known | Where-Object { $_.Path -ne $TokenPath }).Count -gt 0) {
         foreach ($item in $known) {
             if ($item.Path -eq $TokenPath) {
@@ -577,7 +614,7 @@ if ($known.Count -gt 0) {
         }
     } else {
         [Console]::Error.WriteLine("Delete the token file with this command; a new token, yours alone, is made on the next start, and the rest of the secrets directory (play_key, the Discord secrets, the support persona) is not exposed and stays:")
-        [Console]::Error.WriteLine("  Remove-Item -LiteralPath `"$TokenPath`" -Force")
+        [Console]::Error.WriteLine("  Remove-Item -LiteralPath $(ConvertTo-Literal $TokenPath) -Force")
     }
     exit 2
 }
@@ -607,7 +644,7 @@ function Assert-ErasureOwner {
             Stop-Script "the owner of $path cannot be read ($($_.Exception.GetType().Name)); nothing was started"
         }
         if ($Trusted -notcontains $owner) {
-            Stop-Script "$path is owned by $(Get-AccountName $owner) ($owner), who can let anyone in whatever its access list says: make it yours (takeown /F `"$path`") and run again; nothing was started"
+            Stop-Script "$path is owned by $(Get-AccountName $owner) ($owner), who can let anyone in whatever its access list says: make it yours (in PowerShell: takeown /F $(ConvertTo-Literal $path)) and run again; nothing was started"
         }
     }
 }
@@ -645,7 +682,7 @@ function Assert-ErasureHeld([switch]$OwnEntries) {
         $who = ($item.Others | ForEach-Object { "$(Get-AccountName $_.Sid) ($($_.Sid))" }) -join ", "
         [Console]::Error.WriteLine("${Name}: $($item.Path) lets others read or change it ($who), whatever the directory's own access list says; nothing was started.")
     }
-    [Console]::Error.WriteLine("Whoever can write there can have a restore delete what players did: see that nobody else did, then make each yours alone (you, SYSTEM and Administrators) with its command (-ProtectData does not):")
+    [Console]::Error.WriteLine("Whoever can write there can have a restore delete what players did: see that nobody else did, then make each yours alone (you, SYSTEM and Administrators) with its command in PowerShell (-ProtectData does not):")
     foreach ($item in $open) { [Console]::Error.WriteLine("  $(Format-Command $item.Arguments)") }
     exit 2
 }
@@ -664,7 +701,7 @@ if ($Erasure) {
     if ($null -ne $erasureExposed -and -not $ProtectData) {
         $who = ($erasureExposed.Others | ForEach-Object { "$(Get-AccountName $_.Sid) ($($_.Sid))" }) -join ", "
         [Console]::Error.WriteLine("${Name}: $ErasurePath lets others read or change it ($who), and the erasure log is kept there; nothing was started.")
-        [Console]::Error.WriteLine("Make it yours alone (you, SYSTEM and Administrators) with this one command, or run again with -ProtectData:")
+        [Console]::Error.WriteLine("Make it yours alone (you, SYSTEM and Administrators) with this one command in PowerShell, or run again with -ProtectData:")
         [Console]::Error.WriteLine("  $(Format-Command $erasureExposed.Arguments)")
         exit 2
     }
@@ -675,7 +712,7 @@ if ($exposed.Count -gt 0) {               # only the data directory can be here 
     $who = ($exposedData.Others | ForEach-Object { "$(Get-AccountName $_.Sid) ($($_.Sid))" }) -join ", "
     if (-not $ProtectData) {
         [Console]::Error.WriteLine("${Name}: $($exposedData.Path) lets others read or change it ($who), and the token is kept there; nothing was started.")
-        [Console]::Error.WriteLine("Make it yours alone (you, SYSTEM and Administrators) with this one command, or run again with -ProtectData:")
+        [Console]::Error.WriteLine("Make it yours alone (you, SYSTEM and Administrators) with this one command in PowerShell, or run again with -ProtectData:")
         [Console]::Error.WriteLine("  $(Format-Command $exposedData.Arguments)")
         exit 2
     }
@@ -769,7 +806,7 @@ for ($start = 0; $start -lt $starts.Count; $start++) {
     if ($start + 1 -lt $starts.Count) {
         if ($status -ne "healthy") {
             [Console]::Error.WriteLine("seed-server: $status, started with $env:SEED_SERVER_OPTIONS")
-            [Console]::Error.WriteLine("the server did not become healthy, so it was not started without the option; see its log: docker compose -f $Compose --env-file $EnvFile logs; then give the same command again")
+            [Console]::Error.WriteLine("the server did not become healthy, so it was not started without the option; see its log: $(Get-LogsCommand); then give the same command again")
             exit 1
         }
         Write-Output "seed-server: healthy, what $env:SEED_SERVER_OPTIONS asks is done; starting it again without"
@@ -778,12 +815,12 @@ for ($start = 0; $start -lt $starts.Count; $start++) {
 }
 function Stop-Token([string]$Why, [switch]$Elsewhere) {
     # A command that names the token through a junction or a link at the secrets directory would delete somebody else's
-    # file: then only the link itself is to go, by a command that takes away nothing else (rmdir, without /S).
+    # file: then only the link itself is to go, by a command that takes away nothing else (`Get-LinkRemovalOf`).
     $attributes = Get-Attributes $SecretsPath
     if ($Elsewhere -or $null -eq $attributes -or ($attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
-        Stop-Script "$TokenPath $Why, so nothing of it is read or shown: $SecretsPath is not the directory that was looked at before the start. Delete nothing in it. Stop the server (-Down), and when it is a junction or a link take away that alone (cmd /c rmdir `"$SecretsPath`": what it leads to stays), then start again: the server makes a new token. Put the Discord secrets and the support persona back before starting with the play API, and rotate the Discord client secret and bot token at Discord if others could read them" 1
+        Stop-Script "$TokenPath $Why, so nothing of it is read or shown: $SecretsPath is not the directory that was looked at before the start. Delete nothing in it. Stop the server (-Down), and when it is a junction or a link take away that alone (in PowerShell: $(Get-LinkRemovalOf $SecretsPath $attributes): what it leads to stays), then start again: the server makes a new token. Put the Discord secrets and the support persona back before starting with the play API, and rotate the Discord client secret and bot token at Discord if others could read them" 1
     }
-    Stop-Script "$TokenPath $Why, so nothing of it is read or shown: stop the server (-Down), remove the token file (Remove-Item -LiteralPath `"$TokenPath`" -Force) and start it again; a new token, yours alone, is made on the next start, and the rest of the secrets directory (play_key, the Discord secrets, the support persona) is not exposed and stays" 1
+    Stop-Script "$TokenPath $Why, so nothing of it is read or shown: stop the server (-Down), remove the token file (Remove-Item -LiteralPath $(ConvertTo-Literal $TokenPath) -Force) and start it again; a new token, yours alone, is made on the next start, and the rest of the secrets directory (play_key, the Discord secrets, the support persona) is not exposed and stays" 1
 }
 
 function Read-Token {
@@ -832,12 +869,12 @@ function Read-Token {
 Write-Output "seed-server: $status, MCP at http://127.0.0.1:$($env:SEED_PORT)/mcp"
 if ($status -ne "healthy") {
     # it may have refused its token (one others could read must never be used again): nothing of the token is shown
-    [Console]::Error.WriteLine("the server did not become healthy; see its log: docker compose -f $Compose --env-file $EnvFile logs")
+    [Console]::Error.WriteLine("the server did not become healthy; see its log: $(Get-LogsCommand)")
     exit 1
 }
 $bytes = Read-Token
 if ($null -eq $bytes) {
-    [Console]::Error.WriteLine("the token is not there yet; see: docker compose -f $Compose --env-file $EnvFile logs")
+    [Console]::Error.WriteLine("the token is not there yet; see: $(Get-LogsCommand)")
     exit 0
 }
 # The token file holds the token alone, as the server takes it: 32 to 256 of A-Z, a-z, 0-9, _ and -, nothing around it,

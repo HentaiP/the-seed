@@ -584,20 +584,22 @@ Linux 的 ACL 給別人的權限不會超過 mode 的群組欄位（mask）所�
 接著看它們的 ACL：data 目錄若有任何允許項目讓你、`SYSTEM`、`Administrators` 以外的人讀取或修改（讀、寫、附加、刪除或刪除子項目、改存取清單或擁有者；只能寫的也算；`Everyone`、`Users`、`Authenticated Users` 等等；繼承來的、只套用到之後建立的檔案的也算），就拒絕啟動，結束碼 2，並印出修正它的指令：
 
 ```powershell
-icacls "<data>" /inheritance:r /grant:r "*<你的 SID>:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+icacls '<data>' /inheritance:r /grant:r '*<你的 SID>:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
 ```
+
+（腳本印出的指令都是給 PowerShell 貼的，路徑一律用單引號：雙引號裡的 `$` 會被展開，`"<data>\secrets\$old"` 會變成 `secrets` 目錄本身。檔名裡的單引號寫兩次；視窗顯示不出來的字元寫成 `[char]0x....`。自己打指令時也請用單引號。）
 
 （用 SID 而不是帳戶名稱，任何語言的 Windows 都能用；資料夾裡已經有的檔案會跟著改用新的繼承）。
 
 加 `-ProtectData` 時腳本自己執行這一道指令，只改 data 目錄，而且只在它仍是檢查過的那個目錄時才改：它的身分（磁碟區序號與檔案 ID，開的是目錄本身，junction 一律不跟隨）在看它的任何東西之前就先讀好，而且必須與重疊檢查時的相同；`icacls` 之前與之後都要再等於它，`icacls` 之前也再看一次擁有者。中途換成另一個目錄或 junction、或擁有者被換掉，都拒絕並回報。
 
-`secrets` 裡的檔案要一個一個看，因為上層目錄鎖住還不夠：Windows 預設讓一般帳號略過目錄的檢查，只要檔案本身允許就能直接用完整路徑打開；而在同一個磁碟區裡**搬移**進來的檔案，會保留它在原處的存取清單。所以祕密檔請用複製或直接在那裡建立。`<data>` 其他檔案腳本不逐一檢查（可能有幾萬個）：放回備份時同樣用複製；已經用搬的，就在 `<data>` 只有你能用之後執行 `icacls "<data>\play" /reset /T`，讓裡面的檔案改為繼承 `<data>` 的存取清單。
+`secrets` 裡的檔案要一個一個看，因為上層目錄鎖住還不夠：Windows 預設讓一般帳號略過目錄的檢查，只要檔案本身允許就能直接用完整路徑打開；而在同一個磁碟區裡**搬移**進來的檔案，會保留它在原處的存取清單。所以祕密檔請用複製或直接在那裡建立。`<data>` 其他檔案腳本不逐一檢查（可能有幾萬個）：放回備份時同樣用複製；已經用搬的，就在 `<data>` 只有你能用之後執行 `icacls '<data>\play' /reset /T`，讓裡面的檔案改為繼承 `<data>` 的存取清單。
 
 `secrets` 目錄或裡面的任何東西若是外露（同樣的允許項目）或擁有者不是那三者之一，永遠不會自動修復：出問題的是 `secrets` 目錄就印出刪除目錄的指令，只是其中的檔案就各印一行刪那個檔：
 
 ```powershell
-Remove-Item -LiteralPath "<data>\secrets" -Recurse -Force
-Remove-Item -LiteralPath "<data>\secrets\token" -Force
+Remove-Item -LiteralPath '<data>\secrets' -Recurse -Force
+Remove-Item -LiteralPath '<data>\secrets\token' -Force
 ```
 
 （依情況擇一；別的檔案是同樣的第二行，換成它的檔名。Discord 憑證要先到 Discord 輪替；`play_key` 不必放回去，下次啟動會重做，每位玩家重新登入一次。）下次啟動會重新產生一個只有你能用的 token（`-ProtectData` 也一樣拒絕）；刪掉目錄時裡面其它的檔（`play_key`、Discord 憑證、客服人格檔）一起消失，要放回去，Discord 憑證可能被別人讀過時要到 Discord 輪替。

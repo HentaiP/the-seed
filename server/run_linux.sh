@@ -135,8 +135,16 @@ need_docker() {
     command -v docker >/dev/null 2>&1 || { echo "$NAME: docker is not installed" >&2; exit 2; }
 }
 
-quote() {     # $1 as one shell word: in single quotes, each ' inside written as '\''
-    printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+quote() {     # $1 as one shell word: in single quotes, where nothing is expanded, each ' inside written as '\''; every path of
+              # a command that is printed for somebody to paste goes through here (in bytes: a name may be no valid text)
+    printf "'%s'" "$(printf '%s' "$1" | LC_ALL=C sed "s/'/'\\\\''/g")"
+}
+
+say() {     # one line as it is: an echo may read \t or \c in a path as something else
+    printf '%s\n' "$1"
+}
+logs() {     # the command that shows the server's log
+    printf 'docker compose -f %s --env-file %s logs' "$(quote "$HERE/compose.yaml")" "$(quote "$ENV_FILE")"
 }
 
 if [ "$count" -eq 1 ] && [ "$first" = down ]; then
@@ -548,15 +556,15 @@ make_private() {
             made=changed
         fi
         case $made in
-            made) echo "$NAME: made $private yours alone: $fix" ;;
+            made) say "$NAME: made $private yours alone: $fix" ;;
             changed)
-                echo "$NAME: $private changed while it was being made yours alone (it is not the directory that was looked at); nothing was started" >&2
+                say "$NAME: $private changed while it was being made yours alone (it is not the directory that was looked at); nothing was started" >&2
                 exit 2 ;;
             open)
-                echo "$NAME: $private is still open to others after $fix; nothing was started" >&2
+                say "$NAME: $private is still open to others after $fix; nothing was started" >&2
                 exit 2 ;;
             *)
-                echo "$NAME: $fix failed; nothing was started" >&2
+                say "$NAME: $fix failed; nothing was started" >&2
                 exit 2 ;;
         esac
     fi
@@ -614,7 +622,7 @@ if [ -n "$once" ]; then
     start "$@" -f "$HERE/compose.options.yaml"
     if [ "$status" != healthy ]; then
         echo "seed-server: $status, started with $once" >&2
-        echo "the server did not become healthy, so it was not started without the option; see its log: docker compose -f $HERE/compose.yaml --env-file $ENV_FILE logs; then give the same command again (a restore its log says was done is not done twice)" >&2
+        say "the server did not become healthy, so it was not started without the option; see its log: $(logs); then give the same command again (a restore its log says was done is not done twice)" >&2
         exit 1
     fi
     echo "seed-server: healthy, what $once asks is done; starting it again without"
@@ -654,7 +662,7 @@ token="$secrets/token"
 echo "seed-server: $status, MCP at http://127.0.0.1:$SEED_PORT/mcp"
 if [ "$status" != healthy ]; then
     # it may have refused its token (one others could read must never be used again): nothing of the token is shown
-    echo "the server did not become healthy; see its log: docker compose -f $HERE/compose.yaml --env-file $ENV_FILE logs" >&2
+    say "the server did not become healthy; see its log: $(logs)" >&2
     exit 1
 fi
 if [ -L "$secrets" ] || { [ -e "$secrets" ] && [ ! -d "$secrets" ]; }; then
@@ -673,9 +681,9 @@ case $got in
             exit 1
         fi
         echo "token fingerprint: $(printf '%s' "$got" | sha256sum | cut -c1-8) (the server's log shows the same)"
-        echo "the token itself is in $token: read it there and send it as the header 'Authorization: Bearer <token>'" ;;
+        say "the token itself is in $token: read it there and send it as the header 'Authorization: Bearer <token>'" ;;
     absent)
-        echo "the token is not there yet; see: docker compose -f $HERE/compose.yaml --env-file $ENV_FILE logs" >&2 ;;
+        say "the token is not there yet; see: $(logs)" >&2 ;;
     unreadable)
         echo "the token is there but belongs to the container's user; read it as that user or with sudo" >&2 ;;
     odd-secrets)

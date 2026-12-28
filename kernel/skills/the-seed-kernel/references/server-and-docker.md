@@ -329,16 +329,17 @@ The directories can also come from `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` (
    refuses a Data folder, or a `secrets` folder or token already in it, whose access list lets anyone but you, SYSTEM
    and Administrators read or change it (read, write, append, delete or delete a child, change its access list or owner;
    a write-only entry counts too), and names who. The data directory is refused with the `icacls` command that fixes it,
-   written with SIDs so it works in any language: `icacls "<data>" /inheritance:r /grant:r "*<your SID>:(OI)(CI)F"
-   "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"` (with `/remove:g` for accounts that have entries of the folder's
+   written with SIDs so it works in any language: `icacls '<data>' /inheritance:r /grant:r '*<your SID>:(OI)(CI)F'
+   '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'` (for PowerShell, as every command the script prints: a path in single
+   quotes, where a `$` in a name is not expanded; with `/remove:g` for accounts that have entries of the folder's
    own). `-ProtectData` runs that command, for the data directory only and only while it is the directory that was
    looked at: its volume serial number and file id, read of the directory itself (a junction is never followed) before
    anything about it is looked at and found to be those compared with the other mounts, are required again right
    before and right after the `icacls` call, and its owner is looked at once more right before it; another directory
    or a junction put in its place, or an owner given away, is refused and reported. A `secrets` folder or token that is exposed, or owned by someone else, is never repaired:
    `-ProtectData` included, it is refused with the command that deletes the one that is wrong: the secrets directory
-   (`Remove-Item -LiteralPath "<data>\secrets" -Recurse -Force`), or the token file alone
-   (`Remove-Item -LiteralPath "<data>\secrets\token" -Force`); the next start makes a new token, yours alone.
+   (`Remove-Item -LiteralPath '<data>\secrets' -Recurse -Force`), or the token file alone
+   (`Remove-Item -LiteralPath '<data>\secrets\token' -Force`); the next start makes a new token, yours alone.
 3. Builds the image from this checkout when `SEED_IMAGE` (default `the-seed/seed-server:0.2.0`) is not there yet.
 4. Runs `docker compose -f server/compose.yaml --env-file server/compose.env up -d` (port `SEED_PORT`, default 8765;
    on Windows each path becomes the final path of the directory that was checked, read from an open handle of it
@@ -349,7 +350,7 @@ The directories can also come from `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` (
    which the server may have refused, only where the server's log is, and exits 1:
 
    ```text
-   the server did not become healthy; see its log: docker compose -f /path/to/server/compose.yaml --env-file /path/to/server/compose.env logs
+   the server did not become healthy; see its log: docker compose -f '/path/to/server/compose.yaml' --env-file '/path/to/server/compose.env' logs
    ```
 
 The script's own lines from a full run, with the test suite's stand-in `docker` (no Docker daemon was available

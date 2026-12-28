@@ -93,6 +93,8 @@ def act(kind, *paths):
         Path(paths[0]).write_bytes(TOKEN)
     elif kind == "mkdir":
         os.mkdir(paths[0])
+    elif kind == "shut":
+        os.chmod(paths[0], 0)
     elif kind == "fifo":
         os.mkfifo(paths[0])
     elif kind == "link":
@@ -301,15 +303,33 @@ class ScriptCase(unittest.TestCase):
             files += ["-f", str(self.server / "compose.erasure.yaml")]
         return ["compose", *files, "--env-file", str(self.server / "compose.env"), *command]
 
-    def bundle(self) -> Path:
+    def bundle(self, name: str = "bundle") -> Path:
         """A copy of the server bundle (the scripts, compose.yaml, compose.env, the Dockerfile) that the scripts then run
         from, for a test that plants a file beside them."""
-        copy = self.root / "bundle" / "server"
+        copy = self.root / name / "server"
         copy.mkdir(parents=True)
         for name in BUNDLE:
             shutil.copy2(SERVER / name, copy / name)
         self.server = copy
         return copy
+
+    #: names a shell reads as something else than a name unless they are quoted; NTFS takes them all
+    AWKWARD = ("$old", "$(exit 7)", "a`b", "it's", "''", "\u2019x\u2018 \u201b", "a; b & c", "[x]", "-Force", "(y) {z} @q #r, ~ !", "%TEMP%")
+
+    def paste(self, command: str) -> None:
+        """Run `command` as somebody who pastes it into the shell does."""
+        raise NotImplementedError
+
+    def tree(self, top: Path) -> list[str]:
+        return sorted(p.relative_to(top).as_posix() for p in top.rglob("*"))
+
+    def test_the_command_that_shows_the_log_runs_wherever_the_bundle_is(self):
+        self.bundle("it's $HOME (1) & `co`")
+        code, _, err, _ = self.run_script(self.start_args(), image="present", health="unhealthy")
+        self.assertEqual(code, 1, err)
+        (self.state / "calls.jsonl").unlink()
+        self.paste(re.search(r"see its log: (docker compose .* logs)$", err.replace("\r\n", "\n"), re.M).group(1))
+        self.assertEqual([call["argv"] for call in calls_of(self.state)], [self.compose("logs")])
 
     def check_started(self, code, out, err, calls, *, built=True, erasure=False):
         self.assertEqual(code, 0, out + err)
@@ -458,6 +478,8 @@ class ScriptCase(unittest.TestCase):
                     self.assertIn("nothing of it is read or shown", err)
                     if label.startswith("the secrets directory replaced by a"):
                         self.assertNotIn("Remove-Item", err)     # no command goes through it: what is behind is somebody's
+                        if WINDOWS:
+                            self.assertIn(f"[System.IO.Directory]::Delete('{self.dirs['data'] / 'secrets'}')", err)
                         self.assertNotRegex(err, r"rm -rf \S*/token")
                     self.assertNotIn("token fingerprint", out + err)
                     self.assertNotIn(hidden, out + err)
@@ -1122,16 +1144,12 @@ class ShellScript(ScriptCase):
                      "root can enter a directory its mode keeps others from")
     def test_a_secrets_directory_that_cannot_be_entered_is_not_reported_as_changed(self):
         """The token is 0600 inside a 0700 secrets directory owned by the container's user; a caller who is not that
-        user cannot enter the directory (here its mode is 000): the token gets the line that it is there but cannot
+        user cannot enter the directory (here its mode is 000 once the server is up): the token gets the line that it is there but cannot
         be read, not the line that it changed while it was read."""
         secrets = self.dirs["data"] / "secrets"
         secrets.mkdir(mode=0o700)
-        token = secrets / "token"
-        token.write_bytes(TOKEN)
-        token.chmod(0o600)
-        secrets.chmod(0o000)
         try:
-            code, out, err, calls = self.run_script(self.start_args(), image="present", token=None)
+            code, out, err, calls = self.run_script(self.start_args(), image="present", then=[["shut", str(secrets)]])
         finally:
             secrets.chmod(0o700)
         self.assertEqual(code, 0, out + err)
@@ -1310,6 +1328,49 @@ class ShellScript(ScriptCase):
         code, out, err, calls = self.run_script(self.start_args())
         self.assertEqual((code, calls), (2, []), out + err)
         self.assertIn("whose name holds a control character", err)
+
+    def paste(self, command):
+        subprocess.run(["sh", "-c", command], env=self.environment(), cwd=str(self.root), capture_output=True, timeout=60)
+
+    def test_the_command_that_deletes_something_deletes_that_alone(self):
+        """Whatever it is named: read by the shell it is pasted into, `$old` in the secrets directory is not the directory."""
+        kind = self.acls()
+        secrets = self.dirs["data"] / "secrets"
+        (secrets / "personas").mkdir(parents=True, mode=0o700)
+        secrets.chmod(0o700)
+        for name in ("token", "play_key", "personas/ours.md"):
+            (secrets / name).write_bytes(TOKEN)
+        kept = self.tree(secrets)
+        for name in (*self.AWKWARD, "back\\tslash\\c", '"', "*", "personas/$old"):
+            with self.subTest(name):
+                (secrets / name).write_bytes(TOKEN)
+                self.give_acl(kind, secrets / name)
+                code, out, err, calls = self.run_script(self.start_args())
+                self.assertEqual((code, calls), (2, []), out + err)
+                [command] = re.findall(r"^  (rm .*)$", err, re.M)
+                self.paste(command)
+                self.assertEqual(self.tree(secrets), kept)
+                self.clear_acl(kind, secrets / name)
+
+    def test_the_command_that_makes_a_directory_yours_alone_is_of_that_directory(self):
+        for name in (*self.AWKWARD, "back\\tslash\\c"):
+            with self.subTest(name):
+                data = self.root / "odd" / name
+                (data / "secrets" / "token").mkdir(parents=True)          # (no file: it is refused with a command as well)
+                (data / "secrets").chmod(0o700)
+                data.chmod(0o755)
+                for tool, stays in (("rm", ["secrets"]), ("chmod", ["secrets"])):
+                    code, out, err, calls = self.run_script(self.mount_args(str(self.dirs["packs"]), str(self.dirs["config"]), str(data)))
+                    self.assertEqual((code, calls), (2, []), out + err)
+                    [command] = re.findall(rf"^  ({tool} .*)$", err, re.M)
+                    self.paste(command)
+                    self.assertEqual(self.tree(data), stays)
+                self.assertEqual(stat.S_IMODE(data.stat().st_mode), 0o700)
+                data.chmod(0o755)
+                code, out, err, calls = self.run_script(self.protect_args(self.mount_args(
+                    str(self.dirs["packs"]), str(self.dirs["config"]), str(data))), image="present")
+                self.assertEqual(code, 0, out + err)
+                self.assertIn(f"made {os.path.realpath(data)} yours alone: {command}\n", out)        # (as it is, no letter of it changed)
 
     def test_a_control_character_in_a_mount_path_starts_nothing(self):
         """A mount source, or a component of what it resolves to (a link followed), that holds a control character
@@ -1561,7 +1622,7 @@ def short_path(path: Path) -> str | None:
 
 def readers(path: Path) -> set[str]:
     """The SIDs of the Allow entries of `path`'s access list."""
-    literal = str(path).replace("'", "''")
+    literal = re.sub("(['‘-‛])", r"\1\1", str(path))         # (each of them is a quote to PowerShell)
     script = (f"(Get-Acl -LiteralPath '{literal}').GetAccessRules($true, $true, "
               "[System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.AccessControlType -eq 'Allow' } | "
               "ForEach-Object { $_.IdentityReference.Value }")
@@ -1635,9 +1696,9 @@ class PowerShellScript(ScriptCase):
 
     def fix(self, *explicit: str) -> str:
         """The one command the script prints: the spec'd icacls line, plus /remove:g for readers with explicit entries."""
-        removals = (" /remove:g " + " ".join(f'"*{sid}"' for sid in explicit)) if explicit else ""
-        return (f'icacls "{self.dirs["data"]}" /inheritance:r{removals} /grant:r "*{self.me}:(OI)(CI)F" '
-                f'"*{SYSTEM}:(OI)(CI)F" "*{ADMINISTRATORS}:(OI)(CI)F"')
+        removals = (" /remove:g " + " ".join(f"'*{sid}'" for sid in explicit)) if explicit else ""
+        return (f"icacls '{self.dirs['data']}' /inheritance:r{removals} /grant:r '*{self.me}:(OI)(CI)F' "
+                f"'*{SYSTEM}:(OI)(CI)F' '*{ADMINISTRATORS}:(OI)(CI)F'")
 
     def shared_data(self) -> Path:
         """data/ in a directory that lets Everyone read what it holds: data/ inherits that entry, as a folder made in an
@@ -1790,8 +1851,8 @@ class PowerShellScript(ScriptCase):
                         self.assertIn(f"{path} lets others read or change it", err)
                         self.assertIn(f"({sid})", err)
                         self.assertIn("may be known to them already", err)
-                        self.assertIn((f'\n  Remove-Item -LiteralPath "{secrets}" -Recurse -Force\n' if path == secrets
-                                       else f'\n  Remove-Item -LiteralPath "{token}" -Force\n'),
+                        self.assertIn((f"\n  Remove-Item -LiteralPath '{secrets}' -Recurse -Force\n" if path == secrets
+                                       else f"\n  Remove-Item -LiteralPath '{token}' -Force\n"),
                                       err.replace("\r\n", "\n"))
                         self.assertIn("rotate the Discord client secret and bot token at Discord" if path == secrets
                                       else "the rest of the secrets directory (play_key, the Discord secrets, the "
@@ -1813,7 +1874,7 @@ class PowerShellScript(ScriptCase):
                 self.assertIn(f"{secrets} lets others read or change it", err)
                 self.assertIn(f"({EVERYONE})", err)
                 self.assertIn("and the token would be made there", err)
-                self.assertIn(f'\n  Remove-Item -LiteralPath "{secrets}" -Recurse -Force\n', err.replace("\r\n", "\n"))
+                self.assertIn(f"\n  Remove-Item -LiteralPath '{secrets}' -Recurse -Force\n", err.replace("\r\n", "\n"))
                 self.assertNotIn("icacls", err)
                 self.assertEqual(calls, [])
                 self.assertEqual(readers(secrets), before)
@@ -1846,7 +1907,7 @@ class PowerShellScript(ScriptCase):
                     code, out, err, calls = self.run_script(args)
                     self.assertEqual((code, calls), (2, []), out + err)
                     self.assertIn(f"{path} lets others read or change it", err)
-                    self.assertIn(f'\n  Remove-Item -LiteralPath "{path}" -Force\n', err.replace("\r\n", "\n"))
+                    self.assertIn(f"\n  Remove-Item -LiteralPath '{path}' -Force\n", err.replace("\r\n", "\n"))
                     self.assertIn("rotated at Discord first", err)
                     self.assertNotIn("is not exposed and stays", err)
                     self.assertIn(EVERYONE, readers(path))                       # never repaired
@@ -1857,12 +1918,65 @@ class PowerShellScript(ScriptCase):
         code, out, err, calls = self.run_script(self.start_args())
         self.assertEqual((code, calls), (2, []), out + err)
         for path in (secrets / "token", secrets / "play_key"):
-            self.assertIn(f'\n  Remove-Item -LiteralPath "{path}" -Force\n', err.replace("\r\n", "\n"))
+            self.assertIn(f"\n  Remove-Item -LiteralPath '{path}' -Force\n", err.replace("\r\n", "\n"))
             path.unlink()
         self.assertNotIn("is not exposed and stays", err)
         for path in held:
             path.write_bytes(TOKEN)                                              # (made here, it is yours alone)
         self.assertEqual(self.run_script(self.start_args(), image="present")[0], 0)
+
+    def paste(self, command):
+        subprocess.run([self.shell, "-NoProfile", "-NonInteractive", "-Command", command], env=self.environment(), cwd=str(self.root),
+                       capture_output=True, timeout=120)
+
+    def test_the_command_that_deletes_something_deletes_that_alone(self):
+        """Whatever it is named: in double quotes `$old` in the secrets directory would be read as the directory itself."""
+        secrets = self.dirs["data"] / "secrets"
+        (secrets / "personas").mkdir(parents=True)
+        for name in ("token", "play_key", "personas/ours.md"):
+            (secrets / name).write_bytes(TOKEN)
+        kept = self.tree(secrets)
+        for name in (*self.AWKWARD, "personas/$old"):
+            with self.subTest(name):
+                self.moved_in(secrets / name, TOKEN)
+                code, out, err, calls = self.run_script(self.start_args())
+                self.assertEqual((code, calls), (2, []), out + err)
+                [command] = re.findall(r"^  (Remove-Item .*)$", err.replace("\r\n", "\n"), re.M)
+                self.paste(command)
+                self.assertEqual(self.tree(secrets), kept)
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "theirs").write_bytes(b"x")
+        link = secrets / "$old & it's"
+        import _winapi
+        _winapi.CreateJunction(str(outside), str(link))
+        code, out, err, calls = self.run_script(self.start_args())
+        self.assertEqual((code, calls), (2, []), out + err)
+        self.paste(re.search(r"\(in PowerShell: (\[System\.IO\.Directory\]::Delete\(.*?'\))\), which leaves", err).group(1))
+        self.assertEqual((self.tree(secrets), self.tree(outside)), (kept, ["theirs"]))
+
+    def test_the_command_that_makes_something_yours_alone_is_of_that_alone(self):
+        erasure = self.erasure_dir()
+        private = {self.me, SYSTEM, ADMINISTRATORS}
+        for name in self.AWKWARD:
+            with self.subTest(name):
+                log = erasure / name
+                self.moved_in(log, b"")
+                before = readers(erasure)
+                code, out, err, calls = self.start_with_erasure(str(erasure))
+                self.assertEqual((code, calls), (2, []), out + err)
+                [command] = re.findall(r"^  (icacls .*)$", err.replace("\r\n", "\n"), re.M)
+                self.paste(command)
+                self.assertEqual((readers(log), readers(erasure)), (private, before))
+                log.unlink()
+        self.dirs["data"] = self.root / "$old it's"
+        self.dirs["data"].mkdir()
+        self.open_up(self.dirs["data"])
+        code, out, err, calls = self.run_script(self.start_args())
+        self.assertEqual((code, calls), (2, []), out + err)
+        [command] = re.findall(r"^  (icacls .*)$", err.replace("\r\n", "\n"), re.M)
+        self.paste(command)
+        self.assertEqual(readers(self.dirs["data"]), private)
 
     def test_a_junction_in_the_secrets_or_beside_the_erasure_log_is_refused(self):
         outside = self.root / "outside"
@@ -1883,7 +1997,7 @@ class PowerShellScript(ScriptCase):
         erasure = self.erasure_dir()
         log = erasure / "erasures.jsonl"
         self.moved_in(log, b"")
-        fix = f'icacls "{log}" /inheritance:r /grant:r "*{self.me}:F" "*{SYSTEM}:F" "*{ADMINISTRATORS}:F"'
+        fix = f"icacls '{log}' /inheritance:r /grant:r '*{self.me}:F' '*{SYSTEM}:F' '*{ADMINISTRATORS}:F'"
         for protect in (False, True):
             with self.subTest(protect=protect):
                 code, out, err, calls = self.start_with_erasure(str(erasure), protect=protect)
@@ -1913,7 +2027,7 @@ class PowerShellScript(ScriptCase):
         code, out, err, calls = self.run_script([*self.start_args(), "-ProtectData"])
         self.assertEqual(code, 2, out + err)
         self.assertIn(f"{secrets} lets others read or change it", err)
-        self.assertIn(f'\n  Remove-Item -LiteralPath "{secrets}" -Recurse -Force\n', err.replace("\r\n", "\n"))
+        self.assertIn(f"\n  Remove-Item -LiteralPath '{secrets}' -Recurse -Force\n", err.replace("\r\n", "\n"))
         self.assertNotIn("icacls", err)
         self.assertEqual(calls, [])
         self.assertEqual((readers(data), readers(secrets)), before)
@@ -2066,7 +2180,7 @@ class PowerShellScript(ScriptCase):
             self.assertIn(f"{secrets} is owned by", err)
             self.assertIn(f"({USERS})", err)
             self.assertIn("delete the secrets directory", err)
-            self.assertIn(f'Remove-Item -LiteralPath "{secrets}" -Recurse -Force', err)
+            self.assertIn(f"Remove-Item -LiteralPath '{secrets}' -Recurse -Force", err)
             self.assertEqual(calls, [])
         finally:
             subprocess.run(["icacls", str(secrets), "/setowner", f"*{self.me}"], capture_output=True)
@@ -2155,7 +2269,6 @@ def powershell_case(shell: str):
 RunWindows_powershell = powershell_case("powershell.exe")      # Windows PowerShell 5.1
 RunWindows_pwsh = powershell_case("pwsh")                      # PowerShell 7, when installed
 
-del ShellScript, PowerShellScript, ScriptCase     # bases only: the cases above run them
 
 
 # --------------------------------------------------------------------------- commands written out for someone to run
@@ -2170,6 +2283,61 @@ def written_compose_calls(line: str) -> list[str]:
     of the line or to the next shell operator."""
     return [m.group(0).strip() for m in WRITTEN_COMPOSE.finditer(line)
             if re.search(r"\s(-f|--file)\s", m.group(0))]
+
+
+def powershells() -> list[str]:
+    return [found for found in map(shutil.which, ("powershell.exe" if WINDOWS else "", "pwsh")) if found]
+
+
+class PastedPaths(unittest.TestCase):
+    """A path in a command the run scripts print is read back as that path by the shell it is pasted into."""
+
+    #: ... and what a window may show as something else, or as nothing: a prime (a quote, in many code pages), a full-width
+    #: quote and dollar sign, letters some have not, a mark that turns the text around, a joiner, a line separator
+    NAMES = (*ScriptCase.AWKWARD, "\u2032; exit 7; \u2032", "\u02bc", "\uff02\uff04\uff07", "老樂師 é", "\u202eexe.txt", "a\u200db", "a\u2028b",
+             "\U0001f512", '"', "back\\slash", "")
+
+    @unittest.skipUnless(powershells(), "no PowerShell is installed here")
+    def test_powershell_reads_the_path_that_was_meant(self):
+        text = (SERVER / "run_windows.ps1").read_text(encoding="utf-8")
+        function = re.search(r"^function ConvertTo-Literal.*?^}$", text, re.M | re.S).group(0)
+        with tempfile.TemporaryDirectory(prefix="seed-paste-") as tmp:
+            script, names = Path(tmp, "paste.ps1"), Path(tmp, "names.json")
+            names.write_text(json.dumps(self.NAMES), encoding="ascii")
+            script.write_text("param([string]$Names, [int]$CodePage)\n$ErrorActionPreference = 'Stop'\n" + function + r"""
+function Read-Back { param([string]$LiteralPath, [switch]$Recurse, [switch]$Force)
+    if ($args.Count -or -not $Recurse -or -not $Force) { return "not one path" }
+    return $LiteralPath }
+[Console]::OutputEncoding = [System.Text.Encoding]::GetEncoding($CodePage)
+$old = "expanded"
+$window = [Console]::Error.Encoding
+foreach ($name in (Get-Content -Raw -LiteralPath $Names | ConvertFrom-Json)) {
+    $shown = $window.GetString($window.GetBytes((ConvertTo-Literal ("C:\secrets\" + $name))))     # as the window shows it
+    $read = Invoke-Expression "Read-Back -LiteralPath $shown -Recurse -Force"
+    [Console]::Out.WriteLine((@($read.ToCharArray() | ForEach-Object { [int]$_ }) -join ","))
+}
+""", encoding="utf-8")
+            for shell, page in itertools.product(powershells(), (65001, 437, 1252, 950)):
+                done = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script), str(names), str(page)],
+                                      capture_output=True, timeout=120)
+                lines = done.stdout.decode("ascii", "replace").split()
+                self.assertEqual((done.returncode, len(lines)), (0, len(self.NAMES)), done.stderr)
+                for name, line in zip(self.NAMES, lines):
+                    with self.subTest(shell=Path(shell).name, code_page=page, name=ascii(name)):
+                        units = ("C:\\secrets\\" + name).encode("utf-16-le")
+                        self.assertEqual(line, ",".join(str(int.from_bytes(units[i:i + 2], "little")) for i in range(0, len(units), 2)))
+
+    def test_no_path_is_put_into_a_command_but_through_the_functions_that_quote_it(self):
+        text = (SERVER / "run_windows.ps1").read_text(encoding="utf-8")
+        self.assertNotIn('`"', text)                       # (what double quotes in a message are written as)
+        tools = r"Remove-Item -LiteralPath|takeown /F|icacls|docker compose -f|--env-file|\]::Delete\("
+        bare = [line.strip() for line in text.splitlines() if not line.lstrip().startswith("#")
+                and re.search(rf"(?:{tools}) *(?:'|\$(?!\((?:ConvertTo-Literal|Get-|Format-)|exposed|erasure))", line)]
+        self.assertEqual([line for line in bare if "Invoke-Native" not in line], [])
+        for name in ("run_linux.sh", "run_mac.sh"):
+            text = (SERVER / name).read_text(encoding="utf-8")
+            printed = [line.strip() for line in text.splitlines() if re.search(r"(?:echo|say|printf) .*(?:rm -rf|ch(?:mod|own)|docker compose -f)", line)]
+            self.assertEqual([line for line in printed if re.search(r"(?:rm -rf|chmod(?: -N| 700)?|chown|-f|--env-file) +[\"$]", line)], [])
 
 
 class WrittenCommands(unittest.TestCase):
@@ -2432,6 +2600,9 @@ class BundleFiles(unittest.TestCase):
                                       capture_output=True, timeout=60)
                 self.assertEqual(done.returncode, expected, done.stderr)
                 self.assertNotIn("proxy", asked)
+
+
+del ShellScript, PowerShellScript, ScriptCase     # bases only: the cases above run them
 
 
 if __name__ == "__main__":
