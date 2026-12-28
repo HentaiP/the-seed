@@ -418,6 +418,31 @@ class LeftByARemovalTests(QuickLocks):
             w.add_player("carol", "小花", "zone-a")
             self.assertEqual(self.names(), ["bob.json", "carol.json"])
 
+    def test_a_removal_that_comes_late_takes_nobody_who_came_since(self):
+        """Two calls find what is left of alice; one is done with it, and somebody new has the id before the other has the world."""
+        for since in (False, True):
+            with self.subTest(since=since):
+                self.setUp()
+                w = self.left(owed=True)
+                changing, late = w._changing, mock.Mock()
+
+                @contextlib.contextmanager
+                def after_the_other():
+                    w._changing = changing
+                    w.remove_player("alice", records=mock.Mock())
+                    if since:
+                        w.add_player("alice", "新來的", "zone-a")
+                        self.assertEqual(w.act("alice", "我看看。", script(*PLAIN)).status, "committed")
+                    with changing():
+                        yield
+                w._changing = after_the_other
+                w.remove_player("alice", records=late)
+                late.assert_not_called()
+                self.assertEqual((w.removing, "alice" in w.players, "alice" in self.ledger("world.json")["commits"]), (set(), since, since))
+                self.assertEqual("alice.json" in self.names(), since)
+                w.close()
+                SharedWorld.open(self.zones, self.save_dir, memory=False).close()
+
 
 
 # --------------------------------------------------------------------------- an import

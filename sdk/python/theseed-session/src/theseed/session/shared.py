@@ -2575,11 +2575,13 @@ class SharedWorld:
         nothing changed. After it the player does nothing any more (PlayerRemoving), and this call given again, or the
         next `open` (`finish_removal`), does the rest from (b) on, so `records` must bear being done twice. What it
         raises stops the removal there, and until it was done once the removal goes no further without it: a call that
-        leaves `records` out is PlayerRemoving, and so is `add_player` of the id."""
-        if player_id in self.removing and player_id not in self.players:     # left by the open, which could not finish it
+        leaves `records` out is PlayerRemoving, and so is `add_player` of the id. A call that came for one the open could not
+        finish, and finds it finished by another meanwhile, is done: whoever has the id by then is somebody else."""
+        if player_id in self.removing:            # left by the open, which could not finish it: in no list of players
             with self._changing():
-                self._records_go(player_id, records)
-                self._drop_player(player_id)
+                if player_id in self.removing:    # (asked again: another call, or a new player of the id, may have finished it)
+                    self._records_go(player_id, records)
+                    self._drop_player(player_id)
             return
         lock = self._hold_player(player_id, to_remove=True)
         try:
