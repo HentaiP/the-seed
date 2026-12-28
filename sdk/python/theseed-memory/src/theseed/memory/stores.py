@@ -1811,21 +1811,27 @@ class SqliteStore(_StoreLogic):
         self._owed, self._kept_return = Owed(behind, tuple(unlisted), reached), data
 
     def _keep_return(self, owed: Owed) -> None:
-        def said(due: tuple) -> list:
+        def said(due: tuple, place: str | None = None) -> list:
             now_minute, zone_minutes = due[2] if len(due) > 2 else (None, {})
+            if place is not None:                            # the clock it is timed by, not that of every zone of the save, for each
+                zone = place.split("/")[1] if place.startswith(f"{ZONES_DIR}/") else None                    # (`_clock_at`)
+                zone_minutes = {zone: zone_minutes[zone]} if zone in zone_minutes else {}
             return [due[0], due[1], now_minute, dict(sorted(zone_minutes.items()))]
         if self._viewing():
             return
         with self._mutex:
             data = b""
             if owed.behind or owed.unlisted:
-                data = (json.dumps({"behind": {place: said(due) for place, due in sorted(owed.behind.items())},
+                data = (json.dumps({"behind": {place: said(due, place) for place, due in sorted(owed.behind.items())},
                                     "unlisted": [said(due) for due in owed.unlisted],
                                     "reached": dict(sorted(owed.reached.items())) if owed.unlisted else {}},
                                    ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
             if data == self._kept_return:
                 return
             self._kept_return = None                         # a write that fails may have been made all the same
+            if len(data) > MAX_RETURN_BYTES:                 # it could not be read back, and no store would open here again
+                raise ReturnNotKept("which memories are still to be brought back to the save could not be written down "
+                                    f"({len(data)} bytes, and it is read back up to {MAX_RETURN_BYTES})")
             try:
                 if data:
                     self.root.write_atomic(RETURN, data)

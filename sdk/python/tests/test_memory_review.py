@@ -340,6 +340,54 @@ class ReturnTests(StoreCase):
 # --------------------------------------------------------------------------- 3: two flags that read alike
 
 
+class ReturnWrittenDownTests(StoreCase):
+    """What `.return` says is read back by the next store, or the return is not said to be kept."""
+
+    def owing(self, store, places, **clocks):
+        with mock.patch.object(SqliteStore, "_places", lambda _: ([(place, True) for place in places], True)), \
+                mock.patch.object(SqliteStore, "_discard_place", side_effect=OSError(28, "full")):
+            store.discard_after(3, half_life=60, **clocks)
+
+    def test_each_place_has_its_own_clock_and_not_that_of_every_zone(self):
+        zones = {f"zone-{n:03d}": n for n in range(400)}
+        places = [f"npc-{n:03d}/players/alice" for n in range(300)] + [f"zones/zone-{n:03d}/npc-guard/world" for n in range(300)]
+        store = SqliteStore(self.save_dir)
+        with self.assertRaises(MemoryRuleError):
+            self.owing(store, places, now_minute=77, zone_minutes=zones)
+        store.close()
+        self.assertLess((self.save_dir / "memory" / ".return").stat().st_size, 200 * len(places))
+        again = SqliteStore(self.save_dir)
+        self.addCleanup(again.close)
+        for n, place in enumerate(places):
+            due = again._owed.due(place)
+            self.assertEqual((due[:2], stores_mod._clock_at(due[2], place)), ((3, 60), 77 if n < 300 else n - 300), place)
+
+    def test_what_would_not_be_read_back_is_not_kept(self):
+        for before in (False, True):
+            with self.subTest(before=before):
+                self.setUp()
+                store = SqliteStore(self.save_dir)
+                self.addCleanup(store.close)
+                if before:
+                    with self.assertRaises(MemoryRuleError):
+                        self.owing(store, ["npc-a"])
+                kept = (self.save_dir / "memory" / ".return").read_bytes() if before else None
+                with mock.patch.object(stores_mod, "MAX_RETURN_BYTES", 500):
+                    with self.assertRaisesRegex(ReturnNotKept, "read back up to 500"):
+                        self.owing(store, [f"npc-{n}" for n in range(50)])
+                    self.assertEqual((self.save_dir / "memory" / ".return").read_bytes() if before else None, kept)
+                    self.assertEqual(store._owed.due("npc-7")[0], 3)                       # this one knows it all the same
+                    with store.looked_at() as shown:
+                        self.assertEqual(shown._owed.due("npc-7")[0], 3)                   # and so does who is shown it
+                    SqliteStore(self.save_dir).close()
+                self.owing_no_more(store)
+
+    def owing_no_more(self, store):
+        with mock.patch.object(SqliteStore, "_places", lambda _: ([], True)):
+            store.discard_after(3, half_life=60)
+        self.assertFalse((self.save_dir / "memory" / ".return").exists())
+
+
 class FlagsApartTests(StoreCase):
     def test_what_the_engine_confirmed_is_one_only_when_its_facts_are(self):
         for kind, make in self.stores():
