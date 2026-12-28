@@ -92,16 +92,17 @@ class StepCase(ReleaseCase):
 
     # ------------------------------------------------------------------ the world must be opened again
 
-    def break_world(self) -> None:
+    def break_world(self, world=None) -> None:
         """A write of world.json fails and cannot be read back: the SDK's own word is that the world must be opened again."""
-        save = self.service.world.save
+        world = world or self.service.world
+        save = world.save
 
         def broken(*args, **kw):
             raise OSError(5, "I/O error")
         save.write_world = save.write_world_bytes = save.read_world = broken
         with self.assertRaises(shared_module.CommitUnknown):
-            self.service.world.advance_clock(1)
-        self.assertIsNotNone(self.service.world.needs_reopen)
+            world.advance_clock(1)
+        self.assertIsNotNone(world.needs_reopen)
 
     def opened_again(self, before) -> None:
         self.service._world_failed(shared_module.WorldNeedsReopen("said by whoever meets it next"))
@@ -236,6 +237,61 @@ class DeletionStepTests(StepCase):
         service._unfinished_after = 0
         service.tick()
         self.deleted()
+
+    def test_a_world_that_breaks_again_as_it_is_opened_is_not_played_on(self):
+        self.start()
+        self.talked()
+        service, real, opened = self.service, self.service._open_world, []
+
+        def breaks_once(*args, **kw):
+            opened.append(real(*args, **kw))
+            if len(opened) == 1:
+                self.break_world(opened[0])
+            return opened[-1]
+        service._open_world = breaks_once
+        with mock.patch.object(service.world, "forget_player_memory", side_effect=OSError(28, "full")), self.assertRaises(PlayError):
+            service.delete_actions(self.a.player_id)
+        self.break_world()
+        service._world_failed(shared_module.WorldNeedsReopen("a test"))
+        service._reopen_thread.join(20)
+        self.assertEqual((len(opened), service.world_down is None), (1, False))
+        self.assertEqual(self.act(self.a, "#look 看看")[0], 503)
+        self.assertEqual(set(self.unfinished()[self.a.player_id]), {"delete"})
+        service._reopen_after = 0
+        service.tick()
+        self.assertTrue(wait_for(lambda: service.world_down is None))
+        self.assertEqual(len(opened), 2)
+        self.deleted()
+
+    def test_a_restore_is_not_done_while_a_deletion_of_the_backup_is_not(self):
+        self.start()
+        self.talked()
+        with mock.patch.object(self.service.world, "forget_player_memory", side_effect=OSError(28, "full")), self.assertRaises(PlayError):
+            self.service.delete_actions(self.a.player_id)
+        self.stopper()
+        since = self.backup("half")
+        self.later()
+        self.put_back("half")
+        with mock.patch.object(shared_module.SharedWorld, "forget_player_memory", side_effect=OSError(28, "full")), \
+                self.assertRaisesRegex(play_module.StoreError, "--after-restore again"):
+            self.after_restore(since)
+        self.assertTrue((self.data / "play" / "restore.json").exists())
+        self.after_restore(since)
+        self.start()
+        self.a = self.login("1001")                       # (a restore ends every session)
+        self.deleted()
+
+    def test_a_record_of_what_was_begun_that_says_nothing_known_stops_the_start(self):
+        self.start()
+        a = self.player("1001", "阿石")
+        self.stopper()
+        held = self.play_file("players.json")
+        for bad in ([], "delete", {"delete": "yes"}, {"delete": True}, {"delete": -1}, {"something": 1.0}):
+            with self.subTest(bad):
+                held["players"][a.player_id]["unfinished"] = bad
+                self.write_play_file("players.json", held)
+                with self.assertRaisesRegex(play_module.StoreError, "players.json is not the play API's record"):
+                    self.start()
 
     def test_one_that_cannot_be_noted_is_not_begun(self):
         self.start()
@@ -400,6 +456,17 @@ class CreationStepTests(StepCase):
         self.assertTrue(wait_for(lambda: self.service.world_down is None and self.service.world is not world), "nobody opened it again")
         self.assertIsNone(self.none_or_whole(a, b))
 
+    def test_a_player_the_world_is_busy_with_is_no_name_that_is_taken(self):
+        self.start()
+        a = self.login("1001")
+        with self.service.lock:
+            self.service._begin_work(a.player_id, "create")
+        self.service.world.add_player(a.player_id, "阿石", "zone-a")
+        with mock.patch.object(self.service.world, "remove_player", side_effect=shared_module.PlayerBusy("a turn")):
+            status, _, _, body = self.create(a, "阿石")
+        self.assertEqual((status, body["error"]["code"]), (503, "server_busy"))
+        self.assertEqual(self.create(a, "阿石")[0], 201)
+
     def test_a_disk_that_stays_full_is_made_good_by_the_periodic_work(self):
         self.start()
         a, b = self.login("1001"), self.login("1002")
@@ -530,6 +597,32 @@ class OtherStepTests(StepCase):
                         self.service._save_players_again()
                 self.stopper()
                 self.assertFalse(self.play_file("players.json")["players"][a.player_id]["member"])
+
+    def test_a_membership_nobody_could_ask_about_is_written_though_the_sessions_cannot_be(self):
+        self.start()
+        a = self.login("1001")
+        rec = self.service.players[a.player_id]
+        rec["recheck_failures"] = play_module.MAX_RECHECK_FAILURES - 1
+        self.discord.unavailable, due = True, rec["next_check"]
+        with mock.patch.object(self.service, "_save_sessions", side_effect=OSError(28, "full")), self.assertRaises(OSError):
+            self.service._ask_membership(a.player_id, "1001", due, due)
+        self.assertNotEqual(rec["next_check"], due)
+        self.assertEqual(self.play_file("players.json")["players"], self.service.players)
+
+    def test_an_announcement_only_the_memory_has_is_written_by_the_stop(self):
+        self.start()
+        a = self.player("1001", "阿石")
+        real = self.service.files.write
+
+        def full(rel, value):
+            if rel == "announcements.json":
+                raise OSError(28, "No space left on device")
+            return real(rel, value)
+        with mock.patch.object(self.service.files, "write", full):
+            self.play_turn(a, "#bell 敲鐘")
+            self.assertEqual(len(a.call("GET", "/play/v1/announcements")[3]["items"]), 1)
+        self.stopper()
+        self.assertEqual(len(self.play_file("announcements.json")["items"]), 1)
 
     def test_a_consent_withdrawn(self):
         """The log comes first, so a rollback never brings back one that was withdrawn; until the record says so too the player
