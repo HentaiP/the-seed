@@ -58,22 +58,22 @@ def _bare(store):
     return object.__getattribute__(store, "_store") if type(store) is LeasedMemory else store
 
 
-#: every method of a store that only looks at the memory, or that sets the store up. Any method is one of these or of WRITES
-READS = frozenset(("recall", "core", "core_parts", "events", "log", "group_by_audience", "clock", "rebuild_index", "fts5_available",
-                   "looked_at", "close"))
+#: every method of a store that only looks at the memory, or closes it. Any method is one of these or of WRITES
+READS = frozenset(("recall", "core", "core_parts", "events", "log", "clock", "rebuild_index", "fts5_available", "looked_at", "close"))
 #: those of them that look at what an NPC remembers: a store may finish what it owes to a save before it answers
 LOOKS = frozenset(("recall", "core", "core_parts", "events", "log", "rebuild_index"))
 #: every method that changes the memory, or what a later start will make of it, or who may change it (`hold_by`: whoever is not the
 #: writer of the save any more gives the store to nobody). `prepare_consolidation` is one: before it computes anything it takes the
 #: locks of the memory, splits what an earlier version left and brings back what is owed to a save
 WRITES = frozenset(("record", "consolidate", "prepare_consolidation", "commit_consolidation", "forget", "forget_audience", "expire_log",
-                    "reset_zone", "discard_after", "split_by_audience", "import_memory", "hold_by"))
+                    "reset_zone", "discard_after", "group_by_audience", "split_by_audience", "import_memory", "hold_by"))
 
 
 class LeasedMemory:
     """`store`, its changes made inside `gate()` (see the module docstring), and looked at (`LOOKS`) as `look(store)` gives it,
     a block too, for an owner who may not be the holder just now. `check` is asked before any other method of it is called, and raises
-    once it is not the owner's memory any more. Any other attribute is the store's own, set as well as read."""
+    once it is not the owner's memory any more. Any other attribute is the store's own: read as it is, and set as the memory is
+    changed, inside `gate()`. The store itself is given to nobody."""
 
     __slots__ = ("_store", "_gate", "_look", "_check")
 
@@ -89,6 +89,8 @@ class LeasedMemory:
         return cls(_bare(store), gate, look, check)
 
     def __getattr__(self, name):
+        if name == "__enter__":                           # (`with` a store gives the store)
+            raise AttributeError("the memory of a session or a world is closed by whoever opened it")
         found = getattr(self._store, name)
         if name in LOOKS and self._look is not None:
             @functools.wraps(found)
@@ -113,10 +115,12 @@ class LeasedMemory:
         return change
 
     def __setattr__(self, name, value) -> None:
-        setattr(self._store, name, value)
+        with self._gate():
+            setattr(self._store, name, value)
 
     def __delattr__(self, name) -> None:
-        delattr(self._store, name)
+        with self._gate():
+            delattr(self._store, name)
 
     @property
     def __class__(self):                                  # what it is to whoever asks: a store like the one it holds

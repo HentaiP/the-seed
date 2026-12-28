@@ -515,8 +515,7 @@ class _StoreLogic:
         if self._one_ledger(base) is None:               # looked at again under the lock, when there is one
             self._whole.add(base)
             return None
-        self._writable()
-        with self._changing(base) as present:
+        with self._settling(), self._writing_in(base) as present:
             old = self._one_ledger(base) if present else None
             if old is None:
                 self._whole.add(base)
@@ -531,6 +530,13 @@ class _StoreLogic:
                 groups = self._groups(base)
                 self._owe(lambda owed: owed.passed_on(base, groups))
             return sum(len(held) for held in audiences.values()), lost + len(bad)
+
+    @contextlib.contextmanager
+    def _writing_in(self, place: str):
+        """`_changing`, once the store may be written."""
+        self._writable()
+        with self._changing(place) as present:
+            yield present
 
     def _join_group(self, place: str, events: list[MemoryEvent], had_core: bool, half_life: int) -> None:
         """Add `events` to the group at `place` (those it does not hold yet) and rebuild its core impressions from what
@@ -591,6 +597,12 @@ class _StoreLogic:
     def _writable(self) -> None:
         """Raise MemoryRuleError when this store may not be written (a read-only SqliteStore)."""
 
+    @contextlib.contextmanager
+    def _settling(self):
+        """The block in which a look at the memory finishes what it found undone (a return that is owed, a ledger to be split);
+        yields whether it may."""
+        yield True
+
     def _pending(self, place: str) -> tuple | None:
         """The save (turn, half_life and, when the caller named them, its clocks) the place must still be brought back to
         before it is used, None when it is not behind (`Owed.due`)."""
@@ -605,9 +617,14 @@ class _StoreLogic:
         (`discard_after`): every operation of a store on a memory starts here. One that could not be brought back then
         (a failure of its own, or a return that could not list every place of the memory) is brought back now, once, to
         the earliest save it was not brought back for, or MemoryRuleError: it is never read or written while it may
-        remember a turn the save does not hold."""
+        remember a turn the save does not hold. (Who may not write any more by the time it is looked at is shown it as that would
+        leave it: `SqliteStore._settling`.)"""
         due = self._pending(place)
-        if due is not None:
+        if due is None:
+            return place
+        with self._settling() as may:
+            if not may:
+                return place
             try:                                      # and struck out before anything new is recorded there: it is not of that
                 self._discard_place(place, *due, owed=True)                                                          # return
             except ReturnNotKept:
@@ -1682,6 +1699,7 @@ class SqliteStore(_StoreLogic):
                 self.root.close()
             raise
         self._views: dict[str, tuple] = {}
+        self._reader = threading.local()          # for whom the calling thread looks at it (`_read_for`)
         self._start_groups()
 
     def hold_by(self, lease) -> None:
@@ -1718,17 +1736,45 @@ class SqliteStore(_StoreLogic):
 
     def _viewing(self) -> bool:
         """Whether the store only shows what is there, and changes nothing by any way: opened so, or no longer its holder's, as far
-        as the calling thread goes (`Lease.refusal`)."""
-        lease = getattr(self.root, "lease", None)
-        return self.read_only or lease is not None and lease.refusal() is not None
+        as the calling thread goes (`Lease.refusal`), or held by another than whom that looks at it for (`_read_for`)."""
+        lease, reader = getattr(self.root, "lease", None), getattr(self._reader, "of", None)
+        return self.read_only or lease is not None and lease.refusal() is not None or reader is not None and reader[0] is not lease
+
+    @contextlib.contextmanager
+    def _read_for(self, lease, using):
+        """The block in which the calling thread looks at the store for the holder of `lease`. What it finds undone it finishes inside
+        `using()`, a change of that holder's, or not at all: once that one is over, or the store is another's, though it were in
+        the middle of the block, nothing is written by it, and it is shown what is there as `looked_at` shows it."""
+        before, self._reader.of = getattr(self._reader, "of", None), (lease, using)
+        try:
+            yield
+        finally:
+            self._reader.of = before
+
+    @contextlib.contextmanager
+    def _settling(self):
+        reader = getattr(self._reader, "of", None)
+        if reader is None:                        # (whoever changes the memory is inside a change already)
+            yield True
+            return
+        with contextlib.ExitStack() as inside:
+            try:
+                inside.enter_context(reader[1]())
+            except Exception:                     # it may change nothing any more, whatever it calls that: it only looks from here on
+                self._reader.of = object(), reader[1]
+            yield not self._viewing()
 
     @contextlib.contextmanager
     def looked_at(self):
-        """The store as somebody who does not hold it may look at it: nothing is written by it, not even what is owed to a save."""
-        if self._viewing():
+        """The store as somebody who does not hold it may look at it: another, that only reads, so nothing is written by it, not even
+        what is owed to a save, whatever becomes of this one and whoever holds it then."""
+        if self.read_only:
             yield self
             return
         with SqliteStore(self._base, policy=self.policy, read_only=True) as shown:
+            with self._mutex:
+                if self._kept_return is None:     # what could not be written down is as this store alone knows it
+                    shown._owed = self._owed
             if self.grouped:
                 shown.group_by_audience()
             yield shown
@@ -1737,7 +1783,8 @@ class SqliteStore(_StoreLogic):
         if self.read_only:
             raise MemoryRuleError("this memory store is read only: nothing is recorded, consolidated or forgotten")
         if self._viewing():
-            raise MemoryRuleError(f"this memory store is no longer held: {self.root.lease.refusal()}")
+            raise MemoryRuleError("this memory store is no longer held by whom it is asked for: "
+                                  f"{self.root.lease.refusal() or 'another has it'}")
 
     def _load_return(self) -> None:
         """Take up what a store before this one could not bring back (`_keep_return`). MemoryRuleError when it is there and

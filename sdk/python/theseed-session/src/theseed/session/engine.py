@@ -481,11 +481,15 @@ class Session:
     def _looked_at(self, store):
         """`store` as this session may look at it: its own while it plays; before and after, and for a preview, one that writes
         nothing, not even what it owes to a save (`SqliteStore.looked_at`)."""
-        if self.standing() == "playing" and not getattr(self._begun, "preview", False) or not hasattr(store, "looked_at"):
+        lease = self.lease
+        if not hasattr(store, "looked_at"):
             yield store
-            return
-        with store.looked_at() as shown:
-            yield shown
+        elif self.standing() == "playing" and not getattr(self._begun, "preview", False):
+            with store._read_for(lease.lease, lease.using) if hasattr(store, "_read_for") else contextlib.nullcontext():
+                yield store                       # (as long as it does: the save may go to another in the middle of it)
+        else:
+            with store.looked_at() as shown:
+                yield shown
 
     @property
     def keeps(self) -> bool:

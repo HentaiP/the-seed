@@ -2308,11 +2308,14 @@ class SharedWorld:
         directory it is kept in was closed."""
         if isinstance(place := getattr(store, "place", None), SaveRoot) and place.closed:
             raise WorldNeedsReopen(CLOSED)
-        if self._life.inside or self.needs_reopen is None and self._life.refusal() is None or not hasattr(store, "looked_at"):
+        if not hasattr(store, "looked_at"):
             yield store
-            return
-        with store.looked_at() as shown:
-            yield shown
+        elif self._life.inside or self.needs_reopen is None and self._life.refusal() is None:
+            with store._read_for(self._life, self._writing) if hasattr(store, "_read_for") else contextlib.nullcontext():
+                yield store                           # (as long as it is so: the world may be closed in the middle of it)
+        else:
+            with store.looked_at() as shown:
+                yield shown
 
     @contextlib.contextmanager
     def _changing(self):
