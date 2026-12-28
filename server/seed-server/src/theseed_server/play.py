@@ -2620,8 +2620,12 @@ class PlayService:
                     self.lock.notify_all()
                     self.log("a player's sessions ended: their membership could not be checked for "
                              f"{MAX_RECHECK_FAILURES} intervals")
-                    self._save_sessions()
-                self._save_players()
+                    try:                          # (each file is written though the other cannot be)
+                        self._save_sessions()
+                    finally:
+                        self._save_players()
+                else:
+                    self._save_players()
             elif member is None:
                 self._mark_not_member(pid, now)
             else:
