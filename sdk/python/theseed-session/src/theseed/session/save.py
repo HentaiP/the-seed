@@ -1177,18 +1177,17 @@ class SaveGame:
 
     def _write_or_go_back(self, session, lock: dict, held: SaveLease) -> None:
         """`write`, the save held: written and confirmed, or the memory brought back to the save that stays."""
-        over = None                                   # why the hold ends with this write
+        over = IN_DOUBT                               # an interrupt may stop either the write or its rollback
         try:
             written = self._write(session, lock, held)
             held.confirmed(*written, session)
-        except (KeyboardInterrupt, SystemExit):       # wherever it stopped: what is on disk is read again before play goes on
-            over = IN_DOUBT
-            raise
+            over = None
         except Exception as failure:
-            over = IN_DOUBT if isinstance(failure, SaveCommitUnknown) else None
             try:                                      # to the last point that was confirmed, never as the disk says
                 for note in session.rewind_memory(held.back, **held.clocks):
                     failure.add_note(note)
+                if not isinstance(failure, SaveCommitUnknown):
+                    over = None
             except ReturnNotKept as owed:             # a turn played now could make the next start remember what never was
                 over = f"{owed}: the save is resumed from disk before play goes on"
                 failure.add_note(f"（記憶：{owed}）")

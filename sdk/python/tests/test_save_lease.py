@@ -3,6 +3,7 @@ memories they change, and what is still to be finished when one of them stops.""
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import errno
 import inspect
@@ -378,6 +379,21 @@ class SessionLeaseTests(TwoZoneCase):
             self.assertIsNone(player.halted)
         self.assertEqual(player.act("翻找木箱。").status, "committed")
         game.write(player, lock)
+
+    def test_cancellation_during_a_write_or_its_rollback_ends_the_lease(self):
+        game = SaveGame(self.open_save())
+        for stage in ("write", "rollback"):
+            with self.subTest(stage=stage):
+                player, lock = self.playing(TIDE)
+                game.start(player)
+                failure = asyncio.CancelledError if stage == "write" else DOWN
+                with mock.patch.object(SaveRoot, "write_atomic", side_effect=failure), \
+                        mock.patch.object(player, "rewind_memory", side_effect=asyncio.CancelledError), \
+                        self.assertRaises(asyncio.CancelledError):
+                    game.write(player, lock)
+                self.assertTrue(game.unknown)
+                with self.assertRaisesRegex(SaveError, "not known"):
+                    game.write(player, lock)
 
     def test_a_write_that_was_interrupted_is_read_back_before_play_goes_on(self):
         root = self.open_save()
