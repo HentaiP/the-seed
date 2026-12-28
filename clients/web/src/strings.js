@@ -142,6 +142,7 @@ export const STRINGS = {
   'create.name.emoji': '不能用表情符號。',
   'create.name.control': '請移除控制字元。',
   'create.name.chars': '不能使用 {chars}',
+  'create.name.mark': '「ﾞ」「ﾟ」只能接在能加濁點的半形片假名後面。',
   'create.name.separator': '空格、·、・、- 只能放在字與字之間，不能連用。',
   'create.name.reserved': '請換個名字。',
   'create.name.taken': '名字已有人使用，不分大小寫、全半形。',

@@ -696,9 +696,11 @@ class NameKeyTest(unittest.TestCase):
         for case in (*NAME_CASES["accept"], *NAME_CASES["reject"]):
             self.assertEqual(name_key(case["name"]), fold_name(case["name"]), case)
 
-    def test_a_mark_that_belongs_to_no_letter_makes_no_other_name(self):
-        for name in ("Adminﾞ", "ＧＭﾟ", "Systemﾞ"):
-            self.assertEqual(check_name(name, ["GM", "Admin", "System"]), (None, "reserved"), name)
+    def test_a_mark_that_belongs_to_no_letter_is_in_no_name(self):
+        for name in ("Adminﾞ", "ＧＭﾟ", "Admin-ﾞ", "ﾞ-Admin", "a-ﾞ-b"):
+            self.assertEqual(check_name(name, ["GM", "Admin", "System"]), (None, "format"), name)
+        for name in ("Adminﾞ", "ＧＭﾟ", "Systemﾞ"):            # (nor does it make another one of it: a name of before)
+            self.assertIn(name_key(name), ("gm", "admin", "system"), name)
         self.assertEqual(name_key("ｶﾞｲ"), name_key("ガイ"))
         self.assertNotEqual(name_key("ｶﾞｲ"), name_key("カイ"))
 

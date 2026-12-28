@@ -22,7 +22,14 @@
     {"name": "\u3000艾琳\u3000", "why": "ideographic spaces around are stripped"},
     {"name": "Ze\u0301ro", "why": "e + combining acute becomes é under NFC"},
     {"name": "ﾕｰﾘ", "why": "half-width katakana with the half-width prolonged sound mark ｰ U+FF70"},
-    {"name": "締〆", "why": "〆 U+3006 is an allowed extra mark"}
+    {"name": "締〆", "why": "〆 U+3006 is an allowed extra mark"},
+    {"name": "ﾊﾞﾅ", "why": "ﾞ after a letter that takes it"},
+    {"name": "ﾊﾟﾅ", "why": "ﾟ after a letter that takes it"},
+    {"name": "ｳﾞｧﾝ", "why": "ｳ takes ﾞ"},
+    {"name": "ﾜﾞｦﾞ", "why": "ﾜ and ｦ take ﾞ"},
+    {"name": "ｱ-ｶﾞ", "why": "a mark at the end, after its letter"},
+    {"name": "Paraŀlel", "why": "ŀ U+0140 between letters"},
+    {"name": "ŀa", "why": "ŀ first: the l of it is a letter"}
   ],
   "reject": [
     {"name": "艾", "why": "one character"},
@@ -55,6 +62,28 @@
     {"name": "A×B", "why": "multiplication sign U+00D7 is not a Latin letter and not a separator"},
     {"name": "A÷B", "why": "division sign U+00F7 is not a Latin letter and not a separator"},
     {"name": "A･B", "why": "half-width katakana middle dot ･ U+FF65 is not a separator and not in the table"},
-    {"name": "Aµ", "why": "micro sign U+00B5 is not one of the Latin-1 letters in the table"}
+    {"name": "Aµ", "why": "micro sign U+00B5 is not one of the Latin-1 letters in the table"},
+    {"name": "Adminﾞ", "why": "a mark after a letter that takes none"},
+    {"name": "Admin-ﾞ", "why": "a mark after a separator: compared as `admin-`"},
+    {"name": "GM-ﾞ", "why": "a mark after a separator"},
+    {"name": "System·ﾟ", "why": "a mark after a separator"},
+    {"name": "老樂師-ﾞ", "why": "a mark after a separator"},
+    {"name": "ﾞ-Admin", "why": "a mark first"},
+    {"name": "ﾟa", "why": "a mark first"},
+    {"name": "a-ﾞ-b", "why": "a mark between two separators"},
+    {"name": "老ﾞ船家", "why": "a mark after Han"},
+    {"name": "カﾞイ", "why": "a half-width mark after a full-width letter"},
+    {"name": "ｱﾞｲ", "why": "ｱ takes no mark"},
+    {"name": "ｶﾟｲ", "why": "ｶ takes ﾞ and not ﾟ"},
+    {"name": "ｶﾞﾞｲ", "why": "a second mark"},
+    {"name": "ﾊﾟﾞｲ", "why": "a mark after another"},
+    {"name": "ｰﾞｲ", "why": "the prolonged sound mark takes none"},
+    {"name": "ﾞﾞ", "why": "marks alone"},
+    {"name": "ﾞ ﾟ", "why": "marks alone around a space"},
+    {"name": "ｶﾞ", "why": "one character: a letter and its mark"},
+    {"name": "Aŀ", "why": "ŀ U+0140 is compared as `l·`: a separator last"},
+    {"name": "AĿ", "why": "Ŀ U+013F likewise"},
+    {"name": "Aŀ-b", "why": "... and two in a row"},
+    {"name": "Aŀ·b", "why": "... and two in a row"}
   ]
 }

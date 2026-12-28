@@ -38,20 +38,41 @@ class OneNameRuleTests(PlayCase):
     """RFC-0004 §2.4: a name is reserved, taken and looked up by the rule the world tells its players apart by."""
 
     #: a mark that no letter before it takes: a reader hardly sees it, and the world's rule leaves it out
-    MARKED = ("Adminﾞ", "GMﾞ", "Systemﾟ", "ＧＭﾟ", "老船家ﾞ", "老ﾞ船家", "Fenwickﾟ")
+    MARKED = ("Adminﾞ", "GMﾞ", "Systemﾟ", "ＧＭﾟ", "老船家ﾞ", "老ﾞ船家", "Fenwickﾟ", "Admin-ﾞ", "GM-ﾞ", "System·ﾟ", "老船家-ﾞ", "ﾞ-Admin", "a-ﾞ-b", "GMŀ")
 
     def create(self, client, name):
         return client.call("POST", "/play/v1/character", {"name": name})
 
-    def test_a_mark_that_belongs_to_no_letter_makes_no_other_name(self):
+    def before_the_rule(self):
+        """Characters are made as a server made them that let a mark stand anywhere."""
+        return mock.patch.object(play_module, "name_problem", lambda name: None)
+
+    def test_a_mark_that_belongs_to_no_letter_is_in_no_new_name(self):
         self.start(reserved_names=("Fenwick",))
         a = self.login("1001")
         for name in self.MARKED:
             with self.subTest(name):
                 self.service.name_failures.events.clear()
                 status, _, _, body = self.create(a, name)
-                self.assertEqual((status, body["error"]["code"], body["error"]["details"]), (422, "invalid_name", {"reason": "reserved"}))
+                self.assertEqual((status, body["error"]["code"], body["error"]["details"]), (422, "invalid_name", {"reason": "format"}))
         self.assertEqual(self.service.world.players, {})
+
+    def test_a_character_that_has_such_a_name_keeps_it(self):
+        """It is read, plays, and is found as before; the name stays taken."""
+        self.start()
+        had, clients = ("Aldenﾞ", "Berta-ﾞ", "ﾞ-Celia", "d-ﾞ-e", "Emmaŀ"), []
+        with self.before_the_rule():
+            for n, name in enumerate(had):
+                clients.append(self.player(f"100{n}", name))
+        self.restart()
+        self.assertEqual(sorted(state.name for state in self.service.world.players.values()), sorted(had))
+        for client, name in zip(clients, had):
+            with self.subTest(name):
+                self.assertEqual(client.call("GET", "/play/v1/me")[3]["me"]["character"]["name"], name)
+                self.assertEqual(self.service.find_player(f"name:{name}"), client.player_id)
+                self.assertEqual(self.play_turn(client, "#look 看看四周")["status"], "committed")
+        status, _, _, body = self.create(self.login("2001"), "Alden")
+        self.assertEqual((status, body["error"]["code"]), (409, "name_taken"))
 
     def test_what_is_reserved_is_read_by_the_same_rule(self):
         """However an operator, or the pack's author, wrote it."""
@@ -74,7 +95,8 @@ class OneNameRuleTests(PlayCase):
 
     def test_an_operator_finds_a_player_by_what_the_world_takes_for_the_name(self):
         self.start()
-        a = self.player("1001", "Aldenﾞ")
+        with self.before_the_rule():
+            a = self.player("1001", "Aldenﾞ")
         for ref in ("Aldenﾞ", "alden", "ＡＬＤＥＮ"):
             self.assertEqual(self.service.find_player(f"name:{ref}"), a.player_id, ref)
         self.assertEqual({fold_name(state.name) for state in self.service.world.players.values()}, {"alden"})

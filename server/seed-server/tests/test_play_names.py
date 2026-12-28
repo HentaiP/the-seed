@@ -8,11 +8,13 @@ every interpreter available, and that deciding a name never asks `unicodedata` w
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
 import shutil
 import subprocess
 import sys
+import unicodedata
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -24,6 +26,7 @@ for _src in reversed(SOURCES):
     if _src not in sys.path:
         sys.path.insert(0, _src)
 
+from theseed.core.text import fold_name  # noqa: E402
 from theseed_server import play_names  # noqa: E402
 from theseed_server.play_names import (ACTION_LINES, ACTION_MAX, APPEARANCE_MAX, MESSAGE_MAX,  # noqa: E402
                                        name_problem, normal_name, plain_text)
@@ -111,6 +114,29 @@ class NameCasesTests(unittest.TestCase):
         for name in ("A\u3000B", "A\u2010B", "A･B", "Aµ", "A×B", "A÷B", "Aₐ", "Aʰ", "Aª", "Aº", "ₐb"):
             with self.subTest(refuse=name):
                 self.assertEqual(name_problem(normal_name(name)), "character")
+
+    def test_what_a_name_is_compared_as_has_the_form_of_a_name_too(self):
+        """Of every character of the table, in every place of a name: not empty, no separator at an end, no two in a row. (What
+        `fold_name` leaves out, or makes a separator, would let `Admin-` or `a--b` in under another spelling.)"""
+        def problem(name: str) -> str | None:
+            folded = fold_name(name)
+            edges = {folded[:1], folded[-1:]} & (play_names.SEPARATORS | {""})
+            return "an end" if edges else "in a row" if any({a, b} <= play_names.SEPARATORS for a, b in zip(folded, folded[1:])) else None
+        table = [chr(cp) for low, high in play_names._LETTER_RANGES for cp in range(low, high + 1)]
+        places = ("{0}{0}", "a{0}", "{0}a", "a-{0}", "{0}-a", "a-{0}-b", "a{0}-b", "a-{0}b", "ｶ{0}", "{0}ﾞ", "a-{0}ﾟ")
+        kana = [chr(cp) for cp in range(0xFF66, 0xFFA0)] + ["カ", "ŀ", "a", "-", " "]
+        names = [place.format(ch) for ch in table for place in places] + ["".join(some) for n in (2, 3) for some in itertools.product(kana, repeat=n)]
+        taken = [name for name in names if name_problem(name) is None]
+        self.assertEqual([name for name in taken if problem(name)][:20], [])
+        self.assertGreater(len(taken), len(table))
+        self.assertEqual([problem(name) for name in ("a-", "a--b", "Aŀ")], ["an end", "in a row", "an end"])
+
+    def test_a_mark_stands_only_after_the_letters_it_makes_others_of(self):
+        """The letters are written out in the rule; here the Unicode data says them once more."""
+        for mark in "ﾞﾟ":
+            for cp in range(0xFF66, 0xFFA0):
+                one = len(unicodedata.normalize("NFKC", chr(cp) + mark)) == 1
+                self.assertEqual(name_problem(chr(cp) + mark + "a"), None if one else "length" if cp >= 0xFF9E else "mark", f"U+{cp:04X}{mark}")
 
     def test_the_decision_never_asks_unicodedata_for_a_name_or_category(self):
         def refuse(*args, **kwargs):

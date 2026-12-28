@@ -138,6 +138,7 @@ NAME_LETTER_RANGES = (
     (0x31350, 0x323AF),
 )
 NAME_STARTS = tuple(low for low, _ in NAME_LETTER_RANGES)
+NAME_MARKS = {"ﾞ": frozenset("ｳｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾊﾋﾌﾍﾎﾜｦ"), "ﾟ": frozenset("ﾊﾋﾌﾍﾎ")}      # each only right after one of these
 
 
 def now() -> str:
@@ -169,20 +170,25 @@ def name_letter(ch: str) -> bool:
 
 def check_name(raw: str, reserved: list[str]) -> tuple[str | None, str | None]:
     """(name, None) when valid, else (None, 'format' | 'reserved'): the server's rule (NFC, strip, 2..24 letters,
-    one separator at a time and only between letters; reserved names compared by name_key)."""
+    one separator at a time and only between letters, a voiced sound mark only after a letter that takes it, and one
+    character with it; reserved names compared by name_key)."""
     name = unicodedata.normalize("NFC", raw).strip()
-    if not 2 <= len(name) <= 24:
+    if len(name) > 24 or sum(ch not in NAME_MARKS for ch in name) < 2:
         return None, "format"
-    prev_sep = True
+    prev, prev_sep = "", True
     for ch in name:
         if ch in NAME_SEPARATORS:
             if prev_sep:
                 return None, "format"
             prev_sep = True
+        elif ch in NAME_MARKS:
+            if prev not in NAME_MARKS[ch]:
+                return None, "format"
         elif name_letter(ch):
-            prev_sep = False
+            prev_sep = ch in "Ŀŀ"                          # (compared as `l·`)
         else:
             return None, "format"
+        prev = ch
     if prev_sep:
         return None, "format"
     if name_key(name) in {name_key(r) for r in reserved}:

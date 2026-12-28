@@ -4,7 +4,8 @@
 //
 // The character-name rule is the server's (`play_names.py`): after NFC and stripping, 2 to 24 characters from a fixed
 // table of code point ranges (Han, kana, Latin letters, ASCII and full-width digits, and 々 〆 ー ｰ ゝ ゞ ヽ ヾ ﾞ ﾟ), with a
-// single space, ·, ・ or - only between two of them. The table below is a copy of the server's `_LETTER_RANGES`: the
+// single space, ·, ・ or - only between two of them, and ﾞ or ﾟ only right after a half-width katakana letter that takes
+// it (one character with it). The table below is a copy of the server's `_LETTER_RANGES`: the
 // decision never asks the runtime's Unicode data what a letter is, so every browser and Node version decides the same
 // (checked code point by code point against the server on several Node and Python versions; see README). A U+FEFF
 // (byte order mark) is not in the table and is not stripped: a name with one anywhere is refused.
@@ -64,6 +65,11 @@ export const NAME_LETTER_RANGES = Object.freeze([
   [0x30000, 0x3134A], // CJK Unified Ideographs Extension G
   [0x31350, 0x323AF], // CJK Unified Ideographs Extension H
 ].map((r) => Object.freeze(r)));
+
+// The half-width katakana letters each mark makes another letter of (the server's `_TAKES`), and the letters names are
+// compared by as `l·`: what follows one follows a separator.
+const TAKES = new Map([['ﾞ', new Set('ｳｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾊﾋﾌﾍﾎﾜｦ')], ['ﾟ', new Set('ﾊﾋﾌﾍﾎ')]]);
+const ENDS_IN_A_SEPARATOR = new Set('Ŀŀ');
 
 const EMOJI = /\p{Extended_Pictographic}|\p{Regional_Indicator}|[⃣️\u{1F3FB}-\u{1F3FF}]/u;
 const CONTROL = /\p{Cc}/u;
@@ -131,7 +137,7 @@ export function nameKey(name) {
 /**
  * Check a character name. Returns `{ ok: true, name }` with the normalized name (NFC, trimmed), or
  * `{ ok: false, reason, chars? }` where reason is one of:
- * empty, too_short, too_long, emoji, control, chars, separator, reserved.
+ * empty, too_short, too_long, emoji, control, chars, mark, separator, reserved.
  * `extraReserved` lets a caller add names it knows about (they are compared the same way).
  */
 export function validateCharacterName(raw, extraReserved = []) {
@@ -146,12 +152,14 @@ export function validateCharacterName(raw, extraReserved = []) {
     if (!isNameLetter(ch) && !bad.includes(ch)) bad.push(ch);
   }
   if (bad.length) return { ok: false, reason: 'chars', chars: bad };
-  for (let i = 0; i < cps.length; i += 1) {
-    if (!SEPARATORS.has(cps[i])) continue;
-    const atEdge = i === 0 || i === cps.length - 1;
-    if (atEdge || SEPARATORS.has(cps[i + 1])) return { ok: false, reason: 'separator' };
+  if (cps.some((ch, i) => TAKES.has(ch) && !TAKES.get(ch).has(cps[i - 1]))) return { ok: false, reason: 'mark' };
+  let afterSeparator = true;                  // none first
+  for (const ch of cps) {
+    if (afterSeparator && SEPARATORS.has(ch)) return { ok: false, reason: 'separator' };
+    afterSeparator = SEPARATORS.has(ch) || ENDS_IN_A_SEPARATOR.has(ch);
   }
-  if (cps.length < NAME_MIN) return { ok: false, reason: 'too_short' };
+  if (afterSeparator) return { ok: false, reason: 'separator' };
+  if (cps.filter((ch) => !TAKES.has(ch)).length < NAME_MIN) return { ok: false, reason: 'too_short' };
   if (cps.length > NAME_MAX) return { ok: false, reason: 'too_long' };
   const key = nameKey(name);
   for (const reserved of [...BUILTIN_RESERVED, ...extraReserved]) {

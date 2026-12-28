@@ -4,8 +4,13 @@ A character name is NFC-normalised and stripped, then 2 to 24 characters from th
 space, `·`, `・` or `-` allowed between two of them (never at either end, never two in a row). Nothing else: no emoji,
 no control or format character, no other punctuation. Whether two names are the same name is not said here: a name that is
 reserved (every NPC of the pack, the built-in ones, the deployment's `reserved_names`), taken or looked up is compared as
-the world compares its players' (`theseed.core.text.fold_name`), and by no other rule. A mark of the table that no letter
-before it takes (`Adminﾞ`) makes no other name of it.
+the world compares its players' (`theseed.core.text.fold_name`), and by no other rule.
+
+That comparison leaves out a mark no letter took, so none is taken here: `ﾞ` and `ﾟ` stand only right after a half-width
+katakana letter they make another letter of (`_TAKES`: `ｶﾞ`, `ﾊﾟ`), and with it are one character for the minimum of 2.
+`Adminﾞ`, `Admin-ﾞ` and `ﾞ-Admin` are no names. And `Ŀ`, `ŀ` are an l and a `·` to it: what follows one follows a
+separator. So what a name is compared as has the form of a name too: it is not empty, and has no separator at either end
+and no two in a row. The rule is asked of a new name alone: a character that has another one keeps it.
 
 The name rule is decided by the fixed table alone — code point ranges of writing-system blocks committed in this file,
 never by the running Python's `unicodedata` database — so every interpreter version accepts and refuses the same
@@ -31,7 +36,8 @@ The table (inclusive ranges; `_LETTER_RANGES` is the code itself):
   not a Latin-1 letter here (it is a compatibility symbol for Greek mu).
 * Digits: ASCII 0–9 and full-width ０–９.
 * Extra marks of kana and name writing: 々 U+3005, 〆 U+3006, ー U+30FC, ｰ U+FF70, ゝ U+309D, ゞ U+309E,
-  ヽ U+30FD, ヾ U+30FE, and the half-width voiced/semi-voiced marks ﾞ U+FF9E and ﾟ U+FF9F.
+  ヽ U+30FD, ヾ U+30FE, and the half-width voiced/semi-voiced marks ﾞ U+FF9E and ﾟ U+FF9F (after the letters that take
+  them alone, see above).
 
 Explicitly refused, though Unicode calls them letters or marks: Latin modifier letters (Lm, e.g. ʰ U+02B0, and the
 rest of Spacing Modifier Letters U+02B0–U+02FF), the ordinal indicators ª U+00AA and º U+00BA, subscript and
@@ -101,6 +107,9 @@ _LETTER_RANGES: tuple[tuple[int, int], ...] = (
 assert all(high < next_low for (_, high), (next_low, _) in zip(_LETTER_RANGES, _LETTER_RANGES[1:])), \
     "the table must be sorted and disjoint"
 _STARTS = tuple(low for low, _ in _LETTER_RANGES)
+# The half-width katakana letters each mark makes another letter of: ｳ, ｶ-ﾄ, ﾊ-ﾎ, ﾜ, ｦ and ﾞ; ﾊ-ﾎ and ﾟ.
+_TAKES = {"ﾞ": frozenset("ｳｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾊﾋﾌﾍﾎﾜｦ"), "ﾟ": frozenset("ﾊﾋﾌﾍﾎ")}
+_ENDS_IN_A_SEPARATOR = frozenset("Ŀŀ")        # compared as `l·`
 
 
 def _letter(ch: str) -> bool:
@@ -112,18 +121,22 @@ def _letter(ch: str) -> bool:
 
 def name_problem(name: str) -> str | None:
     """Why `name` (already NFC and stripped) is not a character name's form, else None."""
-    if not NAME_MIN <= len(name) <= NAME_MAX:
+    if len(name) > NAME_MAX or sum(ch not in _TAKES for ch in name) < NAME_MIN:
         return "length"
-    previous_separator = True                     # no separator first
+    previous, previous_separator = "", True       # no separator first
     for ch in name:
         if ch in SEPARATORS:
             if previous_separator:
                 return "separator"
             previous_separator = True
+        elif ch in _TAKES:
+            if previous not in _TAKES[ch]:
+                return "mark"
         elif _letter(ch):
-            previous_separator = False
+            previous_separator = ch in _ENDS_IN_A_SEPARATOR
         else:
             return "character"
+        previous = ch
     if previous_separator:
         return "separator"
     return None

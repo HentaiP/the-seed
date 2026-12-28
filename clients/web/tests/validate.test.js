@@ -4,6 +4,8 @@ import { readFileSync } from 'node:fs';
 import { validateCharacterName, validateAction, validateAppearance, validateSupportText, nameKey, normalName,
   isNameLetter, countChars, describeNameChar, NAME_SEPARATORS, NAME_LETTER_RANGES } from '../src/validate.js';
 
+import { STRINGS } from '../src/strings.js';
+
 // The same cases the server's rule (play_names.py) is checked against; see tests/name-cases.json.
 const CASES = JSON.parse(readFileSync(new URL('./name-cases.json', import.meta.url), 'utf8'));
 const TEXT_CASES = JSON.parse(readFileSync(new URL('./text-cases.json', import.meta.url), 'utf8'));
@@ -66,6 +68,19 @@ test('separators: single space, ·, ・ and hyphen only inside the name', () => 
   bad('Anna  Lee', 'separator');
   bad('Anna -Lee', 'separator');
   bad('a--b', 'separator');
+});
+
+test('a voiced sound mark only after a half-width katakana letter that takes it, one character with it', () => {
+  ok('ｶﾞｲ');
+  ok('ﾊﾟﾅ');
+  for (const name of ['Adminﾞ', 'Admin-ﾞ', 'GM-ﾞ', 'System·ﾟ', 'ﾞ-Admin', 'a-ﾞ-b', '老ﾞ船家', 'ｶﾟｲ', 'ｶﾞﾞｲ', 'カﾞイ']) bad(name, 'mark');
+  bad('ｶﾞ', 'too_short');
+  assert.ok(STRINGS['create.name.mark']);
+});
+
+test('ŀ is compared as l and a ·: no separator after it, and not last', () => {
+  ok('Paraŀlel');
+  for (const name of ['Aŀ', 'AĿ', 'Aŀ-b', 'Aŀ·b']) bad(name, 'separator');
 });
 
 test('trims surrounding whitespace and NFC-normalizes before counting', () => {
