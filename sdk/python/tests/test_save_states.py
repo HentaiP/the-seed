@@ -27,7 +27,7 @@ from test_shared_world import LIT, PLAIN, script  # noqa: E402
 import test_world_review as world_tests  # noqa: E402
 from test_world_review import QuickLocks, files_of  # noqa: E402
 
-from theseed.fs import SaveRoot  # noqa: E402
+from theseed.fs import Lease, SaveRoot  # noqa: E402
 from theseed.fs.lease import LeaseEnded  # noqa: E402
 from theseed.memory import READS, WRITES, InMemoryStore, is_anothers, MemoryEvent, MemoryRuleError, RecallQuery, SqliteStore, TierPolicy  # noqa: E402
 from theseed.memory import stores as stores_mod  # noqa: E402
@@ -35,6 +35,7 @@ from theseed.session import save as save_mod  # noqa: E402
 from theseed.session.engine import SessionHalted  # noqa: E402
 from theseed.session.save import SaveError, SaveGame  # noqa: E402
 from theseed.session.shared import SharedSave, SharedWorld, SharedWorldError, WorldNeedsReopen  # noqa: E402
+from theseed.world import zones_of_pack  # noqa: E402
 
 FULL = OSError(errno.ENOSPC, "No space left on device")
 COMPANION = {NPC: "COMPANION"}
@@ -848,6 +849,39 @@ class KeptMemoryTests(SaveCase):
                 SaveGame(root).resume(again, lock)
                 self.assertIn("我說新的一句。", "".join(self.said()))
                 self.assertFalse((self.save / "memory" / ".return").exists())
+
+    def test_a_world_that_is_over_gives_its_memory_to_nobody_and_changes_nothing_by_looking(self):
+        """Its host's store goes on: whoever holds it next, the world that was closed is not the one that writes, by no method."""
+        for owner in ("nobody", "another"):
+            for method in sorted((READS | WRITES) - {"close", "clock", "fts5_available", "group_by_audience", "looked_at"}):
+                with self.subTest(method, owner=owner):
+                    self.setUp()
+                    base = self.base / "shared"
+                    store = SqliteStore(self.base / "host", policy=TierPolicy(dict(COMPANION)))
+                    self.addCleanup(store.close)
+                    zones, lock = zones_of_pack(self.pack)
+                    w = SharedWorld.create(zones, base, memory=store, pack_lock=lock)
+                    for turn, text in ((1, "說過的一句。"), (2, "沒有發生的一句。")):
+                        store.record(MemoryEvent(NPC, 5, turn, "told", "utterance", text, actors=("player",), audience="player:alice"))
+                    with mock.patch.object(SqliteStore, "_discard_place", side_effect=OSError(28, "full")), self.assertRaises(MemoryRuleError):
+                        store.discard_after(1)                             # owed: whoever holds the store does it when it is used
+                    memory = w.memory
+                    w.close()
+                    if owner == "another":
+                        store.hold_by(Lease())
+                    held = files_of(self.base / "host")
+                    arguments = {"recall": (NPC, RecallQuery("一句", now_minute=30, audience="player:alice")), "core_parts": (NPC, "player:alice"),
+                                 "hold_by": (Lease(),), "record": (MemoryEvent(NPC, 5, 1, "told", "utterance", "新的一句。", audience="player:alice"),),
+                                 "commit_consolidation": (stores_mod.PreparedConsolidation(NPC),), "forget_audience": ("player:alice",),
+                                 "expire_log": (0,), "reset_zone": ("zone-a",), "discard_after": (0,), "split_by_audience": (),
+                                 "import_memory": (NPC, "player:alice", [])}.get(method, (NPC,))
+                    options = {"now_minute": 30} if method in ("consolidate", "prepare_consolidation") else {}
+                    if method in WRITES:
+                        with self.assertRaises(WorldNeedsReopen):
+                            getattr(memory, method)(*arguments, **options)
+                    else:
+                        self.assertNotIn("沒有發生的一句", repr(getattr(memory, method)(*arguments, **options)))
+                    self.assertEqual(files_of(self.base / "host"), held)
 
     def test_every_method_of_a_store_says_whether_it_reads_or_changes(self):
         for store in (SqliteStore, InMemoryStore):

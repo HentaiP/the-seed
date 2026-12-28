@@ -2300,10 +2300,11 @@ class SharedWorld:
     @contextlib.contextmanager
     def _looked_at(self, store):
         """`store` as this world may look at it: its own, but one that writes nothing, not even what is owed to a save, once the world
-        has to be opened again (`SqliteStore.looked_at`). WorldNeedsReopen once the directory it is kept in was closed."""
+        was closed, whoever holds the store since, or has to be opened again (`SqliteStore.looked_at`). WorldNeedsReopen once the
+        directory it is kept in was closed."""
         if isinstance(place := getattr(store, "place", None), SaveRoot) and place.closed:
             raise WorldNeedsReopen(CLOSED)
-        if self.needs_reopen is None or self._life.inside or not hasattr(store, "looked_at"):
+        if self._life.inside or self.needs_reopen is None and self._life.refusal() is None or not hasattr(store, "looked_at"):
             yield store
             return
         with store.looked_at() as shown:

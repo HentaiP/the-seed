@@ -290,8 +290,8 @@ class LeaseTests(QuickLocks):
             asks = {name for name, value in public.items() if "self._writable()" in inspect.getsource(value)}
             asks |= {name for name, value in inspect.getmembers(stores_mod._StoreLogic, inspect.isfunction)
                      if not name.startswith("_") and "self._writable()" in inspect.getsource(value)}
-            self.assertLessEqual(asks - {"prepare_consolidation"}, WRITES)                  # (that one computes, and writes nothing)
-            self.assertLessEqual({n for n in WRITES if n != "import_memory" or store is SqliteStore}, set(public))
+            self.assertLessEqual(asks, WRITES)
+            self.assertLessEqual({n for n in WRITES if n not in ("import_memory", "hold_by") or store is SqliteStore}, set(public))
 
 
 # --------------------------------------------------------------------------- one session to a save

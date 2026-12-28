@@ -59,13 +59,15 @@ def _bare(store):
 
 
 #: every method of a store that only looks at the memory, or that sets the store up. Any method is one of these or of WRITES
-READS = frozenset(("recall", "core", "core_parts", "events", "log", "prepare_consolidation", "group_by_audience", "clock", "hold_by",
-                   "rebuild_index", "fts5_available", "looked_at", "close"))
+READS = frozenset(("recall", "core", "core_parts", "events", "log", "group_by_audience", "clock", "rebuild_index", "fts5_available",
+                   "looked_at", "close"))
 #: those of them that look at what an NPC remembers: a store may finish what it owes to a save before it answers
-LOOKS = frozenset(("recall", "core", "core_parts", "events", "log", "prepare_consolidation", "rebuild_index"))
-#: every method that changes the memory, or what a later start will make of it
-WRITES = frozenset(("record", "consolidate", "commit_consolidation", "forget", "forget_audience", "expire_log", "reset_zone",
-                    "discard_after", "split_by_audience", "import_memory"))
+LOOKS = frozenset(("recall", "core", "core_parts", "events", "log", "rebuild_index"))
+#: every method that changes the memory, or what a later start will make of it, or who may change it (`hold_by`: whoever is not the
+#: writer of the save any more gives the store to nobody). `prepare_consolidation` is one: before it computes anything it takes the
+#: locks of the memory, splits what an earlier version left and brings back what is owed to a save
+WRITES = frozenset(("record", "consolidate", "prepare_consolidation", "commit_consolidation", "forget", "forget_audience", "expire_log",
+                    "reset_zone", "discard_after", "split_by_audience", "import_memory", "hold_by"))
 
 
 class LeasedMemory:
