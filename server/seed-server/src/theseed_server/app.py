@@ -479,7 +479,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def send_error(self, code, message=None, explain=None) -> None:
         """What the base class refuses by itself (a method nobody has, a request line or a header too long, a version that is
-        none): one line and the headers of any other answer. Its own words quote the request, and say nothing of `nosniff`."""
+        none): one line and the headers of any other answer. Its own words quote the request, and say nothing of `nosniff`.
+        It may not have come to the version nor the method when it refuses: until then it takes the request for one of
+        HTTP/0.9, whose answer has no status line, and no header with it."""
+        if self.request_version == "HTTP/0.9":
+            self.request_version = self.protocol_version
+        if self.command is None and self.requestline.split(maxsplit=1)[:1] == ["HEAD"]:
+            self.command = "HEAD"
         self.reply(code, f"{code:d} {http.HTTPStatus(code).phrase.lower()}\n".encode("ascii"), head=self.command == "HEAD")
 
     def send_response(self, code, message=None) -> None:

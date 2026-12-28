@@ -452,8 +452,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self._answer(403, b"403\n", "text/plain; charset=utf-8", body=getattr(self, "command", None) != "HEAD")
 
     def send_error(self, code, message=None, explain=None) -> None:
-        """What the base class cannot read is refused like anything else: nothing is quoted, nothing explained."""
+        """What the base class cannot read is refused like anything else: nothing is quoted, nothing explained. (Until it came
+        to the version it takes a request for one of HTTP/0.9, whose answer would have no status line and no headers.)"""
         self.server.app.refused("not_http")
+        if self.request_version == "HTTP/0.9":
+            self.request_version = self.protocol_version
+        if self.command is None and self.requestline.split(maxsplit=1)[:1] == ["HEAD"]:
+            self.command = "HEAD"
         try:
             self._forbid()
         except OSError:

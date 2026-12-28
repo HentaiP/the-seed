@@ -142,6 +142,14 @@ class AccessTests(ConsoleCase):
                 rest += got
             return first, rest
 
+    def test_what_is_no_request_of_a_known_version_gets_the_one_answer_with_its_headers(self):
+        for line in ("GET / HTTP/2.0", "GET / HTTP/x", "GET", "PUT /", "HEAD / HTTP/2.0", "BREW / HTTP/1.1"):
+            with self.subTest(line):
+                head, rest = self.wire(f"{line}\r\nHost: x\r\n\r\n")
+                self.assertTrue(head.startswith(b"HTTP/1.1 403 "), head[:60])
+                self.assertIn(b"\r\nX-Content-Type-Options: nosniff\r\n", head)
+                self.assertEqual(rest, b"" if line.startswith("HEAD") else b"403\n")
+
     def test_nobody_is_asked_for_a_body_before_the_request_was_let_in(self):
         """Expect: 100-continue: a stranger gets the one answer strangers get, at once, and no word before it; so does whoever
         is let in for something that takes no such body. What is judged is judged on the headers alone."""

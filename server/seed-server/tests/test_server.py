@@ -707,6 +707,19 @@ class RefusedByTheParserTests(RawRequests):
                 for sent in (b"<", b"IMG", b"QUERY", b"smuggled"):
                     self.assertNotIn(sent, head + body)
 
+    def test_a_version_it_does_not_speak_is_answered_with_a_status_line_too(self):
+        """It refuses the version before it has noted it, or the method: what it says is an answer all the same."""
+        for line, status in ((b"GET /health HTTP/2.0", 505), (b"GET /health HTTP/9.9", 505), (b"GET /health HTTP/x", 400), (b"GET /health <b>", 400),
+                             (b"HEAD /health HTTP/2.0", 505), (b"HEAD /health HTTP/x", 400), (b"GET", 400), (b"PUT /health", 400),
+                             (b"GET /health a b HTTP/1.1", 400)):
+            with self.subTest(line):
+                head, _, body = self.exchange(line + b"\r\nHost: x\r\n\r\n").partition(b"\r\n\r\n")
+                self.assertTrue(head.startswith(b"HTTP/1.1 %d " % status), head[:80])
+                for header in (b"Cache-Control: no-store", b"X-Content-Type-Options: nosniff", b"Connection: close"):
+                    self.assertIn(b"\r\n" + header, head)
+                self.assertEqual(body.startswith(b"%d " % status), not line.startswith(b"HEAD"), body)
+                self.assertNotIn(b"<b>", body)
+
     def test_a_head_request_it_refuses_has_no_body(self):
         head, _, body = self.exchange(b"HEAD /health HTTP/1.1\r\n" + b"".join(b"X-%d: y\r\n" % n for n in range(150)) + b"\r\n").partition(b"\r\n\r\n")
         self.assertTrue(head.startswith(b"HTTP/1.1 431 "), head[:80])
