@@ -296,6 +296,26 @@ class Inbox:
             service.log(f"an operator command could not be removed: {type(failure).__name__}")
         return True
 
+    def _interrupted(self, service, name: str) -> bool:
+        """Answer a command a stop left claimed; whether that is done. One that has its answer already was carried out, and only
+        the claim of it was left: the answer stays what it is. (One that cannot be read may be one: looked at again.)"""
+        try:
+            try:
+                held = json.loads(self.root.read_bytes(f"{DONE}/{name}", limit=MAX_FILE_BYTES).decode("utf-8"))
+            except (FileNotFoundError, ValueError, RecursionError):
+                held = None
+            if isinstance(held, dict) and isinstance(held.get("ok"), bool):
+                self.root.remove(f"{TAKEN}/{name}")
+                return True
+        except OSError as failure:
+            if name not in self.said:
+                self.said.add(name)
+                service.log(f"whether an operator command was answered could not be read: {type(failure).__name__} (tried again)")
+            return False
+        return self._answer(service, name, {
+            "ok": False, "error": "interrupted: the server stopped while carrying it out, or could not write its answer; check what "
+                                  "it did, then give it again"})
+
     def _listed(self, service, rel: str) -> list[str] | None:
         """`_names`; None when it cannot be told what is there: said once, and tried again by the next round."""
         try:
@@ -321,9 +341,7 @@ class Inbox:
             self.interrupted = self._listed(service, TAKEN)
             if self.interrupted is None:
                 return
-        self.interrupted = [name for name in self.interrupted if not self._answer(
-            service, name, {"ok": False, "error": "interrupted: the server stopped while carrying it out, or could not write its "
-                                                  "answer; check what it did, then give it again"})]
+        self.interrupted = [name for name in self.interrupted if not self._interrupted(service, name)]
         self._say_name(service)
         names = self._listed(service, INBOX)
         if names is None:

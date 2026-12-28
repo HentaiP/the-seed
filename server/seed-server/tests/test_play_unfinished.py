@@ -562,6 +562,81 @@ class OtherStepTests(StepCase):
         self.restarts(self.service.sweep_retention, look)
 
 
+# --------------------------------------------------------------------------- an operator's command
+
+
+class CommandStepTests(StepCase):
+    NAME = "1800000000000-0000abcd.json"
+
+    def leave(self, command: dict) -> None:
+        self.service.root.makedirs(INBOX)
+        self.service.root.write_atomic(f"{INBOX}/{self.NAME}", json.dumps(command).encode("utf-8"))
+
+    def answer(self) -> dict | None:
+        path = self.data / "play" / DONE / self.NAME
+        return json.loads(path.read_text("utf-8")) if path.exists() else None
+
+    def test_an_answer_that_was_written_is_the_answer_wherever_the_process_ended(self):
+        self.start()
+        self.leave({"command": "notice", "text": "維護公告"})
+        said = []
+
+        def look(n, last):
+            answer, notices = self.answer(), sum(i["kind"] == "notice" for i in self.service.announcements["items"])
+            self.assertFalse((self.data / "play" / TAKEN / self.NAME).exists())
+            if answer["ok"]:
+                self.assertEqual(notices, 1)
+            else:
+                self.assertIn("interrupted", answer["error"])
+                self.assertLessEqual(notices, 1)
+            said.append(answer["ok"])
+        self.restarts(self.service.tick, look)
+        self.assertEqual(said[-2:], [True, True])                          # (answered; and let go of)
+        self.assertIn(False, said)
+
+    def test_only_what_is_an_answer_is_kept_and_one_that_cannot_be_read_is_not_written_over(self):
+        for held, kept in (({"ok": True, "result": 1}, True), ({"ok": False, "error": "no"}, True), ({"ok": "yes"}, False), ([], False)):
+            with self.subTest(held=held):
+                shutil.rmtree(self.data, True)
+                self.start()
+                self.stopper()
+                for place, value in ((TAKEN, {"command": "pause"}), (DONE, held)):
+                    (self.data / "play" / place).mkdir(parents=True, exist_ok=True)
+                    (self.data / "play" / place / self.NAME).write_text(json.dumps(value), "utf-8")
+                real, failures = play_admin.SaveRoot.read_bytes, [1]
+
+                def flaky(root, rel, real=real, failures=failures, **kw):
+                    if str(rel).startswith(DONE) and failures[0]:
+                        failures[0] -= 1
+                        raise OSError(5, "I/O error")
+                    return real(root, rel, **kw)
+                with mock.patch.object(play_admin.SaveRoot, "read_bytes", flaky):
+                    self.start()
+                    self.assertEqual(self.answer(), held)
+                    self.assertTrue((self.data / "play" / TAKEN / self.NAME).exists())
+                    self.service.tick()
+                self.assertEqual(self.answer() == held, kept)
+                self.assertFalse((self.data / "play" / TAKEN / self.NAME).exists())
+                self.stopper()
+
+    def test_a_removal_that_was_interrupted_is_finished_and_not_only_said_to_be(self):
+        self.start()
+        self.talked()
+        self.leave({"command": "delete-actions", "player": self.a.player_id, "when_started": True})
+
+        def carried_out():
+            self.service.inbox.run(self.service, waiting_apart=False)        # (in this thread: each moment is of one write)
+            self.assertTrue(self.answer()["ok"])
+
+        def look(n, last):
+            answer = self.answer()
+            gone = self.holding(SECRET) == []
+            self.assertTrue(gone or not answer["ok"] and self.unfinished() == {})
+            if answer["ok"] or self.in_the_log(self.a.player_id):
+                self.assertTrue(gone)
+        self.restarts(carried_out, look)
+
+
 assert DAY and header
 
 

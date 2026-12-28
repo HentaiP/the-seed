@@ -779,7 +779,7 @@ class InboxTests(PlayCase):
 
     def test_a_command_is_carried_out_once_even_when_it_cannot_be_removed(self):
         """A notice whose file cannot be removed afterwards: it is carried out once (claimed before), never again on
-        the next runs; a stop leaving it claimed answers it as interrupted at the next start, and it is not posted
+        the next runs; at the next start its answer is still the one it had, only the claim goes, and it is not posted
         again."""
         self.start()
         name = f"{int(time.time() * 1000):013d}-0000abcd.json"
@@ -794,7 +794,7 @@ class InboxTests(PlayCase):
         notices = [i for i in self.service.announcements["items"] if i["kind"] == "notice"]
         self.assertEqual(len(notices), 1)
         self.restart()
-        self.assertEqual(self.answer(name)["error"][:11], "interrupted")
+        self.assertTrue(self.answer(name)["ok"])
         notices = [i for i in self.service.announcements["items"] if i["kind"] == "notice"]
         self.assertEqual(len(notices), 1)
         self.assertIsNone(self.service.root.kind(f"{TAKEN}/{name}"))
