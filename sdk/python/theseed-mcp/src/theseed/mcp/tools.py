@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from theseed.core.errors import BudgetSpent
-from theseed.core.ids import FLAG_SET_RE
+from theseed.core.ids import FLAG_SET_RE, WINDOWS_DEVICE_STEMS
 from theseed.core.limits import Meter, ValidationLimits
 from theseed.core.text import LISTED_NAMES, NAME_ECHO_CHARS, bounded_repr, describe_names, safe_line
 from theseed.fs.access import PackRoot, is_dir_beneath, scan_beneath
@@ -119,10 +119,6 @@ NAME_PART_RE = re.compile(r"[^a-z0-9_]")
 #: the zone's own flag in its place everywhere, so that an optional block uncommented later names a flag the zone
 #: declares.
 EXAMPLE_FLAG = "zone001_bell_restored"
-
-#: Windows reads these stems as devices, with any extension: they must never name a written file.
-WINDOWS_DEVICE_STEMS = frozenset(
-    {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)})
 
 #: get_spec allowlist: public name -> path inside the repository checkout.
 SPECS = {

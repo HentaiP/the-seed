@@ -19,14 +19,13 @@ import datetime
 import hashlib
 import re
 
+from theseed.core.ids import WINDOWS_DEVICE_STEMS, ZONES_DIR
+
 from .consolidation import dependents
 from .events import WORLD_AUDIENCE, MemoryEvent, MemoryRuleError, event_number
 
-ZONES_DIR = "zones"              # memory/zones/<zone_id>/<npc_id>/: the memory a zone owns (VENDOR)
 WORLD_GROUP = "world"            # <npc>/world/: what every player's turns may read
 PLAYERS_DIR = "players"          # <npc>/players/<player>/: what one player's turns alone may read
-WINDOWS_DEVICE_STEMS = frozenset({"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)}
-                                 | {f"LPT{i}" for i in range(1, 10)})
 #: The directory of a player's group: the player id when it is in lower case, else the id in lower case and a mark of
 #: the id as it is written, so two ids that differ only in case never share a directory on any file system.
 PLAYER_DIR_RE = re.compile(r"\A[a-z][a-z0-9_\-]{0,63}(?:\.[0-9a-f]{12})?\Z")

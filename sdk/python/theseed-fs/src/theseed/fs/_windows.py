@@ -39,15 +39,15 @@ import errno
 import os
 import struct
 
+from theseed.core.ids import WINDOWS_DEVICE_STEMS
+
 from ._posix import check_spelling
 
 NAME = "windows"
 IS_WINDOWS = os.name == "nt"
 
 _SUPERSCRIPTS = "¹²³"
-RESERVED_NAMES = frozenset({"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
-                           | {f"COM{d}" for d in "123456789" + _SUPERSCRIPTS}
-                           | {f"LPT{d}" for d in "123456789" + _SUPERSCRIPTS})
+RESERVED_NAMES = WINDOWS_DEVICE_STEMS | {"CONIN$", "CONOUT$"} | {f"{stem}{d}" for stem in ("COM", "LPT") for d in _SUPERSCRIPTS}
 _REFUSED_CHARACTERS = frozenset('<>:"/\\|?*') | {chr(c) for c in range(32)}
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from heapq import merge
 
+from theseed.core.ids import NAME_RE, WINDOWS_DEVICE_STEMS
 from theseed.core.limits import ValidationLimits
 from theseed.core.text import _list_text, _show, fold_name, name_in, names_of, tells_of, visible_form
 from theseed.core.types import Zone
@@ -232,12 +233,26 @@ def cross_zone_validate(zones: list[Zone], limits: ValidationLimits | None = Non
     out: list[str] = []
     by_id: dict[str, Zone] = {}
     stated: dict[str, list[str]] = {}
+    memories: dict[str, tuple[str, Zone]] = {}
+    zone_dirs: dict[str, str] = {}
     for z in zones:
+        # Only these personas keep memories directly under memory/<npc_id>, across zones.
+        if z.valid:
+            for p in z.personas:
+                if p.tier in ("COMPANION", "WORLD_UNIQUE"):
+                    other, home = memories.setdefault(p.npc_id.casefold(), (p.npc_id, z))
+                    if other != p.npc_id:
+                        out.append(f"NPC ids {_show(other)} ({_zone_label(home)}) and {_show(p.npc_id)} ({_zone_label(z)}) "
+                                   "differ only in case and may share a memory directory")
         zid = zone_identity_of(z)
         if zid is None:
             continue
         if z.valid:                  # a zone that fails reports its own errors; a repeat among valid zones is this one
             stated.setdefault(zid, []).append(_zone_label(z))
+            if any(p.tier == "VENDOR" for p in z.personas):
+                other = zone_dirs.setdefault(zid.casefold(), zid)
+                if other != zid:
+                    out.append(f"zone_id values {_show(other)} and {_show(zid)} differ only in case and may share a memory directory")
         by_id.setdefault(zid, z)
     duplicated = {zid for zid, where in stated.items() if len(where) > 1}
     out += nested_packs(zones)
@@ -1116,7 +1131,11 @@ def cross_validate(zone: Zone, limits: ValidationLimits | None = None) -> None:
 
 def _cross_validate(zone: Zone, limits: ValidationLimits | None, add) -> None:
     keys: dict[str, str] = {}
+    ids: dict[str, str] = {}
     for n in zone.npcs:
+        prior = ids.setdefault(n.id.casefold(), n.id)
+        if prior != n.id:
+            add(f"NPC ids {_show(prior)} and {_show(n.id)} differ only in case and may share a memory directory")
         for k in dict.fromkeys((n.id, n.name, *n.aliases)):    # each once, in the card's order: a set's order changes
             # with the hash seed of the process, and with it the order of these messages and which ones a cap keeps
             read = " ".join(visible_form(k).split())        # two identities that read the same are one identity: a filler or
@@ -1214,6 +1233,13 @@ def _cross_validate(zone: Zone, limits: ValidationLimits | None, add) -> None:
     for f in sorted(declared):
         if f in shared and shared[f] != zone_id:
             add(f"flag {_show(f)} is a shared flag of {_show(shared[f])}: this zone may not declare it")
+    # A legacy zone may state no id (no VENDOR memory); only a VENDOR uses it as a directory.
+    if zone_id and any(p.tier == "VENDOR" for p in zone.personas):
+        if zone_id.upper() in WINDOWS_DEVICE_STEMS:
+            add(f"environment.yaml: zone_id {_show(zone_id)} names a device on Windows")
+        elif not NAME_RE.fullmatch(zone_id):
+            add("environment.yaml: a VENDOR needs a zone_id that can name its memory directory (a letter followed by "
+                "up to 63 letters, digits, _ or -)")
     declared_elsewhere = "zone_id" in zone.readme_meta or any("zone_id" in q.meta for q in zone.quests)
     if declared_elsewhere and not isinstance(env_zone, str):
         add("environment.yaml: zone_id is required when README.md or a quest declares a zone_id")

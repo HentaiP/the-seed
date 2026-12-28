@@ -16,7 +16,7 @@ from pathlib import Path
 import yaml
 
 from theseed.core.errors import BudgetSpent, PackError
-from theseed.core.ids import FLAG_SET_RE, NAME_RE
+from theseed.core.ids import FLAG_SET_RE, NAME_RE, WINDOWS_DEVICE_STEMS, ZONES_DIR
 from theseed.core.limits import Diagnostics, Meter, ValidationLimits, _file_scope, _nerr
 from theseed.core.sections import PERSONA_FORBIDDEN_TAGS
 from theseed.core.text import (SECTION_HEADS, _list_text, _short, _show, _text, has_visible_text, line_head,
@@ -287,9 +287,15 @@ def parse_npc(path: Path, errors: list[str], root: Path | None, session: "Valida
     for k in ("npc_id", "name"):
         if k not in card:
             errors.append(f"{where}: {k} is required")
-    if isinstance(card.get("npc_id"), str) and card["npc_id"].casefold() == "player":
-        errors.append(f"{where}: npc_id 'player' is what the engine calls whoever plays (their words, as the NPCs remember them): give "
-                      "the NPC another id")
+    npc_id = card.get("npc_id")
+    if isinstance(npc_id, str):
+        if npc_id.casefold() == "player":
+            errors.append(f"{where}: npc_id 'player' is what the engine calls whoever plays (their words, as the NPCs "
+                          "remember them): give the NPC another id")
+        elif npc_id.casefold() == ZONES_DIR:
+            errors.append(f"{where}: npc_id {_show(npc_id)} names the directory of the zones' memories: give the NPC another id")
+        elif npc_id.upper() in WINDOWS_DEVICE_STEMS:
+            errors.append(f"{where}: npc_id {_show(npc_id)} names a device on Windows: give the NPC another id")
     requires, until, afterwards = None, (), ""
     if "appears_when" in card:
         aw = card["appears_when"]

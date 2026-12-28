@@ -110,6 +110,63 @@ class PackCase(unittest.TestCase):
         zones_of_pack(self.pack)
 
 
+class MemoryDirectoryTests(PackCase):
+    def card(self, zone, npc_id, name, tier=None):
+        # Filenames must work even on a case-insensitive host and when the id names a Windows device.
+        home = self.pack / "zones" / zone
+        text = npc_card(npc_id, []).replace(f"name: {npc_id.upper()}", f"name: {name}")
+        (home / "npcs" / f"{name}.md").write_text(text, encoding="utf-8")
+        if tier:
+            (home / "personas").mkdir(exist_ok=True)
+            (home / "personas" / f"{name}.md").write_text(
+                f"---\npersona_id: p-{name}\nnpc_id: {npc_id}\ntier: {tier}\nversion: v1\nsource: original\n"
+                "license: MIT\n---\n\nA traveler.\n", encoding="utf-8")
+
+    def test_reserved_npc_ids_even_without_a_persona(self):
+        for npc_id in ("ZoNeS", "con", "Aux", "NUL", "prn", "com1", "LPT9"):
+            with self.subTest(npc_id):
+                self.write({"a": {"flags": {"x": {}}}})
+                self.card("a", npc_id, "Guard")
+                self.assertIn("npc_id", self.refused())
+
+    def test_same_zone_ids_differ_in_more_than_case(self):
+        self.write({"a": {"flags": {"x": {}}}})
+        self.card("a", "npc-guard", "Guard")
+        self.card("a", "NPC-GUARD", "Keeper")
+        self.assertIn("differ only in case", self.refused())
+
+    def test_across_zones_only_world_memory_shares_a_directory(self):
+        for tier in ("COMPANION", "WORLD_UNIQUE", "VENDOR", "AMBIENT"):
+            with self.subTest(tier):
+                self.write({"a": {"flags": {"x": {}}}, "b": {"flags": {"y": {}}}})
+                self.card("a", "npc-guard", "Guard", tier)
+                self.card("b", "NPC-GUARD", "Keeper", tier)
+                if tier in ("VENDOR", "AMBIENT"):
+                    self.accepted()
+                else:
+                    self.assertIn("differ only in case", self.refused())
+                    self.card("b", "npc-guard", "Keeper", tier)  # same NPC, same spelling
+                    self.accepted()
+
+    def test_a_zone_without_vendors_needs_no_memory_directory(self):
+        self.write({"a": {"flags": {"x": {}}}, "b": {"flags": {"y": {}}}})
+        env = self.pack / "zones" / "b" / "environment.yaml"
+        for zid in ("A", "aux"):
+            with self.subTest(zid):
+                env.write_text(f'zone_id: "{zid}"\n{ENVIRONMENT}', encoding="utf-8")
+                self.accepted()
+
+    def test_zone_ids_must_not_alias_vendor_directories(self):
+        self.write({"a": {"flags": {"x": {}}}, "b": {"flags": {"y": {}}}})
+        self.card("a", "npc-guard", "Guard", "VENDOR")
+        self.card("b", "npc-keeper", "Keeper", "VENDOR")
+        env = self.pack / "zones" / "b" / "environment.yaml"
+        for zid in ("AuX", "bad/id", "A"):
+            with self.subTest(zid):
+                env.write_text(f'zone_id: "{zid}"\n{ENVIRONMENT}', encoding="utf-8")
+                self.assertIn("zone_id", self.refused())
+
+
 # --------------------------------------------------------------------------- both ends of an exclusive pair
 
 
