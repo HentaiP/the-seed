@@ -66,6 +66,22 @@ test('and locks among its own callers: one after another, readers together, none
   await assert.rejects(waiting, /no longer/);
   free('done');
   assert.equal(await holding, 'done');
+
+  // A queued writer blocks new readers only until it gives up, even while the first reader holds the lock.
+  const first = locks.request('a', { mode: 'shared' }, () => new Promise((go) => { free = go; }));
+  const abort = new AbortController();
+  const queued = locks.request('a', { signal: abort.signal }, () => 'never');
+  const cancelled = locks.request('a', { mode: 'shared', signal: abort.signal }, () => 'never');
+  let entered = false;
+  const second = locks.request('a', { mode: 'shared' }, () => { entered = true; });
+  await null; await null;
+  assert.equal(entered, false);
+  abort.abort();
+  await assert.rejects(queued, { name: 'AbortError' });
+  await assert.rejects(cancelled, { name: 'AbortError' });
+  assert.equal(entered, true);
+  free(); await Promise.all([first, second]);
+
   await assert.rejects(locks.request('a', () => { throw new Error('mine'); }), /mine/);
   assert.equal(await locks.request('a', () => 'again'), 'again');      // a failure lets go
 });

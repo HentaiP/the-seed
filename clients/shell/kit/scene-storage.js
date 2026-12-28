@@ -32,7 +32,9 @@
   function next(name) {
     const lock = held.get(name);
     while (lock.queue.length && (lock.n === 0 || (lock.mode === 'shared' && lock.queue[0].mode === 'shared'))) {
-      const { mode, go } = lock.queue.shift();
+      const { mode, go, no, signal, abort } = lock.queue.shift();
+      signal?.removeEventListener('abort', abort);
+      if (signal?.aborted) { no(signal.reason); continue; }    // the same signal can cancel several requests at once
       lock.mode = mode;
       lock.n += 1;
       go();
@@ -48,9 +50,16 @@
     const free = lock.n === 0 || (lock.mode === 'shared' && mode === 'shared' && !lock.queue.length);
     if (ifAvailable && !free) return callback(null);
     await new Promise((go, no) => {
-      const one = { mode, go };
+      const one = { mode, go, no, signal, abort };
+      function abort() {
+        const i = lock.queue.indexOf(one);
+        if (i < 0) return;
+        lock.queue.splice(i, 1);
+        no(signal.reason);
+        next(name);
+      }
       lock.queue.push(one);
-      signal?.addEventListener('abort', () => { if (lock.queue.includes(one)) { lock.queue.splice(lock.queue.indexOf(one), 1); no(signal.reason); } }, { once: true });
+      signal?.addEventListener('abort', abort, { once: true });
       next(name);
     });
     try { return await callback({ name, mode }); } finally { lock.n -= 1; next(name); }
