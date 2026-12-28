@@ -27,7 +27,7 @@ from dataclasses import dataclass
 
 from theseed.core.errors import DuplicateKeyError, MalformedResponse, UnusableResponse, WrappedTooDeep
 from theseed.core.sections import SEC_NOTE, SEC_PLAN
-from theseed.core.text import called_in, dump_json, has_visible_text
+from theseed.core.text import called_in, dump_json, has_visible_text, json_nesting_exceeds
 from theseed.fs import LeaseEnded, SaveRoot
 from theseed.llm.client import (DECODE_ERRORS, TRANSPORT_ERRORS, bind_session, error_category, new_session_id,
                                 reply_fault)
@@ -378,8 +378,6 @@ class Session:
         self._day = world.phase()[2]              # the main cycle the last end-of-day check saw
         self._saved = False                       # a save is this session's commit point (`saved`, `save_opened`)
         self._saved_minute: int | None = None     # the world minute of the last save that succeeded (or was resumed)
-        #: what each NPC recalled into this turn's request, each text with the id of who said it (`speaker_of`): the echo guard
-        self._recalled: dict[str, list[tuple[str, str | None]]] = {}
         self.llm, self.plan = llm, plan
         self.minutes_per_turn, self.history_turns = minutes_per_turn, max(0, history_turns)
         self.memory_pace = memory_pace
@@ -615,7 +613,7 @@ class Session:
 
         def plan(text: str) -> str:
             try:
-                kept = json.loads(text)
+                kept = None if json_nesting_exceeds(text) else json.loads(text)
             except (ValueError, RecursionError):
                 kept = None
             if not isinstance(kept, dict):
@@ -902,21 +900,22 @@ class Session:
                            budget=(budget if budget is not None else RecallBudget()) if lanes else None,
                            audience=self.audience)
 
-    def _recall(self, ids: list[str], text: str, lanes: bool, notes: list[str] | None) -> str:
-        """The memory block of the NPCs `ids` (those that keep memory) for one writer request, recalled for `text`, and
-        the texts it holds kept for the echo guard. A failure of the query itself: no memory this turn, and a note; a
-        failure of one NPC's memory (a vendor whose zone states no id, a broken file): no memory of that NPC this turn,
-        and a note naming it, the others recalled as usual (notes only when `notes` is given).
+    def _recall(self, ids: list[str], text: str, lanes: bool, notes: list[str] | None) -> tuple[str, dict]:
+        """(the memory block of the NPCs `ids` (those that keep memory) for one writer request, recalled for `text`; what each of
+        them recalled into it, by id, each text with the id of who said it (`speaker_of`): the echo guard of the turn it is of).
+        It is the caller's, and nothing of it is kept here: a preview may recall while a turn is being made. A failure of
+        the query itself: no memory this turn, and a note; a failure of one NPC's memory (a vendor whose zone states no id,
+        a broken file): no memory of that NPC this turn, and a note naming it, the others recalled as usual (notes only when
+        `notes` is given).
 
         In a shared world whose store keeps groups (`core_parts`) the core impressions are the player's own and the
         world's, half of the room each (`core_for_request`), and what the player's own memory of a turn says is not said
         again by the world's, neither recalled nor in a line of the core (RFC-0003 §2.3)."""
         memory = self.memory
-        self._recalled = {}
         by_id = {n.id: n for n in self.world.npcs}
         wanted = [by_id[i] for i in ids if i in by_id and self.memory_policy.records(i)]
         if memory is None or not wanted:
-            return ""
+            return "", {}
         # a consolidation this turn owes and has not written yet: the turn reads the memory as it leaves it
         owed = {npc.id: {"prepared": prepared} for npc, prepared, _ in self._consolidations if prepared is not None}
         budget = RecallBudget() if lanes else None
@@ -925,7 +924,7 @@ class Session:
         except Exception as failure:              # memory is an aid: the turn goes on without it
             if notes is not None:
                 notes.append(f"（記憶：本回合不帶記憶（{error_category(failure)}））")
-            return ""
+            return "", {}
         blocks, recalled = [], {}
         for npc in wanted:
             self._still_ours()
@@ -961,13 +960,12 @@ class Session:
                 blocks.append(block)
                 recalled[npc.id] = [(item.text, speaker_of(item.event)) for item in kept] \
                     + [(line, None) for line in shown.split("\n") if line.strip()]
-        self._recalled = recalled
-        return "\n\n".join(blocks)
+        return "\n\n".join(blocks), recalled
 
     def _remember(self, player_input: str, plan: dict | None, scene: dict, cast: set[str], flags: list[str],
-                  notes: list[str]) -> None:
-        """Record what a committed turn's cast witnessed and was told (`turn_events`). A failure to make the events: no
-        memory of the turn, and a note; a failure of one NPC's memory: the rest of that NPC's events of the turn are
+                  recalled: dict, notes: list[str]) -> None:
+        """Record what a committed turn's cast witnessed and was told (`turn_events`; `recalled` as `_recall`
+        gave it). A failure to make the events: no memory of the turn, and a note; a failure of one NPC's memory: the rest of that NPC's events of the turn are
         not recorded, and a note naming it, the others recorded as usual. In a shared world each group of an NPC's memory
         is one of its own (what the world remembers, what is this player's): one that cannot be written costs the other
         nothing."""
@@ -977,7 +975,7 @@ class Session:
             events = turn_events(self.world, turn=self.memory_turn_base + self.turn, minute=self.world.minute,
                                  cast=cast, minute_of=self._memory_minute,
                                  records=self.memory_policy.records, player_input=player_input, plan=plan, scene=scene,
-                                 flags=flags, recalled=self._recalled, audience=self.audience)
+                                 flags=flags, recalled=recalled, audience=self.audience)
         except Exception as failure:              # the turn is committed whatever the memory does
             notes.append(f"（記憶：本回合沒有寫入記憶（{error_category(failure)}））")
             return
@@ -1202,7 +1200,7 @@ class Session:
         self.memory_turn_base = memory_turn - turn
         self.elapsed_minutes = self.world.minute if elapsed_minutes is None else elapsed_minutes
         self.history, self.planner_history, self.planner_recent = [], [], ""
-        self.last_outcome, self.last_plan, self._recalled = None, None, {}
+        self.last_outcome = self.last_plan = None
         day = self.world.phase()[2]
         self._day = day if consolidated_day is None else min(consolidated_day, day)
         zone_id = self.world.zone_identity()[1]
@@ -1263,7 +1261,7 @@ class Session:
         recalled = ""
         if self.plan and self.memory is not None:     # the first lane only: a dry run calls no model
             ids = [canonical_speaker(world, name).id for name in shown]
-            recalled = self._recall(ids, recall_text(player_input, None, shown), False, None)
+            recalled, _ = self._recall(ids, recall_text(player_input, None, shown), False, None)
         msgs = self.writer_messages(player_input, shown, recalled) if self.plan \
             else self.messages_for(player_input, quests=quests_told(world, None))
         planner = None
@@ -1290,7 +1288,7 @@ class Session:
 
     def _act(self, player_input: str, advance: bool) -> "TurnResult":
         notes: list[str] = []
-        self._recalled = {}
+        heard: dict = {}            # what each NPC recalled into the writer's request (`_recall`): this turn's alone
         with self.changing():       # a day that ended in the last turn or wait, after its world save
             self._still_ours()
             self._end_of_day(notes)
@@ -1312,7 +1310,7 @@ class Session:
             recalled = ""
             if self.memory is not None:
                 ids = [canonical_speaker(self.world, name).id for name in cast_names]
-                recalled = self._recall(ids, recall_text(player_input, plan, cast_names), True, notes)
+                recalled, heard = self._recall(ids, recall_text(player_input, plan, cast_names), True, notes)
             msgs = self.writer_messages(player_input, cast_names, recalled, tuple(plan.get("set_flags") or ()))
             msgs[-1] = {"role": "user", "content": msgs[-1]["content"] + "\n" + SEC_PLAN + "\n" + dump_json(plan)}
         else:
@@ -1441,8 +1439,8 @@ class Session:
         notes += left_out
         with self.changing():       # the save is still this session's, and stays so until the turn is whole
             self._still_ours()
-            return self._commit(player_input, plan, obj, text, cast, accepted_preview, notes, retries, advance, short=short,
-                                rewrite_failed=rewrite_failed)
+            return self._commit(player_input, plan, obj, text, cast, accepted_preview, notes, retries, advance, recalled=heard,
+                                short=short, rewrite_failed=rewrite_failed)
 
     def _tell_look(self, player_input: str, notes: list[str], reason: str, retries: list[str], advance: bool) -> "TurnResult":
         """The turn of a player who only looked, when nothing a model made of it could be used (`looking.look_scene`):
@@ -1458,8 +1456,8 @@ class Session:
                                 told_by_engine=True)
 
     def _commit(self, player_input: str, plan: dict | None, obj: dict, text: str, cast: set[str], accepted_preview: list[str],
-                notes: list[str], retries: list[str], advance: bool, *, short: bool = False, rewrite_failed: bool = False,
-                told_by_engine: bool = False) -> "TurnResult":
+                notes: list[str], retries: list[str], advance: bool, *, recalled: dict | None = None, short: bool = False,
+                rewrite_failed: bool = False, told_by_engine: bool = False) -> "TurnResult":
         """The end of a turn, of all that `act` accepted of one attempt: the last check, the turn's flag, its record, its memory and the
         clock, all of them or none."""
         final_ok, final_rej = self.world.check_flags(accepted_preview, cast=cast)  # revalidate before committing
@@ -1486,9 +1484,9 @@ class Session:
         self.turn += 1
         if self.memory is not None:
             if self.defer_memory:       # a shared world: recorded by `commit_memory` once the world save succeeded
-                self._pending_memory = (player_input, plan, obj, cast, accepted)
+                self._pending_memory = (player_input, plan, obj, cast, accepted, recalled or {})
             else:
-                self._remember(player_input, plan, obj, cast, accepted, notes)
+                self._remember(player_input, plan, obj, cast, accepted, recalled or {}, notes)
         if advance:                 # a day this ends is consolidated at the start of the next turn or wait
             self.world.advance(self.minutes_per_turn)
             self.elapsed_minutes = min(MAX_NUMBER, self.elapsed_minutes + max(0, int(self.minutes_per_turn)))

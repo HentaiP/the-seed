@@ -555,6 +555,9 @@ class DepartedTests(UntilCase):
         session.history = [{"role": "user", "content": "x"}, {"role": "assistant", "content": "他點點頭。\n\n守門人：「路上小心。」"}]
         session.planner_history = [{"role": "assistant", "content": '{"on_stage": ["守門人"]}'}]
         self.assertEqual(session.departed(), [])
+        # nor does a plan nested deeper than any the engine wrote stop a request: it is no plan of the engine's
+        session.planner_history = [{"role": "assistant", "content": '{"on_stage": ["守門人"], "x": ' + "[" * 700 + "]" * 700 + "}"}]
+        self.assertEqual(session._planner_sent()[0], [{"role": "assistant", "content": "{}"}])
         again.close()
         path = self.save_dir / "players" / "alice.json"
         good = path.read_text("utf-8")

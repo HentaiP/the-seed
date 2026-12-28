@@ -12,6 +12,7 @@ import json
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -268,6 +269,34 @@ class WhatTheModelsSeeTests(unittest.TestCase):
         said = [e for e in store.events(FERRY) if e.kind == "said"]
         self.assertEqual([e.recalled for e in said], [False, True])              # the second time it is an echo
         self.assertNotIn(said[1].id, [r.event.id for r in store.recall(FERRY, s._recall_query("燈桿", lanes=False))])
+
+    def test_a_preview_while_a_turn_is_made_takes_nothing_from_its_echo_guard(self):
+        """The writer of the third turn is asked, a preview recalls for another line (which finds nothing), and what the turn then has
+        the ferry girl say is an echo of what she recalled for it all the same: from another thread, and from the same one."""
+        for apart in (True, False):
+            with self.subTest(apart=apart):
+                store = InMemoryStore()
+                echo = [plan("小芮又指著燈桿", ["小芮"]),
+                        scene("小芮又指了一次下游。", ["小芮"], [("小芮", "第三根燈桿那裡，蘆葦往岸上倒，那是水獸撞的。")])]
+                s, model = session(RELIGHT + MEET + echo, memory=store)
+                for line in ("點燈。", "小芮，你今天要撐船嗎？"):
+                    s.act(line)
+                real, looked = model.chat_json, []
+
+                def asked(messages, schema, name, **options):
+                    reply = real(messages, schema, name, **options)
+                    if name == "turn":
+                        look = lambda: looked.append(s.preview("zzz"))      # noqa: E731
+                        if apart:
+                            thread = threading.Thread(target=look)
+                            thread.start(), thread.join(10)
+                        else:
+                            look()
+                    return reply
+                model.chat_json = asked
+                self.assertTrue(s.act("再說一次撞痕在哪？").committed)
+                self.assertEqual(len(looked), 1)
+                self.assertEqual([e.recalled for e in store.events(FERRY) if e.kind == "said"], [False, True])
 
     def test_a_session_without_memory_sends_what_it_always_sent(self):
         with_store, model_a = session(RELIGHT, memory=None)
@@ -938,8 +967,8 @@ class FailureTests(unittest.TestCase):
         s.act("我帶燈油去淺灘把燈點亮。")
         s.act("小芮，有沒有別的路？")
         s.resume(saved, turn)
-        self.assertEqual((s.history, s.planner_history, s.planner_recent, s.last_outcome, s.last_plan, s._recalled),
-                         ([], [], "", None, None, {}))
+        self.assertEqual((s.history, s.planner_history, s.planner_recent, s.last_outcome, s.last_plan),
+                         ([], [], "", None, None))
         s.act("我四處看看。")
         for call in model.calls[4:]:                                            # the planner and the writer after it
             for message in call["messages"]:
