@@ -133,6 +133,7 @@ CORE = "core.md"
 INTENTS = "intents.jsonl"
 LOG = "consolidation.md"
 LOCK = ".lock"
+VIEW_TRIES = 16                  # how often a memory is read again because what it owed changed while it was read (`_view`)
 LOCK_TRIES = 64                  # how often a group taken away while its lock is waited for is looked for again
 NPC_FILES = (CORE, LEDGER, INTENTS, LOG)
 MAX_LEDGER_BYTES = 16 * 1024 * 1024
@@ -1868,7 +1869,7 @@ class SqliteStore(_StoreLogic):
         with SqliteStore(self._base, policy=self.policy, read_only=True) as shown:
             with self._mutex:
                 if self._kept_return is None:     # what could not be written down is as this store alone knows it
-                    shown._owed = self._owed
+                    shown._owed, shown._kept_return = self._owed, None
             if self.grouped:
                 shown.group_by_audience()
             yield shown
@@ -2304,11 +2305,12 @@ class SqliteStore(_StoreLogic):
     def _shown_as_of(self, place: str) -> tuple | None:
         """(read only) The save the memory at `place` is shown as of: the one this store was brought back to, or an earlier
         one a store before it could not bring the place back to. Once its holder is over, what is still owed is what the disk
-        says, for whoever has the save since may have settled it; only what could not be written there is as this store knows it."""
+        says now, for whoever has the save since may have settled it, or owe more; only what could not be written there is as this
+        store knows it."""
         if not self._viewing():
             return None
         with self._mutex:
-            owed = self._owed if self.read_only or self._kept_return is None else self._read_return(self._base)[0]
+            owed = self._owed if self._kept_return is None else self._read_return(self._base)[0]
         return min((due for due in (self._as_of, owed.due(place)) if due is not None), key=lambda due: due[0], default=None)
 
     def _pending(self, place: str) -> tuple | None:
@@ -2317,10 +2319,21 @@ class SqliteStore(_StoreLogic):
     def _view(self, rel: str) -> tuple[bytes, bytes]:
         """(the ledger, the core) of the NPC directory `rel` as the store shows them: the files as they are, or, once a
         read-only store was brought back to a save (`discard_after`), as `plan_rewind` makes them (kept by the digest of
-        what the files say)."""
-        ledger, core = self._read(rel, LEDGER, MAX_LEDGER_BYTES), self._read(rel, CORE, MAX_CORE_BYTES)
+        what the files say). The files and what is owed are of one moment: what was owed before they were read is owed still once
+        they were, else they are read again, for whoever holds the save may settle it in between, and files read before that, by
+        what is owed after it, would show what never happened. (Nothing is recorded in a place before what it owes is struck out,
+        so while it is owed the files hold nothing newer than that return knows of.) MemoryRuleError when it changed each of
+        VIEW_TRIES times: what cannot be told is not shown, and may be asked again."""
         place = rel[len("memory/"):]
         as_of = self._shown_as_of(place)
+        for _ in range(VIEW_TRIES):
+            ledger, core = self._read(rel, LEDGER, MAX_LEDGER_BYTES), self._read(rel, CORE, MAX_CORE_BYTES)
+            before, as_of = as_of, self._shown_as_of(place)
+            if as_of == before:
+                break
+        else:
+            raise MemoryRuleError(f"the memory of {_npc(place)} was brought back to a save each time it was read: what it holds is not "
+                                  "known just now, ask again")
         if as_of is None:
             return ledger, core
         turn, half_life, clock = (*as_of, None)[:3]
@@ -2438,8 +2451,17 @@ class SqliteStore(_StoreLogic):
                 self.root.write_atomic(f"{rel}/{name}", data)
         self.root.remove(f"{rel}/{CHANGE}")
 
+    def _as_shown(self, rel: str, name: str) -> bytes:
+        """The ledger or the core (`name`) of the memory in `rel`: as it lies there for its holder, who has settled what it owed, and whom
+        nobody writes beside; `_view` for anybody else, and for one who was the holder when the file was opened and is not any more."""
+        if not self._viewing():
+            data = self._read(rel, name, _most(name))
+            if not self._viewing():
+                return data
+        return self._view(rel)[(LEDGER, CORE).index(name)]
+
     def _ledger_bytes(self, rel: str) -> bytes:
-        return self._view(rel)[0] if self._viewing() else self._read(rel, LEDGER, MAX_LEDGER_BYTES)
+        return self._as_shown(rel, LEDGER)
 
     # ------------------------------------------------------------------ the index: private, in memory, from the ledger
 
@@ -2660,7 +2682,7 @@ class SqliteStore(_StoreLogic):
         rel = self._dir(place, create=False)
         if rel is None:
             return ""
-        core = self._view(rel)[1] if self._viewing() else self._read(rel, CORE, MAX_CORE_BYTES)
+        core = self._as_shown(rel, CORE)
         if not core:
             return ""
         if audience is not None:

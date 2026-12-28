@@ -968,6 +968,119 @@ class KeptMemoryTests(SaveCase):
                     self.assertEqual((now.owed.behind.keys(), now.root), ({f"{NPC}/players/alice"}, store.root))
                     self.assertEqual([e.text for e in store.events(NPC)], ["說過的一句。"])           # and it can be, now
 
+    def test_a_look_shows_nothing_that_never_happened_while_the_next_holder_settles_it(self):
+        """Before and after each time the look reads the disk, the one who has the store now settles what is owed, and records a turn that did
+        happen: the look shows the memory of before that or of after, by what was owed at that very moment. By the look that began
+        before the store was handed over, by the memory of the world that is over, and by a store that only reads."""
+        real, never = SaveRoot.read_bytes, "沒有發生的一句"
+        arguments = {"recall": (NPC, RecallQuery("一句", now_minute=30, audience="player:alice")), "core_parts": (NPC, "player:alice")}
+        for who in ("a look that began", "a world that is over", "another store"):
+            for method in ("events", "core", "recall", "core_parts"):
+                answers = set()
+                for after in (False, True) if method == "events" else (False,):
+                    for at in range(60):
+                        with self.subTest(who, method=method, after=after, at=at), contextlib.ExitStack() as looking:
+                            self.setUp()
+                            w, store = self.shared_and_owing()
+                            me, left, settled, memory = threading.get_ident(), [at], [], w.memory
+                            if who == "a look that began":
+                                looking.enter_context(store._read_for(w._life, w._writing))
+                                memory = store
+                            w.close()
+                            store.hold_by(Lease())
+                            if who == "another store":
+                                memory = looking.enter_context(SqliteStore(self.base / "host", policy=store.policy, read_only=True))
+                                memory.group_by_audience()
+
+                            def settle():
+                                store.record(MemoryEvent(NPC, 6, 2, "told", "utterance", "後來發生的一句。", actors=("player",), audience="player:alice"))
+                                settled.append(True)
+
+                            def reading(root, rel, **options):
+                                mine = threading.get_ident() == me and not settled
+                                if mine:
+                                    left[0] -= 1
+                                said = failure = None
+                                if mine and left[0] == -1 and after:
+                                    try:
+                                        said = real(root, rel, **options)
+                                    except OSError as caught:
+                                        failure = caught
+                                if mine and left[0] == -1:
+                                    settling = in_thread(settle)
+                                    settling.join(0.2 if store._mutex._is_owned() else 20)      # (it may have to wait for this one)
+                                    if after:
+                                        if failure is not None:
+                                            raise failure
+                                        return said
+                                return real(root, rel, **options)
+                            with mock.patch.object(SaveRoot, "read_bytes", reading):
+                                said = repr(getattr(memory, method)(*arguments.get(method, (NPC,))))
+                            self.assertNotIn(never, said)
+                            answers.add("後來" in said)
+                        if left[0] >= 0:
+                            break
+                    self.assertLess(at, 59)
+                if method == "events":
+                    self.assertEqual(answers, {False, True}, who)
+
+    def test_a_look_of_the_holder_that_is_closed_in_the_middle_goes_by_what_is_owed_since(self):
+        """The world is open and has settled what it owed when its look begins to read. Before each time it reads, the world is closed, and
+        the next holder records a turn that never happens and cannot take it back: the look does not show it."""
+        real, discard = SaveRoot.read_bytes, SqliteStore._discard_place
+        arguments = {"recall": (NPC, RecallQuery("一句", now_minute=30, audience="player:alice")), "core_parts": (NPC, "player:alice")}
+        for method in ("events", "core", "recall", "core_parts"):
+            for at in range(60):
+                with self.subTest(method, at=at):
+                    self.setUp()
+                    w, store = self.shared_and_owing()
+                    store.events(NPC)                                          # settled
+                    me, left, memory, handed, failing = threading.get_ident(), [at], w.memory, [], []
+
+                    def next_holder():
+                        w.close()
+                        store.hold_by(Lease())
+                        store.record(MemoryEvent(NPC, 6, 2, "told", "utterance", "又沒有發生的一句。", actors=("player",), audience="player:alice"))
+                        failing.append(True)
+                        try:
+                            store.discard_after(1)
+                        except MemoryRuleError:
+                            handed.append(True)
+
+                    def discarding(this, place, *args, **options):
+                        if failing:
+                            raise OSError(28, "full")
+                        return discard(this, place, *args, **options)
+
+                    def reading(root, rel, **options):
+                        if threading.get_ident() == me:
+                            left[0] -= 1
+                            if left[0] == -1:
+                                handing = in_thread(next_holder)
+                                handing.join(0.2 if store._mutex._is_owned() else 20)            # (it may have to wait for this one)
+                        return real(root, rel, **options)
+                    with mock.patch.object(SaveRoot, "read_bytes", reading), mock.patch.object(SqliteStore, "_discard_place", discarding):
+                        self.assertNotIn("又沒有", repr(getattr(memory, method)(*arguments.get(method, (NPC,)))))
+                if left[0] >= 0:
+                    break
+            self.assertLess(at, 59)
+
+    def test_a_memory_that_owes_something_else_each_time_it_is_read_is_not_shown(self):
+        w, store = self.shared_and_owing()
+        w.close()
+        real, reads = SqliteStore._read_return, []
+
+        def another_each_time(this, root):
+            owed, data = real(this, root)
+            reads.append(1)
+            return owed.waits(f"{NPC}/players/alice", (len(reads), 1440)), data
+        with store.looked_at() as shown, mock.patch.object(SqliteStore, "_read_return", another_each_time):
+            with self.assertRaisesRegex(MemoryRuleError, "ask again"):
+                shown.events(NPC)
+        self.assertEqual(len(reads), stores_mod.VIEW_TRIES + 1)
+        with store.looked_at() as shown:
+            self.assertEqual([e.text for e in shown.events(NPC)], ["說過的一句。"])
+
     def test_what_an_old_look_finds_out_is_not_what_the_next_holder_goes_by(self):
         """Where the memories are, which ledgers are split, the indexes: of a look that began before the store was handed over, or, for the
         world that is over, just after."""

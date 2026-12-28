@@ -382,6 +382,17 @@ class ReturnWrittenDownTests(StoreCase):
                     SqliteStore(self.save_dir).close()
                 self.owing_no_more(store)
 
+    def test_what_could_not_be_written_down_is_shown_by_nobody_who_looks(self):
+        store = self.stores()[1][1]()
+        for turn in (1, 2):
+            store.record(event("told", f"第{turn}句。", audience="player:alice", kind="utterance", turn=turn, minute=turn))
+        with mock.patch.object(SqliteStore, "_discard_place", side_effect=OSError(28, "full")), \
+                mock.patch.object(SaveRoot, "write_atomic", side_effect=OSError(28, "full")), self.assertRaises(ReturnNotKept):
+            store.discard_after(1)
+        self.assertFalse((self.save_dir / "memory" / ".return").exists())
+        with store.looked_at() as shown:
+            self.assertEqual([e.text for e in shown.events(NPC)], ["第1句。"])
+
     def owing_no_more(self, store):
         with mock.patch.object(SqliteStore, "_places", lambda _: ([], True)):
             store.discard_after(3, half_life=60)
