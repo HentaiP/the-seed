@@ -2468,7 +2468,7 @@ class PlayService:
             self.log(f"a membership recheck failed: {failed}")
         with self.lock:
             rec, interval = self.players[pid], self.cfg.member_recheck_seconds
-            if rec.get("next_check", 0) != due:
+            if rec.get("next_check", 0) != due or self._shut:         # (after the stop the next start asks)
                 return
             if failed is not None:
                 until = self._member_until(rec)
@@ -4399,7 +4399,9 @@ class PlayService:
         cannot be written leaves the message `pending` and is written again by the periodic work, and at the stop
         (`_write_message_ends`), until it is. What it counted is given back (`give_back`) once its record says so
         (`quota` None), so wherever a stop comes between the two files the next start gives it back once
-        (`_judge_quota`)."""
+        (`_judge_quota`). Once the server has stopped (`_shut`) nothing is decided here either: the next start ends it."""
+        if self._shut:
+            return
         self.message_ends[message["id"]] = (pid, message, dict(final, **({"quota": None} if give_back else {})),
                                             message.get("quota") if give_back else None)
         failure = self._write_message_end(message["id"])
@@ -4548,7 +4550,7 @@ class PlayService:
                 else:
                     self.support_running = max(0, self.support_running - 1)
                 stopped = self._waits(message) and self.closing
-                if self._waits(message):                   # whatever happened, the message ends; by a stop, as at a start
+                if self._waits(message) and not self._shut:      # whatever happened, it ends; by a stop, as at a start
                     self._message_failed(pid, message, counted=not stopped)
                 self.support_began.pop(message["id"], None)
                 self.usage.close(usage, "support", message["created_at"], self._support_end(message) or "failed",
@@ -4614,6 +4616,8 @@ class PlayService:
         dropped if it ever comes), and its place is another's, though its call may run on (MAX_SUPPORT_CALLS); one whose end
         could not be written is written again."""
         with self.lock:
+            if self._shut:
+                return
             self._write_message_ends()
             for pid, box in self.messages.items():
                 for message in [m for m in box["messages"] if self._waits(m) and now - m["created_at"] >= SUPPORT_REPLY_SECONDS]:

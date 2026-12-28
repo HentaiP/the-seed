@@ -348,5 +348,54 @@ class SetAsideLinkTests(PlayCase):
         self.assertEqual((others.is_symlink(), own.is_symlink(), elsewhere.exists()), (True, False, True))
 
 
+class StoppedTests(PlayCase):
+    """Once the last write of a stop was made, nothing is decided: the next start judges what the disk says."""
+
+    def shut(self) -> list:
+        """The service as `close` leaves it once it gave up on the answer; what is written from here on."""
+        written, real = [], self.service.files.write_bytes
+        self.service.files.write_bytes = lambda rel, payload: (written.append(rel), real(rel, payload))
+        with self.service.lock:
+            self.service.closing = self.service._shut = True
+        return written
+
+    def test_an_answer_that_comes_after_the_stop_writes_nothing(self):
+        for fails in (True, False):
+            with self.subTest(fails=fails):
+                self.support = test_play.EchoSupport()
+                self.support.hold, self.support.fail = (threading.Event(), threading.Event()), fails
+                self.start(rate_limits=test_play.RateLimits(enabled=True))
+                a = self.player("1001", "阿石")
+                left = lambda: a.call("GET", "/play/v1/session")[3]["session"]["limits"]["support_remaining_today"]  # noqa: E731,B023
+                full = left()
+                status, _, _, body = a.call("POST", "/play/v1/support/messages", {"client_message_id": str(test_play.uuid.uuid4()), "text": "我在哪裡？"})
+                self.assertEqual(status, 202, body)
+                self.assertTrue(self.support.hold[0].wait(10))
+                written, quota = self.shut(), (self.service.root.path / "quota.json").read_bytes()
+                self.clock[0] += play_module.SUPPORT_REPLY_SECONDS
+                self.service._expire_support(self.clock[0])
+                self.support.hold[1].set()
+                self.assertTrue(wait_for(lambda: not self.service.support_running))
+                self.assertEqual((written, (self.service.root.path / "quota.json").read_bytes()), ([], quota))
+                self.assertEqual((self.service.message_ends, [q for q in self.service.support_failures.events.values() if q]), ({}, []))
+                self.service.closing = self.service._shut = False             # (so that the stop below is one)
+                self.stopper()
+                self.start(rate_limits=test_play.RateLimits(enabled=True))
+                message = a.call("GET", f"/play/v1/support/messages/{body['message']['id']}")[3]["message"]
+                self.assertEqual((message["status"], left()), ("failed", full))
+                self.stopper()
+                test_play.shutil.rmtree(self.base / "data")
+
+    def test_an_answer_of_discord_that_comes_after_the_stop_changes_nothing(self):
+        self.start()
+        a = self.login("1001")
+        rec = self.service.players[a.player_id]
+        before, written = dict(rec), self.shut()
+        self.discord.members.clear()
+        self.service._ask_membership(a.player_id, rec["discord_id"], self.clock[0], rec["next_check"])
+        self.assertEqual((rec, written), (before, []))
+        self.service.closing = self.service._shut = False
+
+
 if __name__ == "__main__":
     unittest.main()
