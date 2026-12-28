@@ -187,12 +187,19 @@ export function createTalk({ $, player, cast, think, say, hush, toast, signIn, s
 
   /** They do one thing after another, each time beginning with another one; the text is only there while they are looked at. */
   function thinks(who, id) {
+    thought();
     const all = cast.get(who)?.waits ?? [];
     if (!all.length) return;
     const from = turns % all.length;
     turns += 1;
     const me = thinker = { name: who, id, acts: all.map((_, i) => all[(from + i) % all.length]), i: -1, timer: null };
-    const next = () => { me.i += 1; think(who, me.acts[me.i % me.acts.length].act); drawBeat(); me.timer = setTimeout(next, ACT_MS); };
+    const next = () => {
+      if (signal.aborted || thinker !== me) return;
+      me.timer = setTimeout(next, ACT_MS);
+      me.i += 1;
+      think(who, me.acts[me.i % me.acts.length].act);
+      drawBeat();
+    };
     next();
   }
   function thought() {
@@ -387,7 +394,7 @@ export function createTalk({ $, player, cast, think, say, hush, toast, signIn, s
       if (e.settled) return;
       if (e.resumed) { accepted = e.submissionId; cutOff.clear(); }  // taken up from the server, possibly already over
       if (who === null) return;
-      if (cast.has(who)) thinks(who, e.submissionId);
+      thinks(who, e.submissionId);
       if (e.resumed) onward();
     },
     'turn-progress'(e, who) {

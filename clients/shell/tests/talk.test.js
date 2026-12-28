@@ -2,6 +2,7 @@
 // nothing that was written is lost.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { GENERAL } from '../../bridge3d/src/conversations.js';
 import { LAST_TURN, playApi } from '../../web/tests/play-api.js';
 import { t } from '../../web/src/strings.js';
 import { describeDelivery, describeEnded } from '../src/delivery.js';
@@ -46,6 +47,33 @@ test('a question and its answer: who is asked, what they do meanwhile, and the a
   assert.deepEqual(p.sceneSaid('speaking').slice(-2), [['guard', true], ['guard', false]]);
   await say(p, '謝謝');
   assert.deepEqual(thinking(p).slice(-1), ['look']);              // each time it begins with another one
+});
+
+test('two starts without an end leave no thinking behind after disposal or a change of player', async () => {
+  for (const change of [false, true]) {
+    const acts = [];
+    const p = await inside({ talk: { think: (_, act) => acts.push(act) } });
+    const { talk } = p.shell;
+    talk.turn('turn-start', { submissionId: 'n1' }, '守門人');
+    talk.turn('turn-start', { submissionId: 'n2' }, '守門人');
+    if (change) {
+      p.api.signIn('p_b'); await p.shell.bridge.connect(); await pass();
+      assert.notEqual(p.shell.talk, talk);
+    } else talk.dispose();
+    acts.length = 0;
+    p.beat(); p.beat();
+    assert.deepEqual(acts, []);
+    assert.equal(p.beats.length, 0);
+    p.shell.dispose();
+  }
+});
+
+test('a general action with no character also stops the last one thinking', async () => {
+  const p = await inside();
+  p.shell.talk.turn('turn-start', { submissionId: 'n1' }, '守門人');
+  p.shell.talk.turn('turn-start', { submissionId: 'n2' }, GENERAL);
+  p.beat(); await pass();
+  assert.deepEqual(thinking(p), ['think', null]);
 });
 
 test('page by page: a press shows the rest of the page, the next one turns it; the input comes behind the last', async () => {
