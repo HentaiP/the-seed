@@ -13,6 +13,8 @@ relative paths, the import map (an inline script) goes, every module a page will
 the address in the shell's list always means the same files. What the policy would stop once it is deployed is refused
 here, with the file and the line: inline scripts and handlers, workers, other sites' files, other bare imports, and files of
 a kind that is not on the list (KINDS): what a browser opens as a page has to be .html, which has the policy in it.
+So is a path that leads out of <version>/ (/x.js, or more ../ than there are directories), in a page, a style, a program,
+JSON or a model: to the policy the whole site is 'self', and what lies beside the scene there is nothing anybody looked at.
 Pages, styles and programs have to be written in one plain way: whatever a browser could read otherwise than this tool is
 refused, harmless or not, and the line says how to write it (HTML, SVG and ISLANDS are the elements; <!-- in a script, a
 /> on anything but <br/> and its like or a shape of an SVG, a \\ in a style outside a string are examples). What is
@@ -57,7 +59,7 @@ import urllib.request
 from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 sys.dont_write_bytecode = True
 CLIENTS = Path(__file__).resolve().parents[2]
@@ -70,6 +72,8 @@ STORAGE_AT = "scene-storage.js"
 THREE = "vendor/three"
 #: another site's address as a browser reads one: a backslash is a slash to it, and `http:name` needs none at all
 ELSEWHERE = re.compile(r"(?:(?:https?|wss?|ftp|file):[/\\]*|[/\\]{2,})[^\s/\\]", re.I)
+#: an address that is its own contents, or of something the page made itself
+OWN = re.compile(r"(?:data|blob):", re.I)
 DATA_SCRIPTS = {"application/json", "application/ld+json", "importmap"}
 #: attributes that are the address of something loaded or sent to, on whatever element (an a's href is not), and those with several
 ADDRESS = {"src", "href", "xlink:href", "poster", "background", "formaction"}
@@ -155,7 +159,10 @@ def is_external(value: str) -> bool:
 # They are read in the one plain way ours are written, and what is not written that way is refused, harmless or not.
 
 def text_of(body: bytes) -> str:
-    return body.decode("utf-8").replace("\r\n", "\n")
+    try:
+        return body.decode("utf-8").replace("\r\n", "\n")
+    except UnicodeDecodeError as failure:
+        raise Unread(failure.start, "not utf-8") from None
 
 
 def looked(reasons, text: str) -> list[tuple[int, str]]:
@@ -173,23 +180,43 @@ def looked(reasons, text: str) -> list[tuple[int, str]]:
 #: one piece of a style: a comment, a string, an address without quotes (or the beginning of one with), or a character that begins none of them
 CSS_PIECE = re.compile(r"""/\*[\s\S]*?\*/|"((?:[^"\\\n]|\\[^\n])*)"|'((?:[^'\\\n]|\\[^\n])*)'|(?<![-\w#@\x80-\U0010ffff])url\((?:[ \t\n]*(?=["'])|[ \t\n]*([^\s"'()\\]*)[ \t\n]*\))"""
                        r"""|(?:(?<=[-\w#@\x80-\U0010ffff])u|u(?!rl\()|/(?!\*)|<(?!!--)|[^"'\\/u<\x00-\x08\x0b-\x1f])""", re.I | re.A)
+#: what begins with these loads its strings, or gives them to something that may (a variable)
+CSS_LOADS = re.compile(r"(?:\s|/\*[\s\S]*?\*/)*(?:@import(?![-\w])|--)", re.I)
 CSS_ESCAPE = re.compile(r"\\(?:([0-9a-f]{1,6})[ \t]?|(.))", re.I)
 
 
-def style_reasons(text: str):
-    """Every address and every string of a style counts: url(), @import, image-set(), src(), and what will be thought of."""
-    if re.match(r'@charset(?! "utf-8";)', text, re.I):
-        yield 0, '@charset: every file is "utf-8"'
-    at = 0
+def style_strings(text: str):
+    """Every address and every string of a style: where, what it says (None: from here on it cannot be read), and whether something may
+    be loaded by it: url(), @import, image-set(), src(), and what will be thought of. The string of `content: "/"` or [href="/"] loads nothing."""
+    at, begun, open_ = 0, 0, []                  # `begun`: where the declaration or the rule begins that this is in
     while at < len(text):
         piece = CSS_PIECE.match(text, at)
         if not piece:
-            yield at, f"{text[at:at + 30]!r} in a style: end every comment, string (on its line) and url(…); write no <!--, and \\ in strings only"
+            yield at, None, False
             return
-        value = next((group for group in piece.groups() if group is not None), "")
-        if is_external(CSS_ESCAPE.sub(lambda m: chr(min(int(m[1], 16), 0x10FFFF)) if m[1] else m[2], value)):
-            yield at, "a style loads from another site"
+        value, last = next((group for group in piece.groups() if group is not None), None), piece[0].rstrip()[-1:]
+        if value is not None:
+            loads = piece[3] is not None or open_[-1:] == ["("] or CSS_LOADS.match(text, begun)
+            yield at, CSS_ESCAPE.sub(lambda m: chr(min(int(m[1], 16), 0x10FFFF)) if m[1] else m[2], value), bool(loads)
+        elif not piece[0].startswith("/*"):
+            ends = open_[-1:] == [{")": "(", "]": "[", "}": "{"}.get(last)]       # (one that closes nothing is a part of what it is in)
+            if ends:
+                open_.pop()
+            elif last and last in "([{":
+                open_.append(last)
+            if last == "{" or (last == "}" and ends) or (last == ";" and open_[-1:] in ([], ["{"])):
+                begun = piece.end()
         at = piece.end()
+
+
+def style_reasons(text: str):
+    if re.match(r'@charset(?! "utf-8";)', text, re.I):
+        yield 0, '@charset: every file is "utf-8"'
+    for at, value, _ in style_strings(text):
+        if value is None:
+            yield at, f"{text[at:at + 30]!r} in a style: end every comment, string (on its line) and url(…); write no <!--, and \\ in strings only"
+        elif is_external(value):
+            yield at, "a style loads from another site"
 
 
 #: the elements a page is made of. Not here: what browsers read by rules of its own (template, xmp, iframe, noembed, plaintext, frameset, object, MathML, …)
@@ -255,13 +282,24 @@ def tags(page: str):
         raise Unread(len(page), f"<{within[-1]}> is not closed")
 
 
+def rels_of(tag: Tag) -> set[str]:
+    return {part for key, value in tag.attributes if key == "rel" for part in value.lower().split()} if tag.name == "link" else set()
+
+
+def loaded(tag: Tag, key: str, value: str) -> list[str]:
+    """What an attribute loads, or sends something to. Of several addresses every way to tell them apart (a comma may be a part of one)."""
+    if key in ADDRESSES:
+        return [part.strip(",") for part in value.split()] + re.split(r"[\s,]+", value)
+    return [value] if key in ADDRESS and not (key == "href" and (tag.name == "a" or (rels_of(tag) and rels_of(tag) <= LINKS_SAY))) else []
+
+
 def page_reasons(page: str):
     """What in a page the scenes' policy would stop, and what no policy stops."""
     for tag in tags(page):
         name, at, given = tag.name, tag.at, dict(reversed(tag.attributes))
         if len(given) < len(tag.attributes):
             yield at, f"<{name}> has an attribute twice"
-        rels = {part for key, value in tag.attributes if key == "rel" for part in value.lower().split()} if name == "link" else set()
+        rels = rels_of(tag)
         for key, value in tag.attributes:
             if re.fullmatch(r"on[a-z]+", key):
                 yield at, f"{key}=: use addEventListener in a script file"
@@ -271,10 +309,9 @@ def page_reasons(page: str):
                 yield at, "srcdoc=: an inline page"
             if key == "style" or (name in SVG | {"svg"} and re.search(r"url\(|\\", value, re.I)):
                 yield from ((at, why) for _, why in style_reasons(value))
-            if key in ADDRESSES or (key in ADDRESS and not (key == "href" and (name == "a" or (rels and rels <= LINKS_SAY)))):
-                for url in re.split(r"[\s,]+", value) if key in ADDRESSES else [value]:
-                    if is_external(url):
-                        yield at, f"<{name}> loads from another site: {clean_url(url)[:80]}"
+            for url in loaded(tag, key, value):
+                if is_external(url):
+                    yield at, f"<{name}> loads from another site: {clean_url(url)[:80]}"
         if {"dns-prefetch", "preconnect"} & rels:
             yield at, '<link rel="dns-prefetch|preconnect">: it tells another site\'s server something, and no policy stops it'
         elif name == "link" and not (rels and rels <= LINKS):
@@ -320,7 +357,170 @@ def troubles(path: str, body: bytes) -> list[str]:
     reasons = {".html": page_reasons, ".js": code_reasons, ".mjs": code_reasons, ".css": style_reasons}.get(PurePosixPath(path).suffix)
     if path.startswith(THREE + "/"):                             # (not ours to judge; what it imports is read)
         reasons = (lambda code: program(code)[1][:0]) if reasons is code_reasons else None
-    return [f"{path}:{line}: {why}" for line, why in sorted(set(looked(reasons, text_of(body))))] if reasons else []
+    try:
+        return [f"{path}:{line}: {why}" for line, why in sorted(set(looked(reasons, text_of(body))))] if reasons else []
+    except Unread as failure:
+        return [f"{path}:{body.count(10, 0, failure.at) + 1}: {failure}"]
+
+
+def within(base: str, address: str) -> str | None:
+    """Which file of the package an address in its file `base` is, as a browser and a server find it; None: none, it leads out of <version>/."""
+    path = re.split(r"[?#]", clean_url(address), maxsplit=1)[0].replace("\\", "/")
+    if path.startswith("/") or re.match(r"[a-z][a-z0-9+.-]*:", path, re.I):
+        return None
+    if not path:
+        return base
+    there = base.split("/")[:-1]
+    for part in path.split("/"):                                 # (not normpath: to a browser a//../b is a/b)
+        name = unquote(part)
+        if re.search(r"[/\\%\x00-\x1f]", name):
+            return None                                          # (some servers read it once more)
+        if name == "..":
+            if not there:
+                return None
+            there.pop()
+        elif name != ".":
+            there.append(name)
+    return "/".join([*there, ""] if name in (".", "..") else there)       # (a directory, as with a / behind it)
+
+
+class Asked(NamedTuple):
+    """An address in a file of the package."""
+    at: int
+    what: str                                    # how it is asked for
+    address: str
+    bases: list[str]                             # the files it may be relative to: from none of them it may lead out
+    known: set[str] | None = None                # what it has to be one of
+
+
+#: a string that is a path from the root to a file we give out, whatever it is for
+ROOTED = re.compile(r"/[^\s/\\][^\s]*(?:" + "|".join(map(re.escape, sorted(KINDS))) + r")(?:[?#]\S*)?", re.I)
+
+
+#: before a string that is only looked for in another one
+COMPARED = re.compile(r"(?:[=!]=|\bcase|\.\s*(?:endsWith|startsWith|includes|indexOf|lastIndexOf|split)\s*\()\s*\Z")
+
+
+def maybe(at: int, value: str, deepest: str, whole: bool = True):
+    """A string that may be an address: what begins with ../ is one, and a file from the root. Nobody knows what it is relative to: it
+    is refused when it leads out from the deepest directory there is."""
+    said = clean_url(value).replace("\\", "/")
+    if said.startswith("../") or (whole and ROOTED.fullmatch(said)):
+        yield Asked(at, "has the path", value, [deepest])
+
+
+def style_asks(text: str, path: str):
+    for at, value, loads in style_strings(text):
+        if loads and value is not None and not OWN.match(clean_url(value)):
+            yield Asked(at, "loads", value, [path])
+
+
+def json_asks(text: str, path: str, deepest: str, files: set[str] | None = None):
+    """The paths in JSON; with `files` it is of a model, where a `uri` is a file beside it."""
+    try:
+        json.loads(text.removeprefix("\ufeff"))
+    except (ValueError, RecursionError) as failure:
+        raise Unread(0, f"not JSON: {str(failure)[:80]}") from None
+    key = None
+    for m in re.finditer(r'"(?:[^"\\]|\\.)*"(\s*:)?', text):
+        value = json.loads(m[0].removesuffix(m[1] or ""))
+        if files is not None and key == "uri" and not m[1]:
+            if not OWN.match(clean_url(value)):
+                yield Asked(m.start(), "loads", value, [path], known=files)
+        else:
+            yield from maybe(m.start(), value, deepest)
+        key = value if m[1] else None
+
+
+def model_json(body: bytes) -> str:
+    """The JSON of a .glb. There may be only one: a loader takes the last, whoever reads it the first."""
+    size, at, found = int.from_bytes(body[8:12], "little"), 12, []
+    if body[:4] != b"glTF" or body[4:8] != b"\2\0\0\0" or size != len(body):
+        raise Unread(0, "not a .glb of version 2, or longer or shorter than it says")
+    while at < size:
+        length = int.from_bytes(body[at:at + 4], "little")
+        if at + 8 + length > size:
+            raise Unread(0, "a .glb with a part that is longer than the file")
+        if body[at + 4:at + 8] == b"JSON":
+            found.append(body[at + 8:at + 8 + length])
+        at += 8 + length
+    if len(found) != 1:
+        raise Unread(0, f"a .glb with {len(found)} parts of JSON")
+    return text_of(found[0])
+
+
+def page_asks(page: str, path: str, files: set[str], deepest: str):
+    programs, styles = ({file for file in files if file.endswith(ends)} for ends in ((".js", ".mjs"), ".css"))
+    for tag in tags(page):
+        rels = rels_of(tag)
+        here = programs if tag.name == "script" or "modulepreload" in rels else styles if "stylesheet" in rels else None
+        for key, value in tag.attributes:
+            for url in loaded(tag, key, value):
+                if here is not None or not OWN.match(clean_url(url)):
+                    yield Asked(tag.at, f"<{tag.name}> loads", url, [path], known=here)
+            if key == "style" or (tag.name in SVG | {"svg"} and re.search(r"url\(", value, re.I)):
+                yield from (asked._replace(at=tag.at) for asked in style_asks(value, path))
+        if tag.name == "style":
+            yield from (asked._replace(at=tag.text_at + asked.at) for asked in style_asks(tag.text, path))
+        elif tag.name == "script" and tag.text.strip() and not is_script(tag, "importmap"):
+            yield from (asked._replace(at=tag.text_at + asked.at) for asked in json_asks(tag.text, path, deepest))
+
+
+#: behind the first string of a new URL(…): whether it is relative to the program itself; of a template, on the same line
+OF_THIS_FILE = {whole: re.compile(rf"{rest}\s*,\s*import\s*\.\s*meta\s*\.\s*url\s*\)") for whole, rest in ((True, ""), (False, r"[^\n;]*?"))}
+
+
+def code_asks(code: str, path: str, files: set[str], deepest: str):
+    clean, strings = program(code)
+    pages = sorted(file for file in files if file.endswith(".html"))
+    modules = files.difference(pages)
+    for said in strings:
+        if said.how in MODULE:
+            if not (said.whole and is_bare(said.value)) or is_external(said.value):      # (of three, it becomes a path and is looked at then; any other is refused)
+                yield Asked(said.at, "imports", said.value, [path], known=modules if said.whole else None)
+        elif path.startswith(THREE + "/") or OWN.match(clean_url(said.value)) or is_external(said.value):
+            continue                                             # (not ours to judge; not a path)
+        elif said.how == "URL(":
+            if OF_THIS_FILE[said.whole].match(clean, said.end) or re.match(r"[/\\]", clean_url(said.value)):
+                yield Asked(said.at, "makes a URL of", said.value, [path])
+            else:
+                yield from maybe(said.at, said.value, deepest, said.whole)
+        elif said.how:
+            yield Asked(said.at, "asks for", said.value, pages or [path])
+        elif said.first and not COMPARED.search(clean, max(0, said.at - 40), said.at):
+            yield from maybe(said.at, said.value, deepest, said.whole)
+
+
+def asks(path: str, body: bytes, files: set[str], without: set[str]):
+    """Every address in a file of the package that can be told to be one."""
+    kind, deepest = PurePosixPath(path).suffix, max(files, key=lambda file: (file.count("/"), file))
+    if kind == ".glb":
+        yield from json_asks(model_json(body), path, deepest, files | without)
+    elif kind in (".gltf", ".json"):
+        yield from json_asks(text_of(body), path, deepest, files | without if kind == ".gltf" else None)
+    elif kind == ".html":
+        yield from page_asks(text_of(body), path, files, deepest)
+    elif kind == ".css":
+        yield from style_asks(text_of(body), path)
+    elif kind in (".js", ".mjs"):
+        yield from code_asks(text_of(body), path, files, deepest)
+
+
+def strangers(path: str, body: bytes, files: set[str], without: set[str]) -> list[str]:
+    """What a file asks for that is not of the package: what leads out of <version>/, and what has to be there and nobody listed."""
+    line = lambda at: 1 if path.endswith(".glb") else line_of(body.decode("utf-8", "replace").replace("\r\n", "\n"), at)  # noqa: E731
+    wrong = []
+    try:
+        for asked in asks(path, body, files, without):
+            there = [within(base, asked.address) for base in asked.bases]
+            if None in there:
+                wrong.append(f"{path}:{line(asked.at)}: {asked.what} {asked.address[:80]!r}, which leads out of the scene's own directory, to files of the site nobody looked at: "
+                             + ("write new URL('…', import.meta.url), or fewer ../" if asked.what == "asks for" else "write it relative to this file, with fewer ../"))
+            elif asked.known is not None and there[0] not in asked.known:
+                wrong.append(f"{path}:{line(asked.at)}: {asked.what} {clean_url(asked.address)[:80]}, which is not in the list (or is left out, and this does not wait for it)")
+    except Unread as failure:
+        wrong.append(f"{path}:{line(failure.at)}: {failure}")
+    return wrong
 
 
 def differences(path: str, body: bytes) -> list[str]:
@@ -359,15 +559,16 @@ def preloaded(page: str, files: dict[str, bytes]) -> bytes:
     text, here = files[page].decode("utf-8"), posixpath.dirname(page)
     parts = list(tags(text))
     found: dict[str, None] = {}                                  # as they are asked for, with their ?query, relative to the page
-    ahead = [(here, src) for tag in parts if is_script(tag, "module") and (src := dict(tag.attributes).get("src"))]
+    ahead = [(page, src) for tag in parts if is_script(tag, "module") and (src := dict(tag.attributes).get("src"))]
     while ahead:
         base, name = ahead.pop(0)
-        path = posixpath.normpath(posixpath.join(base, name.partition("?")[0]))
-        address = posixpath.relpath(path, here or ".") + name[len(name.partition("?")[0]):]
-        if path not in files or address in found:
+        if (path := within(base, name)) not in files:
+            continue
+        address = posixpath.relpath(path, here or ".") + name[len(re.split("[?#]", name, maxsplit=1)[0]):]
+        if address in found:
             continue
         found[address] = None
-        ahead += [(posixpath.dirname(path), said.value) for said in program(text_of(files[path]))[1] if said.how in ("from", "import")]
+        ahead += path.endswith((".js", ".mjs")) and [(path, said.value) for said in program(text_of(files[path]))[1] if said.how in ("from", "import")] or []
     links = "".join(f'<link rel="modulepreload" href="{html.escape(a if a.startswith(".") else "./" + a)}">\n' for a in found)
     end = next((tag.at for tag in parts if tag.name == "/head"), None)
     return (text[:end] + links + text[end:] if end and links else text).encode("utf-8")
@@ -412,27 +613,21 @@ def unwritten(path: str, body: bytes) -> list[str]:
             for said in program(text)[1] if said.whole and said.how in MODULE and is_bare(said.value)]
 
 
-def strangers(path: str, body: bytes, files: set[str], without: set[str]) -> tuple[bytes, list[str]]:
-    """A program without the imports of what is left out on purpose, and what it asks for that nobody listed."""
-    if path.startswith(THREE + "/") or not path.endswith((".js", ".mjs")):
-        return body, []
+def waits(path: str, body: bytes, without: set[str]) -> bytes:
+    """A program whose import() of what is left out on purpose fails, as it would of a missing file, without asking for it."""
+    if not path.endswith((".js", ".mjs")):
+        return body
     text = text_of(body)
-    at = lambda said: posixpath.normpath(posixpath.join(posixpath.dirname(path), said.value.partition("?")[0]))  # noqa: E731
     clean, strings = program(text)
-    wrong = []
-    for said in reversed(strings):                               # (what is behind a change stays where it is)
-        if said.whole and said.how in ("from", "import", "import(") and not is_bare(said.value) and at(said) not in files:
-            close = re.compile(r"\s*\)").match(clean, said.end)
-            if said.how == "import(" and close and at(said) in without:
-                text = text[:said.begin] + "Promise.reject(new Error('left out of this package'))" + text[close.end():]
-            else:
-                wrong.append(f"{path}:{line_of(clean, said.at)}: imports {said.value}, which is not in the list (or is left out, and this does not wait for it)")
-    return text.encode("utf-8"), wrong[::-1]
+    for said in reversed(strings):                               # (what is before a change stays where it is)
+        if said.whole and said.how == "import(" and (close := re.compile(r"\s*\)").match(clean, said.end)) and within(path, said.value) in without:
+            text = text[:said.begin] + "Promise.reject(new Error('left out of this package'))" + text[close.end():]
+    return text.encode("utf-8")
 
 
 def scene_files(docs: Path, three: Path, listed: list[str], without: list[str] = ()) -> dict[str, bytes]:
     out = {STORAGE_AT: STORAGE.read_bytes()}
-    wrong = []
+    files, left, wrong = {STORAGE_AT, *listed}, set(without), []
     for path in listed:
         for prefix, root in (("docs/", docs), (THREE + "/", three)):
             if path.startswith(prefix):
@@ -444,7 +639,8 @@ def scene_files(docs: Path, three: Path, listed: list[str], without: list[str] =
                     wrong.append(f"{path}: a file of this kind can be opened as a page, without the policy, or its ending is not in small letters; not one of {' '.join(sorted(KINDS))}")
                     break
                 if not (found := troubles(path, body)):
-                    body, found = strangers(path, body, set(listed), set(without))
+                    body = waits(path, body, left)
+                    found = strangers(path, body, files, left)
                     out[path] = b"" if found else prepared(path, body)
                 wrong += found
                 break
@@ -454,7 +650,7 @@ def scene_files(docs: Path, three: Path, listed: list[str], without: list[str] =
         raise Refused("this would not work in the shell:\n  " + "\n  ".join(wrong))
     out = {path: preloaded(path, out) if path.endswith(".html") else body for path, body in out.items()}
     # What was looked at is what goes out, and nothing touches it after this (above it was looked at as it is written, for its lines)
-    if wrong := [why for path, body in out.items() for why in troubles(path, body) + unwritten(path, body)]:
+    if wrong := [why for path, body in out.items() for why in troubles(path, body) or unwritten(path, body) + strangers(path, body, files, left)]:
         raise Refused("this would not work in the shell, as it would be written out:\n  " + "\n  ".join(wrong))
     return out
 

@@ -180,14 +180,15 @@ class DeployFiles(unittest.TestCase):
         one = self.dir / "docs/one"
         (one / "main.js").write_text("import './a.js?v=2';\nimport { b } from '../two/b.js';\nimport * as T from 'three';\n// import './no.js'\n/*\nimport './no.js';\n*/\nconst late = () => import('./late.js');\n", encoding="utf-8")
         (one / "a.js").write_text("export * from './deep.js';\n", encoding="utf-8")
+        (one / "index.html").write_text(PAGE.replace("main.js", "main.js#x"), encoding="utf-8")
         for name in ("deep.js", "late.js", "no.js"):
             (one / name).write_text("export const x = 1;\n", encoding="utf-8")
         (self.dir / "docs/two").mkdir(exist_ok=True)
         (self.dir / "docs/two/b.js").write_text("import './../one/deep.js';\nexport const b = 1;\n", encoding="utf-8")
-        files = d.scene_files(self.dir / "docs", self.dir / "three", ["docs/one/index.html", "docs/one/main.js", "docs/one/a.js", "docs/one/deep.js", "docs/one/late.js", "docs/one/no.js", "docs/two/b.js", "vendor/three/build/three.module.js"])
+        files = d.scene_files(self.dir / "docs", self.dir / "three", ["docs/one/index.html", "docs/one/main.js", "docs/one/a.css", "docs/one/a.js", "docs/one/deep.js", "docs/one/late.js", "docs/one/no.js", "docs/two/b.js", "vendor/three/build/three.module.js"])
         page = files["docs/one/index.html"].decode()
         named = re.findall(r'<link rel="modulepreload" href="([^"]+)">', page)
-        self.assertEqual(named, ["./main.js", "./a.js?v=2", "../two/b.js", "../../vendor/three/build/three.module.js", "./deep.js"])
+        self.assertEqual(named, ["./main.js#x", "./a.js?v=2", "../two/b.js", "../../vendor/three/build/three.module.js", "./deep.js"])
         self.assertLess(page.index("modulepreload"), page.lower().index("</head"))
         self.assertLess(page.index("Content-Security-Policy"), page.index("modulepreload"))
 
@@ -470,6 +471,119 @@ class DeployFiles(unittest.TestCase):
         code, said, files = self.packed(main_js="import * as T from 'three';\n" + "\n".join(kept) + "\n")
         self.assertEqual(code, 0, said)
         self.assertEqual(files["docs/one/main.js"].decode(), "import * as T from '../../vendor/three/build/three.module.js';\n" + "\n".join(kept) + "\n")
+
+    AWAY = ("/other-repo/mod.js", "../../../other-repo/mod.js", "../../../../../other-repo/mod.js", "./../../../other-repo/mod.js", "a/../../../../mod.js", "\\\\other-repo/mod.js".replace("\\\\", "\\", 1), "..\\..\\..\\mod.js", "%2e%2e/../../mod.js", ".%2E/%2e./../mod.js",
+            " /other-repo/mod.js", "\t../\n../../mod.js", "..%2f..%2f..%2fmod.js", "a%5c..%5c..%5cmod.js", "%252e%252e/mod.js", "../../../" + "0" * 16 + "/docs/one/main.js", "a//../../../../../mod.js")
+    HERE = ("main.js", "./main.js", "../one/main.js", "../../docs/one/main.js", "./main.js?v=/../../../x", "main.js#/x", "%6dain.js", "../two/../one/main.js", ".\\main.js", " main.js ")
+
+    def test_an_address_leads_to_a_file_of_the_package_or_out_of_it(self):
+        for url in self.AWAY:
+            self.assertIsNone(d.within("docs/one/index.html", url), url)
+        for url in self.HERE:
+            self.assertEqual(d.within("docs/one/index.html", url), "docs/one/main.js", url)
+        for url, there in (("", "docs/one/a.html"), ("?a", "docs/one/a.html"), ("#a", "docs/one/a.html"), ("..", "docs/"), ("../..", ""), ("a.js/.", "docs/one/a.js/"), ("../../..", None), ("a//../b", "docs/one/a/b"), ("a//b", "docs/one/a//b"), ("mailto:a", None), ("https:a", None)):
+            self.assertEqual(d.within("docs/one/a.html", url), there, url)
+
+    def refused(self, line, why, **files):
+        code, said, made = self.packed(**files)
+        self.assertEqual((code, made), (2, {}), files)
+        self.assertRegex(said, rf"docs/one/{line}: .*{why}")
+
+    def test_nothing_outside_the_scene_s_own_directory_is_loaded(self):
+        """To the policy the whole site is 'self': what lies beside <version>/ there, nobody has read."""
+        main, style = (self.dir / "docs/one" / name for name in ("main.js", "a.css"))
+        fine, plain = main.read_text(encoding="utf-8"), style.read_text(encoding="utf-8")
+        out = "leads out of the scene's own directory"
+        for url in self.AWAY:
+            text = json.dumps(url)
+            attribute = html_escape(url).replace("\t", "&#9;").replace("\n", "&#10;")
+            for html in ('<script src="{}"></script>', '<script type="module" src="{}"></script>', '<link rel="stylesheet" href="{}">', '<link rel="modulepreload" href="{}">', '<link rel="preload" as="script" href="{}">', '<img src="{}">',
+                         '<video poster="{}"></video>', '<svg><use href="{}#a"></use></svg>', '<svg><image xlink:href="{}"/></svg>', '<button formaction="{}">a</button>'):
+                with self.subTest(html.format(url)):
+                    self.refused("index.html:8", "in strings only" if "<svg>" in html and "\\" in url else out, index_html=PAGE.replace("<body>", "<body>\n" + html.format(attribute)))
+            self.packed(index_html=PAGE)
+            for code in ("import {};", "import a from {};", "export * from {};", "import({});", "new URL({}, import.meta.url);", "fetch({});", "fetch?.({});", "new Request({});", "navigator.sendBeacon({});"):
+                with self.subTest(code.format(text)):
+                    bare = code[:6] in ("import", "export") and not url.startswith(("/", "./", "../"))         # (no path to a browser, whatever it looks like)
+                    self.refused("main.js:2", "the bare import" if bare else out, main_js="const a = 1;\n" + code.format(text))
+            main.write_text(fine, encoding="utf-8")
+            for css in ("@import {};", ".a{{background:url({})}}", ".a{{background:image-set({} 1x)}}", ".a{{--b:{}}}", ".a{{background:url( {} )}}", "a{{}} @import }} {};", ".b{{c:d; --e:{}}}", "/* a */ @IMPORT/**/{} screen;", "@font-face{{src:src({})}}"):
+                with self.subTest(css.format(text)):
+                    value = '"' + url.replace("\\", "\\\\").replace("\n", "\\a ").replace("\t", "\\9 ") + '"'
+                    self.refused("a.css:2", out, a_css="a{}\n" + css.format(value))
+                    self.refused("index.html:8", out, index_html=PAGE.replace("<body>", "<body>\n<style>" + css.format(value) + "</style>"), a_css=plain)
+            self.packed(index_html=PAGE)
+        self.refused("a.css:1", out, a_css="a{background:url( /other/x.png )}")
+        style.write_text(plain, encoding="utf-8")
+        for html in ('<p style="background:url(/x.png)">', '<svg><path fill="url(../../../x.svg#a)"/></svg>', '<img srcset="a.png 1x, /x.png 2x">', '<img srcset="../a,b/../../../x.png 2x">', '<img srcset="a.png 1x,/x.png 2x">', '<a ping="/collect">a</a>', '<script type="application/json">{"a": ["/x/a.glb"]}</script>'):
+            with self.subTest(html):
+                self.refused("index.html:8", out, index_html=PAGE.replace("<body>", "<body>\n" + html))
+        self.packed(index_html=PAGE)
+        for code in ("import(`/${a}`);", "import(`../../../${a}.js`);", "fetch(`/${a}`);", "new URL(`../../../${a}`, import /* a */ . meta.url);", "new URL('/a', location.href);", "const a = '/other/mod.js';", "s.src = '/other/mod.js?v=1';", "const a = '../../../../../../../x/';",
+                     "load(`../../../../../../../${a}.glb`);"):
+            with self.subTest(code):
+                self.refused("main.js:2", out, main_js="const a = 1;\n" + code)
+        good = ("import(`./${a}.js`);", "new URL('../../docs/', import.meta.url);", "new URL('https://x.example/', location.href);", "fetch('../one/a.css');", "fetch(a + '/x.json');", "const a = `${b}/x.js`;", "const a = '/s', b = '/ a.js', c = '/', d = '../../';", "location.pathname.endsWith('/boss.html');",
+                "if (a === '/x.html') b();", "const a = 'a/../../../../../b.js';", "fetch('data:text/plain,/../..');")
+        code, said, _ = self.packed(main_js=fine + "\n".join(good), index_html=PAGE.replace("<body>", '<body><a href="/">home</a><img src="data:image/png;base64,AA//"><img src="" srcset="data:image/png;base64,AAAA 1x"><svg><use href="#a"></use></svg>'),
+                                    a_css='.a::before{content:"/";quotes:"../../../" "/"} a[href="/x.js"],a:not([href="/"]){color:red} .b{background:url("../../docs/one/a.png"), url(data:image/png;base64,AA//)}')
+        self.assertEqual(code, 0, said)
+
+    def test_what_a_page_starts_with_is_in_the_list(self):
+        for html, why in (('<script src="none.js"></script>', "none.js"), ('<link rel="stylesheet" href="none.css">', "none.css"), ('<link rel="modulepreload" href="./none.js">', "./none.js"), ('<script src="a.css"></script>', "a.css"), ('<script type="module" src=""></script>', ""),
+                          ('<script type="module" src="index.html"></script>', "index.html"), ('<script src="tour.js"></script>', "tour.js"), ('<link rel="StyleSheet alternate" href="main.js">', "main.js"), ('<script src=".//main.js"></script>', ".//main.js")):
+            with self.subTest(html):
+                self.refused("index.html:8", re.escape(f"loads {why}, which is not in the list"), index_html=PAGE.replace("<body>", "<body>\n" + html))
+        self.packed(index_html=PAGE)
+        for code in ("import './index.html';", "import './/a.css';", "import './';"):
+            with self.subTest(code):
+                self.refused("main.js:1", "which is not in the list", main_js=code)
+
+    def test_a_three_file_asks_only_for_what_came_along(self):
+        file = self.dir / "three/examples/jsm/loaders/G.js"
+        for code, why in (("import './none.js';", "imports ./none.js, which is not in the list"), ("import 'three/addons/none.js';", "examples/jsm/none.js, which is not in the list"), ("import '/x.js';", "leads out"), ("import 'https://x.example/a.js';", "leads out"),
+                          ("import '../../../../../../x.js';", "leads out"), ("import 'fflate';", "the bare import 'fflate'"), ("import 'three/addons/../../../../../../x.js';", "the bare import 'three/addons/../")):
+            with self.subTest(code):
+                file.write_text("const a = 1;\n" + code, encoding="utf-8")
+                code, said, made = self.packed()
+                self.assertEqual((code, made), (2, {}))
+                self.assertRegex(said, rf"vendor/three/examples/jsm/loaders/G\.js:2: .*{re.escape(why)}")
+        file.write_text("new Worker('/x.js'); const a = '/x.js';", encoding="utf-8")       # (else it is not ours to judge)
+        self.assertEqual(self.packed()[0], 0)
+
+    def test_the_paths_in_data_and_in_models_stay_in_the_package(self):
+        def glb(*parts, version=2, more=0):
+            body = b"".join(len(b).to_bytes(4, "little") + kind + b for kind, b in parts)
+            return b"glTF" + version.to_bytes(4, "little") + (12 + len(body) + more).to_bytes(4, "little") + body
+
+        listed = self.list.read_text(encoding="utf-8")
+        self.list.write_text(listed + "docs/one/m.json\ndocs/one/m.gltf\ndocs/one/m.glb\ndocs/one/m.bin\n- docs/one/left.png\n", encoding="utf-8")
+        one = self.dir / "docs/one"
+        uri = lambda s: json.dumps({"buffers": [{"uri": s}]})  # noqa: E731
+        good = {"m.json": b'\xef\xbb\xbf{"file": "a.glb", "schema": "../../docs/a.json", "say": "/ a", "how": "/s", "uri": "none.bin", "of": "https://x.example/a.js"}', "m.bin": b"",
+                "m.gltf": uri("m.bin?v=2").encode(), "m.glb": glb((b"JSON", b'{"images":[{"uri":"./%6D.bin"},{"uri":"data:image/png;base64,AA//"},{"uri":"left.png"},{"name":"a/b.png"}]}'), (b"BIN\0", b"JSON"))}
+        for name, body in good.items():
+            (one / name).write_bytes(body)
+        code, said, _ = self.packed()
+        self.assertEqual(code, 0, said)
+        out, absent = "leads out of", "which is not in the list"
+        cases = [("m.json", json.dumps({"a": [url]}).encode(), out) for url in ("/other/a.glb", "/a.JS?v=2", "../../../../../../a")]
+        cases += [("m.json", b'{"a": "\\u002fother/a.glb"}', out), ("m.json", b'{"a": "/other/a.glb", "a": "b"}', out), ("m.json", b'{"/other/a.js": 1}', out), ("m.json", b"{a: 1}", "not JSON"), ("m.json", b"[" * 200000, "not JSON"), ("m.json", b'{"a": "\xff"}', "not utf-8")]
+        for url, why in (("/other/m.bin", out), ("../../../m.bin", out), ("https://x.example/m.bin", out), ("//x.example/m.bin", out), ("%2e%2e/%2e%2e/%2e%2e/m.bin", out), ("none.bin", absent)):
+            cases += [("m.gltf", uri(url).encode(), why), ("m.glb", glb((b"JSON", uri(url).encode())), why), ("m.glb", glb((b"BIN\0", b""), (b"JSON", json.dumps({"extensions": {"a": {"uri": url}}}).encode())), why)]
+        cases += [("m.glb", body, why) for body, why in ((b"", "not a .glb"), (b"{}", "not a .glb"), (glb((b"JSON", b"{}"), version=1), "not a .glb"), (glb((b"JSON", b"{}"), more=4), "not a .glb"), (glb((b"JSON", b"{}")) + b"more", "not a .glb"),
+                                                         (glb((b"JSON", b"{}"), (b"JSON", uri("/x.bin").encode())), "2 parts of JSON"), (glb((b"BIN\0", b"")), "0 parts of JSON"), (glb((b"JSON", b"{")), "not JSON"), (glb((b"JSON", b"\xff")), "not utf-8"),
+                                                         (b"glTF\2\0\0\0\x14\0\0\0\x63\0\0\0JSON", "longer than the file"))]
+        for name, body, why in cases:
+            with self.subTest(name=name, body=body[:80]):
+                (one / name).write_bytes(body)
+                code, said, made = self.packed()
+                self.assertEqual((code, made), (2, {}))
+                self.assertRegex(said, rf"docs/one/{name}:1: .*{why}")
+                (one / name).write_bytes(good[name])
+        main = one / "main.js"
+        main.write_bytes(b"const a = 1;\n// \xff")
+        self.assertIn("docs/one/main.js:2: not utf-8", self.packed()[1])
 
     def test_a_comment_of_a_program_begins_outside_its_strings(self):
         for before in ('const a = "image/*";', "const a = 'image/*';", "const a = `image/*`;", 'const a = "x//";', 'const a = "\\"/*";', "const a = /[/*]/;", "const a = /[\"]/, b = '/*';", "const a = /\\/*/;", "const a = b / c; const e = '/*';",
