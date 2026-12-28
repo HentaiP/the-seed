@@ -397,5 +397,83 @@ class StoppedTests(PlayCase):
         self.service.closing = self.service._shut = False
 
 
+class InterruptedCommandTests(PlayCase):
+    """A command a stop left claimed is answered at the next start, whatever fails for a moment then."""
+
+    NAME = "1800000000000-0000abcd.json"
+
+    def claimed(self) -> None:
+        self.start()
+        a = self.player("1001", "阿石")
+        self.stopper()
+        taken = self.base / "data" / "play" / "admin" / "taken"
+        taken.mkdir(parents=True, exist_ok=True)
+        (taken / self.NAME).write_text('{"command": "delete-actions", "player": "%s"}' % a.player_id, "utf-8")
+
+    def place(self, rel: str):
+        return self.base / "data" / "play" / rel / self.NAME
+
+    def test_one_that_cannot_be_listed_at_the_start_is_answered_later_and_nothing_is_carried_out_before(self):
+        self.claimed()
+        real, failures = Inbox._names, [2]
+
+        def flaky(inbox, rel):
+            if rel == TAKEN and failures[0]:
+                failures[0] -= 1
+                raise OSError(5, "I/O error")
+            return real(inbox, rel)
+        waiting = self.base / "data" / "play" / INBOX / "1800000000001-0000abcd.json"
+        waiting.parent.mkdir(parents=True, exist_ok=True)
+        waiting.write_text('{"command": "notice", "text": "維護公告"}', "utf-8")
+        with mock.patch.object(Inbox, "_names", flaky):
+            self.start()
+            self.assertFalse(self.place(DONE).exists())
+            self.assertTrue(waiting.exists())     # (what is claimed now would be taken for what the stop left)
+            self.service.tick()
+            self.assertTrue(waiting.exists())
+            self.assertEqual(self.log.getvalue().count("could not be listed at the start: OSError"), 1)
+            self.service.tick()
+        self.assertIn("interrupted", self.place(DONE).read_text("utf-8"))
+        self.assertEqual((self.place(TAKEN).exists(), waiting.exists()), (False, False))
+        self.assertEqual([i["text"] for i in self.service.announcements["items"] if i["kind"] == "notice"], ["維護公告"])
+
+    def test_one_whose_answer_cannot_be_written_stays_claimed_until_it_is(self):
+        self.claimed()
+        real, failures = play_admin.SaveRoot.write_atomic, [2]
+
+        def full(root, rel, data):
+            if str(rel).startswith(DONE) and failures[0]:
+                failures[0] -= 1
+                raise OSError(28, "No space left on device")
+            return real(root, rel, data)
+        with mock.patch.object(play_admin.SaveRoot, "write_atomic", full):
+            self.start()
+            self.assertEqual((self.place(DONE).exists(), self.place(TAKEN).exists()), (False, True))
+            self.service.tick()
+            self.assertEqual((self.place(DONE).exists(), self.place(TAKEN).exists()), (False, True))
+            self.assertEqual(self.log.getvalue().count("answer could not be written"), 1)
+            self.service.tick()
+        self.assertIn("interrupted", self.place(DONE).read_text("utf-8"))
+        self.assertFalse(self.place(TAKEN).exists())
+
+    def test_a_command_whose_answer_was_lost_is_answered_by_the_next_start_and_not_carried_out_again(self):
+        self.start()
+        self.service.root.makedirs(INBOX)
+        self.service.root.write_atomic(f"{INBOX}/{self.NAME}", '{"command": "notice", "text": "公告"}'.encode("utf-8"))
+        real = play_admin.SaveRoot.write_atomic
+
+        def full(root, rel, data):
+            if str(rel).startswith(DONE):
+                raise OSError(28, "No space left on device")
+            return real(root, rel, data)
+        with mock.patch.object(play_admin.SaveRoot, "write_atomic", full):
+            self.service.tick()
+        self.service.tick()                       # (what this start claimed itself is not what a stop left)
+        self.assertEqual((self.place(DONE).exists(), self.place(TAKEN).exists()), (False, True))
+        self.restart()
+        self.assertIn("interrupted", self.place(DONE).read_text("utf-8"))
+        self.assertEqual(sum(i["kind"] == "notice" for i in self.service.announcements["items"]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

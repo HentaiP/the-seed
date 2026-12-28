@@ -186,7 +186,10 @@ class Inbox:
         self.root = root
         self.server = secrets.token_hex(16)       # the name of this start
         self.named: bool | None = None            # whether SERVER says it; None: a write of it has not been tried
-        self.interrupted_checked = False
+        #: the commands a stop left claimed that are not answered yet; None until `taken/` could be listed: nothing is claimed
+        #: before, for it would be taken for one of them
+        self.interrupted: list[str] | None = None
+        self.said: set[str] = set()               # what failed and is tried again was said once: a listing ("") or an answer
         #: the commands that were there when this start first listed the inbox, and that it has not come to yet; None until
         #: then: nothing is carried out before it is known what was there
         self.earlier: set[str] | None = None
@@ -275,39 +278,55 @@ class Inbox:
         self._answer(service, name, answer)
         service.log(f"an operator command was carried out: {answer.get('ok') and 'ok' or 'refused'}")
 
-    def _answer(self, service, name: str, answer: dict) -> None:
+    def _answer(self, service, name: str, answer: dict) -> bool:
+        """Write the answer and let go of the claim; whether it is written. Without its answer a command stays claimed, and is
+        answered as interrupted by the next start: never passed over in silence, nor run again."""
         try:
             self.root.makedirs(DONE)
             self.root.write_atomic(f"{DONE}/{name}", encode(answer))
         except OSError as failure:
-            service.log(f"an operator command's answer could not be written: {type(failure).__name__}")
+            if name not in self.said:
+                self.said.add(name)
+                service.log(f"an operator command's answer could not be written: {type(failure).__name__}")
+            return False
+        self.said.discard(name)
         try:
             self.root.remove(f"{TAKEN}/{name}")
         except OSError as failure:                # it stays claimed: answered as interrupted at a start, never run
             service.log(f"an operator command could not be removed: {type(failure).__name__}")
+        return True
+
+    def _listed(self, service, rel: str) -> list[str] | None:
+        """`_names`; None when it cannot be told what is there: said once, and tried again by the next round."""
+        try:
+            names = self._names(rel)
+        except OSError as failure:
+            if (self.interrupted is None or self.earlier is None) and "" not in self.said:
+                self.said.add("")
+                service.log(f"the operator commands could not be listed at the start: {type(failure).__name__} (tried again; none "
+                            "is carried out before)")
+            return None
+        self.said.discard("")
+        return names
 
     def run(self, service, *, waiting_apart: bool = True) -> None:
         """Carry out the waiting commands, oldest first (at most MAX_COMMANDS a call), writing each answer to `done/`; one
         that may wait for a turn is left to the thread of its own (`_after_others`), unless not `waiting_apart`: a start,
         before anybody can send a turn, carries all of them out here, but for a removal nobody meant for it (LEFT_OVER).
         Each is claimed (moved to `taken/`) before it is carried out, so none is ever carried out twice, a stop or a
-        file that cannot be removed included; the first run answers what a stop left claimed as interrupted. A command
+        file that cannot be removed included; what a stop left claimed is answered as interrupted, by the first run that can
+        list it, before anything else is claimed. A command
         that cannot be read is answered as refused. Old answers nobody collected are removed."""
-        if not self.interrupted_checked:
-            self.interrupted_checked = True
-            try:
-                for name in self._names(TAKEN):
-                    self._answer(service, name, {"ok": False, "error": "interrupted: the server stopped while carrying "
-                                                                       "it out; check what it did, then give it again"})
-            except OSError:
-                pass
+        if self.interrupted is None:
+            self.interrupted = self._listed(service, TAKEN)
+            if self.interrupted is None:
+                return
+        self.interrupted = [name for name in self.interrupted if not self._answer(
+            service, name, {"ok": False, "error": "interrupted: the server stopped while carrying it out, or could not write its "
+                                                  "answer; check what it did, then give it again"})]
         self._say_name(service)
-        try:
-            names = self._names(INBOX)
-        except OSError as failure:
-            if self.earlier is None:
-                service.log(f"the operator commands could not be listed at the start: {type(failure).__name__} (tried again; none "
-                            "is carried out before)")
+        names = self._listed(service, INBOX)
+        if names is None:
             return
         if self.earlier is None:
             self.earlier = set(names)
