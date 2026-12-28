@@ -182,6 +182,16 @@ def calls_of(state: Path) -> list[dict]:
     return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
 
 
+def window_encoding() -> str:
+    """What a script writes in: on Windows the code page of the window it runs in (the one this process has, and hands on),
+    which need not be the one of the system."""
+    if not WINDOWS:
+        return "utf-8"
+    import ctypes
+    page = ctypes.windll.kernel32.GetConsoleOutputCP()
+    return "utf-8" if page == 65001 else f"cp{page}" if page else "oem"
+
+
 class ScriptCase(unittest.TestCase):
     """A temporary directory with packs/, config/ and data/ (data yours alone), and a stand-in docker first on PATH."""
 
@@ -232,8 +242,7 @@ class ScriptCase(unittest.TestCase):
             log.unlink()
         done = subprocess.run(command or self.command(args), capture_output=True, timeout=timeout,
                               env=self.environment(extra), cwd=str(cwd or self.root))
-        decode = (lambda b: b.decode("utf-8", "replace")) if not WINDOWS else (lambda b: b.decode("mbcs", "replace"))
-        out, err = decode(done.stdout), decode(done.stderr)
+        out, err = done.stdout.decode(window_encoding(), "replace"), done.stderr.decode(window_encoding(), "replace")
         self.assertNotIn("RemoteException", out + err)              # never an error record shown by its type name
         return done.returncode, out, err, calls_of(self.state)
 
