@@ -1113,6 +1113,56 @@ print("done")
         finally:
             d.time.sleep = real
 
+    def test_a_closure_that_cannot_have_the_lock_says_so_and_changes_nothing(self):
+        from unittest.mock import patch
+        _, manifest, scenes, how = self.watched()
+        how["instead"] = {"docs/one/main.js": {"body": b"different"}}
+        before = scenes.read_bytes()
+        with patch.object(d, "close_scene", side_effect=TimeoutError("busy")):
+            code, said, _ = self.watch(manifest, scenes)
+        self.assertEqual((code, scenes.read_bytes()), (1, before))
+        self.assertIn("NOT CLOSED", said)
+
+    @unittest.skipIf(os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0, "needs POSIX permissions")
+    def test_a_directory_where_the_lock_cannot_be_had_is_said_before_the_day_it_matters(self):
+        _, manifest, scenes, _ = self.watched()
+        scenes.parent.chmod(0o300)                               # (written to and entered, never listed)
+        self.addCleanup(scenes.parent.chmod, 0o700)
+        self.assertEqual(self.watch(manifest, scenes)[0], 2)
+
+    def test_close_reads_the_list_after_the_previous_writer_releases_it(self):
+        from unittest.mock import patch
+        _, _, scenes, _ = self.watched()
+        with contextlib.ExitStack() as first:
+            first.enter_context(d.scene_lock(scenes))
+
+            def finish_first(_):
+                self.assertTrue(d._close_locked(scenes, "a"))
+                first.close()
+
+            with patch.object(d.time, "sleep", side_effect=finish_first) as waited:
+                self.assertTrue(d.close_scene(scenes, "b"))
+            waited.assert_called_once()
+        self.assertTrue(all(s.get("closed") for s in json.loads(scenes.read_bytes())["scenes"].values()))
+
+    def test_overlapping_closures_never_undo_each_other(self):
+        from unittest.mock import patch
+        _, manifest, scenes, how = self.watched()
+        how["instead"] = {"docs/one/main.js": {"body": b"different"}}
+        replace = os.replace
+
+        def overlap(*args):
+            with patch.object(os, "replace", replace), patch.object(d.time, "sleep", side_effect=TimeoutError("busy")):
+                with self.assertRaises(TimeoutError):
+                    d.close_scene(scenes, "b")
+            replace(*args)
+
+        with patch.object(os, "replace", overlap):
+            code, said, _ = self.watch(manifest, scenes)
+        self.assertEqual((code, "closed: a" in said), (1, True), said)
+        self.assertTrue(d.close_scene(scenes, "b"))
+        self.assertTrue(all(s.get("closed") for s in json.loads(scenes.read_bytes())["scenes"].values()))
+
     def test_watch_closes_a_scene_that_is_another_and_changes_nothing_else(self):
         made, manifest, scenes, how = self.watched()
         before = scenes.read_bytes()
@@ -1133,7 +1183,7 @@ print("done")
             self.assertIs(after["scenes"]["a"].pop("closed"), True)
             self.assertEqual(after, was)
             self.assertEqual(scenes.stat().st_mode, mode)
-            self.assertEqual([p.name for p in scenes.parent.iterdir()], ["scenes.json"])         # nothing is left beside it
+            self.assertEqual({p.name for p in scenes.parent.iterdir()}, {"scenes.json", ".scenes.json.lock"})
             kept = scenes.read_bytes()
             code, said, _ = self.watch(manifest, scenes)        # closed already: said again, not written again
             self.assertEqual((code, scenes.read_bytes()), (1, kept))
@@ -1269,7 +1319,8 @@ print("done")
         self.assertEqual(self.watch(manifest, scenes)[0], 1)
         self.assertTrue(scenes.is_symlink())
         self.assertIs(json.loads((own / "scenes.json").read_text(encoding="utf-8"))["scenes"]["a"]["closed"], True)
-        self.assertEqual([p.name for p in scenes.parent.iterdir()] + [p.name for p in own.iterdir()], ["scenes.json", "scenes.json"])
+        self.assertEqual(list(scenes.parent.iterdir()), [scenes])
+        self.assertEqual({p.name for p in own.iterdir()}, {"scenes.json", ".scenes.json.lock"})
 
     def test_watch_wants_the_manifest_of_a_scene_that_is_in_the_list(self):
         made, manifest, scenes, how = self.watched()

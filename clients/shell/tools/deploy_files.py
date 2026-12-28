@@ -43,6 +43,7 @@ Keep the manifest somewhere the site cannot change it.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import argparse
 import hashlib
 import html
@@ -64,6 +65,8 @@ from urllib.parse import quote, unquote, urlsplit
 
 sys.dont_write_bytecode = True
 CLIENTS = Path(__file__).resolve().parents[2]
+for package in ("theseed-core", "theseed-fs"):
+    sys.path.insert(0, str(CLIENTS.parent / "sdk" / "python" / package / "src"))
 sys.path.insert(0, str(CLIENTS / "bridge3d" / "dev"))
 from read_js import MODULE, THREE_NAME, Refused, Unread, is_bare, replaced, rewrite_imports  # noqa: E402
 from read_js import text_of as read_text  # noqa: E402
@@ -928,8 +931,20 @@ def check(manifest: Path, where: str, beside: list[str] = ()) -> list[str]:
     return wrong
 
 
+@contextmanager
+def scene_lock(scenes: Path):
+    from theseed.fs import SaveRoot
+    with SaveRoot.open(scenes.parent) as root, root.lock(f".{scenes.name}.lock"):
+        yield
+
+
 def close_scene(scenes: Path, name: str) -> bool:
     """Say `"closed": true` for one scene, and change nothing else. Written beside it, then put in its place."""
+    with scene_lock(scenes):
+        return _close_locked(scenes, name)
+
+
+def _close_locked(scenes: Path, name: str) -> bool:
     before = json.loads(text_of(scenes.read_bytes()))
     if before["scenes"][name].get("closed") is True:
         return False
@@ -997,6 +1012,8 @@ def watch(manifest: Path, scenes: Path, state: Path, *, beside: str | None = Non
         handle, trial = tempfile.mkstemp(prefix=".scenes-", dir=scenes.parent)
         os.close(handle)
         os.unlink(trial)
+        with scene_lock(scenes):                                 # (the lock can be had here, too)
+            pass
     except OSError as failure:
         raise Refused(f"{scenes.parent} cannot be written to: the scene could not be closed ({failure})") from None
     said_all = json.loads(manifest.read_text(encoding="utf-8"))
