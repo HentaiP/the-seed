@@ -14,6 +14,7 @@ import contextlib
 import errno
 import json
 import sys
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -442,6 +443,65 @@ class LeftByARemovalTests(QuickLocks):
                 self.assertEqual("alice.json" in self.names(), since)
                 w.close()
                 SharedWorld.open(self.zones, self.save_dir, memory=False).close()
+
+    def test_what_a_player_said_is_deleted_though_their_removal_is_not_done(self):
+        """Their removal stopped at the host's part, in the world that saw it, and in one opened since."""
+        for opened in (False, True):
+            with self.subTest(opened=opened):
+                self.setUp()
+                if opened:
+                    w = self.left(owed=True, memory=None, line=f"我說：{self.SECRET}。", told=self.TOLD)
+                else:
+                    w = SharedWorld.create(self.zones, self.save_dir, pack_lock=self.lock)
+                    self.addCleanup(w.close)
+                    w.add_player("alice", "阿石", "zone-a")
+                    self.assertEqual(w.act("alice", f"我說：{self.SECRET}。", script(*self.TOLD)).status, "committed")
+                    with self.assertRaises(OSError):
+                        w.remove_player("alice", records=mock.Mock(side_effect=DOWN))
+                    (self.save_dir / ("players/.seed-save-" + "0" * 16 + ".tmp")).write_text(self.SECRET, "utf-8")
+                    w.save.temps = True
+                    self.assertTrue(w.trim_history("alice", keep=0).removing)               # as a host does that deletes it all
+                self.assertGreater(w.forget_player_memory("alice"), 0)
+                self.assertEqual([name for name, data in files_of(self.save_dir).items() if self.SECRET.encode() in data], [])
+                self.assertEqual(w.forget_player_memory("alice"), 0)
+                with self.assertRaises(PlayerRemoving):                                     # and the removal is where it was
+                    w.remove_player("alice")
+                w.remove_player("alice", records=mock.Mock())
+                self.assertEqual("alice" in self.ledger("world.json")["commits"], False)
+
+    def test_a_deletion_waits_for_the_turn_of_one_who_came_in_meanwhile(self):
+        """Nobody has the id when the deletion looks; before it has the world, somebody does, and their turn is committed and not yet
+        remembered. It is not said to be done over the head of that turn."""
+        w = SharedWorld.create(self.zones, self.save_dir, pack_lock=self.lock)
+        self.addCleanup(w.close)
+        remembering, go, changing, turns, playing = threading.Event(), threading.Event(), w._changing, [], []
+        real = Session.commit_memory
+
+        def slow(session, notes):
+            remembering.set()
+            go.wait(10)
+            return real(session, notes)
+
+        @contextlib.contextmanager
+        def after_they_came():
+            w._changing = changing
+            w.add_player("alice", "阿石", "zone-a")
+            turn = threading.Thread(target=lambda: turns.append(w.act("alice", f"我說：{self.SECRET}。", script(*self.TOLD))), daemon=True)
+            turn.start()
+            playing.append(turn)
+            self.assertTrue(remembering.wait(10))
+            with changing():
+                yield
+        w._changing = after_they_came
+        with mock.patch.object(Session, "commit_memory", slow):
+            try:
+                with self.assertRaises(PlayerBusy):
+                    w.forget_player_memory("alice")
+            finally:
+                go.set()
+            playing[0].join(10)
+        self.assertEqual([turn.status for turn in turns], ["committed"])
+        self.assertGreater(w.forget_player_memory("alice"), 0)
 
 
 

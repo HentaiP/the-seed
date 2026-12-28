@@ -2331,11 +2331,11 @@ class SharedWorld:
                 raise UnknownPlayer(f"no player {player_id!r} in this world")
             return self.players[player_id]
 
-    def _hold_player(self, player_id: str, *, to_remove: bool = False) -> threading.Lock:
+    def _hold_player(self, player_id: str) -> threading.Lock:
         """Take the player's lock without waiting (PlayerBusy when a turn or another change of theirs holds it) and
         return it, held. The player is looked up again once it is held: one removed meanwhile is UnknownPlayer, never a
         KeyError, and one id keeps one lock object across a removal and a new `add_player`, so two holders of one id
-        never hold two different locks."""
+        never hold two different locks. (One who is being removed is held like any other: `_hold_to_play` holds none.)"""
         self._require_player(player_id)
         with self._state_lock:
             lock = self._player_locks.setdefault(player_id, threading.Lock())
@@ -2347,7 +2347,17 @@ class SharedWorld:
             if not self.settle_player(player_id):
                 raise PlayerFileUnknown(f"the file of player {player_id!r} could not be read back after a write that "
                                         "failed: nothing of theirs is changed until it can be")
-            if not to_remove and self.needs_reopen is None and self._require_player(player_id).removing:
+        except BaseException:
+            lock.release()
+            raise
+        return lock
+
+    def _hold_to_play(self, player_id: str) -> threading.Lock:
+        """`_hold_player`, for a turn or a move: PlayerRemoving for one who is being taken out of the world, who does neither any
+        more. (What is taken out of the world with them, or what they said, is not held up by that.)"""
+        lock = self._hold_player(player_id)
+        try:
+            if self.needs_reopen is None and self._require_player(player_id).removing:
                 raise PlayerRemoving(f"player {player_id!r} is being taken out of this world")
         except BaseException:
             lock.release()
@@ -2549,7 +2559,7 @@ class SharedWorld:
         player who comes back goes on where they left off. `direct` says that the host lets the player there past the way
         (`PlayerState.direct`): whether they are is the host's to judge, and it is kept in the same write."""
         self._require_zone(zone_id)
-        lock = self._hold_player(player_id)
+        lock = self._hold_to_play(player_id)
         try:
             with self._changing():
                 new = self.players[player_id].copy()
@@ -2583,7 +2593,7 @@ class SharedWorld:
                     self._records_go(player_id, records)
                     self._drop_player(player_id)
             return
-        lock = self._hold_player(player_id, to_remove=True)
+        lock = self._hold_player(player_id)
         try:
             with self._changing():
                 state = self.players[player_id]
@@ -2673,27 +2683,29 @@ class SharedWorld:
         core impressions, the backups of its consolidation log and whatever a write that stopped left there), so nothing
         of it can be recalled or shown by any audience afterwards, also after the world is opened again (the store's
         `forget_audience`). Returns how many events were removed (0 when the world has no memory). While the player is
-        in the world their lock and the world lock are held, so the erase never races a turn of theirs recording
-        memory (PlayerBusy while one is in progress); once `remove_player` took them out, only the world lock is
-        held. A player id that cannot be one is refused (`_check_player_id`). The world layer and the player's file
+        in the world, being removed or not, their lock and the world lock are held, so the erase never races a turn of theirs
+        recording memory (PlayerBusy while one is in progress); once `remove_player` took them out, only the world lock is
+        held (and nobody of the id comes in before it is let go of). A player id that cannot be one is refused (`_check_player_id`). The world layer and the player's file
         are not changed (`trim_history` / `remove_player` take those out), but for one who is being removed and is in no
         list of players since an open (`removing`): `trim_history` does not reach that file, so what it holds of their words
         goes here, first, and when it cannot be taken out that is raised."""
         _check_player_id(player_id)
-        lock = None
-        try:
+        while True:
             try:
                 lock = self._hold_player(player_id)
             except UnknownPlayer:
                 lock = None
-            with self._changing():                    # (a closed world has let go of its stores: 0 would be no answer)
-                if player_id in self.removing and player_id not in self.players:
-                    self._forget_words(player_id)
-                    self._sweep_temps()
-                return sum(store.forget_audience(f"player:{player_id}") for store in self._stores())
-        finally:
-            if lock is not None:
-                lock.release()
+            try:
+                with self._changing():                # (a closed world has let go of its stores: 0 would be no answer)
+                    if lock is None and player_id in self.players:
+                        continue                      # they came in since: a turn of theirs is waited for by their lock alone
+                    if player_id in self.removing:
+                        self._forget_words(player_id)
+                        self._sweep_temps()
+                    return sum(store.forget_audience(f"player:{player_id}") for store in self._stores())
+            finally:
+                if lock is not None:
+                    lock.release()
 
     def expire_memory_backups(self, before: float) -> int:
         """Remove the backups NPC memory keeps of what consolidations and forgets took out (every group's
@@ -2728,7 +2740,9 @@ class SharedWorld:
         as written). The world layer, the flags, the turn count and the commit marks are not changed, and a player file
         that would stay as it is is not written. One that may still hold a turn that never committed is (its rollback
         could not be written then), and what a write that stopped left in the save goes too: when either cannot be done
-        that is raised, for the words may still be on the disk. PlayerBusy while the player has a turn in progress.
+        that is raised, for the words may still be on the disk. PlayerBusy while the player has a turn in progress. One who is
+        being removed is no exception: their file holds no words any more, and what a write that stopped left goes all the same,
+        so a deletion of what they said is not stopped by a removal that could not be finished.
 
         `expect_commit`, when given, is the commit mark (None: before the first turn) the caller judged what is kept
         by: when the player's last committed turn is another by the time the trim holds the world lock (a turn
@@ -2938,7 +2952,7 @@ class SharedWorld:
                 or not 0 <= history_turns <= MAX_HISTORY_TURNS:
             raise SharedWorldError(f"history_turns is a whole number from 0 to {MAX_HISTORY_TURNS} (what a player save "
                                    "keeps)")
-        lock = self._hold_player(player_id)
+        lock = self._hold_to_play(player_id)
         try:
             with self._state_lock:
                 self._require_open()

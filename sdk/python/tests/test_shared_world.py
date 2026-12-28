@@ -2935,10 +2935,13 @@ class HostHookTests(SharedCase):
                         if stop:
                             from theseed.session.shared import PlayerRemoving
                             if step != "after world.json":
-                                for change in (lambda: w.enter("alice", "zone-b"), lambda: w.trim_history("alice", keep=0),
+                                for change in (lambda: w.enter("alice", "zone-b"),
                                                lambda: w.act("alice", "我看看。", script(*PLAIN))):
                                     with self.assertRaises(PlayerRemoving):
                                         change()
+                                marked = (self.save_dir / "players" / "alice.json").read_bytes()
+                                w.trim_history("alice", keep=0)               # what they said is gone already
+                                self.assertEqual((self.save_dir / "players" / "alice.json").read_bytes(), marked)
                         w.remove_player("alice", records=lambda pid: called.append(pid))
                     w.close()
                     seen = []
