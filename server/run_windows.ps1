@@ -650,9 +650,10 @@ if ($Once.Count -gt 0) {
 for ($start = 0; $start -lt $starts.Count; $start++) {
     $files = $starts[$start]
     try {
-        # its owner and access list were looked at above: the server need not. Said to this one start alone, for the
+        # its owner and access list were looked at above: the server need not. The path is where compose.erasure.yaml mounts
+        # it: of no other directory was anything looked at. Said to this one start alone, for the
         # environment is that of the window the script was called in, and a start by hand after it was not looked at
-        if ($Erasure) { $env:SEED_ERASURE_CHECKED = "1" }
+        if ($Erasure) { $env:SEED_ERASURE_CHECKED = "/erasure" }
         $code = Invoke-Native docker (@("compose") + $files + @("--env-file", $EnvFile, "up", "-d"))
     } finally { $env:SEED_ERASURE_CHECKED = $null }
     if ($code -ne 0) { Stop-Script "docker compose up failed (exit code $code)" $code }

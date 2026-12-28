@@ -82,6 +82,13 @@ def way_in(place: str, *, judged: bool = True, whole: bool = False) -> tuple[int
             os.close(fd)
 
 
+def looked_at(log: str, said: str) -> bool:
+    """Whether what a run script says it looked at on the host (`SEED_ERASURE_CHECKED`: a directory, by its path in here) is the
+    directory the log is in: that path itself, with no link on the way. Of any other, one below it too, it says nothing."""
+    place = os.path.dirname(log)
+    return os.path.isabs(said) and os.path.normpath(place) == os.path.normpath(said) == os.path.realpath(place)
+
+
 class Outside:
     """The erasure log and what is beside it, each named by what comes after the log's own name ("" is the log). `judged`:
     whether who else may change them is asked (OthersMayChange, `way_in`)."""

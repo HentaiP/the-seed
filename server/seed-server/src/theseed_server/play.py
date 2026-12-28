@@ -76,7 +76,7 @@ from theseed.world.state import begun_by, names_absent
 
 from .play_discord import Discord, DiscordOverloaded, DiscordRefused, DiscordUnavailable
 from .play_names import ACTION_LINES, ACTION_MAX, APPEARANCE_MAX, MESSAGE_MAX, name_problem, normal_name, plain_text
-from .play_outside import OthersMayChange, Outside
+from .play_outside import OthersMayChange, Outside, looked_at
 from .play_store import (CONFLICTS, GENERATION, PLAY_DIR, PLAYER_FILE_BYTES, QUARANTINE, RESTORE, RESTORED, SET_ASIDE_RE, Daily, Files, StoreError, Window,
                          encode, load_key, parse_rfc3339, patiently, rfc3339, system_word)
 from .play_text import FORMAT, KEPT, kept, told, vouched
@@ -1014,8 +1014,14 @@ class PlayService:
         is there is opened, and a file made beside it, as the generation's write will; it is gone again after. Its name is
         its own and nothing is there yet: what another process writes there meanwhile is never opened nor removed."""
         log, probe = self.cfg.erasure_log, f".{secrets.token_hex(8)}.probe"
-        try:                                      # (not judged in a container whose run script looked at the host's: compose.erasure.yaml)
-            self.outside = Outside(log, judged=os.environ.get("SEED_ERASURE_CHECKED") != "1")
+        said = os.environ.get("SEED_ERASURE_CHECKED", "")      # (not judged in a container whose run script looked at the host's
+        checked = looked_at(log, said)                         # directory, this very one: compose.erasure.yaml)
+        if not checked and said not in ("", "0"):
+            self.log("SEED_ERASURE_CHECKED does not name the directory of play.erasure_log, so who else may use that one is looked at "
+                     "here: it is the path, in here, of the directory that was looked at on the host (/erasure), and the log is a file "
+                     "right in it")
+        try:
+            self.outside = Outside(log, judged=not checked)
             try:
                 os.close(self.outside.open("", os.O_WRONLY | os.O_APPEND))
             except FileNotFoundError:             # none yet, or no directory: the next line tells

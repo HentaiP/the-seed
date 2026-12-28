@@ -1216,7 +1216,7 @@ class GenerationTests(SecurityCase):
                 modes(*given)
                 with self.assertRaisesRegex(StoreError, f"its {what} is one others may change.*Nothing was changed"):
                     self.start()
-                with mock.patch.dict(os.environ, {"SEED_ERASURE_CHECKED": "1"}):
+                with mock.patch.dict(os.environ, {"SEED_ERASURE_CHECKED": str(self.outside)}):
                     self.start()
                 self.stopper()
         for said, *given in ((0, 0o755, 0o700, 0o660, 0o660), (0, 0o700, 0o777, 0o666, 0o666), (0, 0o755, 0o755, 0o600, 0o644), (0, 0o755, 0o700, 0o644, 0o600),
@@ -1226,6 +1226,40 @@ class GenerationTests(SecurityCase):
                 self.start()
                 self.assertEqual(self.log.getvalue().count("others may read play.erasure_log"), said)
                 self.stopper()
+
+    @unittest.skipUnless(os.name == "posix", "modes and links are POSIX")
+    def test_what_was_looked_at_on_the_host_is_said_of_one_directory_alone(self):
+        """`SEED_ERASURE_CHECKED` is the path of the mount the run script looked at. A log anywhere else (a tmpfs everybody may
+        write in, a directory below the mount, a link to it), and a word that names no directory, is looked at as ever."""
+        from theseed_server.play_store import StoreError
+        self.whose()
+        self.base.chmod(0o755), self.outside.chmod(0o755)
+        shared, below = self.base / "tmp", self.outside / "sub"
+        for place in (shared, below):
+            place.mkdir()
+            place.chmod(0o777)
+        (self.base / "link").symlink_to(self.outside)
+        given = str(self.outside)
+        said = "SEED_ERASURE_CHECKED does not name the directory of play.erasure_log"
+        for checked, place, open_, starts in (
+                (given, self.outside, 0o777, True), (given + "/", self.outside, 0o777, True), (given, f"{given}/.", 0o777, True),
+                ("1", self.outside, 0o777, False), ("0", self.outside, 0o777, False), ("", self.outside, 0o777, False),
+                ("erasure", self.outside, 0o777, False), (str(self.base), self.outside, 0o777, False),
+                (given, shared, 0o755, False), (given, below, 0o755, False), (given, self.base / "link", 0o777, False),
+                (given, f"{given}/../tmp", 0o755, False), (str(self.base / "link"), self.base / "link", 0o777, False),
+                (given, shared, 0o700, None), ("1", self.outside, 0o755, None)):
+            with self.subTest(checked=checked.replace(str(self.base), ""), log=str(place).replace(str(self.base), ""), starts=starts):
+                self.outside.chmod(open_ if starts is not None or place != shared else 0o755)
+                shared.chmod(0o700 if starts is None else 0o777)
+                self.play_overrides = {"erasure_log": f"{place}/erasures.jsonl"}
+                with mock.patch.dict(os.environ, {"SEED_ERASURE_CHECKED": checked}):
+                    if starts is False:
+                        with self.assertRaisesRegex(StoreError, "others may change"):
+                            self.start()
+                    else:                         # (None: looked at, and nobody else may change it)
+                        self.start()
+                        self.stopper()
+                self.assertEqual(self.log.getvalue().count(said), int(not starts and checked not in ("", "0")))
 
     @unittest.skipUnless(os.name == "posix", "owners are POSIX")
     def test_a_log_that_is_somebody_elses_stops_the_start(self):
@@ -1247,7 +1281,7 @@ class GenerationTests(SecurityCase):
                 whose[path] = other
                 with self.assertRaisesRegex(StoreError, f"its {what} is another user's \\(uid {other}\\).*uid {os.geteuid()}.*Nothing was changed"):
                     self.start()
-                with mock.patch.dict(os.environ, {"SEED_ERASURE_CHECKED": "1"}):
+                with mock.patch.dict(os.environ, {"SEED_ERASURE_CHECKED": str(self.outside)}):
                     self.start()
                 self.stopper()
         for given, modes in (({outside: 0, log: 0, number: 0}, (0o755, 0o755)), ({log: other, number: other}, (0o755, 0o700)), ({outside: other, log: other}, (0o700, 0o755))):
@@ -1349,11 +1383,14 @@ class GenerationTests(SecurityCase):
                         self.start()
                     self.assertIn(f"on the way to it, {said} ", str(caught.exception))
                     self.assertIn("Nothing was changed", str(caught.exception))
-                    with mock.patch.dict(os.environ, {"SEED_ERASURE_CHECKED": "1"}):
-                        self.start()
-                    self.stopper()
-                    for path in log.iterdir():
-                        path.unlink()
+                    with mock.patch.dict(os.environ, {"SEED_ERASURE_CHECKED": str(log)}):
+                        if os.path.realpath(log) != str(log):      # (a way that leads elsewhere is not what was looked at)
+                            self.assertRaises(StoreError, self.start)
+                        else:
+                            self.start()
+                            self.stopper()
+                            for path in log.iterdir():
+                                path.unlink()
                 for path, mode in before.items():
                     path.chmod(mode)
 
