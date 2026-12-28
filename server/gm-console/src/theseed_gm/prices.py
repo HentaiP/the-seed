@@ -265,14 +265,29 @@ class PriceList:
         return next((e for e in reversed(self.entries.get(model, [])) if e.since <= day), None)
 
 
+def no_constant(name: str):
+    """(what `json.loads` asks of `NaN`, `Infinity` and `-Infinity`, which are not JSON)"""
+    raise PriceError(f"{name} is not JSON")
+
+
+def _number(text: str) -> float:
+    """A number of the list with a point or an exponent; one no float can hold (`1e999`) would be written as `Infinity`."""
+    number = float(text)
+    if not math.isfinite(number):
+        raise PriceError(f"{text[:20]} is no number")
+    return number
+
+
 def parse(raw: bytes) -> PriceList:
     try:
         text = raw.decode("utf-8")
         if json_nesting_exceeds(text):
             raise ValueError("too deep")
-        data = json.loads(text)
+        data = json.loads(text, parse_constant=no_constant, parse_float=_number)
         if not isinstance(data, dict):
             raise ValueError("not an object")
+    except PriceError as failure:                 # NaN is not even itself: an entry that holds one would be new every day
+        raise PriceError(f"the price list is not JSON ({failure}): that entry is taken out by hand") from None
     except (UnicodeDecodeError, ValueError, RecursionError):
         raise PriceError("the price list is not one JSON object") from None
     return PriceList(data)

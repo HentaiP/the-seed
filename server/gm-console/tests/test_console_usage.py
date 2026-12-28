@@ -391,7 +391,7 @@ class UpdateTests(unittest.TestCase):
                                           ANSWER_SECONDS=0.5):
             self.assertEqual(up.fetch("models"), [1])
             for changed in ({"type": "text/html"}, {"status": 302}, {"status": 404}, {"body": b"x" * 2000}, {"body": b"[1]"},
-                            {"body": b"{"}, {"body": b"\xff"}, {"body": b"[" * 900}, {"drip": True, "body": b"{"}):
+                            {"body": b"{"}, {"body": b'{"data": [NaN]}'}, {"body": b'{"data": [-Infinity]}'}, {"body": b"\xff"}, {"body": b"[" * 900}, {"drip": True, "body": b"{"}):
                 kept = dict(said)
                 said.update(changed)
                 began = time.monotonic()
@@ -399,6 +399,7 @@ class UpdateTests(unittest.TestCase):
                     up.fetch("models")
                 self.assertLess(time.monotonic() - began, 5)
                 said.update(kept)
+
     def test_an_answer_that_is_cut_off_is_one_that_did_not_come(self):
         """In chunks, the last of them cut short: `http.client.IncompleteRead`, which is no OSError. What else was looked up is kept."""
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -442,6 +443,24 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(self.run_it(day="2026-12-25")[0], 0)                                 # and is one price from then on
         self.assertEqual(self.kept(), taken)
 
+    def test_a_number_that_is_none_is_neither_read_nor_written(self):
+        """NaN is not the same as itself: an override that held one was a new entry every day."""
+        self.run_it(*self.MAPS)
+        before = self.kept()
+        for number in (float("nan"), float("inf"), float("-inf")):
+            self.answers["models"][0]["pricing"] = {**LOW, "overrides": [*OVERRIDES, {"min_prompt_tokens": number, **HIGH}]}
+            for day in ("2026-12-23", "2026-12-24"):
+                code, _, err = self.run_it(day=day)
+                self.assertEqual((code, self.kept()), (1, before), number)
+                self.assertIn("t: vendor/text: a number that is none", err)
+        good = self.file.read_text("utf-8")
+        for number in ("NaN", "Infinity", "-Infinity", "1e999", "-1e999"):
+            self.file.write_text(good.replace('"prices": [', '"prices": [' + json.dumps(entry("x", overrides=[{"min_prompt_tokens": 5}]))
+                                              .replace("5}", number + "}") + ",", 1), "utf-8")
+            kept = self.file.read_bytes()
+            code, _, err = self.run_it(day="2026-12-24")
+            self.assertEqual((code, self.file.read_bytes()), (2, kept), number)
+            self.assertIn(number, err)
 
     def test_a_model_mapped_late_gets_the_price_for_the_days_before(self):
         self.assertEqual(self.run_it("t=vendor/text", "--from", "2026-12-19")[0], 0)

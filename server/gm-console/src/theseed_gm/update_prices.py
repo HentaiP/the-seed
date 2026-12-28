@@ -35,7 +35,7 @@ from pathlib import Path
 
 from theseed.core.text import json_nesting_exceeds, safe_line
 from theseed.fs import SaveRoot
-from .prices import DATE_RE, FIELDS, MAX_FILE, PriceError, PriceList, entry_of, price_of, read
+from .prices import DATE_RE, FIELDS, MAX_FILE, PriceError, PriceList, entry_of, no_constant, price_of, read
 
 API = "https://openrouter.ai/api/v1/"
 LISTS = ("models", "embeddings/models")
@@ -77,7 +77,7 @@ def fetch(route: str) -> object:
         text = raw.decode("utf-8")
         if json_nesting_exceeds(text):
             raise ValueError("too deep")
-        return json.loads(text)["data"]
+        return json.loads(text, parse_constant=no_constant)["data"]
     except (UnicodeDecodeError, ValueError, KeyError, TypeError, RecursionError):
         raise PriceError(f"{route}: not an answer about models") from None
 
@@ -106,7 +106,11 @@ def look_up(ids, get=fetch) -> tuple[dict[str, dict], dict[str, str]]:
             else:
                 given = _median(get(f"models/{urllib.parse.quote(ident, safe='/')}/endpoints"))
             given = {k: v for k, v in given.items() if v is not None}
-            if len(json.dumps(given)) > MAX_ENTRY:
+            try:
+                size = len(json.dumps(given, allow_nan=False))
+            except ValueError:                    # (1e999 is read as what no JSON can say)
+                raise PriceError(f"{ident}: a number that is none") from None
+            if size > MAX_ENTRY:
                 raise PriceError(f"{ident}: more than a price")
             entry_of({"model": "x", "id": ident, "from": "2000-01-01", **given})
             found[ident] = given
@@ -260,7 +264,7 @@ def main(argv: list[str] | None = None, *, get=fetch, now=time.time) -> int:
                     raise PriceError("--from is a day up to today, given with --map")
             new, added, wrong = update(data, mapped, today, get, since=args.since, retire=args.retire)
             if new != data:
-                payload = (json.dumps(new, ensure_ascii=False, indent=1) + "\n").encode("utf-8")
+                payload = (json.dumps(new, ensure_ascii=False, indent=1, allow_nan=False) + "\n").encode("utf-8")
                 if len(payload) > MAX_FILE:           # (it could not be read back)
                     raise PriceError(f"the price list would be larger than {MAX_FILE // 1024 // 1024} MiB")
                 publish(path, payload)
