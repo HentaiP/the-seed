@@ -37,6 +37,7 @@ import contextlib
 import errno
 import json
 import re
+import shlex
 from datetime import datetime
 from pathlib import Path
 from typing import Iterator
@@ -93,7 +94,7 @@ def write_key(directory, key: DeploymentKey) -> Path:
                 raise FileExistsError(errno.EEXIST, "a key of that id is there already", str(root.given / name)) \
                     from None
             raise NexusError(f"{safe_line(directory)} is not private ({exc.strerror}), so no key is written there: "
-                             f"make it this user's alone (chmod 700 {safe_line(directory)}) or name a new directory"
+                             f"make it this user's alone (chmod 700 {shlex.quote(safe_line(directory))}) or name a new directory"
                              ) from None
         else:
             raise FileExistsError(errno.EEXIST, "a key of that id is there already", str(root.given / name))
