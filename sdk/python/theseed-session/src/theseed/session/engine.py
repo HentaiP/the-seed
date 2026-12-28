@@ -35,6 +35,7 @@ from theseed.llm.contracts import is_configured
 from theseed.llm.replies import unwrap
 from theseed.memory import (LeasedMemory, MemoryRuleError, RecallBudget, RecallQuery, ReturnNotKept, SqliteStore, TierPolicy, belongs, cited, is_anothers,
                             core_for_request, renumbered)
+from theseed.memory.leased import _bare
 from theseed.memory.events import MAX_NUMBER
 from theseed.world.state import LAST_REPLY_CHARS, OPENING_CHARS, World, canonical_speaker, opening_text, speakable
 
@@ -459,7 +460,7 @@ class Session:
                 its()
                 with self._looked_at(held) as shown:
                     yield shown
-            self._memory = handle = LeasedMemory.of(store, change, look, its)
+            self._memory = handle = LeasedMemory.of(_bare(store), change, look, its)
 
     def _remember_by(self, store) -> None:
         """The tiers of this session are the store's, and its zone's NPCs are among them."""
@@ -479,14 +480,17 @@ class Session:
 
     @contextlib.contextmanager
     def _looked_at(self, store):
-        """`store` as this session may look at it: its own while it plays; before and after, and for a preview, one that writes
+        """`store` as this session may look at it: its own while it plays (`halted`); before and after, and for a preview, one that writes
         nothing, not even what it owes to a save (`SqliteStore.looked_at`)."""
         lease = self.lease
+        standing = self._stands_by(lease)
         if not hasattr(store, "looked_at"):
             yield store
-        elif self.standing() == "playing" and not getattr(self._begun, "preview", False):
+        elif standing == "playing" and not getattr(self._begun, "preview", False):
             with store._read_for(lease.lease, lease.using) if hasattr(store, "_read_for") else contextlib.nullcontext():
                 yield store                       # (as long as it does: the save may go to another in the middle of it)
+        elif (standing == "free" or standing == "closed" and not self.keeps) and not getattr(self._begun, "preview", False):
+            yield store                           # it plays, with a memory that is nobody else's and of no save
         else:
             with store.looked_at() as shown:
                 yield shown
@@ -508,24 +512,29 @@ class Session:
         - "over": another took the save, or what is on disk is not known: SaveGame.resume reads it.
         - "shown": it was resumed only to be shown.
         """
+        return self._stands_by(self.lease)
+
+    def _stands_by(self, lease) -> str:
+        """`standing`, by the hold it had when it was asked: whoever goes on by the answer goes on with that very hold."""
         if self.shown_only:
             return "shown"
-        if self.lease is None:
+        if lease is None:
             return "unopened" if getattr(self, "_memory", None) is not None and self.keeps else "free"
-        if self.lease.refusal() is None:          # (as far as the calling thread goes: a change it began it finishes)
+        if lease.refusal() is None:               # (as far as the calling thread goes: a change it began it finishes)
             return "playing"
-        return "closed" if self.lease.closed else "over"
+        return "closed" if lease.closed else "over"
 
     @property
     def halted(self) -> str | None:
         """Why no turn and no wait is taken as it stands (`standing`, `SessionHalted`), or None."""
-        standing = self.standing()
+        lease = self.lease
+        standing = self._stands_by(lease)
         if standing == "unopened":
             return NOT_OPENED
         if standing == "shown":
             return ONLY_SHOWN
         if standing == "over":
-            return self.lease.refusal()
+            return lease.refusal()
         return NOT_REOPENED if standing == "closed" and self.keeps else None
 
     @contextlib.contextmanager
@@ -1115,7 +1124,7 @@ class Session:
         core impressions are rebuilt at (RFC-0002 §2.8), handed to a store that takes them."""
         memory = self.memory
         if self.shown_only and getattr(memory, "read_only", False):      # what is only shown is set, and nothing is written
-            memory = LeasedMemory.of(memory, contextlib.nullcontext)
+            memory = LeasedMemory.of(_bare(memory), contextlib.nullcontext)
         discard = getattr(memory, "discard_after", None) if memory is not None else None
         if discard is None:
             return []

@@ -492,6 +492,7 @@ class _StoreLogic:
     clock = staticmethod(time.time)          # what the entries of a group's consolidation log are dated by
 
     def _start_groups(self) -> None:
+        self._reader = threading.local()     # for whom the calling thread looks at it (`_read_for`)
         self._whole: set[str] = set()        # the bases known to hold no ledger of several audiences
         self._deleting: set[str] = set()     # the groups of a player whose memory is being deleted
         self._deletions: dict[str, int] = {}      # how many deletions of a group this store has finished
@@ -621,13 +622,46 @@ class _StoreLogic:
         return [self._ready(place) for place in places]
 
     def _writable(self) -> None:
-        """Raise MemoryRuleError when this store may not be written (a read-only SqliteStore)."""
+        """Raise MemoryRuleError when this store may not be written (a read-only SqliteStore, one that is only looked at)."""
+        if self._viewing():
+            raise MemoryRuleError("this memory store is only looked at, or no longer held by whom it is asked for: nothing is changed")
+
+    def _viewing(self) -> bool:
+        """Whether the store only shows what is there, and changes nothing by any way, as far as the calling thread goes."""
+        return getattr(self._reader, "over", False)
+
+    @contextlib.contextmanager
+    def _read_for(self, lease, using):
+        """The block in which the calling thread looks at the store for the holder of `lease`. What it finds undone it finishes inside
+        `using()`, a change of that holder's, or not at all: once that one is over, though it were in the middle of the block,
+        nothing is changed by it."""
+        reader = self._reader
+        before = getattr(reader, "using", None), getattr(reader, "over", False)
+        reader.using, reader.over = using, False
+        try:
+            yield
+        finally:
+            reader.using, reader.over = before
 
     @contextlib.contextmanager
     def _settling(self):
         """The block in which a look at the memory finishes what it found undone (a return that is owed, a ledger to be split);
         yields whether it may."""
-        yield True
+        using = getattr(self._reader, "using", None)
+        if using is None:                         # (whoever changes the memory is inside a change already)
+            yield True
+            return
+        with contextlib.ExitStack() as inside:
+            try:
+                inside.enter_context(using())
+            except Exception:                     # it may change nothing any more, whatever it calls that: it only looks from here on
+                self._reader.over = True
+            yield not self._viewing()
+
+    def _unsettled(self, place: str) -> str:
+        """`place`, which is behind and may not be brought back now, for a store that can show it as that would leave it."""
+        raise MemoryRuleError(f"the memory of {_npc(place)} is not brought back to the save yet, and is no longer changed by whoever "
+                              "looks at it: it is not shown")
 
     def _pending(self, place: str) -> tuple | None:
         """The save (turn, half_life and, when the caller named them, its clocks) the place must still be brought back to
@@ -643,14 +677,13 @@ class _StoreLogic:
         (`discard_after`): every operation of a store on a memory starts here. One that could not be brought back then
         (a failure of its own, or a return that could not list every place of the memory) is brought back now, once, to
         the earliest save it was not brought back for, or MemoryRuleError: it is never read or written while it may
-        remember a turn the save does not hold. (Who may not write any more by the time it is looked at is shown it as that would
-        leave it: `SqliteStore._settling`.)"""
+        remember a turn the save does not hold. (Who may not write any more by the time it is looked at: `_unsettled`.)"""
         due = self._pending(place)
         if due is None:
             return place
         with self._settling() as may:
             if not may:
-                return place
+                return self._unsettled(place)
             try:                                      # and struck out before anything new is recorded there: it is not of that
                 self._discard_place(place, *due, owed=True)                                                          # return
             except ReturnNotKept:
@@ -1505,6 +1538,7 @@ class InMemoryStore(_StoreLogic):
     """Every NPC's memory in this process only (tests, tools): the same rules as SqliteStore, nothing on disk."""
 
     durable = False
+    _only_shown = False                                  # what `looked_at` gives
 
     def __init__(self, *, policy: TierPolicy | None = None):
         self.policy = policy
@@ -1518,6 +1552,23 @@ class InMemoryStore(_StoreLogic):
         self._vector_store: dict[str, tuple[tuple, dict[str, list[float]]]] = {}
         self._mutex = threading.RLock()                  # held while a memory is read and changed
         self._start_groups()
+
+    @contextlib.contextmanager
+    def looked_at(self):
+        """What the store holds now, for somebody who may only look at it (a world that was closed, a preview): another, in which every ledger
+        is split and what is owed is settled as it is looked at, and nothing is recorded. This one stays as it is."""
+        shown = InMemoryStore(policy=self.policy)
+        with self._mutex:
+            shown.grouped, shown._owed = self.grouped, self._owed
+            shown._events = {place: list(events) for place, events in self._events.items()}
+            for name in ("_cores", "_logs", "_next", "_through", "_versions"):
+                setattr(shown, name, dict(getattr(self, name)))
+        shown._places()
+        shown._only_shown = True
+        yield shown
+
+    def _viewing(self) -> bool:
+        return self._only_shown or super()._viewing()
 
     @contextlib.contextmanager
     def _changing(self, place: str, *, create: bool = False):
@@ -1691,6 +1742,28 @@ class _Index:
     lengths: dict = field(default_factory=lambda: {"tokens": 0, "chars": 0})     # of all its events, per column
 
 
+class _Known:
+    """Whom a store is held by (`root`, with the lease in it) and all it knows as that one. A store that is given to the next holder
+    begins another (`SqliteStore._taken_up`), and a look that had begun goes on with the one it began with (`_read_for`): what
+    it looks up, or forgets, is never what the next one goes by."""
+
+    def __init__(self, root: SaveRoot, owed: Owed, kept_return: bytes | None):
+        self.root = root
+        self.owed = owed                          # what is not yet brought back to a save (`discard_after`)
+        self.kept_return = kept_return            # what `_keep_return` last wrote, or found; None: that is not known
+        self.as_of: tuple | None = None           # read only: the save's turn every NPC is shown as of
+        self.dirs: dict[str, str] = {}
+        self.whole: set[str] = set()
+        self.through: dict[str, int] = {}         # the newest event each consolidation of this store looked at
+        self.indexes: dict[str, _Index] = {}
+        self.views: dict[str, tuple] = {}
+
+
+def _of_the_holder(name: str):
+    return property(lambda store: getattr(store._known(), name), lambda store, value: setattr(store._known(), name, value),
+                    doc=f"`_Known.{name}`, of whom the calling thread looks at the store for, else of whom has it now")
+
+
 class SqliteStore(_StoreLogic):
     """The memories of a save, one directory per NPC below `<save>/memory/` (see the module docstring). `save_dir` is a
     path (opened, and made when missing) or an open SaveRoot (shared, not closed here). With `read_only` nothing is
@@ -1703,30 +1776,27 @@ class SqliteStore(_StoreLogic):
     _fts5: bool | None = None
     _warned = False
 
+    root, _owed, _kept_return, _as_of = map(_of_the_holder, ("root", "owed", "kept_return", "as_of"))
+    _dirs, _whole, _through, _indexes, _views = map(_of_the_holder, ("dirs", "whole", "through", "indexes", "views"))
+
     def __init__(self, save_dir, *, policy: TierPolicy | None = None, read_only: bool = False):
         self.read_only = read_only
-        if isinstance(save_dir, SaveRoot):
-            self.root, self._owned = save_dir, False
-        else:
-            self.root, self._owned = SaveRoot.open(save_dir, create=not read_only), True
-        self._base = self.root                    # as it was given: whoever the store is held by has a handle made of it
+        self._owned = not isinstance(save_dir, SaveRoot)
+        # as it was given: whoever the store is held by has a handle made of it
+        self._base = SaveRoot.open(save_dir, create=not read_only) if self._owned else save_dir
         self.policy = policy
-        self._indexes: dict[str, _Index] = {}
-        self._through: dict[str, int] = {}        # the newest event each consolidation of this store looked at
-        self._dirs: dict[str, str] = {}
         self._mutex = threading.RLock()           # one thread at a time uses the private indexes
-        self._owed = Owed()                              # what is not yet brought back to a save (`discard_after`)
-        self._as_of: tuple | None = None                 # read only: the save's turn every NPC is shown as of
-        self._kept_return: bytes | None = b""            # what `_keep_return` last wrote, or found; None: that is not known
+        self._reader = threading.local()
         try:
-            self._load_return()
+            self._now = _Known(self._base, *self._read_return(self._base))
         except BaseException:
             if self._owned:
-                self.root.close()
+                self._base.close()
             raise
-        self._views: dict[str, tuple] = {}
-        self._reader = threading.local()          # for whom the calling thread looks at it (`_read_for`)
         self._start_groups()
+
+    def _known(self) -> _Known:
+        return getattr(self._reader, "known", None) or self._now
 
     def hold_by(self, lease) -> None:
         """Change the memory under `lease` alone from now on, and take up what became of it meanwhile: what is still owed to a save
@@ -1739,20 +1809,21 @@ class SqliteStore(_StoreLogic):
 
     def _taken_up(self, lease) -> None:
         root = self._base.leased(lease)
-        with lease.using():
-            self.root = root
-            for held in (self._dirs, self._views, self._through, self._whole):
-                held.clear()
-            for place in list(self._indexes):
-                self._discard(place)
-            self._owed, self._kept_return, self._as_of = Owed(), b"", None
-            self._load_return()
+        with lease.using():                       # all of it is known before any of it holds: what cannot be read changes nothing
+            before, self._now = self._now, _Known(root, *self._read_return(root))
+        self._let_go(before)
+
+    def _let_go(self, known: _Known) -> None:
+        """Close the indexes of one whom the store is not held by any more. (A look that is under way makes them again, for itself.)"""
+        with self._mutex:
+            while known.indexes:
+                known.indexes.popitem()[1].connection.close()
 
     @property
     def held_by(self):
         """The lease the store is held by (`hold_by`), None when it is nobody's, or its holder is over (one that is closing still
         writes what it began)."""
-        lease = getattr(self.root, "lease", None)
+        lease = getattr(self._now.root, "lease", None)
         return lease if lease is not None and lease.ended is None else None
 
     @property
@@ -1762,33 +1833,30 @@ class SqliteStore(_StoreLogic):
 
     def _viewing(self) -> bool:
         """Whether the store only shows what is there, and changes nothing by any way: opened so, or no longer its holder's, as far
-        as the calling thread goes (`Lease.refusal`), or held by another than whom that looks at it for (`_read_for`)."""
-        lease, reader = getattr(self.root, "lease", None), getattr(self._reader, "of", None)
-        return self.read_only or lease is not None and lease.refusal() is not None or reader is not None and reader[0] is not lease
+        as the calling thread goes (`Lease.refusal`)."""
+        lease = getattr(self.root, "lease", None)
+        return self.read_only or super()._viewing() or lease is not None and lease.refusal() is not None
 
     @contextlib.contextmanager
     def _read_for(self, lease, using):
         """The block in which the calling thread looks at the store for the holder of `lease`. What it finds undone it finishes inside
         `using()`, a change of that holder's, or not at all: once that one is over, or the store is another's, though it were in
-        the middle of the block, nothing is written by it, and it is shown what is there as `looked_at` shows it."""
-        before, self._reader.of = getattr(self._reader, "of", None), (lease, using)
-        try:
-            yield
-        finally:
-            self._reader.of = before
-
-    @contextlib.contextmanager
-    def _settling(self):
-        reader = getattr(self._reader, "of", None)
-        if reader is None:                        # (whoever changes the memory is inside a change already)
-            yield True
-            return
-        with contextlib.ExitStack() as inside:
+        the middle of the block, nothing is written by it, and it is shown what is there as `looked_at` shows it. It goes on with
+        what the store knew as that one's (`_Known`), whoever is given the store meanwhile."""
+        before, now = getattr(self._reader, "known", None), self._now
+        with super()._read_for(lease, using):
+            if getattr(now.root, "lease", None) is not lease:       # another's by now, or nobody's
+                now, self._reader.over = _Known(self._base, Owed(), b""), True
+            self._reader.known = now
             try:
-                inside.enter_context(reader[1]())
-            except Exception:                     # it may change nothing any more, whatever it calls that: it only looks from here on
-                self._reader.of = object(), reader[1]
-            yield not self._viewing()
+                yield
+            finally:
+                self._reader.known = before
+                if now is not self._now:
+                    self._let_go(now)
+
+    def _unsettled(self, place: str) -> str:
+        return place                              # (`_view`)
 
     @contextlib.contextmanager
     def looked_at(self):
@@ -1809,16 +1877,18 @@ class SqliteStore(_StoreLogic):
         if self.read_only:
             raise MemoryRuleError("this memory store is read only: nothing is recorded, consolidated or forgotten")
         if self._viewing():
+            lease = getattr(self.root, "lease", None)
             raise MemoryRuleError("this memory store is no longer held by whom it is asked for: "
-                                  f"{self.root.lease.refusal() or 'another has it'}")
+                                  f"{lease is not None and lease.refusal() or 'another has it'}")
 
-    def _load_return(self) -> None:
-        """Take up what a store before this one could not bring back (`_keep_return`). MemoryRuleError when it is there and
-        cannot be read: some memory may hold turns that never happened, and which cannot be told."""
+    def _read_return(self, root: SaveRoot) -> tuple[Owed, bytes]:
+        """(what a store before this one could not bring back, the bytes that say it), as `root` has them now (`_keep_return`); nothing
+        this store knows is changed by it. MemoryRuleError when it is there and cannot be read: some memory may hold turns that
+        never happened, and which cannot be told."""
         try:
-            data = self.root.read_bytes(RETURN, limit=MAX_RETURN_BYTES)
+            data = root.read_bytes(RETURN, limit=MAX_RETURN_BYTES)
         except (FileNotFoundError, NotADirectoryError):
-            return
+            return Owed(), b""
         except OSError as failure:
             raise MemoryRuleError(f"{RETURN} cannot be read ({failure.strerror or type(failure).__name__}): which memories "
                                   "are still to be brought back to a save is not known") from None
@@ -1834,7 +1904,7 @@ class SqliteStore(_StoreLogic):
         except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
             raise MemoryRuleError(f"{RETURN} is not what a store writes there: which memories are still to be brought back "
                                   "to a save is not known") from None
-        self._owed, self._kept_return = Owed(behind, tuple(unlisted), reached), data
+        return Owed(behind, tuple(unlisted), reached), data
 
     def _keep_return(self, owed: Owed) -> None:
         def said(due: tuple, place: str | None = None) -> list:
@@ -2237,12 +2307,9 @@ class SqliteStore(_StoreLogic):
         says, for whoever has the save since may have settled it; only what could not be written there is as this store knows it."""
         if not self._viewing():
             return None
-        if not self.read_only and self._kept_return is not None:
-            with self._mutex:
-                self._owed, self._kept_return = Owed(), b""
-                self._load_return()
-        return min((due for due in (self._as_of, super()._pending(place)) if due is not None), key=lambda due: due[0],
-                   default=None)
+        with self._mutex:
+            owed = self._owed if self.read_only or self._kept_return is None else self._read_return(self._base)[0]
+        return min((due for due in (self._as_of, owed.due(place)) if due is not None), key=lambda due: due[0], default=None)
 
     def _pending(self, place: str) -> tuple | None:
         return None if self._viewing() else super()._pending(place)         # shown as it would be, and never written
@@ -2751,12 +2818,9 @@ class SqliteStore(_StoreLogic):
             self._finish(rel)
 
     def close(self) -> None:
-        with self._mutex:
-            for index in self._indexes.values():
-                index.connection.close()
-            self._indexes.clear()
+        self._let_go(self._now)
         if self._owned:
-            self.root.close()
+            self._now.root.close()                # (not one that somebody else has a lease of by now)
 
     def __enter__(self) -> "SqliteStore":
         return self

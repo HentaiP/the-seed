@@ -55,7 +55,9 @@ def _reference(store, gone=None):
 
 
 def _bare(store):
-    return object.__getattribute__(store, "_store") if type(store) is LeasedMemory else store
+    while type(store) is LeasedMemory:
+        store = object.__getattribute__(store, "_store")
+    return store
 
 
 #: every method of a store that only looks at the memory, or closes it. Any method is one of these or of WRITES
@@ -85,8 +87,9 @@ class LeasedMemory:
 
     @classmethod
     def of(cls, store, gate, look=None, check=None) -> "LeasedMemory":
-        """`store` as its owner has it; one that is had so already, anew, never one inside the other."""
-        return cls(_bare(store), gate, look, check)
+        """`store` as its owner has it. Of one that is had so already it is that one again, asked as before and by these too: whom it is
+        of is not changed by whoever holds it."""
+        return cls(store, gate, look, check)
 
     def __getattr__(self, name):
         if name == "__enter__":                           # (`with` a store gives the store)
@@ -124,7 +127,7 @@ class LeasedMemory:
 
     @property
     def __class__(self):                                  # what it is to whoever asks: a store like the one it holds
-        return type(self._store)
+        return type(_bare(self))
 
     def __repr__(self) -> str:
-        return f"<{type(self._store).__name__}, of one writer>"
+        return f"<{type(_bare(self)).__name__}, of one writer>"

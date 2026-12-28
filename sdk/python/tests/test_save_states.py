@@ -31,10 +31,10 @@ from test_world_review import QuickLocks, files_of  # noqa: E402
 from theseed.fs import Lease, SaveRoot  # noqa: E402
 from theseed.fs import saves as saves_mod  # noqa: E402
 from theseed.fs.lease import LeaseEnded  # noqa: E402
-from theseed.memory import READS, WRITES, InMemoryStore, is_anothers, MemoryEvent, MemoryRuleError, RecallQuery, SqliteStore, TierPolicy  # noqa: E402
+from theseed.memory import READS, WRITES, InMemoryStore, LeasedMemory, is_anothers, MemoryEvent, MemoryRuleError, RecallQuery, SqliteStore, TierPolicy  # noqa: E402
 from theseed.memory import stores as stores_mod  # noqa: E402
 from theseed.session import save as save_mod  # noqa: E402
-from theseed.session.engine import SessionHalted  # noqa: E402
+from theseed.session.engine import Session, SessionHalted  # noqa: E402
 from theseed.session.save import SaveError, SaveGame  # noqa: E402
 from theseed.session.shared import SharedSave, SharedWorld, SharedWorldError, WorldNeedsReopen  # noqa: E402
 from theseed.world import zones_of_pack  # noqa: E402
@@ -927,12 +927,147 @@ class KeptMemoryTests(SaveCase):
                         memory.policy = None
                     self.assertIs(store.policy, policy)
 
+    def test_a_look_that_goes_on_changes_nothing_of_what_the_next_holder_knows(self):
+        """The look began for a world that was closed since. Each time it reads the disk, the one who holds the store now looks too, and
+        is told what is so: also when what the first reads cannot be read."""
+        real = SaveRoot.read_bytes
+        for broken in (False, True):
+            for method in ("events", "core", "log", "recall", "core_parts"):
+                with self.subTest(method, broken=broken):
+                    self.setUp()
+                    w, store = self.shared_and_owing()
+                    arguments = {"recall": (NPC, RecallQuery("一句", now_minute=30, audience="player:alice")), "core_parts": (NPC, "player:alice")}
+                    me, life, answers, state = threading.get_ident(), w._life, [], {}
+
+                    def others_look():
+                        try:
+                            answers.append("".join(e.text for e in store.events(NPC)))
+                        except MemoryRuleError:                  # it is still owed, and cannot be settled: never shown as it lies there
+                            answers.append(None)
+
+                    def reading(root, rel, **options):
+                        if threading.get_ident() == me and state:
+                            looking = in_thread(others_look)
+                            looking.join(0.05 if store._mutex._is_owned() else 20)       # (it may have to wait for this one)
+                            if broken and rel == stores_mod.RETURN:
+                                raise OSError(5, "I/O error")
+                        return real(root, rel, **options)
+                    full = mock.patch.object(SqliteStore, "_discard_place", side_effect=OSError(28, "full"))
+                    with full, mock.patch.object(SaveRoot, "read_bytes", reading), store._read_for(life, w._writing):
+                        w.close()
+                        store.hold_by(Lease())
+                        now = store._now
+                        state["known"] = now.owed, now.kept_return, now.root
+                        with contextlib.suppress(MemoryRuleError):
+                            said = getattr(store, method)(*arguments.get(method, (NPC,)))
+                            if method != "log":
+                                self.assertNotIn("沒有發生的一句", repr(said))
+                        state.clear()
+                    self.assertEqual({None}, set(answers))
+                    self.assertIs(store._now, now)
+                    self.assertEqual((now.owed.behind.keys(), now.root), ({f"{NPC}/players/alice"}, store.root))
+                    self.assertEqual([e.text for e in store.events(NPC)], ["說過的一句。"])           # and it can be, now
+
+    def test_what_an_old_look_finds_out_is_not_what_the_next_holder_goes_by(self):
+        """Where the memories are, which ledgers are split, the indexes: of a look that began before the store was handed over, or, for the
+        world that is over, just after."""
+        arguments = {"recall": (NPC, RecallQuery("一句", now_minute=30, audience="player:alice")), "core_parts": (NPC, "player:alice")}
+        for before in (True, False):
+            for method in ("events", "core", "log", "recall", "core_parts"):
+                with self.subTest(method, before=before), contextlib.ExitStack() as looking:
+                    self.setUp()
+                    w, store = self.shared_and_owing()
+                    if before:
+                        looking.enter_context(store._read_for(w._life, w._writing))
+                    w.close()
+                    store.hold_by(Lease())
+                    if not before:
+                        looking.enter_context(store._read_for(w._life, w._writing))
+                    now = store._now
+                    self.assertNotIn("沒有發生的一句", repr(getattr(store, method)(*arguments.get(method, (NPC,)))))
+                    self.assertEqual((now.dirs, now.whole, now.through, now.indexes, now.views), ({}, set(), {}, {}, {}))
+
+    def test_who_cannot_read_what_is_owed_does_not_take_the_store_up(self):
+        w, store = self.shared_and_owing()
+        w.close()
+        before = store._now
+        with mock.patch.object(SaveRoot, "read_bytes", side_effect=OSError(5, "I/O error")), self.assertRaises(MemoryRuleError):
+            store.hold_by(Lease())
+        self.assertIs(store._now, before)
+        store.hold_by(Lease())
+        self.assertEqual([e.text for e in store.events(NPC)], ["說過的一句。"])
+
+    def test_a_memory_in_the_process_is_not_changed_by_a_look_either(self):
+        """A store that held one ledger for everybody is given to a world, which is closed before it was used: a look at it splits no
+        ledger, and takes no backup away."""
+        for method in ("events", "core", "log", "recall", "core_parts"):
+            for owed in (False, True):
+                with self.subTest(method, owed=owed):
+                    self.setUp()
+                    store = InMemoryStore(policy=TierPolicy(dict(COMPANION)))
+                    for turn in (1, 2):
+                        store.record(MemoryEvent(NPC, 5, turn, "told", "utterance", f"第{turn}句。", actors=("player",), audience="player:alice"))
+                    store.forget(NPC, event_ids=["e-000009"]), store._logs.update({NPC: "## 忘記\n\n- 備份\n"})
+                    if owed:
+                        store._owed = store._owed.waits(NPC, (1, 1440))
+                    zones, lock = zones_of_pack(self.pack)
+                    w = SharedWorld.create(zones, self.base / "shared", memory=store, pack_lock=lock)
+                    memory = w.memory
+                    if owed:
+                        store._owed = store._owed.waits(NPC, (1, 1440))
+                    w.close()
+                    names = ("_events", "_cores", "_logs", "_next", "_through", "_versions", "_owed", "_whole")
+                    held = {name: repr(getattr(store, name)) for name in names}
+                    arguments = {"recall": (NPC, RecallQuery("第1句", now_minute=30, audience="player:alice")), "core_parts": (NPC, "player:alice")}
+                    said = getattr(memory, method)(*arguments.get(method, (NPC,)))
+                    self.assertEqual({name: repr(getattr(store, name)) for name in names}, held)
+                    if method == "events":
+                        self.assertEqual([e.text for e in said], ["第1句。"] if owed else ["第1句。", "第2句。"])
+                    with memory.looked_at() as shown, self.assertRaisesRegex(MemoryRuleError, "only looked at"):
+                        shown.record(MemoryEvent(NPC, 5, 1, "told", "utterance", "新的一句。", audience="player:alice"))
+
+    def test_a_memory_is_given_again_with_the_bounds_it_had(self):
+        w, store = self.shared_and_owing()
+        memory = w.memory
+        w.close()
+        again = LeasedMemory.of(LeasedMemory.of(memory, contextlib.nullcontext), contextlib.nullcontext)
+        self.assertIsInstance(again, SqliteStore)
+        for change in (lambda: again.hold_by(Lease()), lambda: again.forget(NPC, all=True), lambda: setattr(again, "policy", None)):
+            with self.assertRaises(WorldNeedsReopen):
+                change()
+        self.assertEqual([e.text for e in again.events(NPC)], ["說過的一句。"])
+
+    def test_a_session_that_gets_its_save_while_its_memory_is_looked_at_is_asked_once(self):
+        """Between any two questions of where it stands, it begins its save: the look goes by one answer, whichever."""
+        real, asked = Session._stands_by, Session.standing
+        for at in range(5):
+            self.setUp()
+            root = self.opened()
+            session, _ = self.new(say("一"), memory=self.store("sqlite", root))
+            left, me = [at], threading.get_ident()
+
+            def then(ask):
+                def standing(this, *lease):
+                    if threading.get_ident() == me:
+                        left[0] -= 1
+                        if left[0] == -1:
+                            beginning = in_thread(lambda: SaveGame(root).start(session))
+                            beginning.join(20)
+                    return ask(this, *lease)
+                return standing
+            with self.subTest(at=at), mock.patch.object(Session, "_stands_by", then(real)), mock.patch.object(Session, "standing", then(asked)):
+                self.assertEqual(session.memory.events(NPC), [])
+            if left[0] >= 0:
+                break
+        self.assertEqual(at, 1)
+
     def test_a_look_that_is_under_way_when_the_store_is_handed_over_writes_nothing_for_the_next(self):
         """Before each time it looks at the disk, or asks for a lock or what is owed, the world is closed and its host gives the store to somebody else: what is owed is
         settled as a change of the world that was open, which the closing waits for, or not at all; and the look shows neither way what
         never happened."""
         real = {(of, name): getattr(of, name) for of, name in ((SaveRoot, "read_bytes"), (SaveRoot, "look"), (SaveRoot, "listdir"),
-                                                                (saves_mod._LeasedRoot, "lock"), (SqliteStore, "_pending"), (SqliteStore, "_settling"))}
+                                                                (saves_mod._LeasedRoot, "lock"), (SqliteStore, "_pending"), (SqliteStore, "_settling"),
+                                                                (SqliteStore, "_read_for"))}
         settled = set()
         for method in ("events", "core", "log", "recall", "core_parts"):
             for at in range(200):

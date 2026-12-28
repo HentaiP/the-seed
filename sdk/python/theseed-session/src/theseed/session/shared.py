@@ -3277,9 +3277,9 @@ class SharedWorld:
         then the save's lock is let go of: only then may the save be opened again. Closing it again does nothing."""
         self._life.end(CLOSED)
         try:
-            if self._idle_memory is not None:
-                self._idle_memory.close()
-                self._idle_memory = None
+            idle, self._idle_memory = self._idle_memory, None
+            if idle is not None:
+                idle.close()
             if self._closes_memory and self.memory is not None and hasattr(self.memory, "close"):
                 self.memory.close()
                 self._closes_memory = False
