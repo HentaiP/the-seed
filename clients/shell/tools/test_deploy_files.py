@@ -554,6 +554,31 @@ class DeployFiles(unittest.TestCase):
                 status, said, _ = self.packed(main_js=code)
                 self.assertEqual(status, 0, said)
 
+    def test_a_template_can_begin_with_what_is_put_in_it(self):
+        files = {"index.html", "main.js", "sub/a.js"}
+        for ask in ("fetch", "window.fetch", "fetch?.", "navigator.sendBeacon", "new Request", "new URL"):
+            for path in ("/other-scene/secret", "../other-scene/data.json", "https://other.example/x"):
+                if ask == "new URL" and path.startswith("https:"):       # it may be for a link
+                    continue
+                for template in ("`${'X'}`", "`${''}${'X'}`", "`${(\"\")}${``}${''}${'X'}`", "`${`${'X'}`}`", "`${`${''}`}X`", "`${a, 'X'}`", "`\\\n${'X'}`"):
+                    code = ask + "(" + template.replace("X", path) + (", import.meta.url" if ask == "new URL" else "") + ")"
+                    with self.subTest(code):
+                        body = code.encode()
+                        self.assertRegex(" ".join(d.troubles("main.js", body) or d.strangers("main.js", body, files, set())),
+                                         "another site" if path.startswith("https:") else "leads out")
+        for code in ("fetch(`prefix${'/x'}`)", "fetch(`${'prefix'}${'/x'}`)", "fetch(`${a}` + ('/a.json'))", "fetch(`${a}/a.json`)", "fetch(a + `${'/x'}`)"):
+            with self.subTest(code):
+                self.assertEqual(self.packed(main_js=code)[0], 0)
+
+    def test_a_literal_template_is_one_path_not_its_parts(self):
+        for template in ("`${'..'}-cache/menu.json`", "`${`${'..'}`}-cache/menu.json`",
+                         "`${'..'.length}.json`", "`${('..')?.length}.json`", "`${'..'['length']}.json`",
+                         "`${'..'?.[`length`]}.json`", "`${`${'..'}`.length}.json`"):
+            with self.subTest(template):
+                self.assertEqual(d.strangers("main.js", f"fetch({template})".encode(), {"index.html", "main.js"}, set()), [])
+
+        self.assertTrue(d.strangers("main.js", b"fetch(`${fetch('..').length}`)", {"index.html", "main.js"}, set()))
+
     def test_a_base_is_no_element_of_our_pages(self):
         for html in ('<base href="./">', "<base target=_top>", "<BASE HREF='/'>"):
             self.assertNotIn("base", d.HTML | d.VOID)

@@ -83,11 +83,53 @@ class Token(NamedTuple):
     name: bool = False                           # a word that is no number and no property: a variable, a label, or a word of the language
 
 
-def program(code: str) -> tuple[str, tuple[Said, ...]]:
+def program(code: str, *, join_paths: bool = False) -> tuple[str, tuple[Said, ...]]:
     """A program without its comments, character for character, and its strings."""
     clean, tokens, strings = pieces(code)
     asked_by(tokens, strings)
-    return clean, tuple(strings)
+    return clean, tuple(joined_paths(tokens, strings) if join_paths else strings)
+
+
+def joined_paths(tokens: list[Token], strings: list[Said]):
+    """For deployment, read a template made of string literals as one path: in `${'..'}-cache`, '..' is not a directory.
+    Keep the original pieces for imports and for any expression we cannot put together. Join only outermost matches."""
+    heads, ends, other = [], {}, -1
+    for i, token in enumerate(tokens):
+        if token.kind != "string":
+            if token.text not in ("(", ")"):
+                other = i
+            continue
+        if token.text.endswith("${"):
+            if token.text[0] == "`":
+                heads.append(i)
+            continue
+        start = heads.pop() if token.text[0] == "}" else i
+        first = tokens[start].said
+        if other >= start or strings[first].how in ("", *MODULE):
+            continue
+        if start != i:
+            ends[first] = token.said
+        # `${('..').length}` puts a number in the path, not a directory. A call inside it has its own argument.
+        if heads and strings[first].begin == strings[tokens[heads[-1]].said].begin:
+            j = i + 1
+            while start and tokens[start - 1].text == "(" and tokens[j].text == ")":
+                start -= 1
+                j += 1
+            dot = tokens[j].text in (".", "?.") and tokens[j + 1].text == "length"
+            if tokens[j].text == "?.":
+                j += 1
+            key = tokens[j + 1].said if tokens[j].text == "[" and tokens[j + 2].text == "]" else -1
+            if dot or key >= 0 and strings[key].value == "length":
+                strings[first] = strings[first]._replace(how="", first=False)
+    i = 0
+    while i < len(strings):
+        if i in ends:
+            parts = strings[i:ends[i] + 1]
+            yield parts[0]._replace(end=parts[-1].end, value="".join(s.value for s in parts), plain=all(s.plain for s in parts))
+            i = ends[i] + 1
+        else:
+            yield strings[i]
+            i += 1
 
 
 def divides(code: str, at: int, tokens: list[Token], statement: bool, loop: bool) -> bool:
@@ -221,6 +263,7 @@ class Bracket(NamedTuple):
     behind: bool = False                         # what is in it comes behind something: `a + (b ? '…' : '…')`
     unsure: str = ""                             # what is before it, when nobody can say what becomes of it
     values: bool = False                         # of an object: what may be it is behind a `:`
+    template: int = -1                           # token opening this interpolation; -1 if a prefix is already present
     picked: bool = False                         # something is taken out of what it holds: `(a || { b: '…' }).b`
 
 
@@ -230,13 +273,17 @@ def called(tokens: list[Token], get, strings: list[Said]) -> None:
     open_: list[Bracket] = []
     imports: list[Call] = []                     # the import() calls whose first argument this is in, however deep
     ends = closed_by(tokens)
+    nonempty = -1                               # last token that rules out a prefix made of empty strings
     for i, token in enumerate(tokens):
         within = open_[-1] if open_ else Bracket()
         if token.kind == "string":
             if token.text[0] == "}":             # (a further part of a template)
-                open_.pop()
+                here = open_.pop()
+                if nonempty >= here.template:
+                    here = Bracket(behind=True)
             else:
                 here = put(within, operator(tokens, i))
+            if token.text[0] != "}" or here.call and strings[token.said].value:
                 if here.behind:
                     strings[token.said] = strings[token.said]._replace(first=False)
                 if imports:
@@ -248,8 +295,13 @@ def called(tokens: list[Token], get, strings: list[Said]) -> None:
                     here.call.said.append(token.said)
                     strings[token.said] = strings[token.said]._replace(how=f"{here.call.token.text}(", begin=here.call.token.at)
             if token.text.endswith("${") and token.text[0] in "`}":
-                open_.append(Bracket())
-        elif token.kind != "mark":
+                open_.append(Bracket(behind=True) if strings[token.said].value else here._replace(template=i))
+            if strings[token.said].value:
+                nonempty = i
+            continue
+        if token.text not in ("(", ")", "+", "await"):
+            nonempty = i
+        if token.kind != "mark":
             continue
         elif token.text in "([{":
             before = tokens[i - 1] if i else None

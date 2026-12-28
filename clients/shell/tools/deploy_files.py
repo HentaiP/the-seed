@@ -71,7 +71,7 @@ from read_js import program as read_program  # noqa: E402
 from serve import SCENE_CSP, SHELL_CSP, with_storage  # noqa: E402
 
 #: each file is looked at several times, one after another
-program = lru_cache(maxsize=1024)(read_program)
+program = lru_cache(maxsize=1024)(partial(read_program, join_paths=True))
 STORAGE = CLIENTS / "shell" / "kit" / "scene-storage.js"
 STORAGE_AT = "scene-storage.js"
 THREE = "vendor/three"
