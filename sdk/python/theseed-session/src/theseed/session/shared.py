@@ -2529,7 +2529,9 @@ class SharedWorld:
         (PlayerRemoving): what it keeps of their committed turns would be taken for the new one's. Their turn count starts at 0, their cursor at the end of the world event log. A world holds at
         most MAX_PLAYERS players, one still being removed among them (their file is there until they are out). What is left of
         such a one with this id, or with one that differs from it only in case, which is one file on some file systems, goes
-        first: their file is never written over."""
+        first: their file is never written over. A write that fails is judged by the file: it holds them, and they are in the
+        world; it is not there, and the failure is raised; it cannot be told, and the world has to be opened again
+        (WorldNeedsReopen), for a file nobody here knows of would be a player at the next open."""
         _check_player_id(player_id)
         self._require_zone(zone_id)
         _check_player_name(name)
@@ -2548,12 +2550,43 @@ class SharedWorld:
                                 cursor=self.layer.last_seq(), visited=[zone_id], opening=zone_id)
             if self.save is not None:
                 self._write_world_first(self.layer)
-                self.save.write_player(state.to_json())
-            self._unsettled.discard(player_id)
-            self.players[player_id] = state
-            self._whose[player_id] = object()
-            self._player_locks.setdefault(player_id, threading.Lock())     # a removed id keeps the lock it had
+                try:
+                    self.save.write_player(state.to_json())
+                except BaseException as failure:
+                    there = self._is_there(state)
+                    if there:
+                        self._came_in(state)
+                    elif there is None and isinstance(failure, Exception):
+                        raise WorldNeedsReopen(f"this world must be opened again before it plays on ({self.needs_reopen})") from None
+                    if not there or not isinstance(failure, Exception):      # (an interrupt is raised as it was)
+                        raise
+                    return state
+            self._came_in(state)
             return state
+
+    def _came_in(self, state: PlayerState) -> None:
+        """(the world lock held, their file written) A new player is in the world."""
+        self._unsettled.discard(state.player_id)
+        self.players[state.player_id] = state
+        self._whose[state.player_id] = object()
+        self._player_locks.setdefault(state.player_id, threading.Lock())     # a removed id keeps the lock it had
+
+    def _is_there(self, state: PlayerState) -> bool | None:
+        """(the world lock held) Whether the file of a new player holds them, after a write of it that did not return. None when it
+        cannot be told, and then the world has to be opened again (an interrupt of the reading is raised as it was, the world marked
+        all the same)."""
+        was = self.needs_reopen
+        self.needs_reopen = "whether a new player's file was written is unknown: it could not be read back"
+        for _ in range(READ_BACK_TRIES):
+            try:
+                there = _there(self.save.root, f"{PLAYERS_DIR}/{state.player_id}.json") is not None
+                if there and _player_from_json(self.save.read_player(state.player_id)).to_json() != state.to_json():
+                    break                             # neither nothing nor what was written: nobody wrote it that this world knows
+            except Exception:
+                continue
+            self.needs_reopen = was
+            return there
+        return None
 
     def enter(self, player_id: str, zone_id: str, *, direct: bool = False) -> PlayerState:
         """Move a player to another zone of the world. One write of their file (RFC-0004 §2.4) changes where they are, the

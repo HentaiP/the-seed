@@ -581,6 +581,47 @@ class LeftByARemovalTests(QuickLocks):
                         self.assertIn(answer, (before, after))
                 self.assertLessEqual(at, 1)                                    # all of it under one hold: there is no gap within
 
+    def test_a_player_whose_file_was_written_is_in_the_world_whatever_the_write_says(self):
+        """The file has its name, and then the write fails, or is interrupted: they are in the world, as the next open would find them, and
+        count among its players. It was never written: they are not, and may be added again. It cannot be told: nobody plays on."""
+        write, read = SaveRoot.write_atomic, SaveRoot.read_bytes
+        for written, unreadable, failure in itertools.product((True, False), (False, True), (DOWN, KeyboardInterrupt())):
+            with self.subTest(written=written, unreadable=unreadable, failure=failure), mock.patch.object(shared_mod, "MAX_PLAYERS", 3):
+                self.setUp()
+                w = self.make_world(memory=False)
+
+                def writing(root, rel, data):
+                    if rel != "players/carol.json" or written:
+                        write(root, rel, data)
+                    if rel == "players/carol.json":
+                        raise failure
+
+                def reading(root, rel, **kw):
+                    if unreadable and rel == "players/carol.json":
+                        raise DOWN
+                    return read(root, rel, **kw)
+                known = written and not unreadable
+                with mock.patch.object(SaveRoot, "write_atomic", writing), mock.patch.object(SaveRoot, "read_bytes", reading):
+                    if known and failure is DOWN:
+                        self.assertEqual(w.add_player("carol", "小花", "zone-a").name, "小花")
+                    else:
+                        with self.assertRaises(WorldNeedsReopen if written and unreadable and failure is DOWN else type(failure)):
+                            w.add_player("carol", "小花", "zone-a")
+                self.assertEqual((("carol" in w.players), w.needs_reopen is not None), (known, written and unreadable))
+                if known:
+                    with self.assertRaisesRegex(SharedWorldError, "already holds 3 players"):
+                        w.add_player("dave", "小戴", "zone-a")
+                    self.assertEqual(w.act("carol", "我看看。", script(*PLAIN)).status, "committed")
+                elif not written:
+                    w.add_player("carol", "小花", "zone-a")
+                else:
+                    with self.assertRaises(WorldNeedsReopen):
+                        w.add_player("dave", "小戴", "zone-a")
+                w.close()
+                again = SharedWorld.open(self.zones, self.save_dir, memory=False)
+                self.addCleanup(again.close)
+                self.assertEqual(set(again.players), {"alice", "bob", "carol"})
+
 
 # --------------------------------------------------------------------------- an import
 
