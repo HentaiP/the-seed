@@ -332,5 +332,21 @@ class QueueGoesOnTests(PlayCase):
             self.service._start_waiting()
 
 
+class SetAsideLinkTests(PlayCase):
+    @unittest.skipUnless(test_play.os.name == "posix", "links are POSIX here")
+    def test_a_link_among_what_was_set_aside_stops_no_deletion(self):
+        """It is not followed: what it leads to is no record a start set aside. One named like the player's goes, itself."""
+        self.start()
+        a = self.player("1001", "阿石")
+        quarantine, elsewhere = self.service.root.path / "quarantine", self.base / "elsewhere.json"
+        quarantine.mkdir()
+        elsewhere.write_text('{"player_id": "%s"}' % a.player_id, "utf-8")
+        others, own = quarantine / "p_other.json.1800000000.00000001.support.bad", quarantine / f"{a.player_id}.json.1800000000.00000002.turns.bad"
+        for link, target in ((others, elsewhere), (own, elsewhere), (quarantine / "p_none.json.1800000000.00000003.bad", self.base / "nowhere")):
+            link.symlink_to(target)
+        self.assertEqual(self.service.delete_actions(a.player_id)["set_aside"], 1)
+        self.assertEqual((others.is_symlink(), own.is_symlink(), elsewhere.exists()), (True, False, True))
+
+
 if __name__ == "__main__":
     unittest.main()
