@@ -333,6 +333,7 @@ export function createBridge({
     } catch (err) {
       if (!(err instanceof ApiError) || err.code !== 'csrf_failed') throw err;
       await readSession().catch((failure) => {
+        if (c.signal.aborted) throw c.signal.reason;             // it was read: nobody is signed in, or not a member any more
         throw failure instanceof ApiError ? new ApiError({ network: true, retryAfter: failure.retryAfter }) : failure;
       });
       if (!c.signal.aborted) await still?.();

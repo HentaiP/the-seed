@@ -1090,6 +1090,29 @@ test('9: a stale CSRF value is read again for every write, which is sent once mo
   }
 });
 
+test('9: signed out, or not a member any more, by the time the session is read again: that is said, not that nobody answers', async () => {
+  for (const [status, code, says, next] of [[401, 'unauthenticated', 'signed_out', Status.LOGIN], [403, 'not_member', 'not_member', Status.NOT_MEMBER]]) {
+    for (const run of [(b) => b.travel('z-2'), (b) => b.answerConsent(true), (b) => b.act('走'), (b) => b.logout(), (b) => b.cancel()]) {
+      const w = page(older());
+      w.api.player('p_a').consent = { state: 'granted', version: 1, current_version: 1, question: '可以嗎？', notice: '' };
+      await w.bridge.connect();
+      await settle();
+      const cancels = String(run).includes('cancel');
+      if (cancels) { await w.bridge.act('走'); await settle(); }
+      w.api.signIn('p_a');                                     // the CSRF value is stale …
+      w.api.rule('GET /session', { before: [status, code] });  // … and so is the sign-in, when it is read again
+      const naps = w.naps.length;
+      if (cancels) assert.deepEqual(await run(w.bridge), { requested: false, code: says });
+      else await assert.rejects(run(w.bridge), (err) => err.name === 'BridgeError' && err.code === says, `${says} ${run}`);
+      assert.equal(w.bridge.state.status, next);
+      assert.deepEqual(w.of('identity').map((e) => e.reason), [says]);
+      assert.equal(w.of('connection').length, 0);
+      assert.equal(w.naps.length, naps, 'nothing waits to try again');
+      w.bridge.close();
+    }
+  }
+});
+
 test('9: refused a second time, it is not sent a third; another player\'s session ends it', async () => {
   const w = page(older());
   await w.bridge.connect();

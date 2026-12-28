@@ -127,6 +127,20 @@ test('a session read refused by a limit says nothing about the write: it fails a
   await assert.rejects(api.postTurn('id', 'x'), { network: true, retryAfter: 7 });
 });
 
+test('nobody is signed in by the time the session is read again: the write fails as that, not as unreachable', async () => {
+  const refused = async () => new Response('{"error":{"code":"csrf_failed"}}', { status: 403, headers: JSON_TYPE });
+  for (const [status, code] of [[401, 'unauthenticated'], [403, 'not_member']]) {
+    const api = createApi({ renewSession: async () => { throw new ApiError({ status, code }); }, fetchImpl: refused });
+    await assert.rejects(api.travel('z'), { status, code, network: false });
+    const over = new AbortController();                         // a page that ends by it: what it asked for is over
+    const page = createApi({ signal: over.signal, renewSession: async () => { over.abort(); throw new ApiError({ status, code }); }, fetchImpl: refused });
+    await assert.rejects(page.travel('z'), { name: 'AbortError' });
+    const own = new AbortController();                          // given up meanwhile by whoever asked
+    const given = createApi({ renewSession: async () => { own.abort(); throw new ApiError({ network: true }); }, fetchImpl: refused });
+    await assert.rejects(given.postTurn('id', 'x', { signal: own.signal }), { name: 'AbortError' });
+  }
+});
+
 test('writes wait for a check under way; reads do not; a turn is confirmed before it is sent the second time', async () => {
   const w = page();
   w.signIn('a');

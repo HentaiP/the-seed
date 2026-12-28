@@ -90,8 +90,9 @@ export function rateLimitFrom(headers) {
  * `signal` ends every request that brings no signal of its own. `renewSession` is asked when a write is refused with
  * `csrf_failed` (nothing has happened yet): true means the same player is still signed in and the CSRF value is the
  * current one, and the write is sent once more; false gives the refusal to the caller. Without it nothing is sent twice.
- * A session that cannot be read then says nothing about the write: it fails as unreachable. `beforeWrite` is waited for
- * before a write leaves; `beforeResend` (of one request) before it is sent the second time.
+ * A session that cannot be read then says nothing about the write: it fails as unreachable; one that is not there any
+ * more (401, not_member) is the failure of the write. `beforeWrite` is waited for before a write leaves; `beforeResend`
+ * (of one request) before it is sent the second time.
  *
  * The view: a newer server names, in `/session` and `/me`, whose private state its answers are (`view`, opaque). Once
  * setView() has it, every request and stream says so (X-Seed-View), and the server refuses with `409 view_changed`,
@@ -172,6 +173,9 @@ export function createApi({ fetchImpl = (...a) => globalThis.fetch(...a), base =
     } catch (err) {
       if (!renewSession || method === 'GET' || !(err instanceof ApiError) || err.code !== 'csrf_failed') throw err;
       const same = await renewSession().catch((failure) => {
+        throwIfOver(life);                                      // (the page ended by what it read)
+        throwIfOver(options.signal);
+        if (failure.status === 401 || failure.code === 'not_member') throw failure;
         throw failure instanceof ApiError ? new ApiError({ network: true, retryAfter: failure.retryAfter }) : failure;
       });
       if (!same) { throwIfOver(life); throw err; }

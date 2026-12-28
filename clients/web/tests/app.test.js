@@ -401,6 +401,20 @@ test('the session cannot be read after the view ended: nothing private is shown,
   }
 });
 
+test('signed out by the time a refused write reads the session again: the login page, and no word of the connection', async () => {
+  for (const press of [(p) => p.$('btn-logout').click(), (p) => p.say('走')]) {
+    const api = playApi();
+    api.signIn('p_a');
+    const p = await open(api);
+    api.signIn('p_a');
+    api.rule('GET /session', { before: [401, 'unauthenticated'] });
+    await press(p);
+    await settle(160);
+    assert.match(String(p.window.went[0]), /login_error=expired/);
+    assert.ok(!p.text().includes(t('error.network')), String(press));
+  }
+});
+
 test('newer server: signed out by the time the session is read again: the login page, with nothing typed left', async () => {
   const api = playApi({ ids: true });
   api.signIn('p_a');
