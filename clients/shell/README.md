@@ -164,6 +164,7 @@ python3 clients/shell/tools/deploy_files.py check 〈….manifest.json〉 https:
 | SVG 裡放 HTML（`foreignObject`、`desc` 裡的標籤）、SVG 裡的 `<style>`／`<script>`、MathML、`<template>`、`<iframe>` | 不收；收哪些標籤見工具裡的 `HTML`、`SVG`、`ISLANDS` |
 | 樣式裡字串以外的 `\`、跨行的字串、沒關的註解 | 換個名字、寫在同一行、關好 |
 | 程式裡 `}` 後面接 `/`、`-->`、`#!` | 加括號、拆開寫、拿掉 |
+| `import './a.js'` 沒有分號，下一行以 `/` 開頭 | 補上分號 |
 | `/assets/x.js`、`three/addons/../…` | 從這個檔案算起的相對路徑；`three/addons/` 後面直接寫檔名 |
 | `fetch('../x.json')`（從頁面算起，不是從程式算起），有哪一頁會因此跑出 `〈版本〉/` | `fetch(new URL('../x.json', import.meta.url))` |
 | `import('./a' + b)`、`import.source(…)`、`import.defer(…)` | `` import(`./a${b}`) ``、一般的 `import` |

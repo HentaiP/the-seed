@@ -465,6 +465,57 @@ class DeployFiles(unittest.TestCase):
                 status, said, files = self.packed(main_js=code.decode())
                 self.assertEqual((status, files.get("docs/one/main.js")), (0, made), said)
 
+    def test_from_is_a_word_of_an_import_only_in_one(self):
+        """`from`, `of`, `async` … are names like any other: what is imported is told from where an import begins."""
+        path = "'../../vendor/three/build/three.module.js'"
+        kept = ("const from = 1, start = from\n'three'.length;", "let a = from /* a */\r\n`three`.length;", "class A { from\n'three'() {} static\n'three/addons/a.js' = 1; import\n'three'() {} }", "const b = { import: 'three', from: 'three', export: 'three', get from() { return from } };",
+                "from = 'three';", "f(from, 'three');", "x.import('three'); x?.import\n'three';", "of\n'three'; async\n'three'; get\n'three'; as\n'three'; set\n'three'; type\n'three';", "export { from }\n;'three';", "export { from }\n{ a }\nfrom\n'three';", "export const c = from\n'three';", "export default from\n'three';", "for (const d of ['three']) d;")
+        for code in kept:
+            with self.subTest(code):
+                status, said, files = self.packed(main_js=code)
+                self.assertEqual((status, files.get("docs/one/main.js")), (0, code.replace("\r\n", "\n").encode()), said)
+        for code in ("import from from {};", "import a, {{ b as from }} from {};", "import {{ from as c, 'x y' as d }} from\n{};", "import * as from from {}", "import d, * as as from {};", "export * as from from {};", "export {{ from }} from {};", "export {{}}\nfrom\n{};", "import {{}} from {} with {{ type: 'three' }};",
+                     "const x = {{ import: import((({}))) }};", "import({},);", "import((\n{} // a\n) , {{}});"):
+            with self.subTest(code):
+                status, said, files = self.packed(main_js=code.format("'three'"))
+                self.assertEqual((status, files.get("docs/one/main.js")), (0, code.format(path).encode()), said)
+        for code, why in (("import from 'three';", "write import … from"), ("import type a from 'three';", "write import … from"), ("import defer * as a from 'three';", "write import … from"), ("import source a from './a.wasm';", "write import … from"), ("export { a } from b;", "write export … from"), ("import `three`;", "write import … from"),
+                          ("import a, from 'three';", "write import … from"), ("import a {b} from 'three';", "write import … from"), ("import a, b from 'three';", "write import … from"), ("import './main.js'\n/a/.test(b);", "end the import with a ;"), ("export * from './main.js'\n/a/.b", "end the export with a ;")):
+            with self.subTest(code):
+                self.refused("main.js:[12]", why, main_js=code)
+
+    def test_the_name_in_an_import_is_all_that_is_in_its_brackets(self):
+        for code in ('import(("three") + "/addons/loaders/G.js");', "import((('./main.js') + a));", "import(('./main.js', a));", "import(('three')\n/ 2);", "import(('./main.js') || a, {});"):
+            with self.subTest(code):
+                self.refused("main.js:1", "and more: write the whole name", main_js=code)
+        listed = self.list.read_text(encoding="utf-8")
+        self.list.write_text(listed + "- docs/one/tour.js  # a tool\n", encoding="utf-8")
+        left = "Promise.reject(new Error('left out of this package'))"
+        for code, made in (("import(('./tour.js'));", f"{left};"), ("f(import( (( './tour.js' ) ) ,), 1);", f"f({left}, 1);"), ("import('./tour.js'); import(`./tour.js?v=2`).then(a); // import('./tour.js')", f"{left}; {left}.then(a); // import('./tour.js')")):
+            with self.subTest(code):
+                status, said, files = self.packed(main_js=code)
+                self.assertEqual((status, files.get("docs/one/main.js", b"").decode()), (0, made), said)
+
+        self.refused("main.js:1", "imports ./tour.js, which is not in the list", main_js="import('./tour.js', { with: {} });")
+
+    def test_a_query_stays_behind_the_name_of_an_addon(self):
+        addon = "../../vendor/three/examples/jsm/loaders/G.js"
+        code, said, files = self.packed(main_js='import "three/addons/loaders/G.js?v=2";\nimport("three/addons/loaders/G.js#a?b/../c");')
+        self.assertEqual((code, files.get("docs/one/main.js", b"").decode()), (0, f'import "{addon}?v=2";\nimport("{addon}#a?b/../c");'), said)
+        self.assertIn(f'<link rel="modulepreload" href="{addon}?v=2">', files["docs/one/index.html"].decode())
+        for name in ("three?v=2", "three/addons/?v=2", "three/addons/loaders/G.js?'", "three/addons/a/../loaders/G.js?v=2"):
+            with self.subTest(name):
+                self.refused("main.js:1", "the bare import", main_js=f'import "{name}";')
+
+    def test_a_program_is_read_the_same_whatever_ends_its_lines(self):
+        for end in ("\n", "\r\n"):
+            code = f"const a = 'three\\{end}/*', c = \"c\\{end}'\";{end}// it's{end}const b = `a\\{end}b{end}c`;{end}import 'three';{end}"
+            with self.subTest(end):
+                clean, said = d.read_program(code)
+                self.assertEqual([s.value for s in said], ["three/*", "c'", "ab\nc", "three"])
+                self.assertEqual((said[-1].how, clean), ("import", code.replace("// it's", "       ")))
+        self.assertEqual([s.value for s in d.read_program("// a\r'b'")[1]], ["b"])       # (a line ends there too)
+
     def test_a_picture_with_commas_in_its_address_is_one(self):
         for html in ('<img srcset="data:image/jpeg;base64,/9j/4AAQ 1x">', '<img srcset="data:image/jpeg;base64,/9j//4AAQ">', '<img srcset="a.png 1x, data:image/jpeg;base64,/9j/4AAQ 2x,b.png 3x">', '<source srcset="a,//b.png 100w, c.png (1x, /d.png 2x) 3x">', '<img srcset="data:, 1x">', '<img srcset=" , a.png,, ">'):
             with self.subTest(html):

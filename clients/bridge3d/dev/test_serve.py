@@ -172,6 +172,13 @@ class ServeTests(unittest.TestCase):
         self.assertIn("from '/s/vendor/three/examples/jsm/loaders/L.js'", code)
         self.assertIn("import('./three.js'); // from 'three-ish'", code)
 
+    def test_a_program_with_the_line_ends_of_windows(self):
+        self.start(three=self.three, rewrite=True)
+        code = "const a = 'x\\\r\ny';\r\nconst from = 1, b = from\r\n\"three\".length;\r\nimport 'three/addons/loaders/G.js?v=2';\r\n"
+        (self.docs / "scene" / "more.js").write_bytes(code.encode())
+        status, _, body = self.call("GET", "/docs/scene/more.js", port=self.scenes)
+        self.assertEqual((status, body.decode()), (200, code.replace("three/addons", "/s/vendor/three/examples/jsm")))
+
     def test_the_rewrite_changes_imports_and_no_other_string(self):
         self.start(three=self.three, rewrite=True)
         other = "const a = \"loaded from 'three'\", b = `import 'three'`; // from 'three'\r\nconst c = 'import(\\'three/addons/a.js\\')', d = 'three', e = import('three' + d);\n"

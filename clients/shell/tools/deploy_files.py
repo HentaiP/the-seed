@@ -56,7 +56,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 from urllib.parse import quote, unquote, urlsplit
@@ -64,9 +64,12 @@ from urllib.parse import quote, unquote, urlsplit
 sys.dont_write_bytecode = True
 CLIENTS = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(CLIENTS / "bridge3d" / "dev"))
-from read_js import MODULE, THREE_NAME, Refused, Unread, alone, is_bare, program, rewrite_imports  # noqa: E402
+from read_js import MODULE, THREE_NAME, Refused, Unread, is_bare, replaced, rewrite_imports  # noqa: E402
+from read_js import program as read_program  # noqa: E402
 from serve import SCENE_CSP, SHELL_CSP, with_storage  # noqa: E402
 
+#: each file is looked at several times, one after another
+program = lru_cache(maxsize=1024)(read_program)
 STORAGE = CLIENTS / "shell" / "kit" / "scene-storage.js"
 STORAGE_AT = "scene-storage.js"
 THREE = "vendor/three"
@@ -350,7 +353,7 @@ def code_reasons(code: str):
         elif said.whole and said.how in MODULE:
             if is_bare(said.value) and not THREE_NAME.fullmatch(said.value):
                 yield said.at, f"the bare import '{said.value}': only three and three/addons/… are written as paths"
-            elif not alone(clean, said):
+            elif not said.alone:
                 yield said.at, f"import({said.value!r} and more: write the whole name, or `…${{a}}…`"
 
 
@@ -472,7 +475,7 @@ def page_asks(page: str, path: str, files: set[str], deepest: str):
 
 
 #: behind the first string of a new URL(…): whether it is relative to the program itself; of a template, on the same line
-OF_THIS_FILE = {whole: re.compile(rf"{rest}\s*,\s*import\s*\.\s*meta\s*\.\s*url\s*\)") for whole, rest in ((True, ""), (False, r"[^\n;]*?"))}
+OF_THIS_FILE = {whole: re.compile(rf"{rest}\s*,\s*import\s*\.\s*meta\s*\.\s*url\s*\)") for whole, rest in ((True, ""), (False, r"[^\n;]{0,400}?"))}
 
 
 def code_asks(code: str, path: str, files: set[str], deepest: str):
@@ -623,11 +626,8 @@ def waits(path: str, body: bytes, without: set[str]) -> bytes:
     if not path.endswith((".js", ".mjs")):
         return body
     text = text_of(body)
-    clean, strings = program(text)
-    for said in reversed(strings):                               # (what is before a change stays where it is)
-        if said.whole and said.how == "import(" and (close := re.compile(r"\s*\)").match(clean, said.end)) and within(path, said.value) in without:
-            text = text[:said.begin] + "Promise.reject(new Error('left out of this package'))" + text[close.end():]
-    return text.encode("utf-8")
+    return replaced(text, [(said.begin, said.close, "Promise.reject(new Error('left out of this package'))") for said in program(text)[1]
+                           if said.how == "import(" and said.close and within(path, said.value) in without]).encode("utf-8")
 
 
 def scene_files(docs: Path, three: Path, listed: list[str], without: list[str] = ()) -> dict[str, bytes]:
