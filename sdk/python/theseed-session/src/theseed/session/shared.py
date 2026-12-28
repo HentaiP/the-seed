@@ -1789,6 +1789,9 @@ class SharedWorld:
         self._gated = tuple(zid for zid, zone in self.zones.items() if any(npc.requires_flags for npc in zone.npcs))
         self._zone_locks = {zid: threading.Lock() for zid in self.zones}
         self._player_locks = {pid: threading.Lock() for pid in self.players}
+        #: who each id is, one who is being removed too: a new object for each `add_player`, so somebody who has the id of one who
+        #: is gone is told from them (`remove_player`)
+        self._whose: dict[str, object] = {pid: object() for pid in self.players}
         self._closes_memory = False                     # a store this world opened itself (`create` / `open` / import)
         #: why this world must be opened again before it changes anything (`WorldNeedsReopen`), or None
         self.needs_reopen: str | None = None
@@ -2039,6 +2042,7 @@ class SharedWorld:
                         world_id=data["world_id"], pack_lock=pack_lock if pack_lock is not None else data["pack"])
             world.notes += notes
             world.removing, world._owed = removing, owed
+            world._whose.update((pid, object()) for pid in removing)
             if verify is not None:                # RFC-0003 §2.7: everything checked in memory before any write
                 verify(world)
             with contextlib.suppress(OSError):    # an import that finished and could not take its mark away
@@ -2334,17 +2338,18 @@ class SharedWorld:
 
     def _hold_player(self, player_id: str) -> threading.Lock:
         """Take the player's lock without waiting (PlayerBusy when a turn or another change of theirs holds it) and
-        return it, held. The player is looked up again once it is held: one removed meanwhile is UnknownPlayer, never a
-        KeyError, and one id keeps one lock object across a removal and a new `add_player`, so two holders of one id
-        never hold two different locks. (One who is being removed is held like any other: `_hold_to_play` holds none.)"""
-        self._require_player(player_id)
+        return it, held. They are looked up and their lock is taken under one hold of the world lock, and nobody whose lock is
+        held is taken out of the world: whom it was taken for is whom it is held of. One id keeps one lock object across a
+        removal and a new `add_player`, so two holders of one id never hold two different locks. (One who is being removed is held like
+        any other: `_hold_to_play` holds none.)"""
         with self._state_lock:
+            self._require_player(player_id)
             lock = self._player_locks.setdefault(player_id, threading.Lock())
-        if not lock.acquire(blocking=False):
+            held = lock.acquire(blocking=False)
+        if not held:
             self._require_open()                  # (a closed world is not a busy one: whoever has the lock leaves nothing to wait for)
             raise PlayerBusy(f"player {player_id!r} already has a turn in progress")
         try:
-            self._require_player(player_id)
             if not self.settle_player(player_id):
                 raise PlayerFileUnknown(f"the file of player {player_id!r} could not be read back after a write that "
                                         "failed: nothing of theirs is changed until it can be")
@@ -2546,6 +2551,7 @@ class SharedWorld:
                 self.save.write_player(state.to_json())
             self._unsettled.discard(player_id)
             self.players[player_id] = state
+            self._whose[player_id] = object()
             self._player_locks.setdefault(player_id, threading.Lock())     # a removed id keeps the lock it had
             return state
 
@@ -2586,15 +2592,18 @@ class SharedWorld:
         nothing changed. After it the player does nothing any more (PlayerRemoving), and this call given again, or the
         next `open` (`finish_removal`), does the rest from (b) on, so `records` must bear being done twice. What it
         raises stops the removal there, and until it was done once the removal goes no further without it: a call that
-        leaves `records` out is PlayerRemoving, and so is `add_player` of the id. A call that came for one the open could not
-        finish, and finds it finished by another meanwhile, is done: whoever has the id by then is somebody else."""
-        if player_id in self.removing:            # left by the open, which could not finish it: in no list of players
-            with self._changing():
-                if player_id in self.removing:    # (asked again: another call, or a new player of the id, may have finished it)
+        leaves `records` out is PlayerRemoving, and so is `add_player` of the id. UnknownPlayer when whom the call came for was
+        taken out by another meanwhile, whoever has the id by then: `records` was not called."""
+        whose = self._whose.get(player_id)        # asked before anything is waited for, and again once the world is held
+        with self._state_lock:
+            if self._whose.get(player_id) is not whose:
+                raise UnknownPlayer(f"player {player_id!r} was taken out of this world meanwhile")
+            if player_id in self.removing:        # left by the open, which could not finish it: in no list of players
+                with self._changing():
                     self._records_go(player_id, records)
                     self._drop_player(player_id)
-            return
-        lock = self._hold_player(player_id)
+                return
+            lock = self._hold_player(player_id)
         try:
             with self._changing():
                 state = self.players[player_id]
@@ -2672,6 +2681,7 @@ class SharedWorld:
             self.save.root.remove(f"{PLAYERS_DIR}/{player_id}.json")
         self._uncommitted.discard(player_id)
         self.players.pop(player_id, None)
+        self._whose.pop(player_id, None)
         self.removing.discard(player_id)
         self._unsettled.discard(player_id)
         self.unmigrated.discard(player_id)
@@ -2875,9 +2885,9 @@ class SharedWorld:
     def visible_events(self, player_id: str) -> list[dict]:
         """The world events one player may see: audience `world` or their own (`player:<id>`), in order (RFC-0003
         §2.2); the newest MAX_WORLD_EVENTS public and private ones of the world's are kept."""
-        self._require_player(player_id)
         audience = f"player:{player_id}"
         with self._state_lock:
+            self._require_player(player_id)
             return [_public_event(e) for e in self.layer.events if audience_visible(e["audience"], audience)]
 
     def unseen_events(self, player_id: str) -> list[dict]:

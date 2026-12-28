@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import itertools
 import json
 import sys
 import threading
@@ -361,6 +362,43 @@ def one_file_for_two_cases():
                                remove=lambda root, rel: real["remove"](root, there(root, rel)))
 
 
+class Gaps:
+    """The world lock of `w`, which does `meanwhile`, in a thread of its own and to its end, before the calling thread takes it for the
+    `at`-th time from outside. `reached`: whether it came to that; `failure`: what `meanwhile` raised."""
+
+    def __init__(self, w, at: int, meanwhile):
+        self.lock, self.left, self.meanwhile, self.me, self.deep = w._state_lock, at, meanwhile, threading.get_ident(), 0
+        self.reached, self.failure = False, None
+        w._state_lock = self
+
+    def _do(self) -> None:
+        try:
+            self.meanwhile()
+        except Exception as failure:              # noqa: BLE001 - looked at by the test
+            self.failure = failure
+
+    def acquire(self) -> None:
+        mine = threading.get_ident() == self.me
+        if mine and not self.deep:
+            if not self.left:
+                self.reached = True
+                thread = threading.Thread(target=self._do, daemon=True)
+                thread.start(), thread.join(20)
+            self.left -= 1
+        self.lock.acquire()
+        self.deep += mine
+
+    def release(self) -> None:
+        self.deep -= threading.get_ident() == self.me
+        self.lock.release()
+
+    def __enter__(self) -> None:
+        self.acquire()
+
+    def __exit__(self, *exc) -> None:
+        self.release()
+
+
 class LeftByARemovalTests(QuickLocks):
     """Beside what a removal that stopped left: a new player, another removal, a deletion of what the player said."""
 
@@ -419,30 +457,37 @@ class LeftByARemovalTests(QuickLocks):
             w.add_player("carol", "小花", "zone-a")
             self.assertEqual(self.names(), ["bob.json", "carol.json"])
 
-    def test_a_removal_that_comes_late_takes_nobody_who_came_since(self):
-        """Two calls find what is left of alice; one is done with it, and somebody new has the id before the other has the world."""
-        for since in (False, True):
-            with self.subTest(since=since):
-                self.setUp()
-                w = self.left(owed=True)
-                changing, late = w._changing, mock.Mock()
+    def test_a_removal_takes_whom_it_came_for_and_nobody_who_came_since(self):
+        """Before each time the call takes the world lock, somebody else takes alice out and adds a new one of her id, or cannot, for she is
+        held. What is left of her by a removal that stopped, and one who plays; the late call says that whom it came for is gone."""
+        for left in (False, True):
+            outcomes = set()
+            for at in range(20):
+                with self.subTest(left=left, at=at):
+                    self.setUp()
+                    w = self.left(owed=True) if left else self.make_world(memory=False)
+                    late = mock.Mock()
 
-                @contextlib.contextmanager
-                def after_the_other():
-                    w._changing = changing
-                    w.remove_player("alice", records=mock.Mock())
-                    if since:
+                    def another():
+                        w.remove_player("alice", records=mock.Mock())
                         w.add_player("alice", "新來的", "zone-a")
                         self.assertEqual(w.act("alice", "我看看。", script(*PLAIN)).status, "committed")
-                    with changing():
-                        yield
-                w._changing = after_the_other
-                w.remove_player("alice", records=late)
-                late.assert_not_called()
-                self.assertEqual((w.removing, "alice" in w.players, "alice" in self.ledger("world.json")["commits"]), (set(), since, since))
-                self.assertEqual("alice.json" in self.names(), since)
-                w.close()
-                SharedWorld.open(self.zones, self.save_dir, memory=False).close()
+                    gaps = Gaps(w, at, another)
+                    try:
+                        w.remove_player("alice", records=late)
+                        said = "removed"
+                    except UnknownPlayer:
+                        said = "unknown"
+                    if not gaps.reached:
+                        break
+                    came = gaps.failure is None
+                    self.assertEqual((said, late.called), ("unknown", False) if came else ("removed", True), gaps.failure)
+                    self.assertEqual(("alice" in w.players, "alice" in self.ledger("world.json")["commits"], "alice.json" in self.names()), (came,) * 3)
+                    outcomes.add(said)
+                    w.close()
+                    SharedWorld.open(self.zones, self.save_dir, memory=False).close()
+            self.assertIn("unknown", outcomes)
+            self.assertLess(at, 19)
 
     def test_what_a_player_said_is_deleted_though_their_removal_is_not_done(self):
         """Their removal stopped at the host's part, in the world that saw it, and in one opened since."""
@@ -504,33 +549,37 @@ class LeftByARemovalTests(QuickLocks):
         self.assertGreater(w.forget_player_memory("alice"), 0)
 
     def test_what_is_said_of_a_player_is_of_one_moment(self):
-        """They are looked up under the very hold of the lock that what is said of them is read under: one who is gone as soon as it is
-        let go of is told of as they were, not as a KeyError, nor as somebody who never played a turn."""
-        for ask in ("unseen_events", "flags_for", "committed_mark"):
-            with self.subTest(ask):
-                self.setUp()
-                w = self.make_world(memory=False)
-                self.assertEqual(w.act("alice", "我點亮燈籠。", script(*LIT)).status, "committed")
-                before, lock = getattr(w, ask)("alice"), w._state_lock
+        """Before each time a question takes the world lock, alice is taken out, and in one case a new one of her id has played: the answer
+        is that of before or that of after, whole, or that there is nobody; never a KeyError, nor the one's with the other's."""
+        for ask in ("unseen_events", "visible_events", "flags_for", "committed_mark", "committed_view", "wait", "settle_player"):
+            for anew in (False, True):
+                for at in range(20):
+                    with self.subTest(ask, anew=anew, at=at):
+                        self.setUp()
+                        w = self.make_world(memory=False)
+                        self.assertEqual(w.act("alice", "我點亮燈籠。", script(*LIT)).status, "committed")
+                        question = lambda: getattr(w, ask)("alice", *([5] if ask == "wait" else []))      # noqa: E731
+                        before = question()
 
-                class GoneOnceLetGoOf:
-                    deep = 0
-
-                    def __enter__(self):
-                        self.deep += 1
-                        return lock.__enter__()
-
-                    def __exit__(self, *exc):
-                        self.deep -= 1
-                        lock.__exit__(*exc)
-                        if not self.deep:
-                            w._state_lock = lock
+                        def another():
                             w.remove_player("alice")
-                w._state_lock = GoneOnceLetGoOf()
-                self.assertTrue(before)
-                self.assertEqual(getattr(w, ask)("alice"), before)
-                with self.assertRaises(UnknownPlayer):
-                    getattr(w, ask)("alice")
+                            if anew:
+                                w.add_player("alice", "新來的", "zone-b")
+                                self.assertEqual(w.act("alice", "我看看。", script(*PLAIN)).status, "committed")
+                        gaps = Gaps(w, at, another)
+                        try:
+                            answer = question()
+                        except UnknownPlayer:
+                            answer = UnknownPlayer
+                        if not gaps.reached:
+                            break
+                        self.assertIsNone(gaps.failure)
+                        try:
+                            after = question()
+                        except UnknownPlayer:
+                            after = UnknownPlayer
+                        self.assertIn(answer, (before, after))
+                self.assertLessEqual(at, 1)                                    # all of it under one hold: there is no gap within
 
 
 # --------------------------------------------------------------------------- an import
