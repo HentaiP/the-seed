@@ -1712,6 +1712,54 @@ class MoveTests(SharedCase):
         self.addCleanup(reopened.close)
         self.assertEqual(self.where(reopened.players["alice"]), told[0])
 
+    def test_a_rollback_copy_read_back_from_an_older_file_still_needs_migration(self):
+        self.played().close()
+        data = self.ledger("players/alice.json")
+        data = {**data, "commit": "e" * 32, "previous": {**data, "previous": None}, "opening": None, "state_version": 5}
+        path = self.save_dir / "players" / "alice.json"
+        path.write_text(json.dumps(as_before(data)), encoding="utf-8")
+        with mock.patch.object(shared_mod.SharedSave, "write_player", side_effect=OSError):
+            w = SharedWorld.open(self.zones, self.save_dir, memory=False)
+            self.addCleanup(w.close)
+            self.assertEqual(w.unmigrated, {"alice"})
+            with self.assertRaises(OSError):
+                w.enter("alice", "zone-b")
+            self.assertEqual(w.unmigrated, {"alice"})
+
+    def test_reading_back_a_move_confirms_the_player_file_was_migrated(self):
+        from theseed.session.shared import PlayerFileUnknown
+        self.played().close()
+        path = self.save_dir / "players" / "alice.json"
+        older = as_before(self.ledger("players/alice.json"))
+        for failure in (OSError, KeyboardInterrupt, PlayerFileUnknown):
+            with self.subTest(failure=failure):
+                path.write_text(json.dumps(older), encoding="utf-8")
+                with mock.patch.object(shared_mod.SharedSave, "write_player", side_effect=OSError):
+                    w = SharedWorld.open(self.zones, self.save_dir, memory=False)
+                self.addCleanup(w.close)
+                self.assertEqual(w.unmigrated, {"alice"})
+                write = w.save.write_player
+
+                def replaced(data):
+                    write(data)
+                    raise KeyboardInterrupt if failure is KeyboardInterrupt else OSError
+
+                with mock.patch.object(w.save, "write_player", replaced):
+                    if failure is PlayerFileUnknown:
+                        with mock.patch.object(w.save, "read_player", side_effect=OSError), self.assertRaises(failure):
+                            w.enter("alice", "zone-b")
+                        self.assertEqual(w.unmigrated, {"alice"})
+                        self.assertTrue(w.settle_player("alice"))
+                    elif failure is KeyboardInterrupt:
+                        with self.assertRaises(failure):
+                            w.enter("alice", "zone-b")
+                    else:
+                        w.enter("alice", "zone-b")
+                self.assertEqual(w.players["alice"].zone_id, "zone-b")
+                self.assertFalse(w.players["alice"].older)
+                self.assertEqual(w.unmigrated, set())
+                w.close()
+
     def test_a_move_whose_write_fails_is_judged_by_the_file(self):
         from theseed.session.shared import PlayerFileUnknown
         for written in (False, True):
@@ -2409,6 +2457,7 @@ class ZoneDayTests(SharedCase):
                 w.enter("alice", "zone-b")
         self.assertEqual(self.days(), {"zone-a": 2, "zone-b": 3})
         self.assertEqual(paths["alice"].read_bytes(), was[paths["alice"]])
+        self.assertEqual(w.unmigrated, set(paths))
         moved = w.enter("alice", "zone-b")
         self.assertEqual((moved.visited, moved.opening, moved.state_version), (["zone-b", "zone-a"], "zone-b", moved.turns + 5))
         self.assertEqual(w.unmigrated, {"bob"})

@@ -2393,6 +2393,8 @@ class SharedWorld:
             # (`adopt_player`), which that file does not have
             if player_id in self.players and not (state.older and self.players[player_id].older):
                 self.players[player_id] = state
+            if not state.older:
+                self.unmigrated.discard(player_id)
             self._unsettled.discard(player_id)
             return True
 
@@ -2412,7 +2414,9 @@ class SharedWorld:
             if state.previous is None or state.previous["commit"] != expected:
                 return None
             self._uncommitted.add(player_id)      # a turn that never committed: the state before it, as `open` takes it
-            return _player_from_json(state.previous)
+            back = _player_from_json(state.previous)
+            back.older = state.older             # previous was converted in memory; the file has not changed
+            return back
         return None
 
     def _write_world_first(self, layer: WorldLayer) -> None:
