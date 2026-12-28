@@ -68,7 +68,7 @@ from theseed.pack.analysis import shared_flags_of
 from theseed.session.engine import REASON_BAD_OUTPUT
 from theseed.session.save import PackChanged, SaveError
 from theseed.session.shared import (CAST_REVALIDATION_REFUSED, FLAGS_REVALIDATION_REFUSED, MAX_HISTORY_TURNS,
-                                    MIN_NAME_CHARS, READ_BACK_TRIES,
+                                    MAX_PLAYERS, MIN_NAME_CHARS, READ_BACK_TRIES,
                                     CommitUnknown, PlayerBusy, PlayerFileUnknown, PlayerRemoving, PlayerState,
                                     SharedWorld, SharedWorldError, UnknownPlayer, WorldNeedsReopen, reply_digest)
 from theseed.world import World, opening_text, zones_of_pack
@@ -2754,6 +2754,8 @@ class PlayService:
                         or any(self._begun(pid, kind) is not None for kind in ("create", "reset"))
                 if left:                               # stopped, or a character the world does not hold (of a backup)
                     self._take_out(pid)
+                if len(self.world.players) + len(self.world.removing) >= MAX_PLAYERS:
+                    raise PlayError(503, "world_full", "這個世界的人數已滿，暫時不能建立新角色。", retry_after=60)
                 with self.lock:
                     self._begin_work(pid, "create")
                 self.world.add_player(pid, name, self.start_zone)

@@ -432,6 +432,17 @@ class CreationStepTests(StepCase):
         self.assertEqual(self.create(c, "小滿")[3]["error"]["code"], "name_taken")
         self.assertEqual(self.create(c, "阿石")[0], 201)
 
+    def test_a_world_that_is_full_is_no_name_that_is_taken(self):
+        self.start()
+        a, b = self.player("1001", "阿石"), self.login("1002")
+        with mock.patch.object(play_module, "MAX_PLAYERS", 1), mock.patch.object(shared_module, "MAX_PLAYERS", 1):
+            for _ in range(play_module.NAME_FAILURES_PER_HOUR + 1):
+                status, got, _, body = self.create(b, "小滿")
+                self.assertEqual((status, body["error"]["code"]), (503, "world_full"))
+            self.assertIsNotNone(header(got, "retry-after"))
+            self.assertEqual(self.create(b, "阿石")[3]["error"]["code"], "name_taken")
+            self.service.reset_character(a.player_id)
+            self.assertEqual(self.create(b, "小滿")[0], 201)
 
 
 # --------------------------------------------------------------------------- the others that write more than one file

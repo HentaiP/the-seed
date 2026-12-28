@@ -40,7 +40,7 @@ test('every login_error code, void reason and §2.9 error code has a string', ()
     'idempotency_conflict', 'turn_already_committed', 'turn_finished', 'length_required', 'payload_too_large',
     'unsupported_media_type', 'invalid_name', 'invalid_action', 'invalid_message', 'rate_limited_minute',
     'rate_limited_daily', 'rate_limited', 'rate_limited_auth', 'too_many_streams', 'internal', 'zone_busy',
-    'server_busy', 'world_paused', 'support_unavailable', 'invalid_destination', 'commit_unknown',
+    'server_busy', 'world_paused', 'world_full', 'support_unavailable', 'invalid_destination', 'commit_unknown',
     'message_in_progress', 'delete_incomplete', 'message_not_found', 'view_changed', 'zone_changed']) assert.ok(has(`error.${c}`), c);
 });
 

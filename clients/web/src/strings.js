@@ -336,6 +336,7 @@ export const STRINGS = {
   'error.server_busy': '伺服器忙碌，請稍後再試。',
   'error.server_busy.retry': '伺服器忙碌，{seconds} 秒後再試。',
   'error.last_turn': '上一句還在收尾，請稍後重送。',
+  'error.world_full': '這個世界的人數已滿，暫時不能建立新角色。',
   'error.world_paused': '維護中，暫時無法行動或換區。',
   'error.support_unavailable': '客服目前沒有開放。',
   'error.delete_incomplete': '刪除沒有完成，有一部分內容還沒刪掉。請稍後再試一次；一直沒有完成時請通知營運者。',
