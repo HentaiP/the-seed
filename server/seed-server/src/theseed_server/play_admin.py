@@ -14,6 +14,11 @@
     seed-server play admin --data DATA players                who is there (player id, character name, Discord id)
     seed-server play admin --data DATA consenting             the player ids whose data may be collected (RFC-0004
                                                               §2.18: their last answer was yes, to the current notice)
+    seed-server play admin --data DATA unfinished             the deletions, resets and characters made that were begun and
+                                                              are not done, with the step and the error each stopped at;
+                                                              exit status 4 when there are any. With no server running it
+                                                              reads players.json itself: before a step back to an earlier
+                                                              version, say, which would not go on with them
 
 PLAYER is a player id (`p_...`), `discord:<Discord user id>` or `name:<character name>`.
 
@@ -82,7 +87,7 @@ LONGEST_UNTIL = 600.0                   # how far ahead `until` may be: a comman
 ONLY = ("server", "until", "character")
 DONE_SECONDS = 86400                    # an answer nobody collected is removed this long after it was written
 COMMANDS = {"reset": ("player",), "notice": ("text",), "pause": (), "resume": (), "move": ("player", "zone"),
-            "delete-actions": ("player",), "revoke-sessions": ("player",), "players": (), "consenting": ()}
+            "delete-actions": ("player",), "revoke-sessions": ("player",), "players": (), "consenting": (), "unfinished": ()}
 
 
 def character_mark(player_id: str, rec: dict) -> str:
@@ -458,6 +463,8 @@ def execute(service, command: dict):
         return {"player": args["player"], "sessions": service.revoke_sessions(args["player"])}
     if name == "consenting":
         return service.consenting_players()
+    if name == "unfinished":
+        return service.unfinished_work()
     with service.lock:
         return {"players": [{"player_id": pid, "discord_id": rec.get("discord_id"),
                              "character": (rec.get("character") or {}).get("name"), "member": rec.get("member")}
@@ -474,7 +481,8 @@ def build_parser() -> argparse.ArgumentParser:
                     "with --when-started). PLAYER is a player id "
                     "(p_...), discord:<Discord user id> or name:<character name>.",
         epilog="Run it as the server's user, with the same --data the server has. Exit status: 0 carried out, 1 "
-               "refused (the reason is printed), 2 a usage error, 3 queued but not answered within --wait seconds.")
+               "refused (the reason is printed), 2 a usage error, 3 queued but not answered within --wait seconds, 4 "
+               "(`unfinished` alone) something is not done.")
     parser.add_argument("--data", required=True, help="the server's data directory (the one --data of seed-server)")
     parser.add_argument("--wait", type=float, default=CLI_WAIT,
                         help=f"seconds to wait for the server's answer (default {CLI_WAIT:.0f}: a reset or delete-actions "
@@ -509,7 +517,15 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("consenting", help="list the player ids whose data may be collected to improve the world (their "
                                       "last answer was yes, to the current play.consent.version); none while "
                                       "play.consent is off. Read only")
+    sub.add_parser("unfinished", help="list the deletions, resets and characters made that were begun and are not done: the player "
+                                      "id, the step and the error each stopped at (exit status 4 when there are any). With no "
+                                      "server running players.json is read. Read only")
     return parser
+
+
+def _print_unfinished(found: dict, out) -> int:
+    print(json.dumps(found, ensure_ascii=False, indent=2), file=out)
+    return 4 if found["unfinished"] else 0
 
 
 def main(argv: list[str] | None = None, out=None, err=None) -> int:
@@ -535,6 +551,13 @@ def main(argv: list[str] | None = None, out=None, err=None) -> int:
     try:
         root = data.sub(PLAY_DIR, create=True)
         try:
+            if args.command == "unfinished" and not server_running(root):       # nobody writes there: it is read as it is
+                from .play import unfinished_of
+                try:
+                    return _print_unfinished({"unfinished": unfinished_of(Files(root).read("players.json", {"players": {}}).get("players"))}, out)
+                except StoreError as failure:
+                    print(f"seed-server play admin: {failure}", file=err)
+                    return 1
             if args.command in WAITING and not args.when_started and not server_running(root):
                 print(f"refused: no server is running, and nothing was left. A {args.command} cannot be undone, and one left now "
                       "would be done at the next start, whoever that player is by then: give it once the server runs, or add "
@@ -570,6 +593,8 @@ def main(argv: list[str] | None = None, out=None, err=None) -> int:
                     raw = root.read_bytes(f"{DONE}/{name}", limit=MAX_FILE_BYTES)
                     root.remove(f"{DONE}/{name}")
                     answer = json.loads(raw.decode("utf-8"))
+                    if answer.get("ok") and args.command == "unfinished":
+                        return _print_unfinished(answer["result"], out)
                     if answer.get("ok"):
                         print(json.dumps(answer.get("result"), ensure_ascii=False, indent=2), file=out)
                         return 0

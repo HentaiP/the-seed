@@ -8,9 +8,12 @@ opened again. Afterwards each is done whole or was never begun, and somebody kno
 
 from __future__ import annotations
 
+import io
 import json
+import os
 import shutil
 import sys
+import threading
 import unittest
 import uuid
 from pathlib import Path
@@ -227,7 +230,7 @@ class DeletionStepTests(StepCase):
             for _ in range(2):
                 service._unfinished_after = 0
                 service.tick()
-            self.assertEqual(self.log.getvalue().count("a player's delete is not done yet: OSError"), 1)
+            self.assertEqual(self.log.getvalue().count("a deletion of a player's data stopped at memory: OSError"), 1)
             for status, _, _, body in (self.act(self.a, "#look 看看"), self.a.call("POST", "/play/v1/support/messages", {
                     "client_message_id": str(uuid.uuid4()), "text": "在嗎"})):
                 self.assertEqual((status, body["error"]["code"]), (503, "server_busy"))
@@ -286,7 +289,9 @@ class DeletionStepTests(StepCase):
         a = self.player("1001", "阿石")
         self.stopper()
         held = self.play_file("players.json")
-        for bad in ([], "delete", {"delete": "yes"}, {"delete": True}, {"delete": -1}, {"something": 1.0}):
+        good = {"id": "0" * 16, "at": 1.0}
+        for bad in ([], "delete", {"delete": "yes"}, {"delete": 1.0}, {"delete": {"at": 1.0}}, {"delete": {**good, "at": True}}, {"delete": {**good, "id": 5}},
+                    {"delete": {**good, "step": 1}}, {"delete": {**good, "error": []}}, {"something": good}):
             with self.subTest(bad):
                 held["players"][a.player_id]["unfinished"] = bad
                 self.write_play_file("players.json", held)
@@ -474,12 +479,15 @@ class CreationStepTests(StepCase):
 
         def full():
             if a.player_id in world.players:
+                self.service.players_unsaved = True
                 raise OSError(28, "No space left on device")
             real()
         with mock.patch.object(self.service, "_save_players", full), \
                 mock.patch.object(world, "remove_player", side_effect=OSError(28, "No space left on device")):
             self.assertEqual(self.create(a, "阿石")[0], 503)
-        self.assertEqual((set(self.unfinished()[a.player_id]), a.player_id in world.players), ({"create"}, True))
+        self.assertEqual((set(self.service.players[a.player_id]["unfinished"]), a.player_id in world.players), ({"create"}, True))
+        self.service._save_players_again()                 # (where it stopped the memory alone knew: that is written too)
+        self.assertEqual(self.unfinished()[a.player_id]["create"]["step"], "world")
         self.service._unfinished_after = 0
         self.service.tick()
         self.assertIsNone(self.none_or_whole(a, b))
@@ -578,6 +586,122 @@ class TwoWaitTests(StepCase):
         second = self.second_goes_on_while_the_first_is_done(prepare, meanwhile)
         self.assertEqual([t["action"] for t in second.call("GET", "/play/v1/turns")[3]["items"]], ["#look 刪除之後"])
         self.assertEqual(self.in_the_log(second.player_id), ["delete"])
+
+
+# --------------------------------------------------------------------------- what an operator is told of it
+
+
+class ToldTests(StepCase):
+    def admin(self, *args) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        code = play_admin.main(["--data", str(self.data), *args], out, err)
+        return code, out.getvalue(), err.getvalue()
+
+    def stuck(self, times: int = 1):
+        """A deletion that cannot take what the NPCs remember."""
+        with mock.patch.object(self.service.world, "forget_player_memory", side_effect=OSError(28, f"no room for {self.a.player_id}")):
+            for _ in range(times):
+                with self.assertRaises(PlayError) as caught:
+                    self.service.delete_actions(self.a.player_id)
+                self.service._unfinished_after = 0
+                self.service.tick()
+        return caught.exception
+
+    def test_two_of_one_player_in_one_second_are_two(self):
+        self.start()
+        self.talked()
+        pid, start = self.a.player_id, self.clock[0]
+        self.clock[0] = start + 0.1
+        self.service.delete_actions(pid)
+        self.clock[0] = start + 0.8
+        real = self.service.world.forget_player_memory
+
+        def slowly(who):
+            self.clock[0] = start + 1.2
+            return real(who)
+        with mock.patch.object(self.service.world, "forget_player_memory", slowly):
+            self.service.delete_actions(pid)
+        lines = self.erasures()
+        self.assertEqual([(e["kind"], e["at"]) for e in lines], [("delete", play_module.rfc3339(start)), ("delete", play_module.rfc3339(start + 1))])
+        self.assertEqual(len({e["operation"] for e in lines}), 2)
+
+    def test_the_log_says_which_record_which_step_and_what_went_wrong_and_no_player(self):
+        self.start()
+        self.talked()
+        self.player("1002", "小滿")
+        place = sorted(self.service.players).index(self.a.player_id) + 1
+        for n in (1, 2):                                   # (and again for another one, once that is done)
+            self.assertIn("memory", self.stuck(3).message)
+            operation = self.unfinished()[self.a.player_id]["delete"]["id"]
+            [line] = [line for line in self.log.getvalue().splitlines() if operation in line]
+            self.assertIn(f"a deletion of a player's data stopped at memory: OSError ({os.strerror(28)})", line)
+            self.assertIn(f"record {place} of 2, by player id, in <data>/play/players.json", line)
+            self.service.delete_actions(self.a.player_id)
+            self.assertEqual((self.unfinished(), self.service._unfinished_said), ({}, {}))
+        self.assertEqual(self.log.getvalue().count("a player's data stopped at memory"), 2)
+        for private in (self.a.player_id, "阿石", "no room"):
+            self.assertNotIn(private, self.log.getvalue())
+
+    def test_a_reset_says_its_step_too(self):
+        self.start()
+        self.talked()
+        for owner, name, step in ((self.service, "_write_turns", "turns"), (self.service, "_append_erasure", "erasure log"),
+                                  (self.service.world, "_drop_player", "world")):
+            with self.subTest(step), mock.patch.object(owner, name, side_effect=OSError(5, "I/O error")):
+                with self.assertRaises(PlayError) as caught:
+                    self.service.reset_character(self.a.player_id)
+                self.assertIn(step, caught.exception.message)
+                self.assertEqual(self.unfinished()[self.a.player_id]["reset"]["step"], step)
+                self.assertIn(f"a reset stopped part way: OSError ({os.strerror(5)}), at {step} (operation ", self.log.getvalue())
+        self.service.reset_character(self.a.player_id)
+        self.assertEqual(self.unfinished(), {})
+
+    def test_what_is_not_done_can_be_asked_for_with_a_server_and_without(self):
+        self.start()
+        self.assertEqual(self.service.unfinished_work(), {"unfinished": []})
+        self.stopper()
+        code, out, _ = self.admin("unfinished")
+        self.assertEqual((code, json.loads(out)), (0, {"unfinished": []}))
+        self.start()
+        self.talked()
+        self.stuck()
+        [one] = play_admin.execute(self.service, {"command": "unfinished"})["unfinished"]
+        self.assertEqual({k: one[k] for k in ("player_id", "kind", "step", "error")}, {
+            "player_id": self.a.player_id, "kind": "delete", "step": "memory", "error": f"OSError ({os.strerror(28)})"})
+        self.assertEqual((one["operation"], one["begun"]), (self.unfinished()[self.a.player_id]["delete"]["id"], play_module.rfc3339(self.clock[0])))
+        with mock.patch.object(self.service.world, "forget_player_memory", side_effect=OSError(28, "full")):
+            self.stopper()
+        before = {p: p.read_bytes() for p in self.data.rglob("*") if p.is_file()}
+        code, out, err = self.admin("unfinished")          # nobody serves the data: it is read, and nothing of it is changed
+        self.assertEqual((code, json.loads(out)["unfinished"]), (4, [one]), err)
+        self.assertEqual({p: p.read_bytes() for p in self.data.rglob("*") if p.is_file()}, before)
+        (self.data / "play" / "players.json").write_text("{", "utf-8")
+        code, out, err = self.admin("unfinished")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("players.json", err)
+
+    def test_a_removal_the_world_alone_knows_of_is_told_too(self):
+        self.start()
+        self.service.world.removing.add("p_" + "0" * 20)
+        self.addCleanup(self.service.world.removing.clear)
+        self.assertEqual([(one["player_id"], one["kind"], one["operation"]) for one in self.service.unfinished_work()["unfinished"]],
+                         [("p_" + "0" * 20, "reset", None)])
+
+    def test_the_command_line_asks_the_server_that_runs(self):
+        self.start()
+        self.talked()
+        self.stuck()
+        thread = threading.Thread(target=lambda: wait_for(lambda: self.service.inbox.run(self.service) or self.answered()), daemon=True)
+        thread.start()
+        code, out, err = self.admin("--wait", "20", "unfinished")
+        self.done = True
+        thread.join(10)
+        self.assertEqual((code, [one["step"] for one in json.loads(out)["unfinished"]]), (4, ["memory"]), err)
+
+    done = False
+
+    def answered(self) -> bool:
+        return self.done
 
 
 # --------------------------------------------------------------------------- the others that write more than one file

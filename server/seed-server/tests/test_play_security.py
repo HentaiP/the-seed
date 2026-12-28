@@ -1760,9 +1760,11 @@ class GenerationTests(SecurityCase):
         seen: list[bytes] = []
 
         def short(fd, data):
+            if str(self.outside) not in os.readlink(f"/proc/self/fd/{fd}"):
+                return real(fd, data)
             if seen:
-                return 0                                          # no more goes
-            if b"generation" in data and str(self.outside) in os.readlink(f"/proc/self/fd/{fd}"):
+                return 0                                          # no more goes to that disk
+            if b"generation" in data:
                 seen.append(data)
                 return real(fd, data[:4])
             return real(fd, data)
