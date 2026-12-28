@@ -228,11 +228,11 @@ def style_reasons(text: str):
 
 
 #: the elements a page is made of. Not here: what browsers read by rules of its own (template, xmp, iframe, noembed, plaintext, frameset, object, MathML, …)
-HTML = set("""a abbr article aside audio b base bdi bdo blockquote body br button canvas caption cite code col colgroup dd del details dfn dialog div dl dt em fieldset
+HTML = set("""a abbr article aside audio b bdi bdo blockquote body br button canvas caption cite code col colgroup dd del details dfn dialog div dl dt em fieldset
     figcaption figure footer form h1 h2 h3 h4 h5 h6 head header hgroup hr html i img input ins kbd label legend li link main mark menu meta meter nav noscript ol output
     p picture pre progress q rp rt ruby s samp script search section select small source span strong style sub summary sup svg table tbody td textarea tfoot th thead
     time title tr track u ul var video wbr""".split())
-VOID = {"base", "br", "col", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
+VOID = {"br", "col", "hr", "img", "input", "link", "meta", "source", "track", "wbr"}
 SVG = set("""circle clippath defs desc ellipse feblend fecolormatrix fecomposite feflood fegaussianblur femerge femergenode feoffset filter g image line lineargradient marker
     mask path pattern polygon polyline radialgradient rect stop symbol text textpath title tspan use""".split())
 #: what may be in these, where other tags would be text, or nothing, or the end of it: there every element is closed, in order
@@ -338,7 +338,7 @@ def page_reasons(page: str):
                 yield at, "a meta refresh (<meta http-equiv=\"refresh\">): it can go where the policy does not stop it"
             elif "http-equiv" in given and does != "content-security-policy":
                 yield at, f'<meta http-equiv="{does}">: only a Content-Security-Policy (for the characters: <meta charset="utf-8">)'
-        if name in ("form", "base"):
+        if name == "form":
             yield at, f"<{name}>: the policy does not allow it"
         if name == "script" and tag.text.strip() and "src" not in given and given.get("type", "").strip().lower() not in DATA_SCRIPTS:
             yield at, "an inline script: put it in a file of its own"

@@ -533,6 +533,11 @@ class DeployFiles(unittest.TestCase):
                 code, said, _ = self.packed(main_js=code)
                 self.assertEqual(code, 0, said)
 
+    def test_a_base_is_no_element_of_our_pages(self):
+        for html in ('<base href="./">', "<base target=_top>", "<BASE HREF='/'>"):
+            self.assertNotIn("base", d.HTML | d.VOID)
+            self.refused("index.html:8", "<base>: the policy does not allow it, or it is not an element", index_html=PAGE.replace("<body>", "<body>\n" + html))
+
     def test_a_path_that_is_right_from_its_program_and_wrong_from_a_page_says_what_to_write(self):
         (self.dir / "docs/one/src").mkdir()
         self.list.write_text(self.list.read_text(encoding="utf-8") + "docs/one/src/load.js\n", encoding="utf-8")
