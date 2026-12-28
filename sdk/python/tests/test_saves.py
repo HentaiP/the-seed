@@ -303,6 +303,26 @@ class HeldWhileClosedTests(unittest.TestCase):
         with SaveRoot.open(self.folder / "save") as other:
             other.hold_lock("a.lock", timeout=0)
 
+    def test_whoever_waits_for_one_lock_holds_up_nobody_who_asks_for_another(self):
+        with SaveRoot.open(self.folder / "save") as other:
+            other.hold_lock("a.lock")
+            real, waiting, said = SAVES._try_lock, threading.Event(), []
+
+            def tried(fd):
+                given = real(fd)
+                if not given:
+                    waiting.set()
+                return given
+            with mock.patch.object(SAVES, "_try_lock", tried):
+                first = threading.Thread(target=lambda: said.append(self.root.hold_lock("a.lock", timeout=20)), daemon=True)
+                first.start()
+                self.assertTrue(waiting.wait(10))
+                self.root.hold_lock("b.lock", timeout=0)
+                self.assertTrue(first.is_alive())
+                other.release_lock("a.lock")
+                first.join(20)
+        self.assertEqual((said, self.root.holds_lock("a.lock"), self.root.holds_lock("b.lock")), ([None], True, True))
+
     def test_what_is_under_way_when_the_root_is_closed_does_not_go_on_by_its_path(self):
         """Closed right after each time an operation asked whether it is open: it fails, or was done already, and nothing is read or
         written by the path."""

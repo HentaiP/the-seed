@@ -190,7 +190,7 @@ class SaveRoot(PackRoot):
         self._lockers: dict[str, int] = {}            # and the process that took it
         self._leases: dict[str, Lease] = {}           # lock file -> who may write what it guards (`take_lease`)
         self._giving = threading.Lock()
-        self._taking = threading.Lock()               # one thread at a time takes a lock to hold (`hold_lock`)
+        self._taking: dict[str, threading.Lock] = {}  # lock file -> one thread at a time takes it to hold (`hold_lock`)
         self._keeping = threading.RLock()             # held while it is said which are held, and while the root is closed
 
     @classmethod
@@ -524,7 +524,9 @@ class SaveRoot(PackRoot):
         self._live()
         self._not_inherited(rel)
         deadline = time.monotonic() + timeout
-        if not self._taking.acquire(timeout=max(0.0, timeout)):
+        with self._keeping:
+            taking = self._taking.setdefault(rel, threading.Lock())       # (its own: whoever waits for another file's holds up nobody)
+        if not taking.acquire(timeout=max(0.0, timeout)):
             raise TimeoutError(errno.ETIMEDOUT, f"the lock was not given within {timeout:g} seconds", rel)
         try:
             if rel in self._held_locks:
@@ -539,7 +541,7 @@ class SaveRoot(PackRoot):
                 context.__exit__(None, None, None)
                 raise
         finally:
-            self._taking.release()
+            taking.release()
 
     def _not_inherited(self, rel) -> None:
         """LeaseEnded when another process took the lock this root holds."""
