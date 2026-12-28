@@ -74,7 +74,7 @@ function isAbort(err) {
 }
 
 /** An answer that comes in when nobody waits for it any more is not given: what asked for it is over. */
-function throwIfOver(signal) {
+export function throwIfOver(signal) {
   if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
 }
 
@@ -93,6 +93,10 @@ export function rateLimitFrom(headers) {
  * A session that cannot be read then says nothing about the write: it fails as unreachable; one that is not there any
  * more (401, not_member) is the failure of the write. `beforeWrite` is waited for before a write leaves; `beforeResend`
  * (of one request) before it is sent the second time.
+ *
+ * After every wait it is looked first whether anybody still waits (`over`): the page or the connection that ended (`signal`),
+ * or the one that gave this request up. Then the failure is the reason of that, whatever else went wrong meanwhile; a time
+ * that ran out has "no answer" as its reason (`within`). Only then: 401 and not_member as themselves, and `network`.
  *
  * The view: a newer server names, in `/session` and `/me`, whose private state its answers are (`view`, opaque). Once
  * setView() has it, every request and stream says so (X-Seed-View), and the server refuses with `409 view_changed`,
@@ -115,15 +119,26 @@ export function createApi({ fetchImpl = (...a) => globalThis.fetch(...a), base =
   let view = null;
   let accepts = new Set();                                    // what this server takes beyond an older one (session.js readSession)
 
+  /** What asked is over: this is said before anything that was learned meanwhile. */
+  const over = (signal) => { throwIfOver(life); throwIfOver(signal); };
+  /** `ask()`, and after it, however it ended, whether anybody still waits. */
+  async function still(signal, ask) {
+    try { return await ask(); } finally { over(signal); }
+  }
+
+  /** The answer to one request, once its headers are there. */
+  const answered = (path, init) => still(init.signal, async () => {
+    try { return await fetchImpl(base + path, init); } catch (err) { throw isAbort(err) ? err : new ApiError({ network: true }); }
+  });
+
   const viewHeader = (path) => (view !== null && !guard.lost && path !== '/session' ? { 'X-Seed-View': view } : {});
   async function refusal(response, method, path, signal, busy = null) {
-    let err = await errorFromResponse(response);
-    throwIfOver(signal);
+    let err = await still(signal, () => errorFromResponse(response));
     if (view !== null && path !== '/session' && !err.network && !isChecked(response)) {
       const { status, code } = err;
       err = new ApiError({ status, code });
       if (busy?.code === code) {                              // what is in the way is read instead, as this player's own
-        const id = await busy.read().catch((failure) => { if (failure instanceof ApiError) return null; throw failure; });
+        const id = await still(signal, () => busy.read().catch((failure) => { if (failure instanceof ApiError) return null; throw failure; }));
         if (typeof id === 'string') err.details = { [busy.key]: id };
       }
     }
@@ -143,43 +158,38 @@ export function createApi({ fetchImpl = (...a) => globalThis.fetch(...a), base =
 
   /** A read nobody guards: given only between two answers of GET /session that both name the view this page is bound to. */
   async function proven(path, options) {
-    const still = async () => {
-      if (await sameSession?.()) return;
-      throwIfOver(life);
-      throw new ApiError({ network: true });
-    };
-    await still();
+    const same = async () => { if (!await still(options?.signal, async () => sameSession?.())) throw new ApiError({ network: true }); };
+    await same();
     const res = await send('GET', path, options);
-    await still();
+    await same();
     return res;
   }
 
   /** What a write did, whose answer is not used: `read()` as its answer. It is never sent again for this. */
-  async function outcome(status, read) {
-    try {
-      const data = await read?.() ?? null;
-      return { status, data, headers: new Headers() };
-    } catch (err) {
-      if (!(err instanceof ApiError) || !err.network && err.status !== 429 && err.status < 500) throw err;
-      throw new ApiError({ status, code: 'view_unchecked', retryAfter: err.retryAfter });
-    }
+  async function outcome(status, read, signal) {
+    const data = await still(signal, async () => {
+      try { return await read?.() ?? null; } catch (err) {
+        if (!(err instanceof ApiError) || !err.network && err.status !== 429 && err.status < 500) throw err;
+        throw new ApiError({ status, code: 'view_unchecked', retryAfter: err.retryAfter });
+      }
+    });
+    return { status, data, headers: new Headers() };
   }
 
   async function request(method, path, { beforeResend = null, ...options } = {}) {
     if (method === 'GET' && guard.lost && view !== null && path !== '/session') return proven(path, options);
-    if (method !== 'GET') await beforeWrite?.();
+    const { signal } = options;
+    if (method !== 'GET') await still(signal, async () => beforeWrite?.());
     try {
       return await send(method, path, options);
     } catch (err) {
       if (!renewSession || method === 'GET' || !(err instanceof ApiError) || err.code !== 'csrf_failed') throw err;
-      const same = await renewSession().catch((failure) => {
-        throwIfOver(life);                                      // (the page ended by what it read)
-        throwIfOver(options.signal);
-        if (failure.status === 401 || failure.code === 'not_member') throw failure;
-        throw failure instanceof ApiError ? new ApiError({ network: true, retryAfter: failure.retryAfter }) : failure;
-      });
-      if (!same) { throwIfOver(life); throw err; }
-      await beforeResend?.();
+      const same = await still(signal, () => renewSession().catch((failure) => {
+        if (!(failure instanceof ApiError) || failure.status === 401 || failure.code === 'not_member') throw failure;
+        throw new ApiError({ network: true, retryAfter: failure.retryAfter });
+      }));
+      if (!same) throw err;
+      await still(signal, async () => beforeResend?.());
       return send(method, path, options);
     }
   }
@@ -193,44 +203,28 @@ export function createApi({ fetchImpl = (...a) => globalThis.fetch(...a), base =
       headers['Content-Type'] = 'application/json';
     }
     if ((method === 'POST' || method === 'PUT' || method === 'DELETE') && csrf) headers['X-Seed-CSRF'] = csrf;
-    let response;
-    try {
-      response = await fetchImpl(base + path, init);
-    } catch (err) {
-      if (isAbort(err)) throw err;
-      throw new ApiError({ network: true });
-    }
+    const response = await answered(path, init);
     if (!response.ok) throw await refusal(response, method, path, signal, busy);
-    throwIfOver(signal);
-    if (!isGuarded(response, headers)) return method === 'GET' ? proven(path, { signal }) : outcome(response.status, after);
+    if (!isGuarded(response, headers)) return method === 'GET' ? proven(path, { signal }) : outcome(response.status, after, signal);
     let data = null;
     if (response.status !== 204) {
       if (!isJson(response)) throw new ApiError({ status: response.status, network: true });
-      try { data = await response.json(); } catch { throw new ApiError({ status: response.status, network: true }); }
+      data = await still(signal, () => response.json().catch(() => { throw new ApiError({ status: response.status, network: true }); }));
     }
-    throwIfOver(signal);
     return { status: response.status, data, headers: response.headers };
   }
 
   /** Open an SSE stream; resolves to the Response once headers arrive, or throws an ApiError. */
-  async function openStream(path, { lastEventId = null, signal } = {}) {
+  async function openStream(path, { lastEventId = null, signal = life } = {}) {
     if (guard.lost && view !== null) throw new ApiError({ code: 'view_unchecked' });
     const headers = { Accept: 'text/event-stream', ...viewHeader(path) };
     if (lastEventId !== null && lastEventId !== undefined && lastEventId !== '') headers['Last-Event-ID'] = String(lastEventId);
-    let response;
-    try {
-      response = await fetchImpl(base + path, { method: 'GET', headers, credentials: 'same-origin', cache: 'no-store',
-        redirect: 'error', signal });
-    } catch (err) {
-      if (isAbort(err)) throw err;
-      throw new ApiError({ network: true });
-    }
+    const response = await answered(path, { method: 'GET', headers, credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal });
     if (!response.ok) throw await refusal(response, 'GET', path, signal);
-    throwIfOver(signal);
     // Nobody says whose stream it is: it is not read. What follows it polls instead, each read between two of the session
     if (!isGuarded(response, headers)) throw new ApiError({ code: 'view_unchecked' });
     if (!/^text\/event-stream\b/i.test(response.headers.get('Content-Type') || '')) {
-      try { await response.body?.cancel(); } catch { /* ignore */ }
+      await still(signal, async () => response.body?.cancel().catch(() => {}));
       throw new ApiError({ status: response.status, network: true });
     }
     return response;

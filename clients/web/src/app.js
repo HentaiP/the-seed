@@ -304,7 +304,7 @@ function takeMe(next) {
 }
 
 /** A private list, which does not say whose it is: taken only when it is proven to be this player's. */
-const ours = (ask) => provenRead({ ask, hasView: api.hasView, csrf: () => session?.csrf, check: checkSession });
+const ours = (ask) => provenRead({ ask, hasView: api.hasView, csrf: () => session?.csrf, check: checkSession, signal: life.signal });
 
 // ───────────────────────────────── start
 

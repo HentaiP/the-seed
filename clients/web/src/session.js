@@ -5,7 +5,7 @@
 // sees them, the same one keeps them. The view (a newer server's `view`: one sign-in, and the character it has now)
 // decides what becomes of what the server said: with another view all of it is read anew, also for the same player.
 
-import { ApiError } from './api.js';
+import { ApiError, throwIfOver } from './api.js';
 
 /**
  * Build check(): read GET /session again and compare it with the player this page shows.
@@ -35,14 +35,15 @@ export function createSessionCheck({ read, current, use, changed }) {
  * A private list that does not say whose it is (turns, support messages): given only when it is proven to be of the
  * player this page shows. With a view (`hasView`) the server proves it: it answers no other. Without one, the session
  * has to be the same one before and after it: a CSRF value belongs to one sign-in, and a sign-in that was replaced in
- * the browser never comes back. `check()` reads the session again and says whether the player is still the same.
+ * the browser never comes back. `check()` reads the session again and says whether the player is still the same. `signal`:
+ * of who asked; when that is over, its reason is what comes, not that nobody answers.
  */
-export async function provenRead({ ask, hasView, csrf, check }) {
+export async function provenRead({ ask, hasView, csrf, check, signal = null }) {
   for (let i = 0; i < 3; i += 1) {
     const before = csrf();
-    const res = await ask();
+    const res = await ask().finally(() => throwIfOver(signal));
     if (hasView()) return res;
-    if (!await check()) break;
+    if (!await check().finally(() => throwIfOver(signal))) break;
     if (csrf() === before) return res;                          // else signed in again meanwhile: ask once more
   }
   throw new ApiError({ network: true });

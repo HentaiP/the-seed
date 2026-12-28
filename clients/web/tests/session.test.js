@@ -141,6 +141,84 @@ test('nobody is signed in by the time the session is read again: the write fails
   }
 });
 
+/**
+ * Every wait of a request, one after another: `at` is the one during which something happens (`happens()`), and then it ends well, or
+ * (`cut`) it fails. Without `at` the waits are only written down.
+ */
+function waits({ at = null, cut = false, happens = () => {}, life } = {}) {
+  const w = { names: [] };
+  const wait = async (name) => {
+    w.names.push(name);
+    await null;
+    if (name !== at || w.names.filter((n) => n === name).length > 1) return false;
+    happens();
+    return cut;
+  };
+  const failed = () => new ApiError({ network: true });
+  const look = (name, value = true) => async () => { if (await wait(name)) throw failed(); return value; };
+  /** An answer whose headers and whose body are waited for. */
+  const answer = async (name, status, body, headers = {}) => {
+    if (await wait(name)) throw new TypeError('Failed to fetch');
+    const text = JSON.stringify(body);
+    return new Response(new ReadableStream({ async pull(c) { if (await wait(`${name}, its body`)) c.error(new TypeError('cut')); else { c.enqueue(new TextEncoder().encode(text)); c.close(); } },
+      async cancel() { await wait(`${name}, put away`); } }, { highWaterMark: 0 }), { status, headers: { ...JSON_TYPE, ...headers } });
+  };
+  const make = (options) => createApi({ signal: life, logWarning: () => {}, ...options });
+  let sent = 0;
+  const bound = (options) => { const api = make({ guard: { lost: true }, sameSession: look('the session'), ...options }); api.setView('v1'); return api; };
+  w.runs = {
+    'a write refused with csrf_failed': (signal) => make({ beforeWrite: look('a check under way'), renewSession: look('the session'),
+      fetchImpl: () => (sent++ ? answer('the second try', 202, { turn: { id: 't' } }) : answer('the first try', 403, { error: { code: 'csrf_failed' } })) })
+      .postTurn('id', 'x', { signal, beforeResend: look('the look before the second try') }),
+    'a read nobody guards': (signal) => bound({ fetchImpl: () => answer('the read', 200, { turn: {} }) }).getTurn('t', { signal }),
+    'a write nobody guarded': (signal) => bound({ guard: { lost: false }, fetchImpl: (url, { method }) => (method === 'POST' ? answer('the write', 202, {}) : answer('what it did', 200, { items: [{ id: 't', client_turn_id: 'id' }] })) }).postTurn('id', 'x', { signal }),
+    'a refusal nobody compared': (signal) => bound({ fetchImpl: (url, { method }) => (method === 'POST' ? answer('the write', 409, { error: { code: 'turn_in_progress' } }) : answer('what is in the way', 200, { me: { active_turn: 't' } })) }).postTurn('id', 'x', { signal }),
+    'a stream': (signal) => make({ fetchImpl: () => answer('the stream', 200, {}, { 'Content-Type': 'text/event-stream' }) }).turnEvents('t', { signal }),
+    'no stream': (signal) => make({ fetchImpl: () => answer('the stream', 200, {}) }).turnEvents('t', { signal }),
+  };
+  return w;
+}
+
+test('whoever asked is over: whatever is waited for then, and however that ends, the reason is what comes', async () => {
+  const reasons = [new Error('left'), new DOMException('Aborted', 'AbortError'), new ApiError({ network: true })];        // (the last: a time that ran out, `within`)
+  let seen = 0;
+  for (const run of Object.keys(waits().runs)) {
+    const plain = waits();
+    await plain.runs[run]().catch((err) => { if (run !== 'a refusal nobody compared' && run !== 'no stream') throw err; });
+    const names = [...new Set(plain.names)];
+    assert.ok(names.length > 0, run);
+    for (const at of names) for (const cut of [false, true]) for (const who of ['life', 'own']) for (const reason of reasons) {
+      const life = new AbortController(); const own = new AbortController();
+      const w = waits({ at, cut, life: life.signal, happens: () => (who === 'life' ? life : own).abort(reason) });
+      const got = await w.runs[run](own.signal).then(() => 'an answer', (err) => err);
+      assert.ok(got === reason, `${run}: ${at}, ${cut ? 'cut' : 'well'}, ${who}: ${got}`);
+      seen += 1;
+    }
+  }
+  assert.ok(seen > 200, String(seen));
+});
+
+test('a request without a signal of its own is ended with the page, a stream too', async () => {
+  const life = new AbortController(); const got = [];
+  const api = createApi({ signal: life.signal, fetchImpl: async (url, init) => { got.push(init.signal); return new Response('{}', { headers: { 'Content-Type': url.endsWith('/events') ? 'text/event-stream' : 'application/json' } }); } });
+  await api.getMe(); await api.travel('z'); await api.turnEvents('t'); await api.supportEvents('m');
+  assert.ok(got.length === 4 && got.every((signal) => signal === life.signal));
+});
+
+test('nobody is over: a wait that fails is a server that does not answer, and a write that was done says that it was', async () => {
+  const done = ['the session', 'what it did', 'what it did, its body'];
+  for (const run of Object.keys(waits().runs)) {
+    const plain = waits();
+    await plain.runs[run]().catch(() => {});
+    for (const at of new Set(plain.names)) {
+      const got = await waits({ at, cut: true }).runs[run]().then(() => 'an answer', (err) => (err instanceof ApiError ? err.code : String(err)));
+      const want = run === 'a refusal nobody compared' && !at.startsWith('the write') ? 'turn_in_progress' : run === 'a write nobody guarded' && at === 'the write, put away' ? 'an answer'
+        : run === 'a write nobody guarded' && done.includes(at) ? 'view_unchecked' : 'network';
+      assert.equal(got, want, `${run}: ${at}`);
+    }
+  }
+});
+
 test('writes wait for a check under way; reads do not; a turn is confirmed before it is sent the second time', async () => {
   const w = page();
   w.signIn('a');
@@ -172,6 +250,11 @@ test('provenRead: without a view an answer counts only between two looks at the 
   view = true;
   assert.equal((await read()).data, 1);
   assert.equal(looked, 0);
+  for (const at of ['ask', 'check']) for (const ends of [async () => false, async () => { throw new ApiError({ network: true }); }]) {
+    const own = new AbortController(); const reason = new Error('left');
+    const wait = (name) => async () => { if (name !== at) return true; own.abort(reason); return ends(); };
+    await assert.rejects(provenRead({ hasView: () => false, csrf: () => 'c', ask: wait('ask'), check: wait('check'), signal: own.signal }), (err) => err === reason, at);
+  }
 });
 
 test('the view: every request and stream names it, /session does not; view_changed is heard whatever it answers', async () => {

@@ -1113,6 +1113,54 @@ test('9: signed out, or not a member any more, by the time the session is read a
   }
 });
 
+test('the connection ends during any request of what the player does: its reason is said, and nothing that looks done', async () => {
+  const consent = { state: 'granted', version: 1, current_version: 1, question: '可以嗎？', notice: '' };
+  const does = {
+    travel: [(b) => b.travel('z-2'), () => {}], 'travel, the answer lost': [(b) => b.travel('z-2'), (api) => api.rule('POST /travel', { after: 'network' })],
+    'travel, csrf': [(b) => b.travel('z-2'), (api) => api.signIn('p_a')], consent: [(b) => b.answerConsent(true), () => {}],
+    'consent, another notice': [(b) => b.answerConsent(true, { version: 1 }), (api) => { api.player('p_a').consent = { ...consent, current_version: 2 }; }],
+    act: [(b) => b.act('走'), () => {}], 'act, the answer lost': [(b) => b.act('走'), (api) => api.rule('POST /turns', { after: 'network' })], logout: [(b) => b.logout(), () => {}], cancel: [(b) => b.cancel(), () => {}, true],
+  };
+  const ends = { signed_out: (w, line) => w.api.rule(line, { before: [401, 'unauthenticated'] }), not_member: (w, line) => w.api.rule(line, { before: [403, 'not_member'] }),
+    closed: (w, line) => { const held = w.api.rule(line, { hold: true }); return async () => { await settle(); w.bridge.close(); held.release(); }; } };
+  const start = async (what) => {
+    const w = page(what.endsWith('csrf') ? older() : {});
+    w.api.player('p_a').consent = { ...consent };
+    await w.bridge.connect();
+    await settle();
+    if (does[what][2]) { await w.bridge.act('走'); await settle(); }
+    does[what][1](w.api);
+    w.from = w.api.requests.length;
+    return w;
+  };
+  const asked = (w) => w.api.requests.slice(w.from).map((r) => r.line);
+  for (const [what, [run]] of Object.entries(does)) {
+    const plain = await start(what);
+    await run(plain.bridge).catch(() => {});
+    const lines = [...new Set(asked(plain))].filter((line) => !/npcs|world|events|announcements|GET .turns/.test(line));      // (what nobody waits for)
+    plain.bridge.close();
+    assert.ok(lines.length > 0, what);
+    for (const line of lines.slice(0, what === 'act' ? 1 : 9)) for (const [code, end] of Object.entries(ends)) {
+      if (what.endsWith('lost') && line.startsWith('POST')) continue;                 // (that one is lost already)
+      const w = await start(what);
+      const later = end(w, line);
+      const doing = run(w.bridge).then((x) => (x?.requested === false ? x.code : 'done'), (err) => `${err.name} ${err.code}`);
+      if (code === 'closed') await later();
+      assert.equal(await doing, does[what][2] ? code : `BridgeError ${code}`, `${what}: ${line}`);
+      w.bridge.close();
+    }
+  }
+});
+
+test('moved, but where to cannot be read any more: that is said, not that the player is there', async () => {
+  const api = playApi();
+  const w = page({ api, fetchImpl: async (url, init) => { const res = await api.fetch(url, init); return url.endsWith('/travel') ? new Response('{}', { headers: { 'Content-Type': 'application/json' } }) : res; } });
+  await w.bridge.connect();
+  await settle();
+  api.rule('GET /me', { before: [401, 'unauthenticated'] });
+  await assert.rejects(w.bridge.travel('z-2'), { name: 'BridgeError', code: 'signed_out' });
+});
+
 test('9: refused a second time, it is not sent a third; another player\'s session ends it', async () => {
   const w = page(older());
   await w.bridge.connect();

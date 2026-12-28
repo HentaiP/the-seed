@@ -297,26 +297,28 @@ export function createBridge({
 
   // ───────────────────────────────── requests, and what their failures mean
 
+  /** After a wait, before anything is said of it: a connection that is over ended for a reason, and that is the answer. */
+  function stillOurs(c) { if (c.signal.aborted) throw c.signal.reason; }
+
   /**
    * Run one API call of `c` (a connection, or the door). Not started, and its answer not given, once `c` is over: then
    * it throws the reason. Keeps count of whether the server answers.
    */
   async function call(c, ask) {
-    const over = () => { if (c.signal.aborted) throw c.signal.reason; };
-    over();
+    stillOurs(c);
     let res;
     try {
       res = await ask(c.api);
     } catch (err) {
-      over();
+      stillOurs(c);
       if (err instanceof ApiError) {
         if (err.network) unanswered();
         else if (!endedBy(err) && !lostCharacter(c, err)) answered();
       }
-      over();
+      stillOurs(c);
       throw err;
     }
-    over();
+    stillOurs(c);
     answered();
     return res;
   }
@@ -333,10 +335,11 @@ export function createBridge({
     } catch (err) {
       if (!(err instanceof ApiError) || err.code !== 'csrf_failed') throw err;
       await readSession().catch((failure) => {
-        if (c.signal.aborted) throw c.signal.reason;             // it was read: nobody is signed in, or not a member any more
+        stillOurs(c);                                            // it was read: nobody is signed in, or not a member any more
         throw failure instanceof ApiError ? new ApiError({ network: true, retryAfter: failure.retryAfter }) : failure;
       });
-      if (!c.signal.aborted) await still?.();
+      stillOurs(c);
+      await still?.();
       return call(c, ask);
     }
   }
@@ -348,7 +351,7 @@ export function createBridge({
 
   /** A private list, taken only when it is proven to be of this connection's player. */
   const ours = (c, ask) => provenRead({ ask: () => call(c, ask), hasView: c.api.hasView, csrf: () => c.session.csrf,
-    check: () => stillTheirs(c) });
+    check: () => stillTheirs(c), signal: c.signal });
 
   /** What went wrong in something nobody waits for. */
   function quiet(c, err) {
@@ -621,7 +624,7 @@ export function createBridge({
 
   /** After every wait and before every send: the player can still play, and is where the words were said. */
   function stillMeant(c, zone) {
-    if (c.signal.aborted) throw c.signal.reason;
+    stillOurs(c);
     if (status !== Status.READY) throw new BridgeError(status === Status.OFFLINE ? 'offline' : 'not_ready', { status });
     if (zoneOf(c.me) !== zone) throw new BridgeError('zone_changed');
   }
@@ -711,10 +714,10 @@ export function createBridge({
       result = await e.sender.submit(v.action, { beforeResend: () => stillThere(c, e) });
       if (result.kind === 'accepted') e.turnId = result.turn.id;
       if (e.turnId && !m.told.has(e.turnId)) m.open.set(e.turnId, e);
-      if (c.signal.aborted) throw c.signal.reason;
+      stillOurs(c);
     } catch (err) {
       if (!e.turnId && e.sender.pending) m.unsettled.set(v.action, e);           // (none left: the id was another turn's)
-      if (c.signal.aborted) throw c.signal.reason;             // signed out, someone else, or closed: already said
+      stillOurs(c);                                            // signed out, someone else, or closed: already said
       c.current = null;
       emit('turn-failed', { ...about(e), error: err, uncertain: Boolean(e.sender.pending?.uncertain) });
       emit('state', snapshot());
@@ -918,6 +921,7 @@ export function createBridge({
       const { data } = await write(c, (api) => api.travel(zoneId));
       if (data?.me) takeMe(c, data.me);
       else await refreshMe(c);
+      stillOurs(c);
       lookAround(c);
       return snapshot();
     } catch (err) {
@@ -925,7 +929,8 @@ export function createBridge({
       if (err.code === 'turn_in_progress' && typeof err.details?.turn_id === 'string') takeUp(c, err.details.turn_id);
       else {
         await refreshMe(c);                                    // a lost answer: the move may have happened
-        if (!c.signal.aborted && c.me?.location?.zone === zoneId) { lookAround(c); return snapshot(); }
+        stillOurs(c);
+        if (c.me?.location?.zone === zoneId) { lookAround(c); return snapshot(); }
       }
       throw err;
     } finally {
@@ -974,12 +979,12 @@ export function createBridge({
       const { data } = await write(c, (api) => api.setConsent(collect, version));
       if (data?.me) takeMe(c, data.me);
     } catch (err) {
-      if (err instanceof ApiError && err.code === 'consent_changed') await refreshMe(c);
+      if (err instanceof ApiError && err.code === 'consent_changed') { await refreshMe(c); stillOurs(c); }
       if (!(err instanceof ApiError) || err.code !== 'not_found') throw err;
       asked = false;
     }
     const state = await connect();
-    if (c.signal.aborted) throw c.signal.reason;
+    stillOurs(c);
     return { ...state, asked };
   }
 
