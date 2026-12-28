@@ -465,6 +465,15 @@ class DeployFiles(unittest.TestCase):
                 status, said, files = self.packed(main_js=code.decode())
                 self.assertEqual((status, files.get("docs/one/main.js")), (0, made), said)
 
+    def test_a_picture_with_commas_in_its_address_is_one(self):
+        for html in ('<img srcset="data:image/jpeg;base64,/9j/4AAQ 1x">', '<img srcset="data:image/jpeg;base64,/9j//4AAQ">', '<img srcset="a.png 1x, data:image/jpeg;base64,/9j/4AAQ 2x,b.png 3x">', '<source srcset="a,//b.png 100w, c.png (1x, /d.png 2x) 3x">', '<img srcset="data:, 1x">', '<img srcset=" , a.png,, ">'):
+            with self.subTest(html):
+                code, said, _ = self.packed(index_html=PAGE.replace("<body>", f"<body>{html}"))
+                self.assertEqual(code, 0, said)
+        for value, found in (("a.png 1x,/x.png 2x", ["a.png", "/x.png"]), ("a.png, /x.png", ["a.png", "/x.png"]), ("a.png,/x.png", ["a.png,/x.png"]), ("a.png,,, //e/x.png 1x", ["a.png", "//e/x.png"]), ("a 1x ( , /b ) 2x,/c", ["a", "/c"]), ("a (1x,/b", ["a"]), ("\n a \t1x\n,\nb", ["a", "b"]), ("", []), (" , ", [])):
+            with self.subTest(value):
+                self.assertEqual(d.loaded(d.Tag(0, 0, "img", []), "srcset", value), found)
+
     def test_a_string_that_reads_like_an_import_stays_as_it_is(self):
         kept = ("const a = \"loaded from 'three'\";", "const b = 'import \"three\"';", "const c = `from 'three' import('three/addons/a.js')`;", "// from 'three'", "/* import 'three'; */", "const d = /from 'three'/;",
                 "const e = { from: 'three' }, f = a.from ? 'three' : 'three/addons/a.js';", "x.import('three');")
@@ -515,7 +524,7 @@ class DeployFiles(unittest.TestCase):
             self.packed(index_html=PAGE)
         self.refused("a.css:1", out, a_css="a{background:url( /other/x.png )}")
         style.write_text(plain, encoding="utf-8")
-        for html in ('<p style="background:url(/x.png)">', '<svg><path fill="url(../../../x.svg#a)"/></svg>', '<img srcset="a.png 1x, /x.png 2x">', '<img srcset="../a,b/../../../x.png 2x">', '<img srcset="a.png 1x,/x.png 2x">', '<a ping="/collect">a</a>', '<script type="application/json">{"a": ["/x/a.glb"]}</script>'):
+        for html in ('<p style="background:url(/x.png)">', '<svg><path fill="url(../../../x.svg#a)"/></svg>', '<img srcset="a.png 1x, /x.png 2x">', '<img srcset="../a,b/../../../x.png 2x">', '<img srcset="a.png 1x,/x.png 2x">', '<a ping="/collect">a</a>', '<a ping="here /collect">a</a>', '<script type="application/json">{"a": ["/x/a.glb"]}</script>'):
             with self.subTest(html):
                 self.refused("index.html:8", out, index_html=PAGE.replace("<body>", "<body>\n" + html))
         self.packed(index_html=PAGE)

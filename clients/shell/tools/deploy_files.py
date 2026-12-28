@@ -286,10 +286,15 @@ def rels_of(tag: Tag) -> set[str]:
     return {part for key, value in tag.attributes if key == "rel" for part in value.lower().split()} if tag.name == "link" else set()
 
 
+#: one picture of a srcset, as a browser takes them apart: its address up to a space (a comma in it is a part of it, one at its end ends
+#: it), and what is said of it up to a comma outside brackets
+CANDIDATE = re.compile(r"[ \t\n,]*([^ \t\n,][^ \t\n]*)(?:(?<=,)|(?:[^,(]|\([^)]*\)?)*)")
+
+
 def loaded(tag: Tag, key: str, value: str) -> list[str]:
-    """What an attribute loads, or sends something to. Of several addresses every way to tell them apart (a comma may be a part of one)."""
+    """What an attribute loads, or sends something to."""
     if key in ADDRESSES:
-        return [part.strip(",") for part in value.split()] + re.split(r"[\s,]+", value)
+        return re.split(r"[ \t\n]+", value) if key in ("ping", "attributionsrc") else [m[1].rstrip(",") for m in CANDIDATE.finditer(value)]
     return [value] if key in ADDRESS and not (key == "href" and (tag.name == "a" or (rels_of(tag) and rels_of(tag) <= LINKS_SAY))) else []
 
 
