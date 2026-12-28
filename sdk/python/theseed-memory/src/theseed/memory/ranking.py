@@ -128,9 +128,18 @@ def weight(importance: int) -> float:
 
 
 def cosine(a: list[float], b: list[float]) -> float:
+    # Scale each vector independently before multiplying: even finite components can overflow or underflow
+    # when squared. Each nonzero finite vector now has a squared norm between 1 and its dimension.
+    left, right = max(map(abs, a), default=0.0), max(map(abs, b), default=0.0)
+    if not left or not right:
+        return 0.0
+    a = [x / left for x in a]
+    b = [y / right for y in b]
+    norm = math.sqrt(sum(x * x for x in a) * sum(y * y for y in b))
+    if not math.isfinite(norm):  # a non-finite component must not put NaN in the recall ordering
+        return 0.0
     dot = sum(x * y for x, y in zip(a, b))
-    norm = math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b))
-    return dot / norm if norm else 0.0
+    return max(-1.0, min(1.0, dot / norm))
 
 
 def is_echo(text: str, recalled: list[str]) -> bool:

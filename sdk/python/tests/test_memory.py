@@ -789,6 +789,32 @@ class RecallTests(Stores):
             store.record(ev("燈油還剩半桶。", npc=WARDEN))
         self.assertEqual(list(outside.iterdir()), [])
 
+    def test_cosine_is_independent_of_vector_scale(self):
+        from theseed.memory.ranking import cosine
+        for size in (1e200, 1e-200, 1.7e308, 5e-324):
+            with self.subTest(size):
+                vector = [size, size]
+                self.assertAlmostEqual(cosine(vector, vector), 1.0)
+                self.assertAlmostEqual(cosine(vector, [-1.0, -1.0]), -1.0)
+                self.assertEqual(cosine(vector, [1.0, -1.0]), 0.0)
+        for vector in ([], [0.0, 0.0], [1.0, float("nan")], [float("inf"), 1.0]):
+            with self.subTest(vector):
+                self.assertEqual(cosine(vector, [1.0, 1.0]), 0.0)
+
+    def test_extreme_embeddings_rank_before_the_candidate_cut(self):
+        class Extreme(FakeEmbedding):
+            def embed(self, texts):
+                vectors = {"query": [1e200, 1e200], "closest": [1e-200, 1e-200],
+                           "middle": [1e200, 0.0], "opposite": [-1e200, -1e200]}
+                return [vectors[text] for text in texts]
+
+        for label, store in self.stores():
+            with self.subTest(label):
+                for text in ("closest", "middle", "opposite"):
+                    store.record(ev(text))
+                found = store.recall(FERRY, RecallQuery("query", now_minute=10, embedding=Extreme(2), candidates=1))
+                self.assertEqual([r.event.text for r in found], ["closest", "middle"])
+
     def test_the_embedding_lane_adds_similarity_and_its_index_follows_the_model(self):
         for label, store in self.filled():
             with self.subTest(label):
