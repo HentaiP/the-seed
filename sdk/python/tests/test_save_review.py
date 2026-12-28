@@ -446,6 +446,178 @@ class LeftByARemovalTests(QuickLocks):
                     self.addCleanup(again.close)
                     self.assertEqual((set(again.players), again.players["Alice"].turns), ({"Alice", "bob"}, 1))
 
+    def two_left(self, *owed: str) -> SharedWorld:
+        """`left`, and beside alice another whose id differs from hers only in case, whose removal stopped too: only a file system that
+        tells them apart holds both. `owed`: those the host still owes its part."""
+        w = self.left(owed=False)
+        w.close()
+        alice = self.ledger("players/alice.json")
+        for pid in ("alice", "alicE"):
+            other = {**alice, "player_id": pid, "previous": None, **({"host_owes": True} if pid in owed else {})}
+            (self.save_dir / "players" / f"{pid}.json").write_text(json.dumps(other), "utf-8")
+        if len(self.names()) < 3:
+            self.skipTest("this file system does not keep names that differ only in case apart")
+        with mock.patch.object(SharedWorld, "_drop_player", side_effect=DOWN):
+            w = SharedWorld.open(self.zones, self.save_dir, memory=False)
+        self.addCleanup(w.close)
+        self.assertEqual(w.removing, {"alice", "alicE"})
+        return w
+
+    def test_a_player_who_may_not_come_in_leaves_what_is_left_of_another_as_it_is(self):
+        """Whatever refuses them is asked before anything goes: a name that is taken, a world that is full, a part the host owes one of two."""
+        for why in ("name", "full", "first owed", "second owed"):
+            for pid in ("alice", "Alice"):
+                with self.subTest(why, pid=pid):
+                    self.setUp()
+                    w = self.two_left(*{"first owed": ["alicE"], "second owed": ["alice"]}.get(why, []))
+                    before, layer = files_of(self.save_dir), w.layer
+                    with mock.patch.object(shared_mod, "MAX_PLAYERS", 1 if why == "full" else 4096), \
+                            self.assertRaises(PlayerRemoving if "owed" in why else SharedWorldError):
+                        w.add_player(pid, "小滿" if why == "name" else "新來的", "zone-a")
+                    self.assertEqual((files_of(self.save_dir), w.removing, set(w.players)), (before, {"alice", "alicE"}, {"bob"}))
+                    self.assertIs(w.layer, layer)
+
+    def test_a_player_who_comes_in_where_another_was_changes_all_of_it_or_nothing(self):
+        """Each time the save is written, or read, while they are added, that fails: before it is done, or though it is done; or it is interrupted.
+        They are in the world, and what was left is gone, or it is all as it was, to the byte, and they may be added again."""
+        real = {name: getattr(SaveRoot, name) for name in ("write_atomic", "remove", "read_bytes")}
+        cases = {"her own id": ("alice", False, 1), "another case": ("Alice", False, 1), "another case, one file": ("Alice", True, 1), "two": ("ALICE", False, 2),
+                 "nobody's place": ("carol", False, 1)}
+        (self.base / "case").mkdir()
+        if (self.base / "CASE").exists():             # one file for two cases: nobody can have left two
+            del cases["two"]
+        for case, (pid, blind, many) in cases.items():
+            for older, done, failure in itertools.product((False, True), (False, True), (DOWN, KeyboardInterrupt())):
+                came = kept = 0
+                for at in range(40):
+                    with self.subTest(case, older=older, done=done, failure=failure, at=at), contextlib.ExitStack() as patches:
+                        if blind:
+                            patches.enter_context(one_file_for_two_cases())
+                        self.setUp()
+                        w = self.two_left() if many == 2 else self.left(owed=False)
+                        w._world_older = older                     # (it writes world.json first then, whoever comes)
+                        path = self.save_dir / "world.json"
+                        path.write_bytes(path.read_bytes() + b"\n")   # as nobody here would write it
+                        before, removing, commits, left = files_of(self.save_dir), set(w.removing), dict(w.layer.commits), [at]
+
+                        def failing(name, ask):
+                            def operation(root, *args, **options):
+                                left[0] -= 1
+                                if left[0] == -1 and not done:
+                                    raise failure
+                                said = ask(root, *args, **options)
+                                if left[0] == -1:
+                                    raise failure
+                                return said
+                            return operation
+                        with contextlib.ExitStack() as broken:
+                            for name in real:
+                                broken.enter_context(mock.patch.object(SaveRoot, name, failing(name, getattr(SaveRoot, name))))
+                            try:
+                                w.add_player(pid, "新來的", "zone-a")
+                                said = None
+                            except (OSError, SaveError, KeyboardInterrupt) as caught:
+                                said = caught
+                        there = pid in w.players
+                        self.assertIsNone(w.needs_reopen)
+                        if there:
+                            came += 1
+                            self.assertEqual(w.removing, {"alice"} if pid == "carol" else set())
+                            self.assertEqual(w.layer.commits, commits if pid == "carol" else {})
+                            self.assertIn(f"{pid}.json", self.names())
+                            self.assertEqual(len(self.names()), 3 if pid == "carol" else 2)
+                        else:
+                            kept += 1
+                            self.assertEqual((files_of(self.save_dir), w.removing, w.layer.commits, w._world_older), (before, removing, commits, older))
+                            w.add_player(pid, "新來的", "zone-a")
+                        self.assertTrue(there or said is not None)
+                        self.assertEqual(self.ledger("world.json")["commits"], w.layer.commits)
+                        self.assertEqual(w.act(pid, "我看看。", script(*PLAIN)).status, "committed")
+                        w.close()
+                        again = SharedWorld.open(self.zones, self.save_dir, memory=False)
+                        again.close()
+                        self.assertEqual((set(again.players), again.players[pid].turns), ({"bob", pid}, 1))
+                    if left[0] >= 0:
+                        break
+                self.assertLess(at, 39)
+                self.assertGreater(came, 0)
+                self.assertGreater(kept, -1 if case == "nobody's place" and done and not older else 0)     # (one write, and it was done)
+
+    def test_what_cannot_be_put_back_is_a_removal_that_was_done(self):
+        """The disk takes no more writes after her mark, or her file, went: this world goes by what the save holds, and so does the next open; and
+        when that cannot be read, nobody plays on."""
+        write, read = SaveRoot.write_atomic, SaveRoot.read_bytes
+        for unreadable in (False, True):
+            with self.subTest(unreadable=unreadable):
+                self.setUp()
+                w = self.left(owed=False)
+                writes = []
+
+                def writing(root, rel, data):
+                    writes.append(rel)
+                    if len(writes) > 1:
+                        raise DOWN
+                    write(root, rel, data)
+
+                def reading(root, rel, **options):
+                    if unreadable and len(writes) > 2:
+                        raise DOWN
+                    return read(root, rel, **options)
+                with mock.patch.object(SaveRoot, "write_atomic", writing), mock.patch.object(SaveRoot, "read_bytes", reading), \
+                        self.assertRaises(WorldNeedsReopen if unreadable else OSError):
+                    w.add_player("Alice", "新來的", "zone-a")
+                self.assertEqual((writes[:2], self.names()), (["world.json", "players/Alice.json"], ["bob.json"]))
+                if not unreadable:
+                    self.assertEqual((w.removing, w.layer.commits, w.needs_reopen), (set(), {}, None))
+                    self.assertEqual(w.add_player("Alice", "新來的", "zone-a").name, "新來的")
+                w.close()
+                again = SharedWorld.open(self.zones, self.save_dir, memory=False)
+                self.addCleanup(again.close)
+                self.assertEqual((set(again.players), again.removing), ({"bob"} if unreadable else {"bob", "Alice"}, set()))
+
+    def test_what_is_put_back_in_part_is_a_save_that_opens(self):
+        """Her file is back, and the disk does not take world.json with her mark: the removal is where it was after its first write. (The other way
+        round world.json would name somebody who has no file, and no open would take it.)"""
+        w, write, writes = self.left(owed=False), SaveRoot.write_atomic, []
+
+        def writing(root, rel, data):
+            writes.append(rel)
+            if len(writes) in (2, 4):
+                raise DOWN
+            write(root, rel, data)
+        with mock.patch.object(SaveRoot, "write_atomic", writing), self.assertRaises(OSError):
+            w.add_player("Alice", "新來的", "zone-a")
+        self.assertEqual(writes, ["world.json", "players/Alice.json", "players/alice.json", "world.json"])
+        self.assertEqual((self.names(), w.removing, w.layer.commits, w.needs_reopen), (["alice.json", "bob.json"], {"alice"}, {}, None))
+        w.close()
+        again = SharedWorld.open(self.zones, self.save_dir, memory=False)
+        self.addCleanup(again.close)
+        self.assertEqual((self.names(), again.removing), (["bob.json"], set()))
+
+    def test_the_place_of_what_is_left_of_a_player_is_theirs_who_comes_in_for_them(self):
+        with mock.patch.object(shared_mod, "MAX_PLAYERS", 2):
+            w = self.left(owed=False)
+            w.add_player("Alice", "新來的", "zone-a")
+            self.assertEqual(self.names(), ["Alice.json", "bob.json"])
+
+    def test_a_save_with_a_player_beside_what_is_left_of_one_of_another_case_is_opened(self):
+        """An earlier version could leave it, where the two are two files: the open finishes the removal, or says that it is owed; refused, the
+        save would never be opened again, though nothing is wrong with it."""
+        for owed in (False, True):
+            with self.subTest(owed=owed):
+                self.setUp()
+                w = self.two_left("alice") if owed else self.two_left()
+                w.close()
+                live = {**self.ledger("players/alicE.json"), "removing": False, "commit": None}
+                live.pop("host_owes", None)
+                (self.save_dir / "players" / "alicE.json").write_text(json.dumps(live), "utf-8")
+                w = SharedWorld.open(self.zones, self.save_dir, memory=False)
+                self.addCleanup(w.close)
+                self.assertEqual((set(w.players), w.removing), ({"bob", "alicE"}, {"alice"} if owed else set()))
+                w.remove_player("alice", records=mock.Mock()) if owed else None
+                self.assertEqual(self.names(), ["alicE.json", "bob.json"])
+                self.assertEqual(w.act("alicE", "我看看。", script(*PLAIN)).status, "committed")
+
     def test_a_world_that_is_full_is_opened_again_with_what_is_left_of_a_player(self):
         """Their file is one of those a world is opened with: one more player beside them, and no open would take the save."""
         with mock.patch.object(shared_mod, "MAX_PLAYERS", 2):
