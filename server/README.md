@@ -504,7 +504,7 @@ server/run_linux.sh down          # 停止並移除容器（run_mac.sh down；Wi
 4. `docker compose up -d`。
 5. 等健康檢查有結果：
    - 變成 healthy 才印出 token 的指紋與 token 檔的位置（`<data>/secrets/token`，自己去讀，當成 `Authorization: Bearer <token>` 送出）。
-   - 沒有變成 healthy（`unhealthy`，或容器已經不在）就不顯示 token 的任何東西，只說伺服器的日誌在哪裡（伺服器可能拒絕了它的 token），結束碼 1。
+   - 沒有變成 healthy（`unhealthy`，或容器已經不在）就不顯示 token 的任何東西，只說伺服器的日誌在哪裡（伺服器可能拒絕了它的 token），結束碼 1。印出的是 `docker logs <容器 ID>`（已經結束的容器也看得到），在任何視窗都能直接貼。自己改用 `docker compose … logs` 時要先設 `SEED_PACKS`、`SEED_CONFIG`、`SEED_DATA`（隨便一個絕對路徑都可以），否則 compose 會因為缺變數而拒絕。
 
 **只帶一次的選項**：`--after-restore <時間>`（放回備份之後，時間是那份備份開始的時間）與 `--accept-pack-change`（世界包改過之後）由腳本轉給伺服器，可以同時給。腳本先用帶選項的容器啟動（多加一個 `compose.options.yaml`），等到 healthy，表示該做的事都做完了，再用不帶選項的容器重新啟動一次：帶著選項的容器留著的話，之後每次重啟都會再做一遍。第二次啟動之前腳本會印一行提醒：這時被中斷，留下的容器還帶著選項，不要手動重啟它，改用不帶選項的同一個指令再執行一次。沒有變成 healthy 時不會接著啟動，結束碼 1；看日誌、處理好之後再執行一次同樣的指令（已經做完的重做不會再做一次）。`--after-restore` 可以再加 `--restore-only`（Linux、macOS 的腳本）：用一個不發佈任何埠、做完就移除的容器只做重做，然後結束，不啟動伺服器。Windows 請照下面自己下指令，把選項寫成 `--after-restore <時間> --restore-only`，並把 `up -d` 換成 `run --rm -T seed-server`。不用腳本、自己下 `docker compose` 時，等同於下面這幾步（要先 `export` 腳本會設的 `SEED_PACKS`、`SEED_CONFIG`、`SEED_DATA`、`SEED_UID`、`SEED_GID`，有用到時加 `SEED_ERASURE`；沒有 `SEED_ERASURE` 就拿掉 `-f server/compose.erasure.yaml`）：
 

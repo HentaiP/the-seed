@@ -351,8 +351,11 @@ The directories can also come from `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` (
    which the server may have refused, only where the server's log is, and exits 1:
 
    ```text
-   the server did not become healthy; see its log: docker compose -f '/path/to/server/compose.yaml' --env-file '/path/to/server/compose.env' logs
+   the server did not become healthy; see its log: docker logs 0123456789abcdef...
    ```
+
+   That is the container's id (one that has ended included), so the command runs in any window. A `docker compose ... logs`
+   there first needs `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` set, to any absolute path: compose refuses its file without them.
 
 The script's own lines from a full run, with the test suite's stand-in `docker` (no Docker daemon was available
 here; docker's own progress lines, on stderr, came in between and are left out):

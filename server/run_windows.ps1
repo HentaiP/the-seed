@@ -125,8 +125,12 @@ function ConvertTo-Literal([string]$Text) {
     return "$quoted'"
 }
 
+$Shown = ""                                   # the id of the container whose log is to be read, once there is one
 function Get-LogsCommand {
-    return "docker compose -f $(ConvertTo-Literal $Compose) --env-file $(ConvertTo-Literal $EnvFile) logs"
+    # The command that shows the server's log. By the container's id it needs nothing of this script's environment; compose
+    # reads its whole file first, and refuses it in a window where the three mounts are not set.
+    if ($Shown -cmatch '\A[0-9A-Za-z]+\z') { return "docker logs $Shown" }
+    return "docker compose -f $(ConvertTo-Literal $Compose) --env-file $(ConvertTo-Literal $EnvFile) logs (no container of it was found; in another window set SEED_PACKS, SEED_CONFIG and SEED_DATA first, to any absolute path: compose only wants them set)"
 }
 
 function ConvertTo-NativeText($Item) {
@@ -795,7 +799,11 @@ for ($start = 0; $start -lt $starts.Count; $start++) {
     if ($code -ne 0) { Stop-Script "docker compose up failed (exit code $code)" $code }
     $found = Get-NativeOutput docker (@("compose") + $files + @("--env-file", $EnvFile, "ps", "-q", "seed-server"))
     $container = $found.Lines | Select-Object -First 1
-    if ($found.Code -ne 0 -or -not $container) { Stop-Script "no seed-server container after docker compose up (exit code $($found.Code))" 1 }
+    $Shown = [string]$container
+    if (-not $Shown) {                       # a server that refused to start has ended, and why is in its log all the same
+        $Shown = [string]((Get-NativeOutput docker (@("compose") + $files + @("--env-file", $EnvFile, "ps", "-a", "-q", "seed-server"))).Lines | Select-Object -First 1)
+    }
+    if ($found.Code -ne 0 -or -not $container) { Stop-Script "no seed-server container is running after docker compose up (exit code $($found.Code)); see its log: $(Get-LogsCommand)" 1 }
     $status = "starting"
     for ($try = 0; $try -lt 90; $try++) {
         $health = Get-NativeOutput docker @("inspect", "--format", "{{.State.Health.Status}}", "$container")

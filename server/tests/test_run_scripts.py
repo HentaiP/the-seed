@@ -132,12 +132,21 @@ if argv[:1] == ["compose"] and "-f" in options and rest:
     if rest[0] == "run":
         answer(plan.get("run", 0), err=["seed-server: after a rollback: ..." if plan.get("run", 0) == 0 else
                                         "seed-server: cannot start: after the rollback, ..."])
-    if rest[0] == "ps":
-        answer(0, out=["0123456789ab"])
+    if rest[0] == "ps":                         # (a container that has ended is listed with -a alone)
+        there = plan.get("container", "running")
+        answer(0, out=["0123456789ab"] if there == "running" or there == "ended" and "-a" in rest else [])
+    if rest[0] == "logs":
+        answer(0, out=["seed-server-1  | seed-server: cannot start: ..."])
     if rest[0] == "down":
         answer(plan.get("down", 0), err=[" Container the-seed-seed-server-1  Removed", "",
                                          " Network the-seed_default  Removed"])
+if argv[:1] == ["logs"]:
+    if argv[1:] == ["0123456789ab"]:
+        answer(0, out=["seed-server: cannot start: ..."])
+    answer(1, err=["Error response from daemon: No such container: " + " ".join(argv[1:])])
 if argv[:2] == ["inspect", "--format"]:
+    if argv[-1] != "0123456789ab":
+        answer(1, err=["error: no such object: " + argv[-1]])
     answer(0, out=[plan.get("health", "healthy")])
 answer(99, err=["stand-in docker: unexpected call " + " ".join(argv)])
 '''.replace("TOKEN)", repr(TOKEN) + ")")
@@ -316,19 +325,38 @@ class ScriptCase(unittest.TestCase):
     #: names a shell reads as something else than a name unless they are quoted; NTFS takes them all
     AWKWARD = ("$old", "$(exit 7)", "a`b", "it's", "''", "\u2019x\u2018 \u201b", "a; b & c", "[x]", "-Force", "(y) {z} @q #r, ~ !", "%TEMP%")
 
-    def paste(self, command: str) -> None:
-        """Run `command` as somebody who pastes it into the shell does."""
+    def paste(self, command: str, extra: dict | None = None) -> subprocess.CompletedProcess:
+        """Run `command` as somebody who pastes it into the shell of another window does: nothing the script was told, or set, is
+        in its environment."""
         raise NotImplementedError
 
     def tree(self, top: Path) -> list[str]:
         return sorted(p.relative_to(top).as_posix() for p in top.rglob("*"))
 
-    def test_the_command_that_shows_the_log_runs_wherever_the_bundle_is(self):
+    def test_the_command_that_shows_the_log_shows_it_in_a_window_of_its_own(self):
+        """The directories were given as arguments, so nothing there says what they are, and compose refuses its file without
+        them: the container is asked by its id, one that has ended too (a server that refuses to start does)."""
+        for what, args, plan in (("it is unhealthy", [], {"health": "unhealthy"}), ("it is gone", [], {"health": "gone"}),
+                                 ("it has ended", [], {"container": "ended"}), ("there is no token yet", [], {"token": None}),
+                                 ("an option was given", self.once_args(accept=True), {"health": "unhealthy"}),
+                                 ("an option was given, and it has ended", self.once_args(accept=True), {"container": "ended"})):
+            with self.subTest(what):
+                self.clear_secrets()
+                code, _, err, _ = self.run_script([*args, *self.start_args()], image="present", **plan)
+                self.assertEqual(code, 0 if "token" in plan else 1, err)
+                [command] = re.findall(r"see(?: its log)?: (docker [^;\r\n]*)", err)
+                done = self.paste(command)
+                self.assertEqual((done.returncode, done.stdout.split()[-3:]), (0, [b"cannot", b"start:", b"..."]), (command, done.stderr))
+
+    def test_where_no_container_is_found_the_command_says_what_it_needs(self):
         self.bundle("it's $HOME (1) & `co`")
-        code, _, err, _ = self.run_script(self.start_args(), image="present", health="unhealthy")
+        code, _, err, _ = self.run_script(self.start_args(), image="present", container="none")
         self.assertEqual(code, 1, err)
+        command, needs = re.search(r"see its log: (docker compose .* logs) \((.*)\)", err).groups()
+        self.assertIn("set SEED_PACKS, SEED_CONFIG and SEED_DATA first, to any absolute path", needs)
+        self.assertEqual(self.paste(command).returncode, 1)
         (self.state / "calls.jsonl").unlink()
-        self.paste(re.search(r"see its log: (docker compose .* logs)$", err.replace("\r\n", "\n"), re.M).group(1))
+        self.assertEqual(self.paste(command, {f"SEED_{name}": "/any" for name in ("PACKS", "CONFIG", "DATA")}).returncode, 0)
         self.assertEqual([call["argv"] for call in calls_of(self.state)], [self.compose("logs")])
 
     def check_started(self, code, out, err, calls, *, built=True, erasure=False):
@@ -427,8 +455,7 @@ class ScriptCase(unittest.TestCase):
                 self.assertIn(f"seed-server: {health}", out)
                 self.assertNotIn("token fingerprint", out + err)
                 self.assertNotIn("Authorization", out + err)
-                self.assertIn("did not become healthy; see its log: docker compose -f ", err)
-                self.assertIn(" --env-file ", err)
+                self.assertIn("did not become healthy; see its log: docker logs 0123456789ab", err)
 
     #: label -> what the token file holds: anything around the token, or anything that is no token
     UNUSABLE = {"a line feed after it": TOKEN.decode() + "\n", "a carriage return and a line feed after it":
@@ -1329,8 +1356,8 @@ class ShellScript(ScriptCase):
         self.assertEqual((code, calls), (2, []), out + err)
         self.assertIn("whose name holds a control character", err)
 
-    def paste(self, command):
-        subprocess.run(["sh", "-c", command], env=self.environment(), cwd=str(self.root), capture_output=True, timeout=60)
+    def paste(self, command, extra=None):
+        return subprocess.run(["sh", "-c", command], env=self.environment(extra), cwd=str(self.root), capture_output=True, timeout=60)
 
     def test_the_command_that_deletes_something_deletes_that_alone(self):
         """Whatever it is named: read by the shell it is pasted into, `$old` in the secrets directory is not the directory."""
@@ -1949,9 +1976,9 @@ class PowerShellScript(ScriptCase):
             path.write_bytes(TOKEN)                                              # (made here, it is yours alone)
         self.assertEqual(self.run_script(self.start_args(), image="present")[0], 0)
 
-    def paste(self, command):
-        subprocess.run([self.shell, "-NoProfile", "-NonInteractive", "-Command", command], env=self.environment(), cwd=str(self.root),
-                       capture_output=True, timeout=120)
+    def paste(self, command, extra=None):
+        return subprocess.run([self.shell, "-NoProfile", "-NonInteractive", "-Command", command], env=self.environment(extra),
+                              cwd=str(self.root), capture_output=True, timeout=120)
 
     def test_the_command_that_deletes_something_deletes_that_alone(self):
         """Whatever it is named: in double quotes `$old` in the secrets directory would be read as the directory itself."""

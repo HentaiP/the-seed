@@ -143,8 +143,15 @@ quote() {     # $1 as one shell word: in single quotes, where nothing is expande
 say() {     # one line as it is: an echo may read \t or \c in a path as something else
     printf '%s\n' "$1"
 }
-logs() {     # the command that shows the server's log
-    printf 'docker compose -f %s --env-file %s logs' "$(quote "$HERE/compose.yaml")" "$(quote "$ENV_FILE")"
+shown=       # the id of the container whose log is to be read, once there is one (`start`)
+logs() {     # the command that shows the server's log. By the container's id it needs nothing of this script's environment;
+             # compose reads its whole file first, and refuses it in a window where the three mounts are not set
+    case $shown in
+        ''|*[!0-9A-Za-z]*)
+            printf 'docker compose -f %s --env-file %s logs (no container of it was found; in another window set SEED_PACKS, SEED_CONFIG and SEED_DATA first, to any absolute path: compose only wants them set)' \
+                "$(quote "$HERE/compose.yaml")" "$(quote "$ENV_FILE")" ;;
+        *) printf 'docker logs %s' "$shown" ;;
+    esac
 }
 
 if [ "$count" -eq 1 ] && [ "$first" = down ]; then
@@ -601,6 +608,11 @@ fi
 start() {     # start -f FILE...: start the container with these compose files; status is what became of it
     docker compose "$@" --env-file "$ENV_FILE" up -d
     container=$(docker compose "$@" --env-file "$ENV_FILE" ps -q seed-server)
+    shown=$container
+    if [ -z "$shown" ]; then      # a server that refused to start has ended, and why is in its log all the same
+        shown=$(docker compose "$@" --env-file "$ENV_FILE" ps -a -q seed-server 2>/dev/null) || shown=
+    fi
+    shown=${shown%%"$NL"*}
     status=starting
     tries=0
     while [ "$tries" -lt 90 ]; do
