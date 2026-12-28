@@ -2347,11 +2347,7 @@ class SharedWorld:
         any other: `_hold_to_play` holds none.)"""
         with self._state_lock:
             self._require_player(player_id)
-            lock = self._player_locks.setdefault(player_id, threading.Lock())
-            held = lock.acquire(blocking=False)
-        if not held:
-            self._require_open()                  # (a closed world is not a busy one: whoever has the lock leaves nothing to wait for)
-            raise PlayerBusy(f"player {player_id!r} already has a turn in progress")
+            lock = self._hold_id(player_id)
         try:
             if not self.settle_player(player_id):
                 raise PlayerFileUnknown(f"the file of player {player_id!r} could not be read back after a write that "
@@ -2359,6 +2355,15 @@ class SharedWorld:
         except BaseException:
             lock.release()
             raise
+        return lock
+
+    def _hold_id(self, player_id: str) -> threading.Lock:
+        """(the world lock held) The lock of a player id, taken without waiting, whether anybody here has the id or not: whoever comes in
+        with it finds it held (`_came_in` keeps the one there is)."""
+        lock = self._player_locks.setdefault(player_id, threading.Lock())
+        if not lock.acquire(blocking=False):
+            self._require_open()                  # (a closed world is not a busy one: whoever has the lock leaves nothing to wait for)
+            raise PlayerBusy(f"player {player_id!r} already has a turn in progress, or is being changed")
         return lock
 
     def _hold_to_play(self, player_id: str) -> threading.Lock:
@@ -2729,30 +2734,30 @@ class SharedWorld:
         memory (a zone's vendor memory included), the whole group of `player:<player_id>` (RFC-0003 §2.3: its events, its
         core impressions, the backups of its consolidation log and whatever a write that stopped left there), so nothing
         of it can be recalled or shown by any audience afterwards, also after the world is opened again (the store's
-        `forget_audience`). Returns how many events were removed (0 when the world has no memory). While the player is
-        in the world, being removed or not, their lock and the world lock are held, so the erase never races a turn of theirs
-        recording memory (PlayerBusy while one is in progress); once `remove_player` took them out, only the world lock is
-        held (and nobody of the id comes in before it is let go of). A player id that cannot be one is refused (`_check_player_id`). The world layer and the player's file
+        `forget_audience`). Returns how many events were removed (0 when the world has no memory). The lock of the id is held
+        all the while, whether they are in the world, being removed, or were taken out, so the erase never races a turn of theirs
+        recording memory: PlayerBusy while one is in progress, and for one who comes in with the id meanwhile and would play before
+        it is done. The world lock is not held while it waits for the memory (each NPC's at most as long as a lock is waited
+        for, `theseed.fs.saves.LOCK_TIMEOUT`): the other players play on, and the closing of the world waits for it. A player id that cannot be one is refused (`_check_player_id`). The world layer and the player's file
         are not changed (`trim_history` / `remove_player` take those out), but for one who is being removed and is in no
         list of players since an open (`removing`): `trim_history` does not reach that file, so what it holds of their words
         goes here, first, and when it cannot be taken out that is raised."""
         _check_player_id(player_id)
-        while True:
-            try:
-                lock = self._hold_player(player_id)
-            except UnknownPlayer:
-                lock = None
-            try:
-                with self._changing():                # (a closed world has let go of its stores: 0 would be no answer)
-                    if lock is None and player_id in self.players:
-                        continue                      # they came in since: a turn of theirs is waited for by their lock alone
-                    if player_id in self.removing:
-                        self._forget_words(player_id)
-                        self._sweep_temps()
-                    return sum(store.forget_audience(f"player:{player_id}") for store in self._stores())
-            finally:
-                if lock is not None:
-                    lock.release()
+        with self._state_lock:                    # in the world or not, and their lock, are one question
+            known = player_id in self._player_locks
+            lock = self._hold_player(player_id) if player_id in self.players else self._hold_id(player_id)
+        try:
+            with self._changing():
+                if player_id in self.removing:
+                    self._forget_words(player_id)
+                    self._sweep_temps()
+            with self._writing():                 # (a closed world has let go of its stores: 0 would be no answer)
+                return sum(store.forget_audience(f"player:{player_id}") for store in self._stores())
+        finally:
+            with self._state_lock:
+                if not known and player_id not in self.players:
+                    del self._player_locks[player_id]      # (nobody waits for a player's lock: who did not get it went away)
+                lock.release()
 
     def expire_memory_backups(self, before: float) -> int:
         """Remove the backups NPC memory keeps of what consolidations and forgets took out (every group's

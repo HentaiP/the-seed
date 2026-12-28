@@ -36,6 +36,7 @@ from test_world_review import TIDE, QuickLocks, files_of  # noqa: E402
 
 from theseed.cli.runtime import handle_command  # noqa: E402
 from theseed.fs import PackRoot, SaveRoot  # noqa: E402
+from theseed.fs import saves as saves_mod  # noqa: E402
 from theseed.memory import InMemoryStore, MemoryEvent, SqliteStore, TierPolicy  # noqa: E402
 from theseed.pack.loader import load_zone_at  # noqa: E402
 from theseed.session import Session  # noqa: E402
@@ -514,39 +515,119 @@ class LeftByARemovalTests(QuickLocks):
                 w.remove_player("alice", records=mock.Mock())
                 self.assertEqual("alice" in self.ledger("world.json")["commits"], False)
 
-    def test_a_deletion_waits_for_the_turn_of_one_who_came_in_meanwhile(self):
-        """Nobody has the id when the deletion looks; before it has the world, somebody does, and their turn is committed and not yet
-        remembered. It is not said to be done over the head of that turn."""
+    def test_a_deletion_is_not_done_over_the_head_of_a_turn_of_one_who_came_in_meanwhile(self):
+        """Nobody has the id when the deletion is asked for. Before each time it takes the world lock, somebody comes in with it and plays, and
+        what they said is to be remembered yet: either the deletion says that they are busy, or their turn does."""
+        real, outcomes = Session.commit_memory, []
+        for at in range(20):
+            with self.subTest(at=at):
+                self.setUp()
+                w = SharedWorld.create(self.zones, self.save_dir, pack_lock=self.lock)
+                self.addCleanup(w.close)
+                reached, go, said = threading.Event(), threading.Event(), []
+
+                def slow(session, notes):
+                    reached.set()
+                    go.wait(20)
+                    return real(session, notes)
+
+                def play():
+                    try:
+                        said.append(w.act("alice", f"我說：{self.SECRET}。", script(*self.TOLD)).status)
+                    except PlayerBusy:
+                        said.append("busy")
+                    reached.set()
+
+                def they_come():
+                    w.add_player("alice", "阿石", "zone-a")
+                    playing.start()
+                    self.assertTrue(reached.wait(20))
+                playing = threading.Thread(target=play, daemon=True)
+                gaps = Gaps(w, at, they_come)
+                with mock.patch.object(Session, "commit_memory", slow):
+                    try:
+                        deletion = w.forget_player_memory("alice")
+                    except PlayerBusy:
+                        deletion = "busy"
+                    go.set()
+                    if gaps.reached:
+                        playing.join(20)
+                self.assertIsNone(gaps.failure)
+                if not gaps.reached:
+                    self.assertEqual((deletion, w._player_locks), (0, {}))       # an id nobody has leaves nothing behind
+                    break
+                outcomes.append((deletion, *said))
+                self.assertIn(outcomes[-1], (("busy", "committed"), (0, "busy"), (0, "committed")))
+                self.assertIn("alice", w._player_locks)
+                heard = any(self.SECRET in e.text for e in w.memory.events(NPC))
+                self.assertEqual(heard, said == ["committed"])
+                self.assertEqual(w.forget_player_memory("alice") > 0, heard)
+                self.assertEqual(w.act("alice", "我看看。", script(*PLAIN)).status, "committed")
+        self.assertLessEqual({("busy", "committed"), (0, "busy")}, set(outcomes))
+        self.assertLess(at, 19)
+
+    def test_a_deletion_that_waits_for_an_npcs_memory_holds_up_nobody_else(self):
+        """The lock of what the boatman remembers of alice is somebody else's for a while: bob plays, the clock moves, carol comes in; and
+        alice plays once it is done, whether she was in the world when it was asked for or came in since."""
+        for there in (True, False):
+            with self.subTest(there=there):
+                self.setUp()
+                w = SharedWorld.create(self.zones, self.save_dir, pack_lock=self.lock)
+                self.addCleanup(w.close)
+                w.add_player("alice", "阿石", "zone-a"), w.add_player("bob", "小滿", "zone-b")
+                self.assertEqual(w.act("alice", f"我說：{self.SECRET}。", script(*self.TOLD)).status, "committed")
+                if not there:
+                    w.remove_player("alice")
+                waiting, removed, try_lock = threading.Event(), [], saves_mod._try_lock
+
+                def tried(fd):
+                    given = try_lock(fd)
+                    if not given and threading.current_thread() is deleting:
+                        waiting.set()
+                    return given
+                deleting = threading.Thread(target=lambda: removed.append(w.forget_player_memory("alice")), daemon=True)
+                with SaveRoot.open(self.save_dir) as other, mock.patch.object(saves_mod, "_try_lock", tried):
+                    with other.lock(f"memory/{NPC}/players/alice/.lock"):
+                        deleting.start()
+                        self.assertTrue(waiting.wait(10))
+                        done = []
+                        others = threading.Thread(target=lambda: done.extend((w.act("bob", "我看看。", script(*PLAIN)).status, w.advance_clock(5),
+                                                                              w.add_player("carol", "小花", "zone-a").name)), daemon=True)
+                        others.start(), others.join(5)
+                        self.assertEqual(done, ["committed", None, "小花"])
+                        if not there:
+                            w.add_player("alice", "新來的", "zone-a")
+                        for change in (lambda: w.act("alice", "我看看。", script(*PLAIN)), lambda: w.remove_player("alice"),
+                                       lambda: w.forget_player_memory("alice")):
+                            with self.assertRaises(PlayerBusy):
+                                change()
+                        self.assertTrue(deleting.is_alive())
+                    deleting.join(20)
+                self.assertGreater(removed[0], 0)
+                self.assertEqual(w.act("alice", "我看看。", script(*PLAIN)).status, "committed")
+                self.assertFalse(any(self.SECRET in e.text for e in w.memory.events(NPC)))
+
+    def test_a_world_that_is_closed_waits_for_a_deletion_and_begins_none(self):
         w = SharedWorld.create(self.zones, self.save_dir, pack_lock=self.lock)
         self.addCleanup(w.close)
-        remembering, go, changing, turns, playing = threading.Event(), threading.Event(), w._changing, [], []
-        real = Session.commit_memory
-
-        def slow(session, notes):
-            remembering.set()
-            go.wait(10)
-            return real(session, notes)
+        w.add_player("alice", "阿石", "zone-a")
+        self.assertEqual(w.act("alice", f"我說：{self.SECRET}。", script(*self.TOLD)).status, "committed")
+        real, closing = w._writing, []                            # closed after her file was seen to, before the memory is
 
         @contextlib.contextmanager
-        def after_they_came():
-            w._changing = changing
-            w.add_player("alice", "阿石", "zone-a")
-            turn = threading.Thread(target=lambda: turns.append(w.act("alice", f"我說：{self.SECRET}。", script(*self.TOLD))), daemon=True)
-            turn.start()
-            playing.append(turn)
-            self.assertTrue(remembering.wait(10))
-            with changing():
+        def closed_before():
+            if not closing and not w._state_lock._is_owned():
+                closing.append(1)
+                w.close()
+            with real():
                 yield
-        w._changing = after_they_came
-        with mock.patch.object(Session, "commit_memory", slow):
-            try:
-                with self.assertRaises(PlayerBusy):
-                    w.forget_player_memory("alice")
-            finally:
-                go.set()
-            playing[0].join(10)
-        self.assertEqual([turn.status for turn in turns], ["committed"])
-        self.assertGreater(w.forget_player_memory("alice"), 0)
+        w._writing = closed_before
+        with self.assertRaises(WorldNeedsReopen):
+            w.forget_player_memory("alice")
+        self.assertEqual(closing, [1])
+        again = SharedWorld.open(self.zones, self.save_dir)
+        self.addCleanup(again.close)
+        self.assertGreater(again.forget_player_memory("alice"), 0)
 
     def test_what_is_said_of_a_player_is_of_one_moment(self):
         """Before each time a question takes the world lock, alice is taken out, and in one case a new one of her id has played: the answer
