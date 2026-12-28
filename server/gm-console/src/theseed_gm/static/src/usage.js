@@ -137,7 +137,6 @@ export async function usage(main, { now }) {
     return;
   }
   const share = (x) => `${spent(x)}${m.cost > 0 && x.cost > 0 ? `（${percent(x.cost / m.cost)}）` : ''}`;
-  const priced = new Set(u.prices.map((p) => p.model));
   show(main, top, clockLine(u.clock), gaps(m, u.unread),
     h('div', { class: 'grid' },
       card('近 30 天', facts([
@@ -153,7 +152,7 @@ export async function usage(main, { now }) {
       h('div', { class: 'stack' }, daysCard(u, shown, true), estimator(u))),
     card('依用途', table(['用途', '費用', '次數', LENGTH, '輸入', '快取', '輸出', '推理'], u.uses.map((x) => [usageName(x), share(x), x.n, !x.written ? (x.length || '—') : x.length > 0 ? `${x.length}（${percent(x.cut / x.written)}）` : 0, tokens(x.input), tokens(x.cached), tokens(x.output), tokens(x.reasoning)]))),
     card('依區域', table(['區域', '費用', '回合', '輸入', '輸出'], u.zones.map((x) => [x.name ?? '—', share(x), x.turns ?? 0, tokens(x.input), tokens(x.output)]))),
-    card('依模型', table(['模型', '費用', '次數', LENGTH, '失敗', '輸入', '輸出'], u.models.map((x) => [x.id || '（沒有名稱）', x.cost === null && !priced.has(x.id) ? '沒有價格' : share(x), x.n, x.length, x.error, tokens(x.input), tokens(x.output)]))),
+    card('依模型', table(['模型', '費用', '次數', LENGTH, '失敗', '輸入', '輸出'], u.models.map((x) => [x.id || '（沒有名稱）', x.cost === null && !x.priced ? '沒有價格' : share(x), x.n, x.length, x.error, tokens(x.input), tokens(x.output)]))),
     pricesCard(u));
   now(u);
 }

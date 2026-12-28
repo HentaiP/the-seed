@@ -599,6 +599,22 @@ class PageTests(ConsoleCase):
 
     OFF = 600 * 1.5e-7 + 400 * 3e-9 + 500 * 6e-7            # one `group` off-peak; at peak it is twice this
 
+    def test_long_model_names_are_priced_and_grouped_before_display(self):
+        name = "m" * 120
+        self.price([entry(name + end, input=rate, output="0.000001", cached=None, overrides=None)
+                    for end, rate in (("", "0.000001"), ("B", "0.000003"))])
+        self.line("2026-12-23 11:00", self.older(self.group(model=name, output=100, reasoning=0, cached=0)),
+                  self.group("embedding", name + "B", output=0, reasoning=0, cached=0))
+        got = self.usage()
+        self.spent(got["today"], "all", 0.0041, 0, 2)
+        self.assertEqual([m["id"] for m in got["models"]], [name, name])
+
+    def test_long_model_labels_do_not_decide_whether_a_price_exists(self):
+        name = "m" * 120
+        self.price([entry(name)])
+        self.line("2026-12-23 11:01", self.group(model=name), self.group("embedding", name + "C"))
+        self.assertEqual([m["priced"] for m in self.usage()["models"]], [True, False])
+
     def test_the_sums_against_a_count_by_hand(self):
         self.line("2026-12-23 00:59", self.group(), self.group(again=True))                              # off, 2 calls
         self.line("2026-12-23 01:00", self.group(), self.group("embedding", "embed", output=0, reasoning=0))    # peak

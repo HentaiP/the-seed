@@ -42,7 +42,6 @@ import re
 import threading
 import time
 
-from theseed.core.text import safe_line
 from theseed.fs import PackRoot, SaveRoot
 from theseed.llm import CallUsage, ModelSet, bind_session, is_configured, recording
 
@@ -126,7 +125,7 @@ class Tally:
         for one, again in calls:
             use = USES.get(one.name, "other") if one.capability == "text" else one.capability
             again = again and use in ("plan", "narration", "support")      # one decision a person present is no repeat
-            model = safe_line(one.model)[:120]
+            model = one.model
             group = groups.setdefault((use, again, model), {
                 "use": use, "again": again, "model": model, "n": 0, "length": 0, "error": 0, "unknown": 0,
                 "written": 0, "seconds": 0.0, **dict.fromkeys(COUNTS),

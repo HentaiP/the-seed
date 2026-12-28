@@ -181,7 +181,7 @@ class Costs:
                     _price(sums, entry, at)
                     rough = rough or entry is not None and entry.rough
                     when = None if entry is None else entry.when(at) or "flat"
-                    model = safe_line(group.get("model") if isinstance(group.get("model"), str) else "")[:120]
+                    model = group["model"] if isinstance(group.get("model"), str) else ""
                     parts.append(((when, use, group.get("again") is True, model, entry is not None), sums))
                 state = _state([sums for _, sums in parts], unfinished)
                 for how, sign in ((outcome, 1), *(((was, -1),) if was is not None else ())):
@@ -237,20 +237,24 @@ class Costs:
         out["turn_cost"], out["turn_low"], out["turn_high"] = (turn.get(k) for k in ("cost", "low", "high"))
         out["per_turn"] = turn["cost"] / whole if whole and turn.get("cost") is not None else None
         out["length_share"] = out["cut"] / out["written"] if out["written"] else None
-        out["unpriced"] = [{"model": m or "?", "tokens": n} for m, n in sorted(unpriced.items())]
+        out["unpriced"] = [{"model": safe_line(m)[:120] or "?", "tokens": n} for m, n in sorted(unpriced.items())]
         for part in PARTS:
             of = every.get(f"{part}_of")
             out[f"{part}_share"] = every[f"{part}_told"] / of if of else None
         return out
 
     @staticmethod
-    def _by(days: list[dict], place: int, lost: int, *, turns: bool = False) -> list[dict]:
+    def _by(days: list[dict], place: int, lost: int, *, turns: bool = False, prices: PriceList | None = None) -> list[dict]:
         """The sums of some days by one part of their key, the dearest first; `turns`: of turns alone, and how many."""
         out: dict = {}
         for day in days:
             for key, sums in day["calls"].items():
                 if not turns or key[0] == "turn":
-                    _add(out.setdefault(key[place], {"id": key[place]}), sums)
+                    ident = key[place]
+                    row = out.setdefault(ident, {"id": ident})
+                    if prices is not None:
+                        row.update(id=safe_line(ident)[:120], priced=ident in prices.entries)
+                    _add(row, sums)
             for key, n in day["ended"].items() if turns else ():
                 if key[0] == "turn":
                     one = out.setdefault(key[place], {"id": key[place]})
@@ -349,7 +353,7 @@ class Costs:
                 "clock": self._now(prices, now, every), "prices": listed,
                 "awaited": self._awaited(prices), **self._today(last, sure, days, unread),
                 "month": month, "days": series, "uses": self._uses(summed, lost),
-                "zones": self._by(summed, 1, lost, turns=True), "models": self._by(summed, 7, lost)}
+                "zones": self._by(summed, 1, lost, turns=True), "models": self._by(summed, 7, lost, prices=prices)}
 
     @staticmethod
     def _awaited(prices: PriceList) -> list[dict]:

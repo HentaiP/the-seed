@@ -195,6 +195,13 @@ class RecordTests(UsageCase):
         self.assertTrue(embedded)
         self.assertEqual({(c["model"], c["again"], c["unknown"]) for c in embedded}, {("embedding-model", False, 0)})
 
+    def test_long_model_names_are_recorded_in_full(self):
+        from theseed.llm import CallUsage
+        name = "m" * 120
+        tally = Tally()
+        tally.calls = [(CallUsage("text", "turn", name + end, 1, "stop", 1000, 100), False) for end in ("", "B")]
+        self.assertEqual([g["model"] for g in tally.line()[0]], [name, name + "B"])
+
     def tally(self, *calls) -> list[dict]:
         """The groups of one tally that `calls` were made through."""
         tally = Tally()
