@@ -625,6 +625,13 @@ systemctl() {
                 self.assertFalse((self.base / "given").exists(), args)
                 self.assertEqual(list(self.run_dir.iterdir()) if self.run_dir.exists() else [], [], args)
 
+    def test_local_model_names_can_include_a_slash(self):
+        for words in (("--map", "vendor/model=vendor/model"), ("--retire", "vendor/model")):
+            with self.subTest(words=words):
+                ran = self.call_words(*words)
+                self.assertEqual(ran.returncode, 0, ran.stderr)
+                self.assertEqual((self.base / "given").read_text("utf-8").splitlines()[-1], "GM_PRICES_ARGS=" + " ".join(words))
+
     def test_the_accepted_arguments_are_the_words_of_the_unit(self):
         ran = self.call_words("--map", "text-model-a=vendor-a/text-model-a-1214", "--from", "2026-12-20",
                               "--retire", "old-model", "--map", "b=v/b")
