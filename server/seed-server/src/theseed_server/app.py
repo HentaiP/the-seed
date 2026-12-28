@@ -427,8 +427,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "seed-server"
     sys_version = ""
-    error_content_type = TEXT
-    error_message_format = "%(code)d %(message)s\n"
 
     @property
     def app(self) -> App:
@@ -478,6 +476,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.reply(500, b"500 internal error: the request could not be answered\n")
         except Exception:                     # noqa: BLE001 - the connection may be gone: it is closed all the same
             pass
+
+    def send_error(self, code, message=None, explain=None) -> None:
+        """What the base class refuses by itself (a method nobody has, a request line or a header too long, a version that is
+        none): one line and the headers of any other answer. Its own words quote the request, and say nothing of `nosniff`."""
+        self.reply(code, f"{code:d} {http.HTTPStatus(code).phrase.lower()}\n".encode("ascii"), head=self.command == "HEAD")
 
     def send_response(self, code, message=None) -> None:
         self.answered = True                   # a final answer was begun: a failure from here on only closes

@@ -679,6 +679,40 @@ class ContinueTests(RawRequests):
         self.assertEqual(answer.count(b"HTTP/1.1 "), 1)
 
 
+class RefusedByTheParserTests(RawRequests):
+    """What the base class refuses by itself is answered as everything else is: the headers every answer has, and nothing of
+    what was sent."""
+
+    def test_it_has_the_headers_of_every_answer_and_quotes_nothing(self):
+        whole = {b"cache-control": b"no-store", b"x-content-type-options": b"nosniff", b"connection": b"close",
+                 b"content-type": b"text/plain; charset=utf-8"}
+        for data, status, said in (
+                (b"<IMG/SRC=X> /health HTTP/1.1\r\nHost: x\r\n\r\n", 501, b"501 not implemented\n"),
+                (b"QUERY /mcp HTTP/1.1\r\nHost: x\r\nContent-Length: 40\r\n\r\nGET /health HTTP/1.1\r\nHost: smuggled\r\n\r\n", 501,
+                 b"501 not implemented\n"),
+                (b"GET /health HTTP/1.1\r\n" + b"".join(b"X-<b>%d: y\r\n" % n if n == 0 else b"X-%d: y\r\n" % n for n in range(1, 150)) + b"\r\n", 431,
+                 b"431 request header fields too large\n"),
+                (b"GET /health HTTP/1.1\r\nX-B: " + b"<b>" * 22000 + b"\r\n\r\n", 431, None),
+                (b"GET /" + b"<b>" * 23000 + b" HTTP/1.1\r\nHost: x\r\n\r\n", 414, None)):
+            with self.subTest(data[:30]):
+                head, _, body = self.exchange(data).partition(b"\r\n\r\n")
+                line, *lines = head.split(b"\r\n")
+                headers = dict((name.lower(), value.strip()) for name, _, value in (one.partition(b":") for one in lines))
+                self.assertTrue(line.startswith(b"HTTP/1.1 %d " % status), line)
+                self.assertEqual({name: headers.get(name) for name in whole}, whole)
+                self.assertEqual(int(headers[b"content-length"]), len(body))
+                self.assertEqual(body.count(b"\n"), 1)
+                if said is not None:
+                    self.assertEqual(body, said)
+                for sent in (b"<", b"IMG", b"QUERY", b"smuggled"):
+                    self.assertNotIn(sent, head + body)
+
+    def test_a_head_request_it_refuses_has_no_body(self):
+        head, _, body = self.exchange(b"HEAD /health HTTP/1.1\r\n" + b"".join(b"X-%d: y\r\n" % n for n in range(150)) + b"\r\n").partition(b"\r\n\r\n")
+        self.assertTrue(head.startswith(b"HTTP/1.1 431 "), head[:80])
+        self.assertEqual(body, b"")
+
+
 class HeaderLineTests(Running):
     """The header block is judged as physical lines while they are read, before the email-style parser takes them: a
     carriage return inside a line, a line that is no header (the first one too, which the parser would read as an
