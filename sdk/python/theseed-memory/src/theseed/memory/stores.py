@@ -121,7 +121,7 @@ from .events import (AUDIENCE_RE, ConsolidationReport, MemoryConflict, MemoryEve
                      RecallQuery, Recalled, Recollection, audience_visible, check_minute, event_id, event_number)
 from .groups import (PLAYER_DIR_RE, PLAYERS_DIR, STAMP_BYTES, WINDOWS_DEVICE_STEMS, WORLD_AUDIENCE, WORLD_GROUP, ZONES_DIR, group_of,
                      in_period, place_parts, split_events, stamped, stand_ins, written_at)
-from .policy import TierPolicy, rule_for
+from .policy import TierPolicy, check_zone_id, rule_for
 from .ranking import bm25, combine, cosine, decay, keyword_scores, query_tokens, split_query, tokens, unigrams, weight
 
 CONFLICT = "a memory file changed while it was being changed here; nothing was written"
@@ -217,15 +217,6 @@ def check_npc_id(npc_id) -> str:
     if npc_id.casefold() == ZONES_DIR:
         raise MemoryRuleError(f"the NPC id {ZONES_DIR!r} names the directory of the zones' memories: give the NPC another id")
     return npc_id
-
-
-def check_zone_id(zone_id) -> str:
-    """`zone_id` when it can name the directory of a zone's memories: the Seed id rule (letters, digits, `_` and `-`),
-    and not a name Windows reserves for a device."""
-    if not isinstance(zone_id, str) or not NAME_RE.fullmatch(zone_id) or zone_id.split(".")[0].upper() in WINDOWS_DEVICE_STEMS:
-        raise MemoryRuleError("a zone's memories are kept under its zone id, which must be letters, digits, _ and - "
-                              "(and not a name Windows keeps for a device)")
-    return zone_id
 
 
 def _is_npc_id(name: str) -> bool:

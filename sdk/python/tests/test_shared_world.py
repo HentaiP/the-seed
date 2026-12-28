@@ -2037,6 +2037,14 @@ class GivenTierTests(SharedCase):
             self.assertEqual(w.memory.policy.tier(NPC), "COMPANION")
             w.close()
 
+    def test_a_host_vendor_needs_a_zone_that_can_name_its_memory_directory(self):
+        zone = self.zones["zone-a"]
+        zone.env["zone_id"] = "aux"
+        zones = {"aux": zone}
+        SharedWorld(zones, memory=InMemoryStore(), npc_tiers={NPC: "COMPANION"}).close()
+        with self.assertRaisesRegex(ValueError, "VENDOR.*aux"):
+            SharedWorld(zones, memory=InMemoryStore(), npc_tiers={NPC: "VENDOR"})
+
     def test_a_host_gives_an_npc_its_tier_at_every_open_and_the_save_keeps_none(self):
         """`npc_tiers`, over the persona's: at `create`, `open`, and for a store without a policy; without it the
         persona's stands, and a memory kept under another tier is neither read nor lost."""

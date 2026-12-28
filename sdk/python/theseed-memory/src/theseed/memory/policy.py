@@ -26,6 +26,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from theseed.core.ids import NAME_RE, WINDOWS_DEVICE_STEMS
+
+from .events import MemoryRuleError
+
 TIERS = ("AMBIENT", "VENDOR", "QUEST_GIVER", "COMPANION", "WORLD_UNIQUE")
 
 
@@ -47,6 +51,15 @@ TIER_RULES = {
     "WORLD_UNIQUE": TierRule(True, True, False, True, 2000, 2400),
 }
 DEFAULT_TIER = "COMPANION"           # a store without a policy
+
+
+def check_zone_id(zone_id) -> str:
+    """`zone_id` when it can name the directory of a zone's memories: the Seed id rule (letters, digits, `_` and `-`),
+    and not a name Windows reserves for a device."""
+    if not isinstance(zone_id, str) or not NAME_RE.fullmatch(zone_id) or zone_id.split(".")[0].upper() in WINDOWS_DEVICE_STEMS:
+        raise MemoryRuleError("a zone's memories are kept under its zone id, which must be letters, digits, _ and - "
+                              "(and not a name Windows keeps for a device)")
+    return zone_id
 
 
 def zone_id_of(zone) -> str | None:
@@ -101,6 +114,12 @@ class TierPolicy:
                     and self._first[npc.id] != where):
                 raise ValueError(f"the memory of {npc.id} ({effective}) belongs to one zone, and it is in "
                                  f"{_named(self._first[npc.id])} and {_named(where)}: give it an id of its own in each")
+            if TIER_RULES[effective].zone_scoped and npc.id in self._given_tiers:
+                owner = self._zones.get(npc.id, where)
+                try:
+                    check_zone_id(owner)
+                except MemoryRuleError as exc:
+                    raise ValueError(f"VENDOR {npc.id} cannot keep memory in zone {owner!r}: {exc}") from exc
             learned.append((npc.id, tier))
         for npc_id, tier in learned:
             if npc_id not in self._given_tiers:
