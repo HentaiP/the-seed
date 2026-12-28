@@ -327,17 +327,17 @@ class Site:
         body = file.read_bytes()
         if file in self.written:
             body = self.written[file](body)
-        if self.three and file.suffix == ".html":
-            text = text_of(body)
-            text = (with_storage(without_import_map(text), f"{self.below}/scene-storage.js") if self.rewrite
-                    else THREE_URL.sub(f"{self.below}/vendor/three/", text))
-            body = text.encode("utf-8")
-        elif self.rewrite and file.suffix in (".js", ".mjs") and WEB not in file.parents:
-            try:
+        try:
+            if self.three and file.suffix == ".html":
+                text = text_of(body)
+                text = (with_storage(without_import_map(text), f"{self.below}/scene-storage.js") if self.rewrite
+                        else THREE_URL.sub(f"{self.below}/vendor/three/", text))
+                body = text.encode("utf-8")
+            elif self.rewrite and file.suffix in (".js", ".mjs") and WEB not in file.parents:
                 body = rewrite_imports(text_of(body), f"{self.below}/vendor/three").encode("utf-8")
-            except Unread as failure:                           # as deploy_files.py refuses it
-                line = body.decode("utf-8", "replace").count("\n", 0, failure.at) + 1
-                raise ValueError(f"line {line}: {failure}") from None
+        except Unread as failure:                               # as deploy_files.py refuses it
+            line = body.decode("utf-8", "replace").count("\n", 0, failure.at) + 1
+            raise ValueError(f"line {line}: {failure}") from None
         return gzip.compress(body, 6, mtime=0) if packed else body
 
 

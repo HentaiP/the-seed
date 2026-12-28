@@ -167,6 +167,7 @@ python3 clients/shell/tools/deploy_files.py check 〈….manifest.json〉 https:
 | 一行以名字結束（`let a`、`break`、`x = a`…）或 `import './a.js'` 沒有分號，下一行以 `/` 開頭：看不出是除號還是正規式 | 補上分號；真的是除法就把 `/` 寫在上一行的最後 |
 | `/assets/x.js`、`three/addons/../…` | 從這個檔案算起的相對路徑；`three/addons/` 後面直接寫檔名 |
 | `fetch('../x.json')`（從頁面算起，不是從程式算起），有哪一頁會因此跑出 `〈版本〉/` | `fetch(new URL('../x.json', import.meta.url))` |
+| 變數裡放一條從這支程式算起的路徑（`const A = '../../x.js'`），而從頁面算會跑出 `〈版本〉/` | `const A = new URL('../../x.js', import.meta.url)` |
 | `import('./a' + b)`、`import(a ? './b.js' : './c.js')`、`import(路徑('b.js'))`：`import()` 裡有字串，又不是單獨一個 | 一個寫完的名字，或一個樣板 `` import(`./a${b}`) `` |
 | `import.source(…)`、`import.defer(…)` | 一般的 `import` |
 | 屬性值裡的 `&#13;`、`&#12;` | 空白 |

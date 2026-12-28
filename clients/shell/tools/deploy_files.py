@@ -527,7 +527,9 @@ def strangers(path: str, body: bytes, files: set[str], without: set[str]) -> lis
             there = [within(base, asked.address) for base in asked.bases]
             if None in there:
                 wrong.append(f"{path}:{line(asked.at)}: {asked.what} {asked.address[:80]!r}, which leads out of the scene's own directory, to files of the site nobody looked at: "
-                             + ("write new URL('…', import.meta.url), or fewer ../" if asked.what == "asks for" else "write it relative to this file, with fewer ../"))
+                             + ("write new URL('…', import.meta.url), or fewer ../" if asked.what == "asks for"
+                                else "it is right from this file, and not from every page: write new URL('…', import.meta.url)" if there[0] is not None      # (`near`: the file itself is the first)
+                                else "write it relative to this file, with fewer ../"))
             elif asked.known is not None and there[0] not in asked.known:
                 wrong.append(f"{path}:{line(asked.at)}: {asked.what} {clean_url(asked.address)[:80]}, which is not in the list (or is left out, and this does not wait for it)")
     except Unread as failure:

@@ -521,10 +521,31 @@ class DeployFiles(unittest.TestCase):
                 code, said, made = self.packed(main_js="const a = 1;\n" + code)
                 self.assertEqual((code, made), (2, {}))
                 self.assertRegex(said, rf"docs/one/main\.js:[2-4]: .*{out}")
+        for code in ("fetch(base + (q ? '/a' : '/b'));", "fetch(base + ((q ? '/a.json' : '/b.json')));", "fetch(`${a}` + ('/a.json'));", "s.src = base + (q ? '/a.js' : '../../../../../../../../b.js');", "fetch(base + (q ? c + ('/a.json') : (d, '/b.json')));"):       # (the end of an address, as in base + '/a')
+            with self.subTest(code):
+                status, said, _ = self.packed(main_js=code)
+                self.assertEqual(status, 0, said)
+        for code in ("fetch(((q ? '/a' : '/b')) + base);", "fetch(base + f('/a.json'), (q ? '/b.json' : c));", "fetch((q ? '/a' : b + ('/c')));", "s.src = (q ? '/a.js' : b);", "f(a + b, ('/a.js'));", "s.src = a + [q ? '/a.js' : b][0];"):
+            with self.subTest(code):
+                self.refused("main.js:1", out, main_js=code)
         for code in ("fetch(f('/a'), '/b');", "fetch(a + '/x.json');", "new URL('../../../a.bin', base);", "fetch(table['/a']);", "s.src = '../../docs/one/main.js';"):
             with self.subTest(code):
                 code, said, _ = self.packed(main_js=code)
                 self.assertEqual(code, 0, said)
+
+    def test_a_path_that_is_right_from_its_program_and_wrong_from_a_page_says_what_to_write(self):
+        (self.dir / "docs/one/src").mkdir()
+        self.list.write_text(self.list.read_text(encoding="utf-8") + "docs/one/src/load.js\n", encoding="utf-8")
+        load, name = self.dir / "docs/one/src/load.js", "../../../vendor/three/build/three.module.js"
+        load.write_text(f"const LIB = '{name}';\nimport(LIB);", encoding="utf-8")
+        code, said, made = self.packed()
+        self.assertEqual((code, made), (2, {}))
+        self.assertRegex(said, r"docs/one/src/load\.js:1: has the path .*: it is right from this file, and not from every page: write new URL\('…', import\.meta\.url\)")
+        self.assertNotIn("fewer ../", said)
+        load.write_text(f"const LIB = new URL('{name}', import.meta.url);\nimport(LIB);", encoding="utf-8")       # as it says
+        self.assertEqual(self.packed()[0], 0)
+        load.write_text(f"const LIB = '../{name}';", encoding="utf-8")                    # (wrong from the file as well)
+        self.assertRegex(self.packed()[1], r"load\.js:1: has the path .*: write it relative to this file, with fewer \.\./")
 
     def test_where_a_line_ends_a_slash_may_begin_a_regular_expression(self):
         """`let a`, a line end and /'/ is a regular expression: whoever divides there reads the import behind it as a string."""

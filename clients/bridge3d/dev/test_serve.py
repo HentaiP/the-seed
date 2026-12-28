@@ -180,21 +180,21 @@ class ServeTests(unittest.TestCase):
         for port, line, status in ((self.scenes, "POST /s/docs/scene/ HTTP/1.1", b"413"), (self.port, "POST /play/v1/turns HTTP/1.1", b"403")):
             host = "localhost" if port == self.scenes else "127.0.0.1"
             origin = "http://elsewhere.test" if port == self.port else f"http://localhost:{port}"
-            server, left = self.there if port == self.scenes else self.here, []
+            server, left, closed = self.there if port == self.scenes else self.here, [], threading.Event()
 
-            def close(request, real=type(server).close_request):
+            def close(request, server=server, left=left, closed=closed, real=type(server).close_request):
                 request.setblocking(False)
                 try:
                     left.append(request.recv(1, socket.MSG_PEEK))
                 except BlockingIOError:
                     left.append(b"")
                 real(server, request)
+                closed.set()
 
             server.close_request = close
             answer = self.raw(line, f"Host: {host}:{port}", f"Origin: {origin}", f"Content-Length: {len(body)}", port=port, body=body)
             self.assertEqual(answer.split()[1], status)
-            server.shutdown()                                   # (and waits for its threads, that one too)
-            server.server_close()
+            self.assertTrue(closed.wait(30))                    # (the answer is here before the thread that gave it is done)
             self.assertEqual(left, [b""])
 
     def test_a_mark_at_the_beginning_and_two_import_maps(self):
@@ -205,7 +205,13 @@ class ServeTests(unittest.TestCase):
         (self.docs / "scene" / "marked.js").write_bytes(b"\xef\xbb\xbfimport 'three';")
         self.assertEqual(self.call("GET", "/docs/scene/marked.js", port=self.scenes)[2], b"import '/s/vendor/three/build/three.module.js';")
         (self.docs / "scene" / "odd.js").write_bytes(b"a;\n\xff")
-        self.assertEqual(self.call("GET", "/docs/scene/odd.js", port=self.scenes)[2][:26], b"odd.js: line 2: not utf-8 ")
+        (self.docs / "scene" / "odd.html").write_bytes(PAGE.encode() + "\n廣場".encode("big5"))
+        for options in ({"rewrite": True}, {}):                 # (a page is looked into for either: its import map goes, or leads to our three)
+            self.start(three=self.three, **options)
+            for name in ("odd.html", "odd.js") if options else ("odd.html",):
+                with self.subTest(name, **options):
+                    status, _, body = self.call("GET", f"/docs/scene/{name}", port=self.scenes)
+                    self.assertEqual((status, body.startswith(f"{name}: line 2: not utf-8 ".encode())), (500, True), body)
 
     def test_of_a_file_that_changes_only_the_last_is_kept(self):
         """The site runs as long as somebody works on a scene, and each time it is saved it is another file."""

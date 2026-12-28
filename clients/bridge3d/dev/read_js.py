@@ -183,12 +183,16 @@ def called(tokens: list[Token], get, strings: list[Said]) -> None:
     """`import('…')`, `fetch('…', …)`, `fetch?.(('…'))`, `new URL(a ? '…' : '…', import.meta.url)`: the strings that may be the first argument. Of an
     import() it is every string anywhere in it: a name that is put together or chosen there is one nobody can follow."""
     open_: list[Call | None] = []                # of each bracket: the call whose first argument this is, or is a part of (in brackets of its own)
+    behind: list[bool] = []                      # of each bracket: what it holds comes behind a +, so it is the end of something
     imports: list[Call] = []                     # the import() calls whose first argument this is in, however deep
     for i, token in enumerate(tokens):
         call = open_[-1] if open_ else None
         if token.kind == "string":
+            if behind[-1:] == [True]:
+                strings[token.said] = strings[token.said]._replace(first=False)
             if token.text[0] == "}":
                 open_.pop()
+                behind.pop()
                 call = open_[-1] if open_ else None
             elif imports:
                 alone, close = whole_argument(imports[-1], i, tokens, get) if call is imports[-1] else (False, 0)
@@ -198,6 +202,7 @@ def called(tokens: list[Token], get, strings: list[Said]) -> None:
                 strings[token.said] = strings[token.said]._replace(how=f"{call.token.text}(", begin=call.token.at)
             if token.text.endswith("${") and token.text[0] in "`}":
                 open_.append(None)
+                behind.append(False)
         elif token.kind != "mark":
             continue
         elif token.text in "([{":
@@ -205,12 +210,15 @@ def called(tokens: list[Token], get, strings: list[Said]) -> None:
             of = tokens[i - 2] if before and before.text == "?." and i > 1 else before
             if token.text == "(" and of and of.kind == "word" and (of.text in JS_CALLS or (of.text == "import" and of.name)):
                 open_.append(Call(of, len(open_)))
+                behind.append(False)
                 if of.text == "import":
                     imports.append(open_[-1])
             else:                                # (brackets that only hold together what is in them, or a call, a member, a list)
                 holds = token.text == "(" and before and (before.kind == "mark" and before.text not in (")", "]", "}", "?.") or before.name and before.text in JS_BEFORE)
-                open_.append(call if holds else None)
+                behind.append(bool(holds) and (before.text == "+" or behind[-1:] == [True]))
+                open_.append(call if holds and not behind[-1] else None)
         elif token.text in ")]}":
+            behind.pop()
             if open_.pop() and call.opened == len(open_) and imports[-1:] == [call]:
                 imports.pop()
         elif token.text == "," and call and call.first and call.opened == len(open_) - 1:
