@@ -47,6 +47,17 @@ MODULE = ("from", "import", "import(")
 JS_BEFORE = set("return typeof case do else in instanceof new delete void throw default extends".split())
 
 
+#: the operators, the longest first: here each mark is a token of its own, and `a ||= b` is not `a = b`
+JS_OPERATOR = re.compile(r">>>=|===|!==|\*\*=|<<=|>>=|>>>|&&=|\|\|=|\?\?=|=>|==|!=|<=|>=|&&|\|\||\?\?|\+\+|--|[-+*/%&|^]=|<<|>>|\*\*|[-+*/%&|^!~?<>=]")
+#: What a string (or what brackets hold) in the first argument of a call is to that argument, by what stands before it. It may be it, or the
+#: beginning of it; it is behind something; the argument is made of it, and is no address: a number, true or false, a function, nothing.
+#: Whatever is on none of these lists is refused: a tag before a template, yield, …
+MAY_BE = {"(", "[", ",", "?", ":", "??", "||", "&&", "=", "??=", "||=", "&&=", "await"}
+BEHIND = {"+", "+="}
+IS_NOT = {"==", "===", "!=", "!==", "<", ">", "<=", ">=", "in", "instanceof", "!", "~", "typeof", "void", "delete", "=>", "-", "*", "/", "%", "**", "&", "|", "^", "<<", ">>", ">>>",
+          "-=", "*=", "/=", "%=", "**=", "&=", "|=", "^=", "<<=", ">>=", ">>>="}
+
+
 class Said(NamedTuple):
     """A string of a program (a template, up to what is put into it)."""
     at: int
@@ -133,7 +144,7 @@ def pieces(code: str) -> tuple[str, list[Token], list[Said]]:
             if any(int(m[3], 16) > 0x10FFFF for m in JS_ESCAPE.finditer(inner) if m[3]):
                 raise Unread(at, f"{text[:30]!r}: no character has such a number")
             value = JS_ESCAPE.sub(lambda m: chr(int(m[1] or m[2] or m[3], 16)) if m[1] or m[2] or m[3] else chr(int(m[4], 8)) if m[4] else JS_MEANS.get(m[5], m[5]), inner)
-            said.append(Said(at, piece.end(), value, value == inner, char in "\"'" or (char == "`" and piece[2] == "`"), char != "}" and not (before and before.text == "+")))
+            said.append(Said(at, piece.end(), value, value == inner, char in "\"'" or (char == "`" and piece[2] == "`"), char != "}"))
             if char in "`}" and piece[2] == "${":
                 open_.append("${")
         elif kind == "mark" and text in "([{":
@@ -151,6 +162,32 @@ def pieces(code: str) -> tuple[str, list[Token], list[Said]]:
     if open_:
         raise Unread(len(code), f"a {open_[-1]} that is not closed")
     return "".join(out), tokens, said
+
+
+def operator(tokens: list[Token], i: int) -> str:
+    """What stands before token `i`: an operator, a bracket or another mark, or a word of the language; "" when it is a value, or a name."""
+    last = tokens[i - 1] if i else None
+    if not last or last.kind == "string" and last.text.endswith("${") and last.text[0] in "`}":
+        return "("
+    if last.kind == "word":
+        return last.text if last.name and last.text in JS_BEFORE | {"await", "yield"} else ""
+    if last.kind != "mark" or last.text in (")", "]", "}"):
+        return ""
+    begin = i
+    while begin and tokens[begin - 1].kind == "mark" and JS_OPERATOR.fullmatch(tokens[begin - 1].text) and (begin == i or tokens[begin - 1].end == tokens[begin].at):
+        begin -= 1
+    return JS_OPERATOR.findall("".join(token.text for token in tokens[begin:i]))[-1] if begin < i else last.text
+
+
+def closed_by(tokens: list[Token]) -> dict[int, int]:
+    """Which bracket closes which, by their places."""
+    ends, open_ = {}, []
+    for i, token in enumerate(tokens):
+        if token.kind == "mark" and token.text in ("(", "[", "{"):
+            open_.append(i)
+        elif token.kind == "mark" and token.text in (")", "]", "}"):
+            ends[open_.pop()] = i
+    return ends
 
 
 def asked_by(tokens: list[Token], strings: list[Said]) -> None:
@@ -179,49 +216,60 @@ class Call:
         self.token, self.opened, self.first, self.said = token, opened, True, []          # `said`: which strings its first argument may be
 
 
+class Bracket(NamedTuple):
+    call: Call | None = None                     # whose first argument what is in it may be
+    behind: bool = False                         # what is in it comes behind something: `a + (b ? '…' : '…')`
+    unsure: str = ""                             # what is before it, when nobody can say what becomes of it
+    values: bool = False                         # of an object: what may be it is behind a `:`
+    picked: bool = False                         # something is taken out of what it holds: `(a || { b: '…' }).b`
+
+
 def called(tokens: list[Token], get, strings: list[Said]) -> None:
     """`import('…')`, `fetch('…', …)`, `fetch?.(('…'))`, `new URL(a ? '…' : '…', import.meta.url)`: the strings that may be the first argument. Of an
     import() it is every string anywhere in it: a name that is put together or chosen there is one nobody can follow."""
-    open_: list[Call | None] = []                # of each bracket: the call whose first argument this is, or is a part of (in brackets of its own)
-    behind: list[bool] = []                      # of each bracket: what it holds comes behind a +, so it is the end of something
+    open_: list[Bracket] = []
     imports: list[Call] = []                     # the import() calls whose first argument this is in, however deep
+    ends = closed_by(tokens)
     for i, token in enumerate(tokens):
-        call = open_[-1] if open_ else None
+        within = open_[-1] if open_ else Bracket()
         if token.kind == "string":
-            if behind[-1:] == [True]:
-                strings[token.said] = strings[token.said]._replace(first=False)
-            if token.text[0] == "}":
+            if token.text[0] == "}":             # (a further part of a template)
                 open_.pop()
-                behind.pop()
-                call = open_[-1] if open_ else None
-            elif imports:
-                alone, close = whole_argument(imports[-1], i, tokens, get) if call is imports[-1] else (False, 0)
-                strings[token.said] = strings[token.said]._replace(how="import(", alone=alone, begin=imports[-1].token.at, close=close)
-            elif call and call.first and tokens[i - 1].text in ("(", "?", ":", "|", "&", ","):
-                call.said.append(token.said)
-                strings[token.said] = strings[token.said]._replace(how=f"{call.token.text}(", begin=call.token.at)
+            else:
+                here = put(within, operator(tokens, i))
+                if here.behind:
+                    strings[token.said] = strings[token.said]._replace(first=False)
+                if imports:
+                    alone, close = whole_argument(imports[-1], i, tokens, get) if within.call is imports[-1] else (False, 0)
+                    strings[token.said] = strings[token.said]._replace(how="import(", alone=alone, begin=imports[-1].token.at, close=close)
+                elif here.call and here.unsure:
+                    raise Unread(token.at, f"{here.unsure} in the first argument of {here.call.token.text}(): nobody can say what becomes of the string; write the address itself there")
+                elif here.call:
+                    here.call.said.append(token.said)
+                    strings[token.said] = strings[token.said]._replace(how=f"{here.call.token.text}(", begin=here.call.token.at)
             if token.text.endswith("${") and token.text[0] in "`}":
-                open_.append(None)
-                behind.append(False)
+                open_.append(Bracket())
         elif token.kind != "mark":
             continue
         elif token.text in "([{":
             before = tokens[i - 1] if i else None
             of = tokens[i - 2] if before and before.text == "?." and i > 1 else before
             if token.text == "(" and of and of.kind == "word" and (of.text in JS_CALLS or (of.text == "import" and of.name)):
-                open_.append(Call(of, len(open_)))
-                behind.append(False)
+                open_.append(Bracket(Call(of, len(open_))))
                 if of.text == "import":
-                    imports.append(open_[-1])
-            else:                                # (brackets that only hold together what is in them, or a call, a member, a list)
-                holds = token.text == "(" and before and (before.kind == "mark" and before.text not in (")", "]", "}", "?.") or before.name and before.text in JS_BEFORE)
-                behind.append(bool(holds) and (before.text == "+" or behind[-1:] == [True]))
-                open_.append(call if holds and not behind[-1] else None)
+                    imports.append(open_[-1].call)
+                continue
+            is_, picked = operator(tokens, i), within.picked or get(ends[i] + 1).text in ("[", ".", "?.")
+            if not is_ or is_ == "?." or token.text == "{" and not picked:       # (a call, a member, a block; an object is no address, but one of its values may be)
+                open_.append(Bracket())
+            else:
+                open_.append(put(within, is_)._replace(values=token.text == "{", picked=picked))
         elif token.text in ")]}":
-            behind.pop()
-            if open_.pop() and call.opened == len(open_) and imports[-1:] == [call]:
+            call = open_.pop().call
+            if call and call.opened == len(open_) and imports[-1:] == [call]:
                 imports.pop()
-        elif token.text == "," and call and call.first and call.opened == len(open_) - 1:
+        elif token.text == "," and within.call and within.call.first and within.call.opened == len(open_) - 1:
+            call = within.call
             call.first = False
             if imports[-1:] == [call]:
                 imports.pop()
@@ -231,6 +279,16 @@ def called(tokens: list[Token], get, strings: list[Said]) -> None:
             if [get(k).text for k in range(j, j + 5)] == ["import", ".", "meta", ".", "url"] and get(j + 5).text in (",", ")"):
                 for said in call.said:
                     strings[said] = strings[said]._replace(here=True)
+
+
+def put(within: Bracket, is_: str) -> Bracket:
+    """What comes behind `is_` in these brackets: what it is to the first argument."""
+    call = within.call if within.call and within.call.first else None
+    if is_ in BEHIND or (within.behind and is_ in MAY_BE):
+        return Bracket(behind=True)
+    if is_ in IS_NOT or (within.values and is_ in ("{", ",")):       # (the names in an object)
+        return Bracket()
+    return Bracket(call, unsure=within.unsure if is_ in MAY_BE else is_ or "a tag")
 
 
 def whole_argument(call: Call, i: int, tokens: list[Token], get) -> tuple[bool, int]:

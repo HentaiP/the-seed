@@ -170,6 +170,7 @@ python3 clients/shell/tools/deploy_files.py check 〈….manifest.json〉 https:
 | 變數裡放一條從這支程式算起的路徑（`const A = '../../x.js'`），而從頁面算會跑出 `〈版本〉/` | `const A = new URL('../../x.js', import.meta.url)` |
 | `import('./a' + b)`、`import(a ? './b.js' : './c.js')`、`import(路徑('b.js'))`：`import()` 裡有字串，又不是單獨一個 | 一個寫完的名字，或一個樣板 `` import(`./a${b}`) `` |
 | `import.source(…)`、`import.defer(…)` | 一般的 `import` |
+| `fetch`、`new URL` 這類呼叫的第一個引數裡，字串前面是標記樣板的標記（`` raw`/x` ``）、`yield` 或展開的 `...` | 直接寫網址 |
 | `<base>` | 不收，路徑一律從這一頁算起 |
 | 屬性值裡的 `&#13;`、`&#12;` | 空白 |
 | 不是 JSON 的 `.json`、不是第 2 版或長度不符的 `.glb` | 重新匯出 |

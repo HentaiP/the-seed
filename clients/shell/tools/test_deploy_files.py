@@ -521,17 +521,38 @@ class DeployFiles(unittest.TestCase):
                 code, said, made = self.packed(main_js="const a = 1;\n" + code)
                 self.assertEqual((code, made), (2, {}))
                 self.assertRegex(said, rf"docs/one/main\.js:[2-4]: .*{out}")
-        for code in ("fetch(base + (q ? '/a' : '/b'));", "fetch(base + ((q ? '/a.json' : '/b.json')));", "fetch(`${a}` + ('/a.json'));", "s.src = base + (q ? '/a.js' : '../../../../../../../../b.js');", "fetch(base + (q ? c + ('/a.json') : (d, '/b.json')));"):       # (the end of an address, as in base + '/a')
+        for code in ("fetch(base + (q ? '/a' : '/b'));", "fetch(base + ((q ? '/a.json' : '/b.json')));", "fetch(`${a}` + ('/a.json'));", "s.src = base + (q ? '/a.js' : '../../../../../../../../b.js');", "fetch(base + (q ? c + ('/a.json') : (d, '/b.json')));", "s.src = a + [q ? '/a.js' : b][0];"):       # (the end of an address, as in base + '/a')
             with self.subTest(code):
                 status, said, _ = self.packed(main_js=code)
                 self.assertEqual(status, 0, said)
-        for code in ("fetch(((q ? '/a' : '/b')) + base);", "fetch(base + f('/a.json'), (q ? '/b.json' : c));", "fetch((q ? '/a' : b + ('/c')));", "s.src = (q ? '/a.js' : b);", "f(a + b, ('/a.js'));", "s.src = a + [q ? '/a.js' : b][0];"):
+        for code in ("fetch(((q ? '/a' : '/b')) + base);", "fetch(base + f('/a.json'), (q ? '/b.json' : c));", "fetch((q ? '/a' : b + ('/c')));", "s.src = (q ? '/a.js' : b);", "f(a + b, ('/a.js'));"):
             with self.subTest(code):
                 self.refused("main.js:1", out, main_js=code)
         for code in ("fetch(f('/a'), '/b');", "fetch(a + '/x.json');", "new URL('../../../a.bin', base);", "fetch(table['/a']);", "s.src = '../../docs/one/main.js';"):
             with self.subTest(code):
                 code, said, _ = self.packed(main_js=code)
                 self.assertEqual(code, 0, said)
+
+    def test_whatever_may_become_the_first_argument_is_looked_at(self):
+        out, away = "leads out of the scene's own directory", "a file of another site"
+        asks = ("fetch({});", "fetch?.({});", "new Request({});", "navigator.sendBeacon({}, b);")
+        for put in ("a = {}", "a ||= {}", "a &&= {}", "a ??= {}", "a.b = {}", "a[0]={}", "a = b = {}", "await {}", "await await {}", "(await ({}))", "a = (b, {})", "a = c ? b : {}", "a??={}", "a || {}", "a && {}", "a ?? {}", "a??{}", "a?{}:b", "c?b:(d=({}))", "[{}]", "['b', {}][i]", "[a = {}]", "{{ b: {} }}[k]", "{{ 'b': c ? d : {} }}.b", "({{ b: {} }}).b", "(a || {{ b: {{ c: {} }} }})?.[k].c", "[{{ b: {} }}][0].b",
+                    "a = /* += */ {}", "a // !\n = {}", "!a || {}", "-a || await {}"):
+            for ask in asks if put in ("a = {}", "await {}") else asks[:1]:
+                for address, why in (("'/other-repo/secret'", out), ("'https://evil.example/x'", away), ("`/other-repo/${b}`", out)):
+                    code = ask.format(put.format(address))
+                    with self.subTest(code):
+                        self.assertRegex(" ".join(d.troubles("docs/one/main.js", code.encode()) or d.strangers("docs/one/main.js", code.encode(), {"docs/one/main.js", "docs/one/index.html"}, set())), why)
+        self.refused("main.js:1", out, main_js="new URL(a = '../../../x', import.meta.url);")
+        self.refused("main.js:1", out, main_js="fetch(await '/other-repo/secret');")
+        for code in ("fetch(raw`/a`);", "fetch(String.raw`/a`);", "fetch(a || b()`/a`);", "function* g() { fetch(yield '/a'); }", "function* g() { fetch(b, yield, '/a'); fetch((yield ('/a'))); }", "fetch(...'/a');", "fetch([...'/a']);", "fetch(...(c ? '/a' : b));"):       # (what becomes of it there, nobody can say)
+            with self.subTest(code):
+                self.refused("main.js:1", "what becomes of the string", main_js=code)
+        for code in ("fetch(a += '/b');", "fetch(a += (c ? '/b.json' : '/d.json'));", "fetch(a + '/b');", "s.src += '/b.js';", "s.src += (c ? '/b.js' : '/d.js');", "fetch(a === '/b' ? c : d);", "fetch(a == '/b' || c);", "fetch(a !== ('/b') && c);", "fetch(a <= '/b' || c);", "fetch('b' in a ? c : d);", "fetch(!'/b' || c);", "fetch(a=!'/b');", "fetch(a - - '/b' || c);", "fetch(typeof '/b');", "fetch(void ('/b') || c);", "fetch(() => '/b');", "fetch(a => ('/b'));",
+                     "fetch(a['/b']);", "fetch(a[c ? '/b' : '/d']);", "fetch(f('/b'));", "fetch(f?.('/b'));", "fetch(a?.['/b']);", "fetch({ a: '/b' });", "fetch(({ a: '/b' }));", "fetch({ a: '/b' }, c.d);", "fetch({ '/b': a }['/b']);", "fetch({ ['/b']: a }.c);", "fetch({ a() { return '/b'; } }.a());", "fetch(a, b = '/c');", "fetch(raw(`/a`));", "f(raw`/a`);", "fetch(a, ...['/b']);", "a.await('/b'); fetch(a.await);", "fetch(a - '/b' || c);", "fetch(a >>>= '/b');", "fetch((a = b) + '/c');"):
+            with self.subTest(code):
+                status, said, _ = self.packed(main_js=code)
+                self.assertEqual(status, 0, said)
 
     def test_a_base_is_no_element_of_our_pages(self):
         for html in ('<base href="./">', "<base target=_top>", "<BASE HREF='/'>"):
@@ -623,7 +644,8 @@ cases = {
     "comments before a rule": lambda n: css('/* c */ a[type="x"]{}' + "/**/ " * n), "comments": lambda n: css("/**/" * n + 'a[b="c"]{}'), "url( and spaces": lambda n: css("url(" + " " * 8 * n), "url( and spaces, a name": lambda n: css("a:url(" + " " * 8 * n + "a"),
     "a string of a style": lambda n: css('a{b:"' + "\\a" * n + '"}'), "brackets of a style": lambda n: css("(" * n), "many wrong lines": lambda n: css("a{b:url(//a.b/c)}\n" * (n // 4)), "blocks": lambda n: css("a{" * n + '--a:"/x"'),
     "new a.a.a": lambda n: js("new " + "a . " * n), "many workers": lambda n: js("new Worker('a');\n" * (n // 4)), "import( in import(": lambda n: js("import(" * (n // 4) + "'a'" + ")" * (n // 4)), "import((((": lambda n: js("import(" + "(" * n + "'a'" + ")" * n + ");"),
-    "fetch( in fetch(": lambda n: js("fetch(" * (n // 4) + "'/a'" + ")" * (n // 4)), "templates in templates": lambda n: js("`${" * (n // 4) + "a" + "}`" * (n // 4)), "import() of templates": lambda n: js("import(`" + "${a}" * (n // 4) + "`);" ), "escapes": lambda n: js("a = '" + "\\u{0" * n + "'"),
+    "fetch( in fetch(": lambda n: js("fetch(" * (n // 4) + "'/a'" + ")" * (n // 4)), "!!!": lambda n: js("fetch(" + "!" * n + "'/a');"), "a = a =": lambda n: js("fetch(" + "a = " * n + "'/a');"), "objects in objects": lambda n: js("fetch(" + "{a:" * (n // 4) + "'/a'" + "}.a" * (n // 4) + ");"), "strings in a list": lambda n: js("fetch([" + "'/a'," * (n // 4) + "][0]);"),
+    "templates in templates": lambda n: js("`${" * (n // 4) + "a" + "}`" * (n // 4)), "import() of templates": lambda n: js("import(`" + "${a}" * (n // 4) + "`);" ), "escapes": lambda n: js("a = '" + "\\u{0" * n + "'"),
     "a class of a regular expression": lambda n: js("a = /" + "[" * n), ".js?.js?": lambda n: js("a = '/a" + ".js?" * n + " x';"), "comments before a /": lambda n: js("a " + "/* */ " * n + "/ 2"), "many imports": lambda n: js("import 'three';\n" * (n // 4)), "a++": lambda n: js("a\n++\n" * n),
     "$$$": lambda n: js("x = `" + "$" * n + "`"), "many new URL": lambda n: js("new URL(`a${b}`, c);" * (n // 4)), "names of an import": lambda n: js("import {" + "a," * n + "} from './a.js'"), "many ../": lambda n: js("a = '" + "../" * n + "a.js'"),
     "commas of a srcset": lambda n: html('<img srcset="' + "," * 8 * n + '">'), "brackets of a srcset": lambda n: html('<img srcset="' + "a 1x (" * n + '">'), "attributes": lambda n: html("<a" + " a" * n), "spaces of a tag": lambda n: html("<a a" + " " * n), "values": lambda n: html("<a" + ' a="b"' * n + "<"),
