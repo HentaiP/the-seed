@@ -153,10 +153,23 @@ class StepCase(ReleaseCase):
         self.assertEqual(self.service.players, self.play_file("players.json")["players"])
         return {pid: rec["unfinished"] for pid, rec in self.service.players.items() if rec.get("unfinished")}
 
+    def files(self) -> dict[Path, bytes]:
+        """What each file of <data> holds. A lock file (`*.lock`) holds nothing, and its size says so: on Windows nobody else reads
+        one that is held. Any other that cannot be read is an error."""
+        held = {}
+        for path in self.data.rglob("*"):
+            if path.is_file():
+                if path.name.endswith(".lock"):
+                    self.assertEqual(path.stat().st_size, 0, f"{path} is a lock file, and something is written in it")
+                    held[path] = b""
+                else:
+                    held[path] = path.read_bytes()
+        return held
+
     def holding(self, word: str) -> list[str]:
         """The files of <data> that hold a word (written plainly or as JSON escapes it)."""
         words = (word.encode("utf-8"), json.dumps(word)[1:-1].encode("ascii"))
-        return sorted(str(p.relative_to(self.data)) for p in self.data.rglob("*") if p.is_file() and any(w in p.read_bytes() for w in words))
+        return sorted(str(p.relative_to(self.data)) for p, held in self.files().items() if any(w in held for w in words))
 
     def in_the_log(self, pid: str) -> list[str]:
         lines = self.erasures()
@@ -799,10 +812,10 @@ class ToldTests(StepCase):
         self.assertEqual((one["operation"], one["begun"]), (self.unfinished()[self.a.player_id]["delete"]["id"], play_module.rfc3339(self.clock[0])))
         with mock.patch.object(self.service.world, "forget_player_memory", side_effect=OSError(28, "full")):
             self.stopper()
-        before = {p: p.read_bytes() for p in self.data.rglob("*") if p.is_file()}
+        before = self.files()
         code, out, err = self.admin("unfinished")          # nobody serves the data: it is read, and nothing of it is changed
         self.assertEqual((code, json.loads(out)["unfinished"]), (4, [one]), err)
-        self.assertEqual({p: p.read_bytes() for p in self.data.rglob("*") if p.is_file()}, before)
+        self.assertEqual(self.files(), before)
         (self.data / "play" / "players.json").write_text("{", "utf-8")
         code, out, err = self.admin("unfinished")
         self.assertEqual((code, out), (1, ""))
