@@ -19,6 +19,7 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -583,6 +584,49 @@ class PackChangeTests(PlayCase):
 
 
 class StreamReviewTests(PlayCase):
+    def test_stream_session_ends_on_logout_but_membership_loss_allows_the_turn_to_finish(self):
+        self.start()
+        a = self.player("1001", "阿石")
+        service = self.service
+        key, = service.sessions
+        turn = self.play_turn(a, "#look 看看")
+        def read():
+            return service.wait_stream(a.player_id, key, "turn", turn["id"], 0, 0)
+        events, done = read()
+        self.assertTrue(done)
+        self.assertEqual(events[-1]["event"], "committed")
+        self.discord.members["1001"] = None
+        self.clock[0] += 21600
+        service.recheck_members()
+        self.assertEqual(service.sessions[key]["revoked"], "not_member")
+        self.assertEqual(read(), (events, True))
+        service.logout(key)
+        self.assertEqual(read(), ([], True))
+
+    def test_expiry_in_credentials_wakes_streams(self):
+        self.start()
+        a = self.login("1001")
+        service = self.service
+        key, = service.sessions
+        self.clock[0] += service.cfg.session_idle_seconds
+        with mock.patch.object(service.lock, "notify_all", wraps=service.lock.notify_all) as wake:
+            with self.assertRaises(play_module.PlayError):
+                service.authenticate([a.cookie], "127.0.0.1")
+            self.assertNotIn(key, service.sessions)
+            wake.assert_called_once_with()
+
+    def test_an_unrelated_notification_neither_sends_a_ping_nor_postpones_it(self):
+        self.start()
+        a = self.player("1001", "阿石")
+        service = self.service
+        key, = service.sessions
+        service.message_index["m"] = (a.player_id, {"status": "pending"})
+        with mock.patch.object(play_module, "time") as clock, mock.patch.object(service.lock, "wait") as wait:
+            clock.monotonic.side_effect = [100, 100, 104, 115]
+            wait.side_effect = [True, False]       # another player's change, then the timeout
+            self.assertEqual(service.wait_stream(a.player_id, key, "message", "m", 0, 15), ([], False))
+            self.assertEqual(wait.call_args_list, [mock.call(15), mock.call(11)])
+
     def test_a_restart_void_reaches_a_stream_resumed_with_its_last_id(self):
         """A queued turn's stream, cut; the server restarts and voids the turn: the stream resumed with its last id
         gets the voided event (its id is above every id sent before, restart or not)."""

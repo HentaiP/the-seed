@@ -2519,6 +2519,7 @@ class PlayService:
                 found = self._session_of(key, now)
                 if found is None and key in self.sessions:
                     del self.sessions[key]
+                    self.lock.notify_all()
                     self._note_sessions()
                 failed = found is None or self.players.get(found["player_id"]) is None
             if failed:
@@ -4751,12 +4752,19 @@ class PlayService:
             if found is None or found[0] != pid:
                 return [], True
             return [e for e in self._message_events(found[1]) if e["id"] > sent], found[1]["status"] != "pending"
+        until = time.monotonic() + max(0.0, timeout)
         with self.lock:
-            fresh, done = look()
-            if not fresh and not done and not self.closing and self.session_live(session_key):
-                self.lock.wait(timeout)
+            while True:
+                if not self.session_live(session_key):
+                    return [], True
                 fresh, done = look()
-            return fresh, done or self.closing or not self.session_live(session_key)
+                ended = done or self.closing
+                if fresh or ended:
+                    return fresh, ended
+                left = until - time.monotonic()
+                if left <= 0:
+                    return [], False
+                self.lock.wait(left)        # another player's change wakes this stream too
 
     # ------------------------------------------------------------------ support (RFC-0004 §2.11)
 
