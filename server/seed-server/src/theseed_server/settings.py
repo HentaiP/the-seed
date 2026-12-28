@@ -27,6 +27,7 @@ from theseed.core.numeric import finite_number
 from theseed.core.text import json_nesting_exceeds
 
 from .play_names import plain_text
+from .play_outside import has_file_name
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
@@ -248,7 +249,7 @@ class PlaySettings:
             raise ValueError(f"play.consent.version must be from 1 to {CONSENT_VERSION_MAX}")
         log = self.erasure_log
         if log is not None and (not isinstance(log, str) or not log.strip() or "\x00" in log
-                                or not Path(log).is_absolute()):
+                                or not Path(log).is_absolute() or not has_file_name(log)):
             raise ValueError("play.erasure_log is an absolute path of a file outside <data> and its backups")
         if self.world_clock_minutes < 0:
             raise ValueError("play.world_clock_minutes must not be negative")

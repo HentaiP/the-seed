@@ -82,6 +82,11 @@ def way_in(place: str, *, judged: bool = True, whole: bool = False) -> tuple[int
             os.close(fd)
 
 
+def has_file_name(log: str) -> bool:
+    """Check the raw path before pathlib drops a trailing separator or dot, accepting either separator."""
+    return os.path.basename(log.replace("\\", "/")) not in ("", ".", "..")
+
+
 def looked_at(log: str, said: str) -> bool:
     """Whether what a run script says it looked at on the host (`SEED_ERASURE_CHECKED`: a directory, by its path in here) is the
     directory the log is in: that path itself, with no link on the way. Of any other, one below it too, it says nothing."""
@@ -94,6 +99,8 @@ class Outside:
     whether who else may change them is asked (OthersMayChange, `way_in`)."""
 
     def __init__(self, log: str, *, judged: bool):
+        if not has_file_name(log):
+            raise OSError(errno.EINVAL, "play.erasure_log needs a file name")
         self.log, self.judged, self.closed = log, judged, False
         self.place, self.name = os.path.split(log)
         self.fd: int | None = None

@@ -1056,6 +1056,16 @@ class GenerationTests(SecurityCase):
         self.outside.mkdir()
         self.play_overrides = {"erasure_log": str(self.outside / "erasures.jsonl")}
 
+    def test_the_erasure_log_needs_a_file_name(self):
+        PlaySettings(erasure_log=str(self.outside / "erasure.log")).check()
+        for log in (self.outside.anchor, *(str(self.outside) + end for end in ("/", "\\", "/.", "/..", "\\.", "\\.."))):
+            with self.subTest(log=log, check="settings"), self.assertRaisesRegex(ValueError, "erasure_log"):
+                PlaySettings(erasure_log=log).check()
+            with self.subTest(log=log, check="open"):
+                with self.assertRaises(OSError) as caught:
+                    play_outside.Outside(log, judged=False).close()
+                self.assertEqual(caught.exception.errno, errno.EINVAL)
+
     def try_the_log(self):
         """What a start does first with the log, alone."""
         tried = SimpleNamespace(cfg=SimpleNamespace(erasure_log=str(self.outside / "erasures.jsonl")), outside=None)
