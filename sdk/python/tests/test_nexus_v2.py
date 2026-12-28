@@ -1152,6 +1152,9 @@ class FormatTests(unittest.TestCase):
         with self.assertRaises(NexusTrustError) as caught:
             key_from_file_bytes(json.dumps(doc).encode())
         self.assertIn("nexus_key: 1", str(caught.exception))
+        for data in (b"[" * 200_000, b'{"nexus_key": NaN}', b'{"nexus_key": 1, "nexus_key": 1}', b"\xff", b"{"):
+            with self.assertRaisesRegex(NexusTrustError, "the key file is not JSON"):
+                key_from_file_bytes(data)
 
     def test_a_naive_now_is_refused(self):
         naive = datetime(2026, 12, 19, 3, 0, 0)

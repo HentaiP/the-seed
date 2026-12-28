@@ -27,8 +27,9 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from theseed.core.text import bounded_repr
+from theseed.core.text import bounded_repr, json_nesting_exceeds
 
+from .canonical import _no_constant, _unique_keys
 from .packet import ID_RE, home_signing_bytes, signing_bytes
 
 KEY_FORMAT = 1
@@ -151,8 +152,11 @@ def generate_key(deployment_id: str, key_id: str) -> DeploymentKey:
 def key_from_file_bytes(data: bytes) -> DeploymentKey:
     """A key file read back, checked (its public key must be the private key's), or NexusTrustError."""
     try:
-        doc = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+        text = data.decode("utf-8")
+        if json_nesting_exceeds(text):
+            raise ValueError("nesting is too deep")
+        doc = json.loads(text, object_pairs_hook=_unique_keys, parse_constant=_no_constant)
+    except (UnicodeDecodeError, ValueError, RecursionError):
         raise NexusTrustError("the key file is not JSON") from None
     if not isinstance(doc, dict) or not _is_format(doc.get("nexus_key"), KEY_FORMAT) or doc.get("algorithm") != "ed25519" \
             or set(doc) != {"nexus_key", "algorithm", "deployment_id", "key_id", "private_key", "public_key"}:
