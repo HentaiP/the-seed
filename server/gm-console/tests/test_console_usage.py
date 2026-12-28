@@ -1049,6 +1049,17 @@ class PageTests(ConsoleCase):
         self.assertEqual((got["state"], got["today"]["turns"], got["today"]["bad"]), ("ok", 1, 6))      # (its last line has no end)
         self.assertEqual(got["today"]["input"], 1000)
 
+    def test_a_line_that_is_no_json_is_a_line_nobody_can_read(self):
+        """`NaN` and `Infinity` are not JSON, and the server writes neither. Taken for a line with nothing in it, its turn would
+        look like one that cost nothing; it is said to be lost instead, and the lines around it count."""
+        self.line("2026-12-23 10:00", self.group())
+        for bad in ("NaN", "Infinity", "-Infinity"):
+            self.line("2026-12-23 10:00", self.group(input="@@"))
+            path = self.folder / "2026-12-23.jsonl"
+            path.write_text(path.read_text("utf-8").replace('"@@"', bad), "utf-8")
+        today = self.usage()["today"]
+        self.assertEqual((today["turns"], today["bad"]), (1, 3))
+
     def test_what_a_real_server_wrote(self):
         """From a turn at `/play` to the page: the model of these tests says nothing of its usage, and the page says so."""
         shutil.rmtree(self.base / "data")             # (the server makes its own, private to it)

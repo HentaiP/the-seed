@@ -49,6 +49,10 @@ def _count(value) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 1 << 53 else None
 
 
+def _no_constant(name: str):
+    raise ValueError(f"{name} is not JSON")
+
+
 def _whole(value) -> int:
     return _count(value) or 0
 
@@ -159,7 +163,7 @@ class Costs:
                     text = line.decode("utf-8")
                     if json_nesting_exceeds(text):
                         raise ValueError("too deep")
-                    said = json.loads(text)
+                    said = json.loads(text, parse_constant=_no_constant)
                     at = float(calendar.timegm(time.strptime(said["at"], "%Y-%m-%dT%H:%M:%SZ")))
                     kind = said["kind"] if said["kind"] in ("turn", "support") else "other"
                     zone = safe_line(said["zone"])[:120] if isinstance(said.get("zone"), str) else None
