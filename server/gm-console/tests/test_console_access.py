@@ -29,7 +29,7 @@ from console_case import GM, ORIGIN, REPO, SITE, STONE_DISCORD, ConsoleCase  # n
 
 from theseed_gm import confine, web  # noqa: E402
 from theseed_gm import settings as gm_settings  # noqa: E402
-from theseed_gm.web import FILES, ROUTES, STATIC, main  # noqa: E402
+from theseed_gm.web import FILES, MAX_BODY, ROUTES, STATIC, main  # noqa: E402
 
 HOST = SITE.split(":")[0]
 
@@ -126,6 +126,56 @@ class AccessTests(ConsoleCase):
         self.assertIn("WARNING: a request came through a public funnel", log)
         for secret in ("someone@example.com", "evil.example", "secret-of-a-player", "阿石"):
             self.assertNotIn(secret, log)
+
+    def wire(self, head: str, body: bytes = b"") -> tuple[bytes, bytes]:
+        """(what came before the body was sent, what came after) of a request that waits to be told to send its body: it is
+        sent once a 100 came, and never when a final answer did."""
+        with socket.create_connection(("127.0.0.1", self.gm_port), timeout=30) as s:
+            s.sendall(head.encode("ascii"))
+            first = b""
+            while not first.endswith(b"\r\n\r\n") and (got := s.recv(1)):
+                first += got
+            if first.startswith(b"HTTP/1.1 100 "):
+                s.sendall(body)
+            rest = b""
+            while got := s.recv(65536):
+                rest += got
+            return first, rest
+
+    def test_nobody_is_asked_for_a_body_before_the_request_was_let_in(self):
+        """Expect: 100-continue: a stranger gets the one answer strangers get, at once, and no word before it; so does whoever
+        is let in for something that takes no such body. What is judged is judged on the headers alone."""
+        good = self.good_headers("POST")
+        body = json.dumps({"text": "維護公告", "op": self.op()}, ensure_ascii=False).encode("utf-8")
+
+        def head(line="POST /api/world/notice HTTP/1.1", size=len(body), **changed):
+            headers = {**good, "Content-Length": str(size), "Expect": "100-continue", **{k.replace("_", "-"): v for k, v in changed.items()}}
+            return "\r\n".join([line, *(f"{k}: {v}" for k, v in headers.items() if v is not None)]) + "\r\n\r\n"
+        waited, drain = [], web.Handler._drain
+
+        def draining(handler):
+            handler.rfile = unittest.mock.Mock(wraps=handler.rfile)
+            drain(handler)
+            waited.extend(handler.rfile.read.mock_calls)
+        patched = unittest.mock.patch.object(web.Handler, "_drain", draining)
+        patched.start()
+        self.addCleanup(patched.stop)
+        for what, given, status in (
+                ("a stranger", head(Tailscale_User_Login=None), 403), ("a funnel", head(Tailscale_Funnel_Request="?1"), 403),
+                ("another site", head(Origin="https://evil.example"), 403), ("no token", head(X_GM_CSRF=None), 403),
+                ("no such route", head("POST /api/nothing HTTP/1.1"), 404), ("a method it does not take", head("GET /api/world/notice HTTP/1.1"), 405),
+                ("a stranger who reads", head("GET / HTTP/1.1", Tailscale_User_Login=None), 403),
+                ("no JSON", head(Content_Type="text/plain"), 415), ("too much", head(size=MAX_BODY + 1), 413), ("a static file", head("GET /styles.css HTTP/1.1"), 200)):
+            with self.subTest(what):
+                first, rest = self.wire(given)
+                self.assertTrue(first.startswith(b"HTTP/1.1 %d " % status), first[:60])
+                self.assertNotIn(b" 100 ", first + rest)
+        self.assertEqual(waited, [], "it waited for a body nobody was asked for")
+        self.assertEqual(self.audit_lines(), [])
+        first, rest = self.wire(head(), body)
+        self.assertEqual(first, b"HTTP/1.1 100 Continue\r\n\r\n")
+        self.assertTrue(rest.startswith(b"HTTP/1.1 200 "), rest[:80])
+        self.assertEqual(rest.count(b"HTTP/1.1 "), 1)
 
     def files(self) -> dict:
         return {str(p.relative_to(self.base)): p.read_bytes() for p in (self.base / "data").rglob("*")

@@ -462,8 +462,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format: str, *args) -> None:       # noqa: A002 - the name the base class calls
         pass                                        # (no access log: a request line may quote anything)
 
+    def handle_expect_100(self) -> bool:
+        """Noted, never answered here: a 100 would ask a stranger for a body, and be another answer than the one they get.
+        `_body` sends it, once everything that could refuse the request let it through."""
+        self.expects_continue = True
+        return True
+
     def handle_one_request(self) -> None:
-        self.command = None
+        self.command, self.expects_continue = None, False
         try:
             super().handle_one_request()
         except (ConnectionError, TimeoutError):
@@ -501,7 +507,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.connection.settimeout(READ_TIMEOUT)
 
     def _drain(self) -> None:
-        """(of someone let in) Take a small body that was not read, so that closing the connection does not reset it under the answer."""
+        """(of someone let in) Take a small body that was not read, so that closing the connection does not reset it under the
+        answer. One that waits to be asked for its body (`Expect: 100-continue`) was not, and is not waited for."""
+        if self.expects_continue and not self.body_read:
+            return self._drop_arrived()
         size = self.headers.get("Content-Length", "")
         if self.body_read or not re.fullmatch(r"[0-9]{1,6}", size) or int(size) > 4 * MAX_BODY:
             return
@@ -550,6 +559,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if size > MAX_BODY:
             raise Problem(413, "too_large")
         self.body_read = True
+        if self.expects_continue and size:
+            self.send_response_only(100)
+            self.end_headers()
         raw = self.rfile.read(size)
         try:
             if len(raw) != size:
