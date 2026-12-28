@@ -594,6 +594,121 @@ class LeftByARemovalTests(QuickLocks):
         self.addCleanup(again.close)
         self.assertEqual((self.names(), again.removing), (["bob.json"], set()))
 
+    def test_whatever_breaks_for_good_while_a_player_is_added_leaves_a_save_that_opens(self):
+        """From each write or removal on, one of them, whichever, or each after it too, fails: of players/, of world.json, of one player's file, or of
+        all; before it is done, or though it is done. After every single change the disk holds a save that opens (a process may end there), and
+        this world goes by what the disk holds in the end."""
+        real = {name: getattr(SaveRoot, name) for name in ("write_atomic", "remove")}
+        self.setUp()
+        (self.base / "case").mkdir()
+        leaving = {"one": lambda: self.left(owed=False)}
+        if not (self.base / "CASE").exists():
+            leaving["two"] = self.two_marked
+        broken = {"players/": lambda rel: rel.startswith("players/"), "world.json": lambda rel: rel == "world.json", "all": lambda rel: True,
+                  "one of two": lambda rel: rel == "players/alicE.json", "the other": lambda rel: rel == "players/alice.json"}
+        opened, ends = {}, set()
+
+        def opens(files: dict) -> None:
+            key = tuple(sorted(files.items()))
+            if key in opened:
+                return
+            copy = self.base / f"copy-{len(opened)}"
+            for rel, data in files.items():
+                (copy / rel).parent.mkdir(parents=True, exist_ok=True)
+                (copy / rel).write_bytes(data)
+            world = SharedWorld.open(self.zones, copy, memory=False)
+            world.close()
+            opened[key] = set(world.players)
+            self.assertEqual((world.removing, "bob" in world.players), (set(), True))
+        for (many, leave), (what, hit), kinds, once, done, older in itertools.product(
+                leaving.items(), broken.items(), (("write_atomic",), ("write_atomic", "remove")), (False, True), (False, True), (False, True)):
+            for at in range(20):
+                with self.subTest(many, broken=what, kinds=kinds, once=once, done=done, older=older, at=at):
+                    self.setUp()
+                    opened.clear()
+                    w = leave()
+                    w._world_older = older
+                    before, left, seen = files_of(self.save_dir), [at], []
+
+                    def failing(name, ask):
+                        def operation(root, rel, *args):
+                            fails = name in kinds and hit(rel)
+                            if fails:
+                                left[0] -= 1
+                                fails = left[0] == -1 or left[0] < 0 and not once
+                            if fails and not done:
+                                raise DOWN
+                            said = ask(root, rel, *args)
+                            seen.append(files_of(self.save_dir))
+                            if fails:
+                                raise DOWN
+                            return said
+                        return operation
+                    with contextlib.ExitStack() as patches:
+                        for name, ask in real.items():
+                            patches.enter_context(mock.patch.object(SaveRoot, name, failing(name, ask)))
+                        try:
+                            w.add_player("ALICE", "新來的", "zone-a")
+                        except OSError:
+                            pass
+                    now, world = files_of(self.save_dir), self.ledger("world.json")
+                    for files in [*seen, now]:
+                        opens(files)
+                    self.assertIsNone(w.needs_reopen)
+                    self.assertEqual(world["commits"], w.layer.commits)
+                    self.assertEqual({n.removesuffix(".json") for n in self.names()}, w.removing | set(w.players))
+                    self.assertLessEqual(set(world["commits"]), w.removing | set(w.players))
+                    ends.add("came in" if "ALICE" in w.players else "as it was" if now == before else (many, len(w.removing), len(world["commits"])))
+                    if "ALICE" not in w.players:
+                        w.add_player("ALICE", "新來的", "zone-a")
+                    self.assertEqual(w.act("ALICE", "我看看。", script(*PLAIN)).status, "committed")
+                    w.close()
+                if left[0] >= 0:
+                    break
+            self.assertLess(at, 19)
+        self.assertLessEqual({"came in", "as it was", ("one", 0, 0), ("one", 1, 0)}, ends)
+        if "two" in leaving:                                          # one is back, and world.json names that one alone
+            self.assertIn(("two", 1, 1), ends)
+
+    def two_marked(self) -> SharedWorld:
+        """`two_left`, both with a turn that world.json names."""
+        w = self.two_left()
+        w.close()
+        world, mark = self.ledger("world.json"), "0" * 32
+        world["commits"] = {"alice": mark, "alicE": mark}
+        (self.save_dir / "world.json").write_text(json.dumps(world), "utf-8")
+        with mock.patch.object(SharedWorld, "_drop_player", side_effect=DOWN):
+            w = SharedWorld.open(self.zones, self.save_dir, memory=False)
+        self.addCleanup(w.close)
+        return w
+
+    def test_an_interrupt_between_the_file_and_the_world_leaves_nobody_the_world_knows_nothing_of(self):
+        """The new player's file, or a move, is written, and the interrupt comes before this world has it: it goes by the file all the same."""
+        w, came_in, first = self.left(owed=False), SharedWorld._came_in, [KeyboardInterrupt()]
+
+        def interrupted(this, *args):
+            if first:
+                raise first.pop()
+            return came_in(this, *args)
+        with mock.patch.object(SharedWorld, "_came_in", interrupted), self.assertRaises(KeyboardInterrupt):
+            w.add_player("Alice", "新來的", "zone-a")
+        self.assertEqual((self.names(), set(w.players), w.removing, w.layer.commits), (["Alice.json", "bob.json"], {"Alice", "bob"}, set(), {}))
+        self.assertEqual(w.act("Alice", "我看看。", script(*PLAIN)).status, "committed")
+
+        class Players(dict):
+            def __setitem__(self, pid, state):
+                if first:
+                    raise first.pop()
+                super().__setitem__(pid, state)
+        first.append(KeyboardInterrupt())
+        w.players = Players(w.players)
+        with self.assertRaises(KeyboardInterrupt):
+            w.enter("Alice", "zone-b")
+        self.assertEqual(self.ledger("players/Alice.json")["zone"], "zone-b")
+        self.assertEqual(w.trim_history("Alice", keep=0).zone_id, "zone-b")           # the next change goes on from the file
+        w.enter("Alice", "zone-a")
+        self.assertEqual(w._unsettled, set())                                          # and one that is whole leaves nothing to be asked
+
     def test_the_place_of_what_is_left_of_a_player_is_theirs_who_comes_in_for_them(self):
         with mock.patch.object(shared_mod, "MAX_PLAYERS", 2):
             w = self.left(owed=False)

@@ -2500,10 +2500,10 @@ class SharedWorld:
         if self.save is not None:
             self.save.check_player(new.to_json())        # one that could never be written fails before the file is touched
             self._write_world_first(self.layer)
-            try:
+            self._unsettled.add(new.player_id)           # until this world has what was written, or the file is read: also when
+            try:                                         # something stops it in between, or stops the reading
                 self.save.write_player(new.to_json())
             except BaseException as failure:
-                self._unsettled.add(new.player_id)       # until it is read: also when something stops the reading
                 self._uncommitted.discard(new.player_id)     # the reading, now or before their next change, says it anew
                 settled = self.settle_player(new.player_id)
                 if not isinstance(failure, Exception):
@@ -2516,6 +2516,7 @@ class SharedWorld:
                 return
         new.older = False
         self.players[new.player_id] = new
+        self._unsettled.discard(new.player_id)
         self.unmigrated.discard(new.player_id)
         self._uncommitted.discard(new.player_id)
 
@@ -2565,6 +2566,7 @@ class SharedWorld:
             instead = self._before_replacing(left)    # (what cannot be read could not be put back: raised, and nothing changed)
             try:
                 self._write_instead(state, left)
+                self._came_in(state, left)            # (inside: an interrupt between the two is judged by the file as well)
             except BaseException as failure:
                 there = self._is_there(state, instead)
                 if there:
@@ -2575,8 +2577,6 @@ class SharedWorld:
                     raise WorldNeedsReopen(f"this world must be opened again before it plays on ({self.needs_reopen})") from None
                 if not there or not isinstance(failure, Exception):      # (an interrupt is raised as it was)
                     raise
-                return state
-            self._came_in(state, left)
             return state
 
     def _before_replacing(self, left: list[str]) -> dict[str, bytes]:
@@ -2603,31 +2603,50 @@ class SharedWorld:
         self.save.write_player(state.to_json())
 
     def _put_back(self, before: dict[str, bytes], left: list[str]) -> None:
-        """(the world lock held, the new player's file not there) The save as it was before `_write_instead`: the files, then world.json, which
-        names them. What cannot be put back is a removal that went on: this world goes by what the save holds then, and when that
-        cannot be told it has to be opened again. (Only an interrupt is raised.)"""
+        """(the world lock held, the new player's file not there) The save as it was before `_write_instead`: the files, and once each is there
+        again, read back and the same to the byte, world.json. The removal of whoever's file cannot be put back went on, and world.json
+        does not name them: it would name a player who has no file, and no open would take the save. This world goes by what the save
+        holds in the end, and when that cannot be told it has to be opened again. (Only an interrupt is raised.)"""
         was, self.needs_reopen = self.needs_reopen, "whether what was left of a player is there still could not be told"
-        for rel, data in sorted(before.items(), key=lambda item: item[0] == WORLD_FILE):
+        lost = []
+        for pid in left:
+            rel = f"{PLAYERS_DIR}/{pid}.json"
             with contextlib.suppress(OSError, SaveError):
-                if self.save._bytes_of(rel, MAX_WORLD_SAVE_BYTES) != data:
-                    self.save._put(rel, data)
+                if self.save._bytes_of(rel, MAX_PLAYER_SAVE_BYTES) != before.get(rel):
+                    self.save._put(rel, before[rel])
+            if not self._holds(rel, before.get(rel)):
+                lost.append(pid)
+        if WORLD_FILE in before:
+            with contextlib.suppress(OSError, SaveError):
+                if lost:                              # (it names none of them now: their marks went before any file did)
+                    self.save.write_world(self._world_json(self._without_marks(lost)))
+                elif not self._holds(WORLD_FILE, before[WORLD_FILE]):
+                    self.save.write_world_bytes(before[WORLD_FILE])
         for _ in range(READ_BACK_TRIES):
             try:
-                there = [pid for pid in left if self.save._bytes_of(f"{PLAYERS_DIR}/{pid}.json", MAX_PLAYER_SAVE_BYTES) is not None]
+                gone = [pid for pid in left if self.save._bytes_of(f"{PLAYERS_DIR}/{pid}.json", MAX_PLAYER_SAVE_BYTES) is None]
                 if WORLD_FILE in before:
                     named = self.save.read_world()["commits"]
-                    if named not in (self.layer.commits, (without := self._without_marks(left)).commits):
-                        return
                     if self.save._bytes_of(WORLD_FILE, MAX_WORLD_SAVE_BYTES) != before[WORLD_FILE]:
                         self._world_older = False
+                    layer = self._without_marks([pid for pid in left if pid not in named])
+                    if named != layer.commits:
+                        return                        # (not what this world wrote, nor what it was)
                     if named != self.layer.commits:
-                        self.layer = without
+                        self.layer = layer
             except (OSError, SaveError):
                 continue
-            for pid in set(left) - set(there):
+            for pid in gone:
                 self._gone(pid)
             self.needs_reopen = was
             return
+
+    def _holds(self, rel: str, data: bytes | None) -> bool:
+        """Whether the save's file `rel` is `data`, as read now; False when it cannot be read."""
+        try:
+            return self.save._bytes_of(rel, MAX_WORLD_SAVE_BYTES) == data
+        except SaveError:
+            return False
 
     def _came_in(self, state: PlayerState, left: list[str]) -> None:
         """(the world lock held, their file written) A new player is in the world, and those `left` over are not any more. What a write
