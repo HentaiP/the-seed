@@ -7,13 +7,12 @@ value inside a block or a persona body checked line by line, never as a line of 
 from __future__ import annotations
 
 import re
-import unicodedata
 
 from theseed.core.ids import NAME_RE
 from theseed.core.sections import (SEC_CHARACTER, SEC_DEPARTED, SEC_ELSEWHERE, SEC_FLAGS, SEC_UNWRITTEN, SEC_MEMORY, SEC_MEMORY_RULE, SEC_OPENING, SEC_OUTCOME, SEC_PERSONA,
                                    SEC_PERSONA_RULE, SEC_PLACES, SEC_PLAYER, SEC_QUESTS, SEC_RELATED, SEC_ROSTER,
                                    SEC_STATE)
-from theseed.core.text import dump_json, fold_name, visible_form
+from theseed.core.text import SECTION_HEADS, dump_json, fold_name, line_head
 from theseed.core.types import Npc, Persona
 from theseed.world.state import (OPENING_CHARS, WEATHER_SLOT_MIN, World, canonical_speaker, opening_paragraph,
                                  opening_text, places_named, quest_open, routine_now, speakable, unwritten_places, zones_meant)
@@ -208,11 +207,10 @@ def settable_flag_descriptions(world: World, without=frozenset()) -> list[str]:
 def player_words(text: str) -> str:
     """What a player wrote, as a request holds it: a line that begins with 【, as every section of the engine's does, or with
     =====, as the blocks of a persona or a memory do, begins with 「玩家寫：」 instead (rule 24). Whatever a reader would take for a line's beginning counts, and what a reader
-    cannot see before it does not."""
+    cannot see before it, a mark drawn on it and the form its characters are written in make no difference (`line_head`)."""
     out = []
     for line in re.split(r"([\n\r\v\f\x1c-\x1e\x85\u2028\u2029]+)", text):
-        seen = unicodedata.normalize("NFKC", visible_form(line)).lstrip()
-        out.append(PLAYER_WROTE + line if seen.startswith(("【", "=====")) else line)
+        out.append(PLAYER_WROTE + line if line_head(line).startswith(SECTION_HEADS) else line)
     return "".join(out)
 
 

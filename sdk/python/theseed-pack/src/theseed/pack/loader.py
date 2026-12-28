@@ -19,8 +19,8 @@ from theseed.core.errors import BudgetSpent, PackError
 from theseed.core.ids import FLAG_SET_RE, NAME_RE
 from theseed.core.limits import Diagnostics, Meter, ValidationLimits, _file_scope, _nerr
 from theseed.core.sections import PERSONA_FORBIDDEN_TAGS
-from theseed.core.text import (_list_text, _short, _show, _text, has_visible_text, reject_format_characters, safe_line,
-                               visible_form)
+from theseed.core.text import (SECTION_HEADS, _list_text, _short, _show, _text, has_visible_text, line_head,
+                               reject_format_characters, safe_line, visible_form)
 from theseed.core.types import Npc, Persona, Phase, Quest, ValidationResult, Zone
 from theseed.fs.access import (PackRoot, _link_below, _plain_parts, is_dir_beneath, is_link_beneath, kind_beneath,
                                lexists_beneath, read_limited, safe_file, scan_beneath, single_root)
@@ -304,7 +304,7 @@ def parse_npc(path: Path, errors: list[str], root: Path | None, session: "Valida
                 if not until:
                     errors.append(f"{where}: appears_when.afterwards is what is said once until_flags ended it: there are none")
                 elif not isinstance(said, str) or not has_visible_text(said) or len(said.strip()) > AFTERWARDS_CHARS \
-                        or not said.strip().isprintable() or visible_form(said).lstrip().startswith(("【", "=====")):
+                        or not said.strip().isprintable() or line_head(said).startswith(SECTION_HEADS):
                     errors.append(f"{where}: appears_when.afterwards must be one line of 1 to {AFTERWARDS_CHARS} characters that does "
                                   "not begin with a section marker (【 or =====)")
                 else:
@@ -465,6 +465,10 @@ def strip_html_comments(text: str) -> tuple[str, bool]:
         i = end + 3
 
 
+#: each marker no line of a persona's body may begin with, and it as such a line is compared with it: spaces make no difference
+_FORBIDDEN_HEADS = tuple((tag, "".join(line_head(tag).split())) for tag in PERSONA_FORBIDDEN_TAGS)
+
+
 def parse_persona(path: Path, errors: list[str], root: Path | None, session: "ValidationSession") -> Persona | None:
     where = f"personas/{path.name}"
     before = _nerr(errors)
@@ -500,8 +504,8 @@ def parse_persona(path: Path, errors: list[str], root: Path | None, session: "Va
     shown = [visible_form(ln) for ln in lines]      # what a reader sees: every check below looks at this, not at raw text
     if any("```" in v or "~~~" in v for v in shown):      # anywhere in a visible line (a quote or a list item too), as for backticks
         errors.append(f"{where}: the body must be prose (code fences are refused)")
-    for head in (v.lstrip() for v in shown):    # the body is data: it may not forge a delimiter or a section
-        tag = next((t for t in PERSONA_FORBIDDEN_TAGS if head.startswith(t)), None)
+    for head in map(line_head, lines):          # the body is data: it may not forge a delimiter or a section
+        tag = next((t for t, form in _FORBIDDEN_HEADS if "".join(head.split()).startswith(form)), None)
         if head.startswith("====="):
             errors.append(f"{where}: a body line may not start with '=====' "
                           "(that delimiter belongs to the persona block)")

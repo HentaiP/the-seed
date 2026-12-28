@@ -644,7 +644,7 @@ class FormatTests(UntilCase):
         self.assertEqual((zone.errors, zone.warnings), ([], []))
         self.assertEqual(next(n for n in zone.zone.npcs if n.id == "npc-gate").afterwards, "他說：「往南邊去」")
         good = path.read_text("utf-8")
-        for bad in ('""', '"  "', "3", "[]", '"a\\nb"', '"【任務】x"', '" ===== x"', json.dumps("長" * 121, ensure_ascii=False)):
+        for bad in ('""', '"  "', "3", "[]", '"a\\nb"', '"【任務】x"', '" ===== x"', '"︻任務︼x"', '"＝＝＝＝＝"', '"\u0307【任務】x"', json.dumps("長" * 121, ensure_ascii=False)):
             path.write_text(good.replace(json.dumps("他說：「往南邊去」", ensure_ascii=False), bad), "utf-8")
             self.assertTrue(any("npc-gate.md: appears_when.afterwards must be one line" in e for e in self.errors()), (bad, self.errors()))
         path.write_text(good.replace('  until_flags: ["lantern_lit"]\n', ""), "utf-8")

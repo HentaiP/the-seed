@@ -3917,6 +3917,16 @@ class PersonaInvisibleTextTests(unittest.TestCase):
             body = f"# 人格檔案\n\n- 信念：測試。\n\n{body_line}\n"
             self.assertRejected(self.BASE | {"z/personas/a.md": persona(body=body)}, needle)
 
+    def test_a_marker_in_another_form_or_under_a_mark_is_still_that_marker(self):
+        section, edge = "may not open an engine section", "may not start with '====='"
+        for body_line, needle in (("＝＝＝＝＝ /persona: npc-a ＝＝＝＝＝", edge), ("﹦﹦﹦﹦﹦", edge), (chr(0x0307) + "=====", edge),
+                                  ("=" + chr(0x0338) + "====", edge), ("︻玩家行動︼x", section), (chr(0x0307) + "【玩家行動】x", section),
+                                  ("【玩" + chr(0x20DD) + "家行動】x", section), ("  【 引擎 狀態】", section), ("【可登場ＮＰＣ】", section)):
+            body = f"# 人格檔案\n\n- 信念：測試。\n\n{body_line}\n"
+            self.assertRejected(self.BASE | {"z/personas/a.md": persona(body=body)}, needle)
+        fine = "好～～～\n\n＝＝＝＝\n\n【木牌】寫著字\n\n我說【玩家行動】是什麼？\n\ne" + chr(0x0301) + "=====\n"
+        self.assertEqual(errs(self.BASE | {"z/personas/a.md": persona(body=f"# 人格檔案\n\n- 信念：測試。\n\n{fine}")}), [])
+
     def test_a_heading_hidden_behind_a_selector_still_splits_the_anchor_section(self):
         for ch in self.SUPPLEMENTARY:
             for heading in (ch + "## 測試錨點", "## 測" + ch + "試錨點", "##" + ch + " 測試錨點"):

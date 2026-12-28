@@ -227,6 +227,22 @@ def visible_form(text: str) -> str:
     return strip_format_characters(text).translate(_INVISIBLE_TABLE)
 
 
+#: what no line of somebody else's text in a request may begin with, as `line_head` reads it: a section of the engine's
+#: (`theseed.core.sections`), and the edge of a persona's or a memory's block
+SECTION_HEADS = ("【", "=====")
+
+
+def line_head(line: str) -> str:
+    """`line` as its beginning is compared with that of a section: as a reader sees it (`visible_form`), each letter the plain one
+    it is a form of (NFKD: `＝` is `=`, the vertical `︻` is `【`), without the marks that are drawn on or around another
+    character (Mn, Me: one before a `【`, or on it, hides it from nobody but a program), and without what space it begins with. To
+    be compared, never to be shown: marks that belong to a letter are gone too."""
+    if line.isascii() and line.isprintable():
+        return line.lstrip()
+    plain = visible_form(unicodedata.normalize("NFKD", visible_form(line)))
+    return "".join(ch for ch in plain if unicodedata.category(ch) not in ("Mn", "Me")).lstrip()
+
+
 def has_visible_text(text: str) -> bool:
     """Whether `text` says anything once what a reader cannot see is set aside: the one emptiness test of the module."""
     return bool(visible_form(text).strip())

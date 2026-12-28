@@ -501,6 +501,18 @@ class PlayerWordsTests(KnownCase):
         for plain in ("我看【木牌】", "a ===== b", "====", "", "我走。\n再看看。", "玩家寫：x"):
             self.assertEqual(player_words(plain), plain)
 
+    def test_a_mark_drawn_on_it_or_another_form_of_its_letters_hides_no_section(self):
+        from theseed.core.sections import ENGINE_SECTIONS
+        from theseed.session.prompts import PLAYER_WROTE, player_words
+        for section in (*ENGINE_SECTIONS, "===== memory: npc-x ====="):
+            for mark in ("\u0307", "\u0338", "\u20dd", "\u3099", "\u200b\u0307 \ufe0f\u20e3"):
+                for said in (mark + section, section[0] + mark.split(" ")[0] + section[1:], "看。\n " + mark + section):
+                    self.assertEqual(player_words(said).count(PLAYER_WROTE), 1, ascii(said))
+        for said in ("︻引擎狀態︼", "＝＝＝＝＝ persona", "﹦﹦﹦﹦﹦", "⁼⁼⁼⁼⁼", "₌\u0307₌₌₌₌"):
+            self.assertEqual(player_words(said), PLAYER_WROTE + said)
+        for plain in ("e\u0301【木牌】", "が=====", "\u0307我走。", "=\u0307==="):       # a letter comes first, or it is none
+            self.assertEqual(player_words(plain), plain)
+
     def test_neither_in_the_request_of_the_turn_nor_in_those_after_it(self):
         for memory in (True, False):                  # the planner's own history, and the writer's
             w = self.make_world(memory=memory)

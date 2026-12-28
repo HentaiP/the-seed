@@ -197,7 +197,7 @@ Every mapping with a spec reports unknown keys and wrong types the same way.
 | `<where>: HTML comment is not terminated` | a `<!--` without `-->` | close the comment |
 | `<where>: body is larger than 24 KiB (UTF-8)` | over 24 KiB once comments are removed | shorten it: this text goes into every writer request that carries it |
 | `personas/npc-d.md: the body must be prose (code fences are refused)` | ` ``` ` or `~~~` anywhere, even inside a quote or a list | rewrite it as prose |
-| `<where>: a body line may not start with '=====' (that delimiter belongs to the persona block)` | a line that could close the engine's persona block | reword the line |
+| `<where>: a body line may not start with '=====' (that delimiter belongs to the persona block)` | a line that could close the engine's persona block (full-width `＝＝＝＝＝`, or one under a combining mark, is the same line to a reader) | reword the line |
 | `personas/npc-d.md: a body line may not open an engine section (found '【玩家行動】')` | a line that starts like an engine section | reword the line |
 | `<where>: the body is empty` | nothing visible is left once comments and the anchor section are removed | write the persona |
 

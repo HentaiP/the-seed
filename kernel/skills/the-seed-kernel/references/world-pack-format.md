@@ -293,7 +293,7 @@ not do, is in [personas-and-probe.md](personas-and-probe.md); the format:
 | `version`, `license` | text |
 | `source` | `original` or `derived` |
 | Body size | at most 256 KiB before `<!-- -->` comments are removed, at most 24 KiB (UTF-8) after |
-| Body content | prose: not empty, no ` ``` ` or `~~~` anywhere, no line starting with `=====`, no line starting with an engine section marker |
+| Body content | prose: not empty, no ` ``` ` or `~~~` anywhere, no line starting with `=====`, no line starting with an engine section marker (nor with another form of either: full-width `＝`, vertical `︻`, one under a combining mark, spaces put into a marker) |
 | `## 測試錨點` | optional section, exactly that heading, at most once; one table `類型｜試探｜通過的反應` |
 
 The engine section markers a body line may not start with are, exactly: `【引擎`, `【引擎狀態】`, `【可登場 NPC】`,
