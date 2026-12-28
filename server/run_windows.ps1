@@ -22,9 +22,11 @@
 # by how it is spelled: links, junctions, 8.3 names and other mounts of one volume are that directory still): through
 # the writable /data the container could change what it may only read. Data keeps the token, and on Docker Desktop a
 # file the container writes there takes the directory's own access list, so Data must be yours alone, and so must
-# Data\secrets and Data\secrets\token when they are there already. Before any access list is read or changed, Data
-# itself, Data\secrets and its token must be what they say (a junction or another reparse point at any of them is
-# refused: it could send the look, or the repair, anywhere), and Data, the secrets directory and the token must be
+# Data\secrets and everything in it when they are there already (the token, play_key, the Discord secrets, the support
+# persona): Windows lets an account open a file it may read below a directory it may not, and a file that was moved in
+# keeps the access list it had. Before any access list is read or changed, Data
+# itself, Data\secrets and what is in it must be what they say (a junction or another reparse point at any of them is
+# refused: it could send the look, or the repair, anywhere), and all of them must be
 # owned by you, SYSTEM or Administrators (an owner can let anyone in, whatever the list says). An allow entry that
 # lets anyone but you, SYSTEM and Administrators read or change Data (Everyone, Users, Authenticated Users, ...; a
 # write-only one counts) is refused with the icacls command that fixes it (by SID, so it works in any language:
@@ -33,8 +35,8 @@
 # the directory that was looked at: its volume serial number and file id, read of the directory itself (a junction is
 # never followed) before anything about it is looked at and found to be those compared with the other mounts, are
 # required again right before and right after the icacls call, and its owner is looked at once more right before it. A
-# secrets directory or token that is exposed or owned by anyone else is never repaired: it is refused with the command
-# that deletes it (Data\secrets, or the token file alone when that is what is wrong; a new token, yours alone, is made
+# secrets directory, or anything in it, that is exposed or owned by anyone else is never repaired: it is refused with the
+# command that deletes it (Data\secrets, or that file alone when that is what is wrong; a new token, yours alone, is made
 # on the next start; Data\secrets also holds play_key and, with the play API, the Discord secrets and the support
 # persona, which then go too), -ProtectData included. The
 # container runs as the image's own user (10001:10001, set explicitly), or as -Uid/-Gid when they are given (each 1
@@ -68,7 +70,9 @@
 # counts), nor overlap Packs or Config, compared by volume and file id as above. It must be a directory of its own (a
 # junction or a link there is refused), owned by you, SYSTEM or Administrators, and nobody else may read or change it:
 # one that lets anyone else in is refused with the icacls command that fixes it, and -ProtectData runs that command
-# (after Data's), only while it is the directory that was looked at, with the same care as for Data.
+# (after Data's), only while it is the directory that was looked at, with the same care as for Data. What is in it already
+# is held to the same; a file there that others may use by an entry of its own is refused with its command, which
+# -ProtectData does not run: whoever could write there could have a restore delete what players did.
 #
 # Windows PowerShell 5.1 turns what a native command writes to stderr into error records once its output is redirected,
 # and under $ErrorActionPreference = "Stop" the first of them ends the script: docker writes its progress there, and "No
@@ -381,11 +385,54 @@ function Get-Attributes([string]$Path) {
     }
 }
 
+function Get-Held([string]$Directory) {
+    # The path of everything $Directory holds, hidden or not, and of what that holds; nothing when it is not there. A
+    # junction or a link is one of them, and never gone into. Windows lets an account open a file it may read below a
+    # directory it may not (it holds the right to pass by: SeChangeNotifyPrivilege), and a file that was moved in from
+    # elsewhere on the drive keeps the access list it had there: a directory that is yours alone says nothing of them.
+    $found = @()
+    $ahead = New-Object System.Collections.Queue
+    if ($null -ne (Get-Attributes $Directory)) { $ahead.Enqueue($Directory) }
+    while ($ahead.Count -gt 0) {
+        $at = [string]$ahead.Dequeue()
+        try {
+            $entries = [System.IO.Directory]::GetFileSystemEntries($at)
+        } catch {
+            Stop-Script "what $at holds cannot be listed ($($_.Exception.GetType().Name)), so who may read it is not known; nothing was started"
+        }
+        foreach ($entry in $entries) {
+            $attributes = Get-Attributes $entry
+            if ($null -eq $attributes) {           # gone since, or a name Windows does not find again (one that ends with a dot)
+                Stop-Script "$entry cannot be looked at: it changed meanwhile, or its name is one Windows cannot open; nothing was started"
+            }
+            $found += $entry
+            if (($attributes -band [System.IO.FileAttributes]::Directory) -and -not ($attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+                $ahead.Enqueue($entry)
+            }
+        }
+    }
+    return ,$found
+}
+
+function Test-ReparsePoint([string]$Path) {
+    $attributes = Get-Attributes $Path
+    return $null -ne $attributes -and [bool]($attributes -band [System.IO.FileAttributes]::ReparsePoint)
+}
+
+function Get-SecretPaths {
+    # The secrets directory and everything in it (the token, play_key, the Discord secrets, the support persona, whatever
+    # else was put there), when it is there.
+    if ($null -eq (Get-Attributes $SecretsPath)) { return ,@() }
+    return ,(@($SecretsPath) + (Get-Held $SecretsPath))
+}
+
 function Assert-NoReparsePoint {
-    # On the way from Data to the token, the data directory itself, the secrets directory and the token must be what
+    # On the way from Data to the token, the data directory itself, the secrets directory and everything in it must be what
     # they say: a junction or a link (any reparse point) at any of them could send the look at an access list, or its
     # repair, anywhere. Nothing it leads to is looked at or changed.
-    foreach ($path in @($DataGiven, $DataPath, $SecretsPath, $TokenPath)) {
+    $paths = @($DataGiven, $DataPath, $SecretsPath)
+    if (-not (Test-ReparsePoint $DataPath) -and -not (Test-ReparsePoint $SecretsPath)) { $paths += Get-Held $SecretsPath }
+    foreach ($path in $paths) {
         $attributes = Get-Attributes $path
         if ($null -ne $attributes -and ($attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
             if ($path -eq $DataGiven -or $path -eq $DataPath) {
@@ -429,14 +476,13 @@ function Format-Command([string[]]$Arguments) {
 }
 
 function Get-Exposure {
-    # Data, and the secrets directory and the token when they are there already, each with whoever else may read or
+    # Data, and the secrets directory and everything in it when it is there already, each with whoever else may read or
     # change it. Data with any has the icacls arguments that make it yours alone: /inheritance:r drops the inherited
     # entries, /remove:g its own entries for those accounts (when it has any), /grant:r gives you, SYSTEM and
-    # Administrators full control. A secrets directory or token that is exposed is only reported (no arguments): it is
-    # never repaired, only the command that deletes the secrets directory is.
+    # Administrators full control. A secrets directory, or anything in it, that is exposed is only reported (no arguments):
+    # it is never repaired, only the command that deletes it is given.
     $exposed = @()
-    foreach ($path in @($DataPath, $SecretsPath, $TokenPath)) {
-        if ($path -ne $DataPath -and -not (Test-Path -LiteralPath $path)) { continue }
+    foreach ($path in @($DataPath) + (Get-SecretPaths)) {
         try {
             $others = Get-Others $path
         } catch {
@@ -455,11 +501,20 @@ function Get-Exposure {
     return ,$exposed
 }
 
+function Get-FileAdvice([string]$Path) {
+    # What to do about something in the secrets directory other than the token.
+    return "Delete $Path with this command, and put what it held back as a new file (copied, never moved: what is moved keeps its access list). play_key is made anew by the next start, and every player signs in again; a Discord client secret or bot token that others could read is to be rotated at Discord first:"
+}
+
+function Get-RemovalOf([string]$Path) {
+    $below = if ((Get-Attributes $Path) -band [System.IO.FileAttributes]::Directory) { " -Recurse" } else { "" }
+    return "Remove-Item -LiteralPath `"$Path`"$below -Force"
+}
+
 function Assert-Owners {
-    # Data, the secrets directory and the token are owned by you, SYSTEM or Administrators: an owner can let anyone in,
-    # whatever the access list says.
-    foreach ($path in @($DataPath, $SecretsPath, $TokenPath)) {
-        if ($path -ne $DataPath -and $null -eq (Get-Attributes $path)) { continue }
+    # Data, the secrets directory and everything in it are owned by you, SYSTEM or Administrators: an owner can let anyone
+    # in, whatever the access list says.
+    foreach ($path in @($DataPath) + (Get-SecretPaths)) {
         try {
             $owner = (Get-Acl -LiteralPath $path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
         } catch {
@@ -472,6 +527,9 @@ function Assert-Owners {
             }
             if ($path -eq $TokenPath) {
                 Stop-Script "$path is owned by $account ($owner), who may have read or replaced the token: delete the token file (Remove-Item -LiteralPath `"$TokenPath`" -Force); a new token, yours alone, is made on the next start, and the rest of the secrets directory (play_key, the Discord secrets, the support persona) is not exposed and stays; nothing was started"
+            }
+            if ($path -ne $SecretsPath) {
+                Stop-Script "$path is owned by $account ($owner), who may have read or replaced what it holds. $(Get-FileAdvice $path)`n  $(Get-RemovalOf $path)`nnothing was started"
             }
             Stop-Script "$path is owned by $account ($owner), who may have read or replaced the token: delete the secrets directory (Remove-Item -LiteralPath `"$SecretsPath`" -Recurse -Force); the next start makes a new token and a new play_key. It also holds the Discord secrets (discord_client_secret, discord_bot_token) and the support persona: put those back (or give the Discord secrets in the environment) before starting with the play API, and rotate the Discord client secret and bot token at Discord if others could read them; nothing was started"
         }
@@ -488,24 +546,35 @@ if (-not $Inspected -or $Inspected -ne $chains["data"][0]) {
 }
 Assert-Owners
 $exposed = Get-Exposure
-# A secrets directory or token that lets others in is never repaired: fixing its list now would not make the token
-# secret again, -ProtectData included. It is refused with the command that deletes the secrets directory; a new token,
-# yours alone, is made on the next start.
+# A secrets directory that lets others in, or anything in it that does, is never repaired: fixing its list now would not
+# make what it holds secret again, -ProtectData included. Every one is named, with the command that deletes it; a new
+# token, yours alone, is made on the next start.
 $known = @($exposed | Where-Object { $_.Path -ne $DataPath })
 if ($known.Count -gt 0) {
     $tokenThere = $null -ne (Get-Attributes $TokenPath)
     foreach ($item in $known) {
         $who = ($item.Others | ForEach-Object { "$(Get-AccountName $_.Sid) ($($_.Sid))" }) -join ", "
-        if ($tokenThere) {
+        if ($item.Path -ne $SecretsPath -and $item.Path -ne $TokenPath) {
+            [Console]::Error.WriteLine("${Name}: $($item.Path) lets others read or change it ($who), so what it holds may be known to them already; nothing was started.")
+        } elseif ($tokenThere) {
             [Console]::Error.WriteLine("${Name}: $($item.Path) lets others read or change it ($who), so the token in $TokenPath may be known to them already; nothing was started.")
         } else {
             [Console]::Error.WriteLine("${Name}: $($item.Path) lets others read or change it ($who), and the token would be made there; nothing was started.")
         }
     }
-    [Console]::Error.WriteLine("A secrets directory or token that lets others in is never repaired or used again, -ProtectData included.")
+    [Console]::Error.WriteLine("A secrets directory, or anything in it, that lets others in is never repaired or used again, -ProtectData included.")
     if (@($known | Where-Object { $_.Path -eq $SecretsPath }).Count -gt 0) {
         [Console]::Error.WriteLine("Delete the secrets directory with this command; the next start makes a new token and a new play_key. It also holds the Discord secrets (discord_client_secret, discord_bot_token) and the support persona: put those back (or give the Discord secrets in the environment) before starting with the play API, and rotate the Discord client secret and bot token at Discord if others could read them:")
         [Console]::Error.WriteLine("  Remove-Item -LiteralPath `"$SecretsPath`" -Recurse -Force")
+    } elseif (@($known | Where-Object { $_.Path -ne $TokenPath }).Count -gt 0) {
+        foreach ($item in $known) {
+            if ($item.Path -eq $TokenPath) {
+                [Console]::Error.WriteLine("Delete the token file with this command; a new token, yours alone, is made on the next start:")
+            } else {
+                [Console]::Error.WriteLine((Get-FileAdvice $item.Path))
+            }
+            [Console]::Error.WriteLine("  $(Get-RemovalOf $item.Path)")
+        }
     } else {
         [Console]::Error.WriteLine("Delete the token file with this command; a new token, yours alone, is made on the next start, and the rest of the secrets directory (play_key, the Discord secrets, the support persona) is not exposed and stays:")
         [Console]::Error.WriteLine("  Remove-Item -LiteralPath `"$TokenPath`" -Force")
@@ -516,41 +585,69 @@ if ($known.Count -gt 0) {
 # The erasure log's directory, when it is given, is held to what Data is, and looked at before anything is changed: a
 # directory of its own (a junction or a link there, or at the path as given, is refused: it could send the look, or the
 # repair, anywhere), still the one compared with the other mounts, owned by you, SYSTEM or Administrators, and nobody
-# else may read or change it (refused with the icacls command that fixes it, which -ProtectData runs after Data's).
+# else may read or change it (refused with the icacls command that fixes it, which -ProtectData runs after Data's). What
+# it holds already, the log and the number beside it, is held to the same (`Get-Held` says why).
 function Assert-ErasureItself {
-    foreach ($path in @($ErasureGiven, $ErasurePath)) {
-        $attributes = Get-Attributes $path
-        if ($null -ne $attributes -and ($attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
-            Stop-Script "$path is a junction or a link (a reparse point): what it leads to is neither looked at nor changed. Give the erasure log's directory as a directory of its own; nothing was started"
+    $paths = @($ErasureGiven, $ErasurePath)
+    if (-not (Test-ReparsePoint $ErasurePath)) { $paths += Get-Held $ErasurePath }
+    foreach ($path in $paths) {
+        if (-not (Test-ReparsePoint $path)) { continue }
+        if ($path -ne $ErasureGiven -and $path -ne $ErasurePath) {
+            Stop-Script "$path is a junction or a link (a reparse point): what it leads to is neither looked at nor changed. The erasure log and what is beside it are files of their own: take the link away; nothing was started"
         }
+        Stop-Script "$path is a junction or a link (a reparse point): what it leads to is neither looked at nor changed. Give the erasure log's directory as a directory of its own; nothing was started"
     }
 }
 
 function Assert-ErasureOwner {
-    try {
-        $owner = (Get-Acl -LiteralPath $ErasurePath).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
-    } catch {
-        Stop-Script "the owner of $ErasurePath cannot be read ($($_.Exception.GetType().Name)); nothing was started"
-    }
-    if ($Trusted -notcontains $owner) {
-        Stop-Script "$ErasurePath is owned by $(Get-AccountName $owner) ($owner), who can let anyone in whatever its access list says: make it yours (takeown /F `"$ErasurePath`") and run again; nothing was started"
+    foreach ($path in @($ErasurePath) + (Get-Held $ErasurePath)) {
+        try {
+            $owner = (Get-Acl -LiteralPath $path).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+        } catch {
+            Stop-Script "the owner of $path cannot be read ($($_.Exception.GetType().Name)); nothing was started"
+        }
+        if ($Trusted -notcontains $owner) {
+            Stop-Script "$path is owned by $(Get-AccountName $owner) ($owner), who can let anyone in whatever its access list says: make it yours (takeown /F `"$path`") and run again; nothing was started"
+        }
     }
 }
 
-function Get-ErasureExposure {
-    # $null when nobody else may read or change the erasure log's directory; otherwise who may, and the icacls
-    # arguments that make it yours alone (as Data's).
+function Get-ErasureExposure([string]$Path) {
+    # $null when nobody else may read or change $Path, the erasure log's directory or something in it; otherwise who may,
+    # and the icacls arguments that make it yours alone (as Data's; a file has nothing to hand an entry on to).
     try {
-        $others = Get-Others $ErasurePath
+        $others = Get-Others $Path
     } catch {
-        Stop-Script "the access list of $ErasurePath cannot be read ($($_.Exception.GetType().Name)); nothing was started"
+        Stop-Script "the access list of $Path cannot be read ($($_.Exception.GetType().Name)); nothing was started"
     }
     if ($others.Count -eq 0) { return $null }
     $removals = @($others | Where-Object { $_.Explicit } | ForEach-Object { "*$($_.Sid)" })
-    $arguments = @($ErasurePath, "/inheritance:r")
+    $arguments = @($Path, "/inheritance:r")
     if ($removals.Count -gt 0) { $arguments += @("/remove:g") + $removals }
-    $arguments += @("/grant:r") + $Grants
-    return [pscustomobject]@{ Path = $ErasurePath; Others = $others; Arguments = $arguments }
+    $directory = [bool]((Get-Attributes $Path) -band [System.IO.FileAttributes]::Directory)
+    $arguments += @("/grant:r") + @($Grants | ForEach-Object { if ($directory) { $_ } else { $_.Replace(":(OI)(CI)F", ":F") } })
+    return [pscustomobject]@{ Path = $Path; Others = $others; Arguments = $arguments }
+}
+
+function Assert-ErasureHeld([switch]$OwnEntries) {
+    # Nothing in the erasure log's directory lets others read or change it; with -OwnEntries only what does by an entry of its
+    # own is refused: what it inherited goes with the repair of the directory, which is still to come. It is not repaired,
+    # -ProtectData included: whoever wrote there could have a restore delete what players did, so it is to be looked at first.
+    $open = @()
+    foreach ($path in (Get-Held $ErasurePath)) {
+        $item = Get-ErasureExposure $path
+        if ($null -eq $item) { continue }
+        if ($OwnEntries -and @($item.Others | Where-Object { $_.Explicit }).Count -eq 0) { continue }
+        $open += $item
+    }
+    if ($open.Count -eq 0) { return }
+    foreach ($item in $open) {
+        $who = ($item.Others | ForEach-Object { "$(Get-AccountName $_.Sid) ($($_.Sid))" }) -join ", "
+        [Console]::Error.WriteLine("${Name}: $($item.Path) lets others read or change it ($who), whatever the directory's own access list says; nothing was started.")
+    }
+    [Console]::Error.WriteLine("Whoever can write there can have a restore delete what players did: see that nobody else did, then make each yours alone (you, SYSTEM and Administrators) with its command (-ProtectData does not):")
+    foreach ($item in $open) { [Console]::Error.WriteLine("  $(Format-Command $item.Arguments)") }
+    exit 2
 }
 
 $erasureExposed = $null
@@ -563,7 +660,7 @@ if ($Erasure) {
         Stop-Script "$ErasurePath changed after it was compared with the other mounts (it was $($chains["erasure"][0]), it is now $ErasureInspected); nothing was started"
     }
     Assert-ErasureOwner
-    $erasureExposed = Get-ErasureExposure
+    $erasureExposed = Get-ErasureExposure $ErasurePath
     if ($null -ne $erasureExposed -and -not $ProtectData) {
         $who = ($erasureExposed.Others | ForEach-Object { "$(Get-AccountName $_.Sid) ($($_.Sid))" }) -join ", "
         [Console]::Error.WriteLine("${Name}: $ErasurePath lets others read or change it ($who), and the erasure log is kept there; nothing was started.")
@@ -571,6 +668,7 @@ if ($Erasure) {
         [Console]::Error.WriteLine("  $(Format-Command $erasureExposed.Arguments)")
         exit 2
     }
+    Assert-ErasureHeld -OwnEntries:($null -ne $erasureExposed)
 }
 if ($exposed.Count -gt 0) {               # only the data directory can be here now
     $exposedData = @($exposed | Where-Object { $_.Path -eq $DataPath })[0]
@@ -614,7 +712,8 @@ if ($null -ne $erasureExposed) {          # -ProtectData: the erasure log's dire
     if ($after -ne $ErasureInspected) {
         Stop-Script "$ErasurePath changed while its access list was being repaired (it was $ErasureInspected, it is now $after): the repair may have been given to another directory; nothing was started"
     }
-    if ($null -ne (Get-ErasureExposure)) { Stop-Script "$ErasurePath still lets others read or change it after icacls; nothing was started" }
+    if ($null -ne (Get-ErasureExposure $ErasurePath)) { Stop-Script "$ErasurePath still lets others read or change it after icacls; nothing was started" }
+    Assert-ErasureHeld
     Write-Output "${Name}: made $ErasurePath yours alone: $(Format-Command $erasureExposed.Arguments)"
 }
 Assert-Docker

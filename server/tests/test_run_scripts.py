@@ -157,8 +157,9 @@ if command == "ls" and any(a.startswith("-") and "e" in a for a in args):
     args = [a.replace("e", "") if a.startswith("-") else a for a in args]
     done = subprocess.run([real, *args], capture_output=True)
     sys.stdout.buffer.write(done.stdout)
-    for path in paths:
-        for entry in acls.get(os.path.realpath(path), []):
+    for path in paths:                    # (of a link, its own list: ls -d follows none)
+        itself = os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path)) if os.path.islink(path) else os.path.realpath(path)
+        for entry in acls.get(itself, []):
             print(entry)
     sys.exit(done.returncode)
 os.execv(real, [real, *args])
@@ -1264,6 +1265,52 @@ class ShellScript(ScriptCase):
                     self.assertEqual(token.read_bytes(), TOKEN)
                     self.clear_acl(kind, path)
 
+    def test_nothing_in_the_secrets_directory_may_have_an_access_control_list(self):
+        """Not the token alone: a file that was moved in keeps the list it had, whatever the directory's is. Each one is named
+        with what to do about it, the token's word that the rest is not exposed is said only when that is so, and a link's own
+        list is asked, never what it leads to."""
+        kind = self.acls()
+        secrets = self.dirs["data"] / "secrets"
+        (secrets / "personas").mkdir(parents=True, mode=0o700)
+        secrets.chmod(0o700)
+        names = ("token", "play_key", "discord_client_secret", "discord_bot_token", "persona of ours.md", ".hidden", "..odd", "personas/persona.md")
+        for name in names:
+            (secrets / name).write_bytes(TOKEN)
+            (secrets / name).chmod(0o600)
+        real = os.path.realpath(secrets)
+        outside = self.root / "outside"
+        outside.write_bytes(TOKEN)
+        (secrets / "link").symlink_to(outside)
+        self.give_acl(kind, outside)
+        self.assertEqual(self.run_script(self.start_args(), image="present")[0], 0)       # (what a link leads to is no matter here)
+        rest = "the rest of the secrets directory"
+        for name in (*names[1:], "personas"):
+            for args in (self.start_args(), self.protect_args(self.start_args())):
+                with self.subTest(name=name, args=args[:1]):
+                    self.give_acl(kind, secrets / name)
+                    code, out, err, calls = self.run_script(args)
+                    self.assertEqual((code, calls), (2, []), out + err)
+                    self.assertIn(f"{real}/{name} has an access control list", err)
+                    self.assertIn(f"\n  rm -rf '{real}/{name}'\n", err)
+                    self.assertEqual(err.count("  rm -rf "), 1)
+                    self.assertIn("rotated at Discord first", err)
+                    self.assertNotIn(rest, err)
+                    self.assertTrue(self.has_acl(kind, secrets / name))
+                    self.clear_acl(kind, secrets / name)
+        for name in ("token", "play_key", "discord_bot_token"):
+            self.give_acl(kind, secrets / name)
+        code, out, err, calls = self.run_script(self.start_args())
+        self.assertEqual((code, calls), (2, []), out + err)
+        for name in ("token", "play_key", "discord_bot_token"):
+            self.assertIn(f"\n  rm -rf '{real}/{name}'\n", err)
+        self.assertNotIn(rest, err)
+        for name in ("token", "play_key", "discord_bot_token"):
+            self.clear_acl(kind, secrets / name)
+        (secrets / "a\nb").write_bytes(b"")
+        code, out, err, calls = self.run_script(self.start_args())
+        self.assertEqual((code, calls), (2, []), out + err)
+        self.assertIn("whose name holds a control character", err)
+
     def test_a_control_character_in_a_mount_path_starts_nothing(self):
         """A mount source, or a component of what it resolves to (a link followed), that holds a control character
         (U+0000 to U+001F, or U+007F) is refused: the shell would drop a trailing line feed and resolve the directory to
@@ -1773,6 +1820,88 @@ class PowerShellScript(ScriptCase):
                 icacls(str(secrets), "/reset")
         self.assertEqual(self.run_script(self.start_args(), image="present")[0], 0)
 
+    def moved_in(self, target: Path, content: bytes) -> None:
+        """`target`, made in a directory Everyone may read and moved to its place: it keeps the access list it had there, in a
+        directory that is nobody else's."""
+        shared = self.root / "downloads"
+        if not shared.exists():
+            shared.mkdir()
+            icacls(str(shared), "/grant", f"*{EVERYONE}:(OI)(CI)R")
+        (shared / target.name).write_bytes(content)
+        os.replace(shared / target.name, target)
+        self.assertIn(EVERYONE, readers(target))
+
+    def test_nothing_in_the_secrets_directory_may_be_anothers_to_read(self):
+        """Not the token alone: Windows opens a file somebody may read whoever may enter the directory above it. Each one is
+        named with the command that deletes it, -ProtectData included, and that the rest is not exposed is said only when it
+        is not; once they are gone it starts."""
+        secrets = self.dirs["data"] / "secrets"
+        (secrets / "personas").mkdir(parents=True)
+        (secrets / "token").write_bytes(TOKEN)
+        held = [secrets / name for name in ("play_key", "discord_client_secret", "discord_bot_token", "personas/persona [1].md")]
+        for path in held:
+            self.moved_in(path, TOKEN)
+            for args in (self.start_args(), self.protect_args(self.start_args())):
+                with self.subTest(path=path.name, args=args[-1]):
+                    code, out, err, calls = self.run_script(args)
+                    self.assertEqual((code, calls), (2, []), out + err)
+                    self.assertIn(f"{path} lets others read or change it", err)
+                    self.assertIn(f'\n  Remove-Item -LiteralPath "{path}" -Force\n', err.replace("\r\n", "\n"))
+                    self.assertIn("rotated at Discord first", err)
+                    self.assertNotIn("is not exposed and stays", err)
+                    self.assertIn(EVERYONE, readers(path))                       # never repaired
+            path.unlink()
+        for path in (secrets / "token", secrets / "play_key"):
+            path.unlink(missing_ok=True)
+            self.moved_in(path, TOKEN)
+        code, out, err, calls = self.run_script(self.start_args())
+        self.assertEqual((code, calls), (2, []), out + err)
+        for path in (secrets / "token", secrets / "play_key"):
+            self.assertIn(f'\n  Remove-Item -LiteralPath "{path}" -Force\n', err.replace("\r\n", "\n"))
+            path.unlink()
+        self.assertNotIn("is not exposed and stays", err)
+        for path in held:
+            path.write_bytes(TOKEN)                                              # (made here, it is yours alone)
+        self.assertEqual(self.run_script(self.start_args(), image="present")[0], 0)
+
+    def test_a_junction_in_the_secrets_or_beside_the_erasure_log_is_refused(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        secrets, erasure = self.dirs["data"] / "secrets", self.erasure_dir()
+        secrets.mkdir()
+        for link in (secrets / "personas", erasure / "old"):
+            with self.subTest(link.name):
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)], capture_output=True, check=True)
+                code, out, err, calls = self.start_with_erasure(str(erasure), protect=True)
+                self.assertEqual((code, calls), (2, []), out + err)
+                self.assertIn(f"{link} is a junction or a link (a reparse point)", err)
+                os.rmdir(link)
+
+    def test_what_is_in_the_erasure_logs_directory_is_nobody_elses_either(self):
+        """A log that was moved in keeps its access list: it is refused with the command that fixes it, which -ProtectData does
+        not run, for it is to be looked at first. What a directory that is repaired had handed on goes with the repair."""
+        erasure = self.erasure_dir()
+        log = erasure / "erasures.jsonl"
+        self.moved_in(log, b"")
+        fix = f'icacls "{log}" /inheritance:r /grant:r "*{self.me}:F" "*{SYSTEM}:F" "*{ADMINISTRATORS}:F"'
+        for protect in (False, True):
+            with self.subTest(protect=protect):
+                code, out, err, calls = self.start_with_erasure(str(erasure), protect=protect)
+                self.assertEqual((code, calls), (2, []), out + err)
+                self.assertIn(f"{log} lets others read or change it", err)
+                self.assertIn(f"\n  {fix}\n", err.replace("\r\n", "\n"))
+                self.assertIn(EVERYONE, readers(log))
+        icacls(str(log), "/inheritance:r", "/grant:r", f"*{self.me}:F", f"*{SYSTEM}:F", f"*{ADMINISTRATORS}:F")      # (what it says)
+        self.assertEqual(readers(log), {self.me, SYSTEM, ADMINISTRATORS})
+        self.assertEqual(self.start_with_erasure(str(erasure), image="present")[0], 0)
+        log.unlink()
+        icacls(str(erasure), "/grant", f"*{EVERYONE}:(OI)(CI)R")
+        log.write_bytes(b"")
+        self.assertIn(EVERYONE, readers(log))
+        code, out, err, calls = self.start_with_erasure(str(erasure), protect=True, image="present")
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn(EVERYONE, readers(log))
+
     def test_protect_data_does_not_repair_an_exposed_secrets_directory(self):
         """-ProtectData repairs the data directory only: a secrets directory with an entry of its own is refused with
         the command that deletes it, and the data directory is left as it was."""
@@ -2146,11 +2275,15 @@ class SecretsDeletionAdvice(unittest.TestCase):
     TOKEN = ("the rest of the secrets directory (play_key, the Discord secrets, the support persona) is not exposed "
              "and stays")
 
+    #: ... and of anything else in it
+    FILE = ("play_key is made anew by the next start, and every player signs in again; a Discord client secret or bot token "
+            "that others could read is to be rotated at Discord first")
+
     def test_the_run_scripts_say_what_else_the_secrets_directory_holds(self):
         for name in ("run_linux.sh", "run_mac.sh", "run_windows.ps1"):
             with self.subTest(script=name):
                 text = (SERVER / name).read_text(encoding="utf-8")
-                for sentence in (self.DIRECTORY, self.TOKEN):
+                for sentence in (self.DIRECTORY, self.TOKEN, self.FILE):
                     self.assertIn(sentence, text)
 
     def test_the_server_says_the_same(self):

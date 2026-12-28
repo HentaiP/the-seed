@@ -427,6 +427,10 @@ say_token_removed() {
     printf 'Delete the token file with this command; a new token, yours alone, is made on the next start, and the rest of the secrets directory (play_key, the Discord secrets, the support persona) is not exposed and stays:\n  rm -rf %s\n' \
         "$(quote "$1")"
 }
+say_file_removed() {     # of any other file there
+    printf 'Delete %s with this command, and put what it held back as a new file (copied, never moved: what is moved keeps its access control list). play_key is made anew by the next start, and every player signs in again; a Discord client secret or bot token that others could read is to be rotated at Discord first:\n  rm -rf %s\n' \
+        "$1" "$(quote "$1")"
+}
 say_secrets_removed() {
     printf 'Delete the secrets directory with this command; the next start makes a new token and a new play_key. It also holds the Discord secrets (discord_client_secret, discord_bot_token) and the support persona: put those back (or give the Discord secrets in the environment) before starting with the play API, and rotate the Discord client secret and bot token at Discord if others could read them:\n  rm -rf %s\n' \
         "$(quote "$1")"
@@ -446,21 +450,53 @@ if [ -n "$odd" ]; then
     fi
     exit 2
 fi
-# A secrets directory or token that an access control list may open to others is never repaired, --protect-data
-# included: the token there may be known to them already. It is refused with the command that deletes it.
-for path in "$secrets" "$secrets/token"; do
-    if [ -e "$path" ] && has_acl "$path"; then
-        printf '%s: %s has an access control list that may let others read or change it, so the token may be known to them already; nothing was started.\n' \
-            "$NAME" "$path" >&2
-        printf 'A secrets directory or token that lets others in is never repaired or used again, --protect-data included.\n' >&2
-        if [ "$path" = "$secrets" ]; then
-            say_secrets_removed "$path" >&2
-        else
-            say_token_removed "$path" >&2
+# A secrets directory that an access control list may open to others, or anything in it (the token, play_key, the Discord
+# secrets, the support persona, whatever else was put there: a file that is moved in keeps the list it had), is never
+# repaired, --protect-data included: what it holds may be known to them already. Every one of them is named, each with the
+# command that deletes it.
+exposed=0
+exposed_token=0
+say_exposed() {     # say_exposed PATH WHAT
+    printf '%s: %s has an access control list that may let others read or change it, so %s may be known to them already; nothing was started.\n' \
+        "$NAME" "$1" "$2" >&2
+}
+look_below() {     # look_below DIR: everything DIR holds, whatever its name, and what that holds; a link itself, never what it leads to
+    for held in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+        if [ ! -e "$held" ] && [ ! -L "$held" ]; then continue; fi        # (a pattern that nothing matched)
+        if has_control "$held"; then
+            printf '%s: %s holds something whose name holds a control character, which is not shown: it is none of the server'"'"'s; take it away. Nothing was started.\n' \
+                "$NAME" "$1" >&2
+            exit 2
         fi
-        exit 2
+        if has_acl "$held"; then
+            exposed=$((exposed + 1))
+            if [ "$held" = "$secrets/token" ]; then
+                exposed_token=1
+                say_exposed "$held" "the token"
+            else
+                say_exposed "$held" "what it holds"
+                say_file_removed "$held" >&2
+            fi
+        fi
+        if [ -d "$held" ] && [ ! -L "$held" ]; then look_below "$held"; fi
+    done
+}
+if [ -e "$secrets" ] && has_acl "$secrets"; then
+    say_exposed "$secrets" "the token"
+    say_secrets_removed "$secrets" >&2
+    exposed=1
+else
+    look_below "$secrets"
+    if [ "$exposed_token" = 1 ] && [ "$exposed" = 1 ]; then
+        say_token_removed "$secrets/token" >&2
+    elif [ "$exposed_token" = 1 ]; then
+        printf 'Delete the token file with this command; a new token, yours alone, is made on the next start:\n  rm -rf %s\n' "$(quote "$secrets/token")" >&2
     fi
-done
+fi
+if [ "$exposed" != 0 ]; then
+    printf 'A secrets directory, or anything in it, that lets others in is never repaired or used again, --protect-data included.\n' >&2
+    exit 2
+fi
 # make_private DIR ID WHAT: DIR (whose device and inode are ID, as compared with the other mounts) is yours alone, or
 # with --protect-data is made so, by itself; otherwise nothing is started. WHAT is what is kept there.
 make_private() {

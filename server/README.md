@@ -519,7 +519,7 @@ powershell -ExecutionPolicy Bypass -File server\run_windows.ps1 ... -Erasure C:\
 - **選用**：`SEED_ERASURE` 沒設或是空的，腳本完全不看它，compose 只讀 `compose.yaml`，跟沒有這個功能時一模一樣。有設時腳本把 `compose.erasure.yaml` 接在 `compose.yaml` 後面交給 compose（`-f compose.yaml -f compose.erasure.yaml`），它只加一個掛載：主機的 `SEED_ERASURE` 可寫地掛到 `/erasure`（長格式 bind、`create_host_path: false`）。
 - **檢查比照 data**：必須是已存在的目錄、絕對路徑（Windows 是 `C:\…`）、不含 `..`、路徑與解析後的每一層都沒有控制字元；缺的或不合的和另外三個一起列出，什麼都不啟動（結束碼 2）。
 - **不可以在 data 裡，data 也不可以在它裡面**（同一個目錄也算），也不可以和 packs、config 重疊（可寫的掛載不能在唯讀的裡面或包含它）；比的是目錄「是什麼」（裝置與 inode，Windows 是磁碟區序號與檔案 ID），經過連結、junction 指到 data 裡面的一樣拒絕。這些都在任何權限變更之前。
-- **權限比照 data**：Linux／macOS 上擁有者必須是容器的使用者（腳本預設是你，或 `SEED_UID`；伺服器以這個身分寫紀錄），不是就拒絕並印出 `chown` 指令（`--protect-data` 不改擁有者）；權限必須是只有它能用（`0700`；macOS 的 ACL 一樣看），不是就拒絕並印出 `chmod 700 '<目錄>'`，加 `--protect-data` 時和 data 一樣小心地替它改（改的是檢查過的那個目錄本身）。Windows 上它本身不可以是 junction 或連結，擁有者是你、`SYSTEM` 或 `Administrators`，ACL 只有這三者能讀寫，否則拒絕並印出 `icacls` 指令，`-ProtectData` 在修完 data 之後以同樣方式修它。
+- **權限比照 data**：Linux／macOS 上擁有者必須是容器的使用者（腳本預設是你，或 `SEED_UID`；伺服器以這個身分寫紀錄），不是就拒絕並印出 `chown` 指令（`--protect-data` 不改擁有者）；權限必須是只有它能用（`0700`；macOS 的 ACL 一樣看），不是就拒絕並印出 `chmod 700 '<目錄>'`，加 `--protect-data` 時和 data 一樣小心地替它改（改的是檢查過的那個目錄本身）。Windows 上它本身不可以是 junction 或連結，擁有者是你、`SYSTEM` 或 `Administrators`，ACL 只有這三者能讀寫，否則拒絕並印出 `icacls` 指令，`-ProtectData` 在修完 data 之後以同樣方式修它。目錄裡已有的檔案（紀錄與 `.generation`）也要符合同樣的條件：自己另外開放給別人的檔案會被拒絕並印出它的 `icacls` 指令，`-ProtectData` 不替你執行，因為寫得進去的人能讓回退刪掉玩家的資料，要先確認沒有別人改過。
 - **自己下 `docker compose` 時**：沒有腳本先檢查，容器裡的伺服器會自己看擁有者與權限，不合就拒絕啟動。Docker Desktop（Windows、macOS）在容器裡顯示的權限可能不是主機上的，因此擋住沒有問題的目錄：先照上一條在主機上確認，再 `export SEED_ERASURE_CHECKED=/erasure`（PowerShell 是 `$env:SEED_ERASURE_CHECKED = "/erasure"`；值是目錄在容器裡的路徑，以前的 `1` 不再有效）後啟動，`play.erasure_log` 要直接放在 `/erasure` 裡。
 - **保存期與備份分開**：這個目錄不要放進 `<data>` 的備份，也不要和 `<data>` 一起輪替；紀錄的保存期不短於 `<data>` 最長的備份保存期（見「營運端的資料義務」），否則從較舊的備份回退時 `--after-restore` 會漏掉重做，而沒有任何檢查會發現。它和 `<data>` 一樣要保護（裡面有 `player_id`）。
 - 手動回退後的 `--after-restore` 也要在同樣的掛載下執行（伺服器要讀得到 `/erasure/erasure.log`）：`SEED_ERASURE=/srv/seed/erasure server/run_linux.sh --after-restore 2026-12-20T03:00:00Z /path/to/packs /path/to/config /path/to/data`。
@@ -548,7 +548,7 @@ macOS 的存取控制清單（ACL）可以讓別人進來而 mode 看不出來�
 chmod -N '<data>' && chmod 700 '<data>'
 ```
 
-`--protect-data` 用同樣小心的方式執行它；`secrets` 目錄或 token 有這樣的 ACL 則永遠不修復，印出刪除出問題那個的指令：`secrets` 目錄是 `rm -rf '<data>/secrets'`，只是 token 則是 `rm -rf '<data>/secrets/token'`（其餘檔案留著，見「token」）；目錄整個刪掉時 `play_key`、Discord 憑證與客服人格檔也一起沒了，要放回去，Discord 憑證可能被別人讀過時要到 Discord 輪替（`--protect-data` 也一樣拒絕）。
+`--protect-data` 用同樣小心的方式執行它；`secrets` 目錄或裡面的任何東西（token、`play_key`、Discord 憑證、客服人格檔與其他檔）有這樣的 ACL 則永遠不修復，印出刪除出問題那個的指令：`secrets` 目錄是 `rm -rf '<data>/secrets'`，只是 token 則是 `rm -rf '<data>/secrets/token'`（其餘檔案留著，見「token」），別的檔案一樣各刪各的，內容要用複製放回去（搬移會把原來的 ACL 一起帶過來）；目錄整個刪掉時 `play_key`、Discord 憑證與客服人格檔也一起沒了，要放回去，Discord 憑證可能被別人讀過時要到 Discord 輪替（`--protect-data` 也一樣拒絕）。
 
 在看任何 ACL 之前，Linux 與 macOS 的腳本都先確認 `secrets` 是目錄、token 是一般檔案，而且兩者都不是連結：連結（不管指到哪裡，或哪裡都沒指到）、FIFO、裝置、目錄都一樣拒絕，印出刪除出問題那個的指令（目錄，或只是 token 檔；`--protect-data` 也一樣），所以連結指到的東西從不被判斷、打開或修改，FIFO 也從不被打開。
 
@@ -556,7 +556,7 @@ Linux 的 ACL 給別人的權限不會超過 mode 的群組欄位（mask）所�
 
 #### Windows
 
-先看 data 目錄本身、`secrets` 目錄與 token 檔是不是 junction 或連結（任何 reparse point 都拒絕，它指到哪裡都不讀也不改），再看 data、`secrets`、token 的擁有者是不是你、`SYSTEM` 或 `Administrators`（擁有者不管存取清單怎麼寫都能讓別人進來），不是就拒絕。
+先看 data 目錄本身、`secrets` 目錄與裡面的每一個東西是不是 junction 或連結（任何 reparse point 都拒絕，它指到哪裡都不讀也不改），再看它們的擁有者是不是你、`SYSTEM` 或 `Administrators`（擁有者不管存取清單怎麼寫都能讓別人進來），不是就拒絕。
 
 接著看它們的 ACL：data 目錄若有任何允許項目讓你、`SYSTEM`、`Administrators` 以外的人讀取或修改（讀、寫、附加、刪除或刪除子項目、改存取清單或擁有者；只能寫的也算；`Everyone`、`Users`、`Authenticated Users` 等等；繼承來的、只套用到之後建立的檔案的也算），就拒絕啟動，結束碼 2，並印出修正它的指令：
 
@@ -568,14 +568,16 @@ icacls "<data>" /inheritance:r /grant:r "*<你的 SID>:(OI)(CI)F" "*S-1-5-18:(OI
 
 加 `-ProtectData` 時腳本自己執行這一道指令，只改 data 目錄，而且只在它仍是檢查過的那個目錄時才改：它的身分（磁碟區序號與檔案 ID，開的是目錄本身，junction 一律不跟隨）在看它的任何東西之前就先讀好，而且必須與重疊檢查時的相同；`icacls` 之前與之後都要再等於它，`icacls` 之前也再看一次擁有者。中途換成另一個目錄或 junction、或擁有者被換掉，都拒絕並回報。
 
-`secrets` 目錄或 token 檔若是外露（同樣的允許項目）或擁有者不是那三者之一，永遠不會自動修復：出問題的是 `secrets` 目錄就印出刪除目錄的指令，只是 token 檔就只刪 token：
+`secrets` 裡的檔案要一個一個看，因為上層目錄鎖住還不夠：Windows 預設讓一般帳號略過目錄的檢查，只要檔案本身允許就能直接用完整路徑打開；而在同一個磁碟區裡**搬移**進來的檔案，會保留它在原處的存取清單。所以祕密檔請用複製或直接在那裡建立。`<data>` 其他檔案腳本不逐一檢查（可能有幾萬個）：放回備份時同樣用複製；已經用搬的，就在 `<data>` 只有你能用之後執行 `icacls "<data>\play" /reset /T`，讓裡面的檔案改為繼承 `<data>` 的存取清單。
+
+`secrets` 目錄或裡面的任何東西若是外露（同樣的允許項目）或擁有者不是那三者之一，永遠不會自動修復：出問題的是 `secrets` 目錄就印出刪除目錄的指令，只是其中的檔案就各印一行刪那個檔：
 
 ```powershell
 Remove-Item -LiteralPath "<data>\secrets" -Recurse -Force
 Remove-Item -LiteralPath "<data>\secrets\token" -Force
 ```
 
-（兩行依情況擇一。）下次啟動會重新產生一個只有你能用的 token（`-ProtectData` 也一樣拒絕）；刪掉目錄時裡面其它的檔（`play_key`、Discord 憑證、客服人格檔）一起消失，要放回去，Discord 憑證可能被別人讀過時要到 Discord 輪替。
+（依情況擇一；別的檔案是同樣的第二行，換成它的檔名。Discord 憑證要先到 Discord 輪替；`play_key` 不必放回去，下次啟動會重做，每位玩家重新登入一次。）下次啟動會重新產生一個只有你能用的 token（`-ProtectData` 也一樣拒絕）；刪掉目錄時裡面其它的檔（`play_key`、Discord 憑證、客服人格檔）一起消失，要放回去，Discord 憑證可能被別人讀過時要到 Discord 輪替。
 
 ### 停止
 
