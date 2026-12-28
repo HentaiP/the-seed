@@ -45,6 +45,7 @@ function browser() {
   const jar = new Map();
   const b = {
     requests: [],
+    open: 0,                                                   // how many of them have no answer yet
     async raw(path, { credentials: _, cache: __, headers = {}, ...init } = {}) {
       const res = await fetchNow(server.base + path, { redirect: 'manual', ...init, headers: { ...headers, ...(jar.size ? { Cookie: [...jar].map((c) => c.join('=')).join('; ') } : {}),
         ...((init.method ?? 'GET') === 'GET' ? {} : { Origin: SHELL }) } });
@@ -58,7 +59,8 @@ function browser() {
     fetch(url, init = {}) {
       const { pathname, search } = new URL(url, SHELL);
       b.requests.push(`${init.method ?? 'GET'} ${pathname.replace('/play/v1', '')}`);
-      return b.raw(pathname + search, init);
+      b.open += 1;
+      return b.raw(pathname + search, init).finally(() => { b.open -= 1; });
     },
     async signIn(who) {
       const to = async (path) => new URL((await b.raw(path)).headers.get('location'), SHELL);
@@ -66,6 +68,8 @@ function browser() {
       await to(`/play/v1/auth/callback?code=${who}&state=${state}`);
     },
     signOut() { jar.clear(); },
+    /** The page has read all it reads after a turn or a move: /world is the last of it, and is answered. */
+    quiet: () => until(() => !b.open && b.requests.at(-1) === 'GET /world'),
     /** What another tab does. */
     async api(method, path, body) {
       const { session } = await (await b.raw('/play/v1/session')).json();
@@ -264,6 +268,7 @@ test('the sign-in is over: nothing is sent, and what was said goes; signed in ag
   say(p, '甲的第一句');
   await until(() => p.spoken.filter(Boolean).length === 1); await p.phase('compose');
   const n = (await b.turns()).length;
+  await b.quiet();                                             // (what else is refused then, before the words are, leaves it open whether they arrived)
   b.signOut();
   say(p, '甲的秘密');
   await until(() => p.$('foot').textContent === describeEnded('unsent', true));
