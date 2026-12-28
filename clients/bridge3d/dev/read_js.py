@@ -22,19 +22,27 @@ class Unread(Refused):
         self.at = at
 
 
+def text_of(body: bytes) -> str:
+    """A file as a browser reads it, whatever is in it: utf-8, and without the mark an editor may put at its beginning."""
+    try:
+        return body.decode("utf-8").removeprefix("\ufeff")
+    except UnicodeDecodeError as failure:
+        raise Unread(failure.start, "not utf-8") from None
+
+
 #: one piece of a program, but for templates and regular expressions: those depend on what is before them. A line ends as a browser has it
 JS_STRING = r""""(?:[^"\\\r\n]|\\(?:\r\n|[\s\S]))*"|'(?:[^'\\\r\n]|\\(?:\r\n|[\s\S]))*'"""
-JS_PIECE = re.compile(rf"""(?P<comment>//[^\r\n\u2028\u2029]*|/\*[\s\S]*?\*/)|(?P<space>[\s\ufeff]+)|(?P<string>{JS_STRING})|(?P<word>\d\w*(?:\.\w*)?|[\w$]+)|(?P<mark>(?!<!--|-->|\#!)(?:\.\.\.|\?\.(?!\d)|\+\+|--|[-+*%&|^!~?:;,.=<>(){{}}\[\]@\#]))""")
+JS_PIECE = re.compile(rf"""(?P<comment>//[^\r\n\u2028\u2029]*|/\*[\s\S]*?\*/)|(?P<space>[\s\ufeff]+)|(?P<string>{JS_STRING})|(?P<word>\.\d\w*|\d\w*(?:\.\w*)?|[\w$]+)|(?P<mark>(?!<!--|-->|\#!)(?:\.\.\.|\?\.(?!\d)|\+\+|--|[-+*%&|^!~?:;,.=<>(){{}}\[\]@\#]))""")
 JS_TEMPLATE = re.compile(r"[`}]((?:[^`\\$]|\\[\s\S]|\$(?!\{))*)(`|\$\{)")
-JS_REGEX = re.compile(r"/(?:[^/\\\[\r\n]|\\[^\r\n]|\[(?:[^\]\\\r\n]|\\[^\r\n])*\])+/\w*")
+JS_REGEX = re.compile(r"/(?:[^/\\\[\r\n\u2028\u2029]|\\[^\r\n\u2028\u2029]|\[(?:[^\]\\\r\n\u2028\u2029]|\\[^\r\n\u2028\u2029])*\])+/\w*")
+JS_DIVIDES = re.compile("/")
+JS_LINE_END = re.compile(r"[\r\n\u2028\u2029]")
 JS_ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|u\{([0-9a-fA-F]+)\}|([0-3][0-7]{0,2}|[4-7][0-7]?)|(\r\n|[\s\S]))")
 JS_MEANS = {**dict.fromkeys(("\r\n", "\n", "\r", "\u2028", "\u2029"), ""), **dict(zip("nrtbfv", "\n\r\t\b\f\v"))}
 #: what is told apart by the string it is given, also as a property (window.fetch)
 JS_CALLS = {"fetch", "importScripts", "sendBeacon", "Request", "URL"}
 #: how a string says the name of a module
 MODULE = ("from", "import", "import(")
-#: what a / after it divides, but for the words of JS_BEFORE
-JS_VALUE = re.compile(r"[\w$]+|\)|\]")
 #: words an expression follows, so that a / after them begins a regular expression
 JS_BEFORE = set("return typeof case do else in instanceof new delete void throw default extends".split())
 
@@ -51,6 +59,7 @@ class Said(NamedTuple):
     alone: bool = True                           # it is all of that: 'a' + b is another name
     begin: int = 0                               # of the `import` or the call, and where that ends when nothing else is in it (else 0)
     close: int = 0
+    here: bool = False                           # of a new URL(…): it is relative to import.meta.url
 
 
 class Token(NamedTuple):
@@ -60,6 +69,7 @@ class Token(NamedTuple):
     end: int
     depth: int                                   # how many brackets are open before it
     said: int = -1                               # which string it is
+    name: bool = False                           # a word that is no number and no property: a variable, a label, or a word of the language
 
 
 def program(code: str) -> tuple[str, tuple[Said, ...]]:
@@ -69,48 +79,73 @@ def program(code: str) -> tuple[str, tuple[Said, ...]]:
     return clean, tuple(strings)
 
 
+def divides(code: str, at: int, tokens: list[Token], statement: bool, loop: bool) -> bool:
+    """Whether the / at `at` divides what is before it; else it begins a regular expression. Only a parser knows that everywhere, and what is
+    taken for the other one hides whatever is in it. So: what is certain by the word or mark before it, and anything else is refused.
+    `statement`: before it is the ) of an if, a while, a for. `loop`: it is in the brackets of one."""
+    if not tokens:
+        return False
+    last = tokens[-1]
+    behind = lambda token, end: JS_LINE_END.search(code, token.end, end) is not None  # noqa: E731
+    unsure = Unread(at, f"a / after {last.text[:20]}: put what it divides, or the regular expression, in brackets, or end the line before with a ;")
+    if last.text in ("++", "--"):                # a++ / b, and ++/a/.lastIndex: the first only behind a name on its line, or a ] or a member
+        if len(tokens) < 2 or behind(tokens[-2], last.at) or tokens[-2].text in JS_BEFORE | {"of", "yield", "await"} and tokens[-2].name \
+                or not (tokens[-2].kind == "word" or tokens[-2].text == "]" or tokens[-2].text == ")" and not statement):
+            raise unsure
+        return True
+    if last.kind in ("string", "regex"):
+        return not last.text.endswith("${")
+    if last.kind == "mark":
+        if last.text == "}":                     # of a block, or of an object
+            raise unsure
+        return last.text == "]" or (last.text == ")" and not statement)
+    if not last.name:                            # a.b, a?.b, #b, 1
+        return True
+    if last.text in JS_BEFORE:
+        return False
+    # A name. At the end of a line it may be the end of `let a`, of `break` or `continue a`, of `debugger`: then a ; is put there
+    if last.text in ("yield", "await") or (last.text == "of" and loop) or behind(last, at):
+        raise unsure
+    return True
+
+
 def pieces(code: str) -> tuple[str, list[Token], list[Said]]:
     out, tokens, said, open_, at = [], [], [], [], 0
-    last = [("", 0)] * 2                         # the last two words or marks; "x" for whatever a / after it divides
+    statement = False                            # the last ) was of an if, a while, a for
     while at < len(code):
-        kind, before, char, depth = "mark", last[-1][0], code[at], len(open_)
+        kind, char, depth, before = "mark", code[at], len(open_), tokens[-1] if tokens else None
         if char == "`" or (char == "}" and open_[-1:] == ["${"]):
             piece, kind = JS_TEMPLATE.match(code, at), "string"
             if char == "}":
                 open_.pop()
         elif char == "/" and code[at + 1:at + 2] not in ("/", "*"):
-            of = last[-2][0] if before in ("++", "--") else before         # (what a ++ behind it counts up, on its line)
-            if of in ("}", "yield", "await") or of != before and (of in JS_BEFORE | {"of"} or not JS_VALUE.fullmatch(of) or re.search(r"[\r\n\u2028\u2029]", code[last[-2][1]:last[-1][1]])) or (before == "of" and open_[-1:] == ["if("]):
-                raise Unread(at, f"a / after {before}: put what it divides, or the regular expression, in brackets")
-            divides = JS_VALUE.fullmatch(of) and of not in JS_BEFORE
-            piece, kind = (re.compile("/").match(code, at), "mark") if divides else (JS_REGEX.match(code, at), "regex")
+            if divides(code, at, tokens, statement, open_[-1:] == ["if("]):
+                piece = JS_DIVIDES.match(code, at)
+            else:
+                piece, kind = JS_REGEX.match(code, at), "regex"
         elif piece := JS_PIECE.match(code, at):
             kind = piece.lastgroup
         if not piece:
             raise Unread(at, f"{code[at:at + 30]!r} in a program: end every comment, string, template and regular expression; no <!--, --> or #!, and \\ in those only")
-        now = text = piece[0]
+        text = piece[0]
         if kind == "string":
-            inner = re.sub("\r\n?", "\n", piece[1]) if char in "`}" else now[1:-1]
+            inner = re.sub("\r\n?", "\n", piece[1]) if char in "`}" else text[1:-1]
             if any(int(m[3], 16) > 0x10FFFF for m in JS_ESCAPE.finditer(inner) if m[3]):
-                raise Unread(at, f"{now[:30]!r}: no character has such a number")
+                raise Unread(at, f"{text[:30]!r}: no character has such a number")
             value = JS_ESCAPE.sub(lambda m: chr(int(m[1] or m[2] or m[3], 16)) if m[1] or m[2] or m[3] else chr(int(m[4], 8)) if m[4] else JS_MEANS.get(m[5], m[5]), inner)
-            said.append(Said(at, piece.end(), value, value == inner, char in "\"'" or (char == "`" and piece[2] == "`"), char != "}" and before != "+"))
-            now = "x"
+            said.append(Said(at, piece.end(), value, value == inner, char in "\"'" or (char == "`" and piece[2] == "`"), char != "}" and not (before and before.text == "+")))
             if char in "`}" and piece[2] == "${":
                 open_.append("${")
-                now = "("                        # (an expression begins)
-        elif kind == "mark" and now in "([{":
-            open_.append("if(" if now == "(" and (before in ("if", "while", "for", "with") or before == "await" and last[-2][0] == "for") else now)
-        elif kind == "mark" and now in ")]}":
-            if not open_ or open_[-1][-1] + now not in ("()", "[]", "{}"):
-                raise Unread(at, f"a {now} that closes nothing")
-            if open_.pop() == "if(":
-                now = ";"                        # (a statement begins)
-        elif kind == "regex" or (kind == "word" and (before in (".", "?.", "#") or now[0].isdigit())):
-            now = "x"
+        elif kind == "mark" and text in "([{":
+            of = before.text if before and before.name else ""
+            open_.append("if(" if text == "(" and (of in ("if", "while", "for", "with") or of == "await" and len(tokens) > 1 and tokens[-2].text == "for" and tokens[-2].name) else text)
+        elif kind == "mark" and text in ")]}":
+            if not open_ or open_[-1][-1] + text not in ("()", "[]", "{}"):
+                raise Unread(at, f"a {text} that closes nothing")
+            statement = open_.pop() == "if("
         if kind not in ("comment", "space"):
-            last = [last[-1], (now, at)]
-            tokens.append(Token(kind, text, at, piece.end(), depth, len(said) - 1 if kind == "string" else -1))
+            name = kind == "word" and text[0] not in ".0123456789" and not (before and before.text in (".", "?.", "#"))
+            tokens.append(Token(kind, text, at, piece.end(), depth, len(said) - 1 if kind == "string" else -1, name))
         out.append(re.sub(r"[^\r\n]", " ", text) if kind == "comment" else text)
         at = piece.end()
     if open_:
@@ -123,13 +158,9 @@ def asked_by(tokens: list[Token], strings: list[Said]) -> None:
     is one by itself, and `from` only in one: anywhere else it is a name like any other, whatever is behind it."""
     end = Token("", "", 0, 0, 0)
     get = lambda i: tokens[i] if i < len(tokens) else end  # noqa: E731
+    called(tokens, get, strings)
     for i, token in enumerate(tokens):
-        if token.kind != "word" or token.text not in JS_CALLS | {"import", "export"}:
-            continue
-        begins = i == 0 or tokens[i - 1].text not in (".", "?.", "#")           # (else a property of that name)
-        if token.text != "export" and (begins or token.text != "import"):
-            called(token, i, get, strings)
-        if not begins or token.text not in ("import", "export"):
+        if not token.name or token.text not in ("import", "export"):
             continue
         if token.text == "import" and get(i + 1).text == "." and get(i + 2).text != "meta":
             raise Unread(token.at, f"import.{get(i + 2).text}: write import … from or import(…)")
@@ -141,21 +172,77 @@ def asked_by(tokens: list[Token], strings: list[Said]) -> None:
                     raise Unread(get(name + 1).at, f"a / after an {token.text}: end the {token.text} with a ;")
 
 
-def called(token: Token, i: int, get, strings: list[Said]) -> None:
-    """`import('…')`, `fetch('…', …)`, `fetch?.(('…'))`: the string, whether it is all of the first argument, and where the call ends."""
-    j = i + 1 + (token.text != "import" and get(i + 1).text == "?.")
-    first = j
-    while get(j).text == "(":
+class Call:
+    """A call of JS_CALLS or an import(), while its first argument is read."""
+
+    def __init__(self, token: Token, opened: int):
+        self.token, self.opened, self.first, self.said = token, opened, True, []          # `said`: which strings its first argument may be
+
+
+def called(tokens: list[Token], get, strings: list[Said]) -> None:
+    """`import('…')`, `fetch('…', …)`, `fetch?.(('…'))`, `new URL(a ? '…' : '…', import.meta.url)`: the strings that may be the first argument. Of an
+    import() it is every string anywhere in it: a name that is put together or chosen there is one nobody can follow."""
+    open_: list[Call | None] = []                # of each bracket: the call whose first argument this is, or is a part of (in brackets of its own)
+    imports: list[Call] = []                     # the import() calls whose first argument this is in, however deep
+    for i, token in enumerate(tokens):
+        call = open_[-1] if open_ else None
+        if token.kind == "string":
+            if token.text[0] == "}":
+                open_.pop()
+                call = open_[-1] if open_ else None
+            elif imports:
+                alone, close = whole_argument(imports[-1], i, tokens, get) if call is imports[-1] else (False, 0)
+                strings[token.said] = strings[token.said]._replace(how="import(", alone=alone, begin=imports[-1].token.at, close=close)
+            elif call and call.first and tokens[i - 1].text in ("(", "?", ":", "|", "&", ","):
+                call.said.append(token.said)
+                strings[token.said] = strings[token.said]._replace(how=f"{call.token.text}(", begin=call.token.at)
+            if token.text.endswith("${") and token.text[0] in "`}":
+                open_.append(None)
+        elif token.kind != "mark":
+            continue
+        elif token.text in "([{":
+            before = tokens[i - 1] if i else None
+            of = tokens[i - 2] if before and before.text == "?." and i > 1 else before
+            if token.text == "(" and of and of.kind == "word" and (of.text in JS_CALLS or (of.text == "import" and of.name)):
+                open_.append(Call(of, len(open_)))
+                if of.text == "import":
+                    imports.append(open_[-1])
+            else:                                # (brackets that only hold together what is in them, or a call, a member, a list)
+                holds = token.text == "(" and before and (before.kind == "mark" and before.text not in (")", "]", "}", "?.") or before.name and before.text in JS_BEFORE)
+                open_.append(call if holds else None)
+        elif token.text in ")]}":
+            if open_.pop() and call.opened == len(open_) and imports[-1:] == [call]:
+                imports.pop()
+        elif token.text == "," and call and call.first and call.opened == len(open_) - 1:
+            call.first = False
+            if imports[-1:] == [call]:
+                imports.pop()
+            j = i + 1
+            while get(j).text == "(":
+                j += 1
+            if [get(k).text for k in range(j, j + 5)] == ["import", ".", "meta", ".", "url"] and get(j + 5).text in (",", ")"):
+                for said in call.said:
+                    strings[said] = strings[said]._replace(here=True)
+
+
+def whole_argument(call: Call, i: int, tokens: list[Token], get) -> tuple[bool, int]:
+    """Whether the string that is token `i` is all of the first argument, and where the call ends when nothing is behind that."""
+    first = i
+    while first and tokens[first - 1].text == "(":
+        first -= 1
+    if tokens[first - 1] is not call.token and not (tokens[first - 1].text == "?." and tokens[first - 2] is call.token):
+        return False, 0
+    brackets, j, depth = i - first, i + 1, tokens[i].depth
+    if tokens[i].text.endswith("${") and tokens[i].text[0] == "`":                       # (a template with something in it: up to its end)
+        while get(j).depth > depth and not (get(j).text[0] == "}" and get(j).kind == "string" and get(j).depth == depth + 1 and get(j).text.endswith("`")):
+            j += 1
         j += 1
-    if (brackets := j - first) == 0 or get(j).kind != "string":
-        return
-    said = get(j).said
-    j += 1
     while brackets > 1 and get(j).text == ")":
         j, brackets = j + 1, brackets - 1
-    alone = brackets == 1 and strings[said].whole and get(j).text in (",", ")")
-    last = get(j + (get(j).text == ",")) if alone else None
-    strings[said] = strings[said]._replace(how=f"{token.text}(", alone=alone, begin=token.at, close=last.end if last and last.text == ")" else 0)
+    if brackets != 1 or get(j).text not in (",", ")"):
+        return False, 0
+    last = get(j + (get(j).text == ","))
+    return True, last.end if last.text == ")" else 0
 
 
 def declared(token: Token, i: int, get) -> int | None:

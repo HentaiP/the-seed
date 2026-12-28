@@ -197,6 +197,16 @@ class ServeTests(unittest.TestCase):
             server.server_close()
             self.assertEqual(left, [b""])
 
+    def test_a_mark_at_the_beginning_and_two_import_maps(self):
+        self.start(three=self.three, rewrite=True)
+        (self.docs / "scene" / "marked.html").write_bytes(b"\xef\xbb\xbf" + PAGE.replace("</script>", "</script ><script type = 'importmap'>{}</SCRIPT><script data-type=importmap src='a.js'></script>", 1).encode())
+        page = self.call("GET", "/docs/scene/marked.html", port=self.scenes)[2].decode()
+        self.assertEqual((page.startswith("<!doctype html>"), page.count("importmap"), page.count("</script"), "main.js" in page), (True, 1, 3, True), page)
+        (self.docs / "scene" / "marked.js").write_bytes(b"\xef\xbb\xbfimport 'three';")
+        self.assertEqual(self.call("GET", "/docs/scene/marked.js", port=self.scenes)[2], b"import '/s/vendor/three/build/three.module.js';")
+        (self.docs / "scene" / "odd.js").write_bytes(b"a;\n\xff")
+        self.assertEqual(self.call("GET", "/docs/scene/odd.js", port=self.scenes)[2][:26], b"odd.js: line 2: not utf-8 ")
+
     def test_of_a_file_that_changes_only_the_last_is_kept(self):
         """The site runs as long as somebody works on a scene, and each time it is saved it is another file."""
         self.start(three=self.three, rewrite=True)

@@ -8,6 +8,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -499,6 +500,125 @@ class DeployFiles(unittest.TestCase):
 
         self.refused("main.js:1", "imports ./tour.js, which is not in the list", main_js="import('./tour.js', { with: {} });")
 
+    def test_what_is_chosen_in_an_import_is_refused(self):
+        """One name, or one template: which of several it is, or what becomes of a string there, nobody can say."""
+        self.list.write_text(self.list.read_text(encoding="utf-8") + "docs/one/a/b/c/d/deep.js\n", encoding="utf-8")       # (more ../ than from there lead out from anywhere)
+        (self.dir / "docs/one/a/b/c/d").mkdir(parents=True)
+        (self.dir / "docs/one/a/b/c/d/deep.js").write_text("", encoding="utf-8")
+        for code in ("import(ok ? '../../../other/mod.js' : './main.js');", "import(ok || './main.js');", "import(ok && ('./main.js'));", "import(!(('./main.js')), {});", "import((a, './main.js'));", "import(at('./main.js'), {});", "import(names['main']);", "import(`./${ok ? '../../../../other' : 'a'}/main.js`);", "import(`./${`b`}.js`);", "import(new URL('./main.js', import.meta.url));",
+                     "import(new URL('../../../other/mod.js', import.meta.url,));", "import(ok ? 'three' : a);", "import(`./${a}.js` + b);", "import('data:text/javascript,' + a);"):
+            with self.subTest(code):
+                code, said, made = self.packed(main_js="const a = 1;\n" + code)
+                self.assertEqual((code, made), (2, {}))
+                self.assertRegex(said, r"docs/one/main\.js:2: (import\(.* and more: write the whole name|a module of another site)")
+        for code in ("import(a);", "import(`./${a}.js`);", "import((`./${a}/${b}.js`), { with: { type: 'json' } });", "import(a, { with: { type: './none.js' } });", "f(import('./main.js'), './none.js');", "f('./none.js', a => import(a));", "x.import(ok ? './none.js' : a);"):
+            with self.subTest(code):
+                self.assertEqual(self.packed(main_js=code)[0], 0)
+        out = "leads out of the scene's own directory"
+        for code in ("new URL('../../../other/a.bin', import.meta.url,);", "new URL(\n  '../../../other/a.bin',\n  import.meta.url,\n);", "new URL(('../../../other/a.bin'), (import.meta.url));", "new URL(ok ? '../../../other/a.bin' : './a.bin', import.meta.url);", "new URL(`../../../${a}`, import.meta.url,);", "new URL(a ?? '../../../a.bin', import /* a */ . meta . url);",
+                     "fetch(ok ? '/other/a' : b);", "fetch((a, '/other/a'));", "s.src = '../../../other/mod.js';", "s.src = '../../../other/mod.mjs?v=1';", "l.href = '../../../other/a.css';", "new URL('../../../other/mod.js', base);"):
+            with self.subTest(code):
+                code, said, made = self.packed(main_js="const a = 1;\n" + code)
+                self.assertEqual((code, made), (2, {}))
+                self.assertRegex(said, rf"docs/one/main\.js:[2-4]: .*{out}")
+        for code in ("fetch(f('/a'), '/b');", "fetch(a + '/x.json');", "new URL('../../../a.bin', base);", "fetch(table['/a']);", "s.src = '../../docs/one/main.js';"):
+            with self.subTest(code):
+                code, said, _ = self.packed(main_js=code)
+                self.assertEqual(code, 0, said)
+
+    def test_where_a_line_ends_a_slash_may_begin_a_regular_expression(self):
+        """`let a`, a line end and /'/ is a regular expression: whoever divides there reads the import behind it as a string."""
+        hidden = """/'/;import"../../../other/mod.js";/'/"""
+        ends = ("let a", "var a", "let a, b", "let x", "var a = 1, x", "export let a", "debugger", "for (;;) { break", "for (;;) { continue", "b: for (;;) { break b", "x: for (;;) { continue x", "a", "x", "this", "a = b", "a => a", "do a; while (b) a", "of", "async", "new A", "throw a", "yield", "await", "f(); a\n++", "{}", "a = {}", "import './main.js'", "export * from './main.js'")
+        for before in ends:
+            for line in ("\n", "\r\n", "\u2028", "\u2029", " // a\n", " /* a\n */ ", "\n/* a */ ", "\n\n"):
+                code = before + line + hidden + " }" * before.count("{ ")
+                with self.subTest(code):
+                    found = d.troubles("docs/one/main.js", code.encode())
+                    self.assertEqual(len(found), 1)
+                    self.assertRegex(found[0], r"docs/one/main\.js:\d+: (a / after |'.* in a program: end every)")
+        for before in ("function* a() { yield", "await", "for (const a of", "for (a.b of", "do {}", "a = {}", "else ++", "return --"):       # (on one line too)
+            with self.subTest(before):
+                found = d.troubles("docs/one/main.js", f"{before} {hidden}{' }' * before.count('() {')}".encode())
+                self.assertRegex(found[0], r"docs/one/main\.js:1: a / after ")
+        for before in ("if (a)", "while (a)", "for (const b of c)", "return_ =>", "a =", "a = [", "a = b ?", "throw", "typeof", "else_:", "a;", "a = b,", "case_ = !", "a = `${"):       # (a regular expression to everybody: what is behind it is found)
+            code = f"{before}\n{hidden}" + ("]" if before.endswith("[") else ":1" if before.endswith("?") else "}`" if before.endswith("${") else "")
+            with self.subTest(code):
+                self.assertIn("../../../other/mod.js", [said.value for said in d.read_program(code)[1]])
+        for fine in ("a.b\n/ 2 / '3';", "a?.b\n/ 2 / '3';", "f(a)\n/ 2 / '3';", "a[0]\n/ 2 / '3';", "1\n/ 2 / '3';", ".5\n/ 2 / '3';", "'a'\n/ 2 / '3';", "`a`\n/ 2 / '3';", "a++\n/ 2 / '3';", "a.of\n/ 2 / '3';", "a.x\n/ 2 / '3';", "a / b /\n '3';", "a /* b */ / 2 / '3';", "/a/\n/ 2 / '3';", "(a)\n/ 2 / '3';", "of / 2 / '3';", "x / 2 / '3';"):
+            with self.subTest(fine):
+                self.assertEqual([said.value for said in d.read_program(fine)[1]][-1], "3")
+                self.assertEqual(d.troubles("docs/one/main.js", fine.encode()), [])
+
+    def test_a_mark_at_the_beginning_of_a_file_hides_nothing(self):
+        """Editors put one there, and a browser takes it off before it reads."""
+        mark, out = "\ufeff", "leads out of the scene's own directory"
+        self.refused("a.css:1", out, a_css=mark + '@import "../../../other/x.css";')
+        self.refused("a.css:1", '@charset: every file is "utf-8"', a_css=mark + '@charset "big5";')
+        self.refused("a.css:2", out, a_css=mark + 'a{}\r\n@import url("../../../other/x.css");')
+        self.packed(a_css=mark + '@charset "utf-8";a{}')
+        self.refused("main.js:1", out, main_js=mark + "import '../../../other/x.js';")
+        self.refused("index.html:8", out, index_html=mark + PAGE.replace("<body>", '<body>\n<script src="/x.js"></script>'))
+        code, said, files = self.packed(index_html=mark + PAGE, main_js=mark + "import 'three';\n")
+        self.assertEqual((code, files["docs/one/main.js"][:7], files["docs/one/index.html"][:9]), (0, b"import ", b"<!DOCTYPE"), said)
+        listed = self.list.read_text(encoding="utf-8")
+        self.list.write_text(mark + listed + "docs/one/m.json\ndocs/one/m.gltf\n", encoding="utf-8")
+        for name, body in (("m.json", '{"a": "/other/a.js"}'), ("m.gltf", '{"images": [{"uri": "/other/a.png"}]}')):
+            with self.subTest(name):
+                (self.dir / "docs/one/m.json").write_text("{}", encoding="utf-8")
+                (self.dir / "docs/one/m.gltf").write_text("{}", encoding="utf-8")
+                self.assertEqual(self.packed()[0], 0)
+                (self.dir / "docs/one" / name).write_text(mark + body, encoding="utf-8")
+                self.assertRegex(self.packed()[1], rf"docs/one/{re.escape(name)}:1: .*{out}")
+
+    def test_a_style_gives_a_string_away_by_a_variable(self):
+        out = "leads out of the scene's own directory"
+        for css in ('@property --a { syntax: "*"; inherits: false; initial-value: "/x.png" }', '@property --a { INITIAL-VALUE /* a */ : "/x.png" }', 'b{}/* a *//* b */ /* c */@import/**/"/x.css";', '.a{color:red;/* a */ /* b */--b:"/x.png"}'):
+            with self.subTest(css):
+                self.refused("a.css:1", out, a_css=css)
+        self.assertEqual(self.packed(a_css='/* c */ a[type="/x.js"]{} /* c */ b{/* d */content:"/x.png"} c{initial-value-x:"/x.png"}')[0], 0)
+        for html in ('<img srcset="a.png&#13;1x,/x.png 2x">', "<p style='content:\"&#13;;background:url(/x.png);\"'>", '<img src="a&#12;b.png">', '<a title="a&#xD;b">x</a>'):
+            with self.subTest(html):
+                self.refused("index.html:8", "write a space", index_html=PAGE.replace("<body>", "<body>\n" + html))
+
+    def test_the_time_for_a_file_grows_as_the_file(self):
+        """Each of these took the square of its length, or doubled with every pair, for something that was here. Four times the length has to take
+        about four times the time, not sixteen: a try that takes too long is tried again (another program may have had the machine), and what is
+        over at once is not looked at. In a process of its own, for what does not end at all."""
+        case = r"""
+import sys, time; sys.path[:0] = [%r, %r]
+import deploy_files as d, serve as s
+page = "<!DOCTYPE html>"
+def look(path, text):
+    d.program.cache_clear()
+    return d.troubles(path, text.encode()) or d.strangers(path, text.encode(), {path}, set())
+css, js, html = (lambda text, path=path, before=before: look(path, before + text) for path, before in (("a.css", ""), ("a.js", ""), ("a.html", page)))
+cases = {
+    "comments before a rule": lambda n: css('/* c */ a[type="x"]{}' + "/**/ " * n), "comments": lambda n: css("/**/" * n + 'a[b="c"]{}'), "url( and spaces": lambda n: css("url(" + " " * 8 * n), "url( and spaces, a name": lambda n: css("a:url(" + " " * 8 * n + "a"),
+    "a string of a style": lambda n: css('a{b:"' + "\\a" * n + '"}'), "brackets of a style": lambda n: css("(" * n), "many wrong lines": lambda n: css("a{b:url(//a.b/c)}\n" * (n // 4)), "blocks": lambda n: css("a{" * n + '--a:"/x"'),
+    "new a.a.a": lambda n: js("new " + "a . " * n), "many workers": lambda n: js("new Worker('a');\n" * (n // 4)), "import( in import(": lambda n: js("import(" * (n // 4) + "'a'" + ")" * (n // 4)), "import((((": lambda n: js("import(" + "(" * n + "'a'" + ")" * n + ");"),
+    "fetch( in fetch(": lambda n: js("fetch(" * (n // 4) + "'/a'" + ")" * (n // 4)), "templates in templates": lambda n: js("`${" * (n // 4) + "a" + "}`" * (n // 4)), "import() of templates": lambda n: js("import(`" + "${a}" * (n // 4) + "`);" ), "escapes": lambda n: js("a = '" + "\\u{0" * n + "'"),
+    "a class of a regular expression": lambda n: js("a = /" + "[" * n), ".js?.js?": lambda n: js("a = '/a" + ".js?" * n + " x';"), "comments before a /": lambda n: js("a " + "/* */ " * n + "/ 2"), "many imports": lambda n: js("import 'three';\n" * (n // 4)), "a++": lambda n: js("a\n++\n" * n),
+    "$$$": lambda n: js("x = `" + "$" * n + "`"), "many new URL": lambda n: js("new URL(`a${b}`, c);" * (n // 4)), "names of an import": lambda n: js("import {" + "a," * n + "} from './a.js'"), "many ../": lambda n: js("a = '" + "../" * n + "a.js'"),
+    "commas of a srcset": lambda n: html('<img srcset="' + "," * 8 * n + '">'), "brackets of a srcset": lambda n: html('<img srcset="' + "a 1x (" * n + '">'), "attributes": lambda n: html("<a" + " a" * n), "spaces of a tag": lambda n: html("<a a" + " " * n), "values": lambda n: html("<a" + ' a="b"' * n + "<"),
+    "a comment": lambda n: html("<!--" + " -" * n), "many titles": lambda n: html("<title>a</title>\n" * (n // 4)), "many rel": lambda n: html("<link" + " rel=a" * (n // 4) + ">"), "many wrong pictures": lambda n: html("<p>\n" * n + '<img src="/a">\n' * (n // 4)), "scripts without an end": lambda n: html("<script>" * n),
+    "many lines to take out": lambda n: d.page_ready(page + '<meta name="robots">\n<p>abc</p>' * n, "a.html"), "a rewrite": lambda n: s.rewrite_imports("import 'three';\n" * n, "x"),
+    **{f"a font's address, {i}": lambda n, a=a, b=b: d.FONT_URL.findall(a + b * n) for i, (a, b) in enumerate((("", "url("), ("url(a", " " * 8), ("url( ", "a "), ("", "/*"), ("", "url( ")))},
+    **{f"an import map, {i}": lambda n, a=a, b=b: s.without_import_map(a + b * n) for i, (a, b) in enumerate((("", "<script "), ("<script type", " " * 8), ("", "<script type=importmap>"), ("<script a", " a"), ("<script type=importmap></script", " " * 8)))}}
+def took(run, n):
+    began = time.process_time(); run(n)
+    return time.process_time() - began
+for name, run in cases.items():
+    tries = 4
+    while (long := took(run, 48_000)) > 0.1 and long > 9 * (short := took(run, 12_000)):
+        if (tries := tries - 1) == 0 or long > 20:
+            print(f"{name}: {short:.2f} s, and for four times as much {long:.2f} s")
+            break
+print("done")
+""" % (str(Path(d.__file__).parent), str(Path(sys.modules["serve"].__file__).parent))
+        done = subprocess.run([sys.executable, "-c", case], capture_output=True, text=True, timeout=600, check=False)
+        self.assertEqual((done.returncode, done.stdout.split("\n")), (0, ["done", ""]), done.stderr[-2000:])
+
     def test_a_query_stays_behind_the_name_of_an_addon(self):
         addon = "../../vendor/three/examples/jsm/loaders/G.js"
         code, said, files = self.packed(main_js='import "three/addons/loaders/G.js?v=2";\nimport("three/addons/loaders/G.js#a?b/../c");')
@@ -524,7 +644,7 @@ class DeployFiles(unittest.TestCase):
                 self.assertEqual(code, 0, said)
         for value, found in (("a.png 1x,/x.png 2x", ["a.png", "/x.png"]), ("a.png, /x.png", ["a.png", "/x.png"]), ("a.png,/x.png", ["a.png,/x.png"]), ("a.png,,, //e/x.png 1x", ["a.png", "//e/x.png"]), ("a 1x ( , /b ) 2x,/c", ["a", "/c"]), ("a (1x,/b", ["a"]), ("\n a \t1x\n,\nb", ["a", "b"]), ("", []), (" , ", [])):
             with self.subTest(value):
-                self.assertEqual(d.loaded(d.Tag(0, 0, "img", []), "srcset", value), found)
+                self.assertEqual(d.loaded(d.Tag(0, 0, "img", []), set(), "srcset", value), found)
 
     def test_a_string_that_reads_like_an_import_stays_as_it_is(self):
         kept = ("const a = \"loaded from 'three'\";", "const b = 'import \"three\"';", "const c = `from 'three' import('three/addons/a.js')`;", "// from 'three'", "/* import 'three'; */", "const d = /from 'three'/;",

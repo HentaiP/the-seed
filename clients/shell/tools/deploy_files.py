@@ -56,6 +56,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from bisect import bisect_left
 from functools import lru_cache, partial
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
@@ -65,6 +66,7 @@ sys.dont_write_bytecode = True
 CLIENTS = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(CLIENTS / "bridge3d" / "dev"))
 from read_js import MODULE, THREE_NAME, Refused, Unread, is_bare, replaced, rewrite_imports  # noqa: E402
+from read_js import text_of as read_text  # noqa: E402
 from read_js import program as read_program  # noqa: E402
 from serve import SCENE_CSP, SHELL_CSP, with_storage  # noqa: E402
 
@@ -116,7 +118,7 @@ HOST = re.compile(r"(?=.{1,253}\Z)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0
 SAFE = re.compile(r"[\w.@+()\- ]+(?:/[\w.@+()\- ]+)*")
 #: what `assets` makes for the shell's site: a font's name is its contents, so it can be kept for good
 ASSET = re.compile(r"fonts\.css|fonts/[0-9a-f]{16}\.woff2|covers/[A-Za-z0-9][\w-]*(?:\.[\w-]+)*\.(?:jpg|webp|avif|png)|licenses/[\w-]+\.txt")
-FONT_URL = re.compile(r"""url\(\s*["']?([^"')]+)["']?\s*\)""")
+FONT_URL = re.compile(r"""url\(\s*["']?([^\s"'()](?:[^"'()]*[^\s"'()])?)["']?\s*\)""")
 KEPT_SECONDS = 30 * 86400
 #: of a scene: what runs, or says what runs. Looked at every time by `watch`, the rest once a day
 RUNS = (".html", ".js", ".mjs", ".css", ".json", ".wasm")
@@ -145,8 +147,10 @@ def read_list(text: str) -> list[str]:
     return sorted(files)
 
 
-def line_of(text: str, at: int) -> int:
-    return text.count("\n", 0, at) + 1
+def lines_of(text: str):
+    """Of a place in the text, its line. (Asked for each thing that is wrong, and that may be many.)"""
+    ends = [m.start() for m in re.finditer("\n", text)]
+    return lambda at: bisect_left(ends, at) + 1
 
 
 def clean_url(value: str) -> str:
@@ -162,29 +166,28 @@ def is_external(value: str) -> bool:
 # They are read in the one plain way ours are written, and what is not written that way is refused, harmless or not.
 
 def text_of(body: bytes) -> str:
-    try:
-        return body.decode("utf-8").replace("\r\n", "\n")
-    except UnicodeDecodeError as failure:
-        raise Unread(failure.start, "not utf-8") from None
+    """Every file that is looked into comes in by this: as a browser decodes it, its lines ended in one way."""
+    return read_text(body).replace("\r\n", "\n")
 
 
 def looked(reasons, text: str) -> list[tuple[int, str]]:
     """What `reasons` finds in a text, each with its line, up to where it cannot be read."""
     text, out = text.replace("\r\n", "\n"), []
+    line = lines_of(text)
     try:
         if odd := re.search(r"[\x00-\x08\x0b-\x1f\x7f]", text):
             raise Unread(odd.start(), f"the character U+{ord(odd[0]):04X}: take it out")
-        out += ((line_of(text, at), why) for at, why in reasons(text))
+        out += ((line(at), why) for at, why in reasons(text))
     except Unread as failure:
-        out.append((line_of(text, failure.at), str(failure)))
+        out.append((line(failure.at), str(failure)))
     return out
 
 
 #: one piece of a style: a comment, a string, an address without quotes (or the beginning of one with), or a character that begins none of them
-CSS_PIECE = re.compile(r"""/\*[\s\S]*?\*/|"((?:[^"\\\n]|\\[^\n])*)"|'((?:[^'\\\n]|\\[^\n])*)'|(?<![-\w#@\x80-\U0010ffff])url\((?:[ \t\n]*(?=["'])|[ \t\n]*([^\s"'()\\]*)[ \t\n]*\))"""
+CSS_PIECE = re.compile(r"""/\*[\s\S]*?\*/|"((?:[^"\\\n]|\\[^\n])*)"|'((?:[^'\\\n]|\\[^\n])*)'|(?<![-\w#@\x80-\U0010ffff])url\([ \t\n]*(?![ \t\n])(?:(?=["'])|([^\s"'()\\]*)[ \t\n]*\))"""
                        r"""|(?:(?<=[-\w#@\x80-\U0010ffff])u|u(?!rl\()|/(?!\*)|<(?!!--)|[^"'\\/u<\x00-\x08\x0b-\x1f])""", re.I | re.A)
 #: what begins with these loads its strings, or gives them to something that may (a variable)
-CSS_LOADS = re.compile(r"(?:\s|/\*[\s\S]*?\*/)*(?:@import(?![-\w])|--)", re.I)
+CSS_LOADS = re.compile(r"(?:@import|initial-value)(?![-\w])|--", re.I)
 CSS_ESCAPE = re.compile(r"\\(?:([0-9a-f]{1,6})[ \t]?|(.))", re.I)
 
 
@@ -201,6 +204,8 @@ def style_strings(text: str):
         if value is not None:
             loads = piece[3] is not None or open_[-1:] == ["("] or CSS_LOADS.match(text, begun)
             yield at, CSS_ESCAPE.sub(lambda m: chr(min(int(m[1], 16), 0x10FFFF)) if m[1] else m[2], value), bool(loads)
+        elif begun == at and (not last or piece[0].startswith("/*")):
+            begun = piece.end()                  # (nothing yet of what begins here)
         elif not piece[0].startswith("/*"):
             ends = open_[-1:] == [{")": "(", "]": "[", "}": "{"}.get(last)]       # (one that closes nothing is a part of what it is in)
             if ends:
@@ -269,6 +274,8 @@ def tags(page: str):
             yield Tag(at, piece.end(), f"/{ended}", [])
         elif name:
             given = [(m[1].lower(), html.unescape(m[2] or m[3] or m[4] or "")) for m in re.finditer(ATTRIBUTE, piece["attributes"], re.I | re.A)]
+            if odd := next((key for key, value in given if re.search(r"[\r\f]", value)), None):
+                raise Unread(at, f"<{name} {odd}=…>: a &#13; or a &#12; in it: write a space")
             if name in TEXT:
                 close = re.compile(rf"</{name}[ \t\n]*>", re.I | re.A).search(page, piece.end())
                 text = page[piece.end():close.start()] if close else ""
@@ -291,14 +298,14 @@ def rels_of(tag: Tag) -> set[str]:
 
 #: one picture of a srcset, as a browser takes them apart: its address up to a space (a comma in it is a part of it, one at its end ends
 #: it), and what is said of it up to a comma outside brackets
-CANDIDATE = re.compile(r"[ \t\n,]*([^ \t\n,][^ \t\n]*)(?:(?<=,)|(?:[^,(]|\([^)]*\)?)*)")
+CANDIDATE = re.compile(r"([^ \t\n,][^ \t\n]*)(?:(?<=,)|(?:[^,(]|\([^)]*\)?)*)")
 
 
-def loaded(tag: Tag, key: str, value: str) -> list[str]:
+def loaded(tag: Tag, rels: set[str], key: str, value: str) -> list[str]:
     """What an attribute loads, or sends something to."""
     if key in ADDRESSES:
         return re.split(r"[ \t\n]+", value) if key in ("ping", "attributionsrc") else [m[1].rstrip(",") for m in CANDIDATE.finditer(value)]
-    return [value] if key in ADDRESS and not (key == "href" and (tag.name == "a" or (rels_of(tag) and rels_of(tag) <= LINKS_SAY))) else []
+    return [value] if key in ADDRESS and not (key == "href" and (tag.name == "a" or (rels and rels <= LINKS_SAY))) else []
 
 
 def page_reasons(page: str):
@@ -317,7 +324,7 @@ def page_reasons(page: str):
                 yield at, "srcdoc=: an inline page"
             if key == "style" or (name in SVG | {"svg"} and re.search(r"url\(|\\", value, re.I)):
                 yield from ((at, why) for _, why in style_reasons(value))
-            for url in loaded(tag, key, value):
+            for url in loaded(tag, rels, key, value):
                 if is_external(url):
                     yield at, f"<{name}> loads from another site: {clean_url(url)[:80]}"
         if {"dns-prefetch", "preconnect"} & rels:
@@ -350,11 +357,11 @@ def code_reasons(code: str):
                 yield said.at, f"a {'module' if said.how in MODULE else 'file'} of another site"
             elif not (said.plain and re.match("https?://", said.value)):
                 yield said.at, f"{clean_url(said.value)[:80]!r}: an address of another site is written out, https://…"
-        elif said.whole and said.how in MODULE:
-            if is_bare(said.value) and not THREE_NAME.fullmatch(said.value):
+        elif said.how in MODULE:
+            if not said.alone:
+                yield said.at, f"import({said.value[:80]!r} and more: write the whole name, or one `…${{a}}…`"
+            elif said.whole and is_bare(said.value) and not THREE_NAME.fullmatch(said.value):
                 yield said.at, f"the bare import '{said.value}': only three and three/addons/… are written as paths"
-            elif not said.alone:
-                yield said.at, f"import({said.value!r} and more: write the whole name, or `…${{a}}…`"
 
 
 page_troubles, code_troubles = partial(looked, page_reasons), partial(looked, code_reasons)
@@ -402,19 +409,20 @@ class Asked(NamedTuple):
 
 
 #: a string that is a path from the root to a file we give out, whatever it is for
-ROOTED = re.compile(r"/[^\s/\\][^\s]*(?:" + "|".join(map(re.escape, sorted(KINDS))) + r")(?:[?#]\S*)?", re.I)
+ROOTED = re.compile(r"/[^\s/?#][^\s?#]*(?:[?#]\S*)?")
 
 
 #: before a string that is only looked for in another one
 COMPARED = re.compile(r"(?:[=!]=|\bcase|\.\s*(?:endsWith|startsWith|includes|indexOf|lastIndexOf|split)\s*\()\s*\Z")
 
 
-def maybe(at: int, value: str, deepest: str, whole: bool = True):
+def maybe(at: int, value: str, deepest: str, whole: bool = True, near: list[str] | None = None):
     """A string that may be an address: what begins with ../ is one, and a file from the root. Nobody knows what it is relative to: it
-    is refused when it leads out from the deepest directory there is."""
+    is refused when it leads out from the deepest directory there is; one that names something that runs, when it does from any of `near`."""
     said = clean_url(value).replace("\\", "/")
-    if said.startswith("../") or (whole and ROOTED.fullmatch(said)):
-        yield Asked(at, "has the path", value, [deepest])
+    ends = re.split("[?#]", said, maxsplit=1)[0].lower()
+    if said.startswith("../") or (whole and ends.endswith(tuple(KINDS)) and ROOTED.fullmatch(said)):
+        yield Asked(at, "has the path", value, near if near and whole and ends.endswith((".js", ".mjs", ".css")) else [deepest])
 
 
 def style_asks(text: str, path: str):
@@ -463,7 +471,7 @@ def page_asks(page: str, path: str, files: set[str], deepest: str):
         rels = rels_of(tag)
         here = programs if tag.name == "script" or "modulepreload" in rels else styles if "stylesheet" in rels else None
         for key, value in tag.attributes:
-            for url in loaded(tag, key, value):
+            for url in loaded(tag, rels, key, value):
                 if here is not None or not OWN.match(clean_url(url)):
                     yield Asked(tag.at, f"<{tag.name}> loads", url, [path], known=here)
             if key == "style" or (tag.name in SVG | {"svg"} and re.search(r"url\(", value, re.I)):
@@ -472,10 +480,6 @@ def page_asks(page: str, path: str, files: set[str], deepest: str):
             yield from (asked._replace(at=tag.text_at + asked.at) for asked in style_asks(tag.text, path))
         elif tag.name == "script" and tag.text.strip() and not is_script(tag, "importmap"):
             yield from (asked._replace(at=tag.text_at + asked.at) for asked in json_asks(tag.text, path, deepest))
-
-
-#: behind the first string of a new URL(…): whether it is relative to the program itself; of a template, on the same line
-OF_THIS_FILE = {whole: re.compile(rf"{rest}\s*,\s*import\s*\.\s*meta\s*\.\s*url\s*\)") for whole, rest in ((True, ""), (False, r"[^\n;]{0,400}?"))}
 
 
 def code_asks(code: str, path: str, files: set[str], deepest: str):
@@ -489,14 +493,14 @@ def code_asks(code: str, path: str, files: set[str], deepest: str):
         elif path.startswith(THREE + "/") or OWN.match(clean_url(said.value)) or is_external(said.value):
             continue                                             # (not ours to judge; not a path)
         elif said.how == "URL(":
-            if OF_THIS_FILE[said.whole].match(clean, said.end) or re.match(r"[/\\]", clean_url(said.value)):
+            if said.here or re.match(r"[/\\]", clean_url(said.value)):
                 yield Asked(said.at, "makes a URL of", said.value, [path])
             else:
-                yield from maybe(said.at, said.value, deepest, said.whole)
+                yield from maybe(said.at, said.value, deepest, said.whole, [path, *pages])
         elif said.how:
             yield Asked(said.at, "asks for", said.value, pages or [path])
         elif said.first and not COMPARED.search(clean, max(0, said.at - 40), said.at):
-            yield from maybe(said.at, said.value, deepest, said.whole)
+            yield from maybe(said.at, said.value, deepest, said.whole, [path, *pages])
 
 
 def asks(path: str, body: bytes, files: set[str], without: set[str]):
@@ -516,7 +520,7 @@ def asks(path: str, body: bytes, files: set[str], without: set[str]):
 
 def strangers(path: str, body: bytes, files: set[str], without: set[str]) -> list[str]:
     """What a file asks for that is not of the package: what leads out of <version>/, and what has to be there and nobody listed."""
-    line = lambda at: 1 if path.endswith(".glb") else line_of(body.decode("utf-8", "replace").replace("\r\n", "\n"), at)  # noqa: E731
+    line = (lambda at: 1) if path.endswith(".glb") else lines_of(body.decode("utf-8", "replace").removeprefix("\ufeff").replace("\r\n", "\n"))
     wrong = []
     try:
         for asked in asks(path, body, files, without):
@@ -536,16 +540,23 @@ def differences(path: str, body: bytes) -> list[str]:
     if path.startswith(THREE + "/") or not path.endswith((".js", ".mjs")):
         return []
     code = program(text_of(body))[0]
-    return [f"{path}:{line_of(code, m.start())}: {why}" for pattern, why in DIFFERENT for m in pattern.finditer(code)]
+    line = lines_of(code)
+    return [f"{path}:{line(m.start())}: {why}" for pattern, why in DIFFERENT for m in pattern.finditer(code)]
 
 
 def page_ready(text: str, path: str) -> str:
     """A scene's page as a static host can give it out: its policy inside, before anything it applies to."""
-    for tag in reversed(list(tags(text))):
-        robots = tag.name == "meta" and dict(tag.attributes).get("name", "").lower() == "robots"
-        if robots or is_script(tag, "importmap"):
-            before, after = text[:tag.at], text[tag.end:]
-            text = before.rstrip(" \t") + after.removeprefix("\n") if robots else before + after
+    gone = []
+    for tag in tags(text):
+        begin, end = tag.at, tag.end
+        if tag.name == "meta" and dict(tag.attributes).get("name", "").lower() == "robots":       # (its line with it)
+            while text[begin - 1] in " \t" and begin > (gone[-1][1] if gone else 0):
+                begin -= 1
+            end += text[end:end + 1] == "\n"
+        elif not is_script(tag, "importmap"):
+            continue
+        gone.append((begin, end, ""))
+    text = replaced(text, gone)
     head = f'<meta http-equiv="Content-Security-Policy" content="{SCENE_CSP}">\n<meta name="robots" content="noindex">\n'
     storage = posixpath.relpath(STORAGE_AT, posixpath.dirname(path) or ".")
     try:
@@ -564,7 +575,7 @@ def is_script(tag: Tag, kind: str) -> bool:
 
 def preloaded(page: str, files: dict[str, bytes]) -> bytes:
     """A page that names every module it will ask for: without that a browser learns of them level by level, a round trip each."""
-    text, here = files[page].decode("utf-8"), posixpath.dirname(page)
+    text, here = text_of(files[page]), posixpath.dirname(page)
     parts = list(tags(text))
     found: dict[str, None] = {}                                  # as they are asked for, with their ?query, relative to the page
     ahead = [(page, src) for tag in parts if is_script(tag, "module") and (src := dict(tag.attributes).get("src"))]
@@ -617,7 +628,8 @@ def unwritten(path: str, body: bytes) -> list[str]:
     if not path.endswith((".js", ".mjs")):
         return []
     text = text_of(body)
-    return [f"{path}:{line_of(text, said.at)}: the bare import {said.value!r}: only three and three/addons/… are written as paths"
+    line = lines_of(text)
+    return [f"{path}:{line(said.at)}: the bare import {said.value!r}: only three and three/addons/… are written as paths"
             for said in program(text)[1] if said.whole and said.how in MODULE and is_bare(said.value)]
 
 
@@ -684,7 +696,7 @@ def assets(css: list[Path], licenses: Path, covers: Path | None, names: dict[str
             path = f"fonts/{hashlib.sha256(body).hexdigest()[:16]}.woff2"
             out[path] = body
             return f"url({path})"
-        text = FONT_URL.sub(moved, re.sub(r"/\*[\s\S]*?\*/", "", file.read_text(encoding="utf-8")))
+        text = FONT_URL.sub(moved, re.sub(r"/\*[\s\S]*?(?:\*/|\Z)", "", text_of(file.read_bytes())))
         for old, new in names.items():
             text = re.sub(rf"""(font-family:\s*)["']?{re.escape(old)}["']?(?=[;}}])""", rf'\1"{new}"', text)
         sheet.append(text.strip())
@@ -916,7 +928,7 @@ def check(manifest: Path, where: str, beside: list[str] = ()) -> list[str]:
 
 def close_scene(scenes: Path, name: str) -> bool:
     """Say `"closed": true` for one scene, and change nothing else. Written beside it, then put in its place."""
-    before = json.loads(scenes.read_text(encoding="utf-8"))
+    before = json.loads(text_of(scenes.read_bytes()))
     if before["scenes"][name].get("closed") is True:
         return False
     after = json.loads(json.dumps(before))
@@ -990,7 +1002,7 @@ def watch(manifest: Path, scenes: Path, state: Path, *, beside: str | None = Non
         raise Refused("this is not the manifest of a scene")
     version = said_all["version"]
     found = {}
-    for name, scene in json.loads(scenes.read_text(encoding="utf-8"))["scenes"].items():
+    for name, scene in json.loads(text_of(scenes.read_bytes()))["scenes"].items():
         at = VERSION.match(urlsplit(scene["url"]).path)
         if not at:
             continue
@@ -1099,7 +1111,7 @@ def main(argv=None) -> int:
             print(f"{args.out}: {len(made)} files, {sum(map(len, made.values())) / 1e6:.1f} MB")
             return 0
         if args.do == "scene":
-            text = args.files.read_text(encoding="utf-8")
+            text = text_of(args.files.read_bytes())
             files = scene_files(args.docs, args.three, read_list(text), left_out(text))
             target, manifest = put(args.out, None, files, kind="scene")
             for said in (d for path, body in files.items() if path != STORAGE_AT for d in differences(path, body)):

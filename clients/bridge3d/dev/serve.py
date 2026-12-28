@@ -63,7 +63,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from read_js import Unread, rewrite_imports  # noqa: E402
+from read_js import Unread, rewrite_imports, text_of  # noqa: E402
 
 CLIENTS = HERE.parents[1]
 WEB = CLIENTS / "web"
@@ -87,7 +87,8 @@ TYPES = {".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; char
          ".webp": "image/webp", ".jpg": "image/jpeg", ".mp3": "audio/mpeg", ".ogg": "audio/ogg", ".woff2": "font/woff2"}
 TEXT = {".js", ".mjs", ".html", ".css", ".json", ".svg", ".txt"}
 THREE_URL = re.compile(r"https://[a-z.]+/(?:npm/)?three@[0-9.]+/")
-IMPORT_MAP = re.compile(r'''<script\b[^>]*\btype\s*=\s*["']?importmap["']?[^>]*>.*?</script\s*>''', re.S | re.I)
+IMPORT_MAP = re.compile(r'''<script\b(?=[^<>]*?\stype\s*=\s*["']?importmap["'\s>])[^<>]*>''', re.I)
+SCRIPT_END = re.compile(r"</script\s*>", re.I)
 HOP = {"connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade", "proxy-authorization", "server", "date"}
 HOSTS = ("127.0.0.1", "localhost")
 MAX_BODY = 64 * 1024                        # more than any /play request; the play server has its own, smaller limit
@@ -106,6 +107,14 @@ def with_storage(page: str, src: str, before: str = "") -> str:
         raise ValueError("a page has to begin with <!DOCTYPE html>")
     end = at.end()
     return f'{page[:end]}\n{before}<script src="{src}"></script>{page[end:]}'
+
+
+def without_import_map(page: str) -> str:
+    out, at = [], 0
+    while (begin := IMPORT_MAP.search(page, at)) and (end := SCRIPT_END.search(page, begin.end())):
+        out.append(page[at:begin.start()])
+        at = end.end()
+    return "".join([*out, page[at:]])
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -319,16 +328,16 @@ class Site:
         if file in self.written:
             body = self.written[file](body)
         if self.three and file.suffix == ".html":
-            text = body.decode("utf-8")
-            text = (with_storage(IMPORT_MAP.sub("", text), f"{self.below}/scene-storage.js") if self.rewrite
+            text = text_of(body)
+            text = (with_storage(without_import_map(text), f"{self.below}/scene-storage.js") if self.rewrite
                     else THREE_URL.sub(f"{self.below}/vendor/three/", text))
             body = text.encode("utf-8")
         elif self.rewrite and file.suffix in (".js", ".mjs") and WEB not in file.parents:
-            text = body.decode("utf-8")
             try:
-                body = rewrite_imports(text, f"{self.below}/vendor/three").encode("utf-8")
+                body = rewrite_imports(text_of(body), f"{self.below}/vendor/three").encode("utf-8")
             except Unread as failure:                           # as deploy_files.py refuses it
-                raise ValueError(f"line {text.count(chr(10), 0, failure.at) + 1}: {failure}") from None
+                line = body.decode("utf-8", "replace").count("\n", 0, failure.at) + 1
+                raise ValueError(f"line {line}: {failure}") from None
         return gzip.compress(body, 6, mtime=0) if packed else body
 
 
