@@ -597,7 +597,8 @@ def unfinished_of(players, removing=()) -> list[dict]:
 
 def unfinished_on_disk(files: Files) -> list[dict]:
     """`unfinished_of` what the files say, with no server running: players.json, and the `removing` of every player file of the
-    world. Read alone. StoreError when any of them cannot be read, or when there is neither a players record nor a world, which
+    world. Read alone. StoreError when any of them, or world.json, cannot be read, when a world has players and no world.json, or
+    when there is neither a players record nor a world, which
     is no play API's directory: that nothing is unfinished is never said of what was not looked at."""
     where = f"<data>/{PLAY_DIR}"
     try:
@@ -605,10 +606,15 @@ def unfinished_on_disk(files: Files) -> list[dict]:
         if files.there("players.json") is None and not world:
             raise StoreError(f"{where} holds no players record and no world: it is not the data of a server that had the play API")
         removing, ids = set(), []
-        if world:
+        if files.there("world") is not None:
             save = SharedSave.open(files.root.path / "world", create=False)
             try:
-                for pid, place in save.player_files():
+                players = save.player_files()
+                if world:
+                    save.read_world()
+                elif players:                     # (whose files these are, and as of when, nobody can say)
+                    raise StoreError(f"{where}/world is not whole: its players are there, and world.json is not")
+                for pid, place in players:
                     ids.append(pid)
                     if save.read_player(pid, where=place).get("removing"):
                         removing.add(pid)
@@ -2041,8 +2047,10 @@ class PlayService:
 
     def unfinished_work(self) -> dict:
         """What was begun of players and is not done (`unfinished_of`); a removal only the world knows of too, as an earlier version
-        left it."""
+        left it. PlayError `not_known` while the world waits to be opened again: what is held of it is of before."""
         with self.lock:
+            if self.world_down is not None or self.world.needs_reopen is not None:
+                raise PlayError(503, "not_known", "世界正在重新開啟，現在無法確定，請稍後再查。", retry_after=REOPEN_RETRY_SECONDS)
             removing = self.world.removing | {pid for pid, state in list(self.world.players.items()) if state.removing}
             return {"unfinished": unfinished_of(self.players, removing)}
 

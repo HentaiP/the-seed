@@ -17,8 +17,9 @@
     seed-server play admin --data DATA unfinished             the deletions, resets and characters made that were begun and
                                                               are not done, with the step and the error each stopped at.
                                                               Exit status 0 only when it is known that there are none, 4
-                                                              when there are; 1 when it cannot be read, 2 with `--wait 0`,
-                                                              3 when no answer came. With no server running it reads
+                                                              when there are; 1 when it cannot be read or is not whole,
+                                                              2 with `--wait 0`, 3 when it cannot be told now (no answer
+                                                              came, or the world is being opened again). With no server running it reads
                                                               players.json and the world's player files itself: before a
                                                               step back to an earlier version, say, which would not go on
                                                               with them
@@ -491,8 +492,8 @@ def build_parser() -> argparse.ArgumentParser:
                     "(p_...), discord:<Discord user id> or name:<character name>.",
         epilog="Run it as the server's user, with the same --data the server has. Exit status: 0 carried out, 1 "
                "refused (the reason is printed), 2 a usage error, 3 queued but not answered within --wait seconds. Of "
-               "`unfinished`: 0 nothing is unfinished, and that is known; 4 something is; 1 it cannot be read; 3 no answer came "
-               "in time, so it is not known (nothing is left in the queue); 2 also for --wait 0, for it is an answer that is asked for.")
+               "`unfinished`: 0 nothing is unfinished, and that is known; 4 something is; 1 it cannot be read, or is not "
+               "whole; 3 it cannot be told now (no answer came in time, and nothing is left in the queue, or the world is being opened again); 2 also for --wait 0, for it is an answer that is asked for.")
     parser.add_argument("--data", required=True, help="the server's data directory (the one --data of seed-server)")
     parser.add_argument("--wait", type=float, default=CLI_WAIT,
                         help=f"seconds to wait for the server's answer (default {CLI_WAIT:.0f}: a reset or delete-actions "
@@ -528,8 +529,8 @@ def build_parser() -> argparse.ArgumentParser:
                                       "last answer was yes, to the current play.consent.version); none while "
                                       "play.consent is off. Read only")
     text = ("list the deletions, resets and characters made that were begun and are not done: the player id, the step and the error "
-            "each stopped at. Exit status 0 only when it is known that there are none, 4 when there are, 1 when it cannot be read, "
-            "3 when no answer came, 2 with --wait 0. With no server running players.json and the world's player files are read. "
+            "each stopped at. Exit status 0 only when it is known that there are none, 4 when there are, 1 when it cannot be read "
+            "or is not whole, 3 when it cannot be told now (no answer came, or the world is being opened again), 2 with --wait 0. With no server running players.json and the world's player files are read. "
             "Read only")
     sub.add_parser("unfinished", help=text, description=text)
     return parser
@@ -562,8 +563,9 @@ def _unfinished(root: SaveRoot, wait: float, out, err) -> int:
                     root.remove(f"{DONE}/{name}")
                     if isinstance(answer, dict) and answer.get("ok") is True:
                         return told(answer.get("result"))
-                    print(f"refused: {answer.get('error') if isinstance(answer, dict) else 'no answer'}", file=err)
-                    return 1
+                    said = str(answer.get("error")) if isinstance(answer, dict) else "no answer"
+                    print(f"refused: {said}", file=err)
+                    return 3 if said.startswith("not_known:") else 1
                 time.sleep(0.1)
                 runs = _server_holds(root)
             root.remove(f"{INBOX}/{name}")        # (an answer to it that comes yet is nobody's: it goes in a day)

@@ -841,13 +841,74 @@ class ToldTests(StepCase):
             self.assertEqual((code, out), (1, ""), err)
             self.assertNotIn(self.a.player_id, err)
 
+    def test_a_world_that_cannot_be_read_or_is_not_whole_is_not_one_with_nothing_unfinished(self):
+        self.start()
+        self.player("1001", "阿石")
+        self.stopper()
+        world = self.data / "play" / "world"
+        whole = (world / "world.json").read_bytes()
+        self.assertEqual(self.admin("unfinished")[0], 0)
+        for what, spoil in (("cut", lambda: (world / "world.json").write_bytes(whole[:-9])), ("no world", lambda: (world / "world.json").write_text("{}", "utf-8")),
+                            ("no text", lambda: (world / "world.json").write_bytes(b"\xff")), ("a directory", lambda: ((world / "world.json").unlink(), (world / "world.json").mkdir())),
+                            ("gone, and the players are there", lambda: (world / "world.json").rmdir())):
+            with self.subTest(what):
+                spoil()
+                code, out, err = self.admin("unfinished")
+                self.assertEqual((code, out), (1, ""), err)
+                self.assertIn("<data>/play/world", err)
+        self.assertIn("not whole", err)
+        with mock.patch.object(shared_module.SharedSave, "read_world", side_effect=OSError(13, "Permission denied")):
+            (world / "world.json").write_bytes(whole)
+            self.assertEqual(self.admin("unfinished")[:2], (1, ""))
+        self.assertEqual(self.admin("unfinished")[0], 0)
+
+    def test_data_without_a_shared_world_is_told_by_its_players_record_alone(self):
+        self.start()
+        self.player("1001", "阿石")
+        self.stopper()
+        world = self.data / "play" / "world"
+        shutil.rmtree(world)
+        self.assertEqual(self.admin("unfinished")[0], 0)
+        (world / "memory").mkdir(parents=True)             # (one whose making stopped before its first file)
+        self.assertEqual(self.admin("unfinished")[0], 0)
+
+    def test_a_world_that_waits_to_be_opened_again_tells_nothing(self):
+        """What the server holds of it then is of before; what is there is seen once it is open."""
+        self.start()
+        self.talked()
+        service = self.service
+        with mock.patch.object(service, "_open_world", side_effect=OSError(5, "I/O error")):
+            self.break_world()
+            for down in (False, True):                     # (the world knows it first, and then the service)
+                with self.subTest(the_service_knows=down):
+                    if down:
+                        service._world_failed(shared_module.WorldNeedsReopen("a test"))
+                        service._reopen_thread.join(20)
+                        self.assertIsNotNone(service.world_down)
+                    self.done = False
+                    thread = threading.Thread(target=lambda: wait_for(lambda: service.inbox.run(service) or self.answered()), daemon=True)
+                    thread.start()
+                    code, out, err = self.admin("--wait", "20", "unfinished")
+                    self.done = True
+                    thread.join(10)
+                    self.assertEqual((code, out), (3, ""), err)
+                    self.assertIn("現在無法確定，請稍後再查", err)
+        service._reopen_after = 0
+        service.tick()
+        self.assertTrue(wait_for(lambda: service.world_down is None))
+        self.assertEqual(service.unfinished_work(), {"unfinished": []})
+        with mock.patch.object(service, "world_down", "a test"), self.assertRaises(PlayError) as caught:      # (its word alone is enough)
+            service.unfinished_work()
+        self.assertEqual(caught.exception.code, "not_known")
+
     def test_its_help_says_what_each_exit_status_means(self):
         for args in (["--help"], ["--data", "x", "unfinished", "--help"]):
             said = io.StringIO()
             with contextlib.redirect_stdout(said):
                 self.assertEqual(play_admin.main(args), 0)
             words = " ".join(said.getvalue().split())
-            self.assertRegex(words, "0 only when it is known that there are none, 4 when there are, 1 when it cannot be read, 3 when no answer came, 2 with")
+            self.assertRegex(words, "0 only when it is known that there are none, 4 when there are, 1 when it cannot be read or is not whole, "
+                                    r"3 when it cannot be told now \(no answer came, or the world is being opened again\), 2 with")
 
     def test_a_directory_that_is_none_of_a_servers_is_not_one_with_nothing_unfinished(self):
         self.data.mkdir(mode=0o700)
