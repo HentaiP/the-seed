@@ -16,8 +16,51 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import test_play  # noqa: E402,F401 - its SignInTests by the module, so they are not collected again here
 from test_play import PlayCase, header  # noqa: E402
+from theseed.core.text import fold_name  # noqa: E402
 from theseed_server import play as play_module  # noqa: E402
 from theseed_server.play_http import client_address, trusted_peer  # noqa: E402
+
+# --------------------------------------------------------------------------- one rule for names
+
+
+class OneNameRuleTests(PlayCase):
+    """RFC-0004 §2.4: a name is reserved, taken and looked up by the rule the world tells its players apart by."""
+
+    #: a mark that no letter before it takes: a reader hardly sees it, and the world's rule leaves it out
+    MARKED = ("Adminﾞ", "GMﾞ", "Systemﾟ", "ＧＭﾟ", "老船家ﾞ", "老ﾞ船家", "Fenwickﾟ")
+
+    def create(self, client, name):
+        return client.call("POST", "/play/v1/character", {"name": name})
+
+    def test_a_mark_that_belongs_to_no_letter_makes_no_other_name(self):
+        self.start(reserved_names=("Fenwick",))
+        a = self.login("1001")
+        for name in self.MARKED:
+            with self.subTest(name):
+                self.service.name_failures.events.clear()
+                status, _, _, body = self.create(a, name)
+                self.assertEqual((status, body["error"]["code"], body["error"]["details"]), (422, "invalid_name", {"reason": "reserved"}))
+        self.assertEqual(self.service.world.players, {})
+
+    def test_a_mark_that_makes_another_letter_makes_another_name(self):
+        self.start(reserved_names=("カイ", "ハナ"))
+        for user, name in (("1", "ｶﾞｲ"), ("2", "ﾊﾞﾅ"), ("3", "ﾊﾟﾅ")):
+            with self.subTest(name):
+                self.assertEqual(self.create(self.login(user), name)[0], 201)
+        for user, name in (("4", "ガイ"), ("5", "バナ")):
+            with self.subTest(name):
+                status, _, _, body = self.create(self.login(user), name)
+                self.assertEqual((status, body["error"]["code"]), (409, "name_taken"))
+
+    def test_an_operator_finds_a_player_by_what_the_world_takes_for_the_name(self):
+        self.start()
+        a = self.player("1001", "Aldenﾞ")
+        for ref in ("Aldenﾞ", "alden", "ＡＬＤＥＮ"):
+            self.assertEqual(self.service.find_player(f"name:{ref}"), a.player_id, ref)
+        self.assertEqual({fold_name(state.name) for state in self.service.world.players.values()}, {"alden"})
+        with self.assertRaises(KeyError):
+            self.service.find_player("name:Aldem")
+
 
 # --------------------------------------------------------------------------- one address, however it is written
 

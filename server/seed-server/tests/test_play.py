@@ -37,6 +37,7 @@ for _src in reversed(SOURCES):
     if _src not in sys.path:
         sys.path.insert(0, _src)
 
+from theseed.core.text import fold_name  # noqa: E402
 from theseed.llm import parse_model_json  # noqa: E402
 from theseed.llm.contracts import Capability  # noqa: E402
 from theseed_server.app import start  # noqa: E402
@@ -44,7 +45,7 @@ from theseed_server.play import Support, SupportUnavailable, segments  # noqa: E
 from theseed_server.play_discord import (Discord, DiscordRefused, DiscordUnavailable, HttpDiscord, Member,  # noqa: E402
                                          SecretsMissing, load_secrets)
 from theseed_server.play_http import client_address  # noqa: E402
-from theseed_server.play_names import fold, name_problem, normal_name  # noqa: E402
+from theseed_server.play_names import name_problem, normal_name  # noqa: E402
 from theseed_server.settings import PlayAuth, PlaySettings, PlaySupport, RateLimits, Settings, read_config  # noqa: E402
 
 PACK = REPO / "sdk" / "python" / "tests" / "fixtures" / "shared_world"
@@ -856,7 +857,7 @@ class CharacterTests(PlayCase):
 
     def test_name_rules_unit(self):
         self.assertIsNone(name_problem(normal_name("  艾琳  ")))
-        self.assertEqual(fold("ＥＲＩＮ"), fold("erin"))
+        self.assertEqual(fold_name("ＥＲＩＮ"), fold_name("erin"))
         self.assertEqual(name_problem("a"), "length")
         self.assertEqual(name_problem("a😀"), "character")
 

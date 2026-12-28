@@ -75,8 +75,7 @@ from theseed.world import World, opening_text, zones_of_pack
 from theseed.world.state import begun_by, names_absent
 
 from .play_discord import Discord, DiscordOverloaded, DiscordRefused, DiscordUnavailable
-from .play_names import (ACTION_LINES, ACTION_MAX, APPEARANCE_MAX, MESSAGE_MAX, fold, name_problem, normal_name,
-                         plain_text)
+from .play_names import ACTION_LINES, ACTION_MAX, APPEARANCE_MAX, MESSAGE_MAX, name_problem, normal_name, plain_text
 from .play_outside import OthersMayChange, Outside
 from .play_store import (CONFLICTS, GENERATION, PLAY_DIR, PLAYER_FILE_BYTES, QUARANTINE, RESTORE, RESTORED, SET_ASIDE_RE, Daily, Files, StoreError, Window,
                          encode, load_key, parse_rfc3339, patiently, rfc3339, system_word)
@@ -1146,7 +1145,7 @@ class PlayService:
         for zone in self.zones.values():
             for npc in zone.npcs:
                 names.update(n for n in (npc.name, npc.id, *npc.aliases) if isinstance(n, str) and n)
-        return {fold(n) for n in names}
+        return {fold_name(n) for n in names}
 
     def _flag_titles_of(self) -> dict[tuple[str, str], str | None]:
         """(zone id, flag) -> what an announcement says of it: the rule's `description` when a pack ever gives one,
@@ -2575,9 +2574,9 @@ class PlayService:
     def _create_character(self, pid: str, name: str, appearance: str, session_hash: str | None = None) -> dict:
         """(holding `names_lock`) The checks and the creation of `create_character`, past the failure cap."""
         name = normal_name(name)
-        if name_problem(name) is not None or len(fold_name(name)) < MIN_NAME_CHARS:      # (two may fold into one)
+        folded = fold_name(name)                  # (as the world compares its players': one rule for reserved and taken)
+        if name_problem(name) is not None or len(folded) < MIN_NAME_CHARS:      # (two may fold into one)
             raise PlayError(422, "invalid_name", "角色名稱不符合規則。", details={"reason": "format"})
-        folded = fold(name)
         if folded in self.reserved:
             raise PlayError(422, "invalid_name", "這個名稱不能使用。", details={"reason": "reserved"})
         text = ""
@@ -2587,8 +2586,8 @@ class PlayService:
                 raise PlayError(400, "bad_request", f"appearance 最多 {APPEARANCE_MAX} 字元的純文字。")
         now = self.now()
         with self.lock:
-            taken = {fold(p["character"]["name"]) for q, p in self.players.items() if q != pid and p.get("character")}
-            if folded in taken or any(fold(s.name) == folded for p, s in list(self.world.players.items()) if p != pid):
+            taken = {fold_name(p["character"]["name"]) for q, p in self.players.items() if q != pid and p.get("character")}
+            if folded in taken or any(fold_name(s.name) == folded for p, s in list(self.world.players.items()) if p != pid):
                 raise PlayError(409, "name_taken", "這個名稱已經有人使用。")
             if self.limits_on:
                 wait = self.characters.retry_after(pid, now)
@@ -5095,8 +5094,8 @@ class PlayService:
             if ref.startswith("discord:") and ref[8:] in self.by_discord:
                 return self.by_discord[ref[8:]]
             if ref.startswith("name:"):
-                wanted = fold(normal_name(ref[5:]))
+                wanted = fold_name(ref[5:])
                 for pid, rec in self.players.items():
-                    if rec.get("character") and fold(rec["character"]["name"]) == wanted:
+                    if rec.get("character") and fold_name(rec["character"]["name"]) == wanted:
                         return pid
         raise KeyError(ref)

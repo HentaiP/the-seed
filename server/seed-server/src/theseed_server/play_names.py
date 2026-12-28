@@ -2,17 +2,18 @@
 
 A character name is NFC-normalised and stripped, then 2 to 24 characters from the fixed table below, with a single
 space, `·`, `・` or `-` allowed between two of them (never at either end, never two in a row). Nothing else: no emoji,
-no control or format character, no other punctuation. Two names are the same name when their NFKC case-folded forms
-are equal (`fold`, for comparison only); a reserved name (every NPC of the pack, the built-in ones, the deployment's
-`reserved_names`) is compared the same way.
+no control or format character, no other punctuation. Whether two names are the same name is not said here: a name that is
+reserved (every NPC of the pack, the built-in ones, the deployment's `reserved_names`), taken or looked up is compared as
+the world compares its players' (`theseed.core.text.fold_name`), and by no other rule. A mark of the table that no letter
+before it takes (`Adminﾞ`) makes no other name of it.
 
 The name rule is decided by the fixed table alone — code point ranges of writing-system blocks committed in this file,
 never by the running Python's `unicodedata` database — so every interpreter version accepts and refuses the same
 characters. `unicodedata` is used only where it is version-stable for this repertoire: NFC in `normal_name` (the
 Unicode normalization stability policy freezes the NFC of an assigned character; every code point the table admits is
 assigned in Unicode 16.0, the newest version the table was written against, and a runtime whose database predates a
-newer assignment passes that code point through unchanged), NFKC/casefold in `fold`, and the category in
-`_control`/`plain_text`, which is not part of the name decision.
+newer assignment passes that code point through unchanged), and the category in `_control`/`plain_text`, which is not part
+of the name decision.
 
 The table (inclusive ranges; `_LETTER_RANGES` is the code itself):
 
@@ -40,7 +41,7 @@ every other script, and anything else not in the table.
 
 Separators are the ASCII space, `·` U+00B7, `・` U+30FB and `-` U+002D only, and only between two table characters.
 The half-width katakana middle dot ･ U+FF65 is not a separator and not in the table: it is refused, like any other
-character outside the table. (`fold()` turns it into `・` under NFKC, so admitting it would give a second spelling for
+character outside the table. (`fold_name` turns it into `・` under NFKC, so admitting it would give a second spelling for
 `・`-separated names; keeping it out is the simpler rule.)
 
 A leading byte order mark U+FEFF is always refused, never stripped: U+FEFF is not in the table and `normal_name` only
@@ -100,12 +101,6 @@ _LETTER_RANGES: tuple[tuple[int, int], ...] = (
 assert all(high < next_low for (_, high), (next_low, _) in zip(_LETTER_RANGES, _LETTER_RANGES[1:])), \
     "the table must be sorted and disjoint"
 _STARTS = tuple(low for low, _ in _LETTER_RANGES)
-
-
-def fold(name: str) -> str:
-    """The form two names are compared in, never the decision of their form: NFKC, then case-folded (and NFKC
-    again: folding can denormalise)."""
-    return unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", name).casefold())
 
 
 def _letter(ch: str) -> bool:
