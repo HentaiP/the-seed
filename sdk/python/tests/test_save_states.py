@@ -1139,6 +1139,15 @@ class KeptMemoryTests(SaveCase):
                     with memory.looked_at() as shown, self.assertRaisesRegex(MemoryRuleError, "only looked at"):
                         shown.record(MemoryEvent(NPC, 5, 1, "told", "utterance", "新的一句。", audience="player:alice"))
 
+    def test_what_is_shown_of_a_memory_in_the_process_owes_nothing(self):
+        store = InMemoryStore(policy=TierPolicy(dict(COMPANION)))
+        for turn in (1, 2):
+            store.record(MemoryEvent(NPC, 5, turn, "told", "utterance", f"第{turn}句。", actors=("player",)))
+        store._owed = store._owed.waits(NPC, (1, 1440))
+        with store.looked_at() as shown:
+            self.assertEqual((shown._owed.behind, [e.text for e in shown._ledger(NPC)]), ({}, ["第1句。"]))
+        self.assertEqual((store._owed.behind, len(store._ledger(NPC))), ({NPC: (1, 1440)}, 2))
+
     def test_a_memory_is_given_again_with_the_bounds_it_had(self):
         w, store = self.shared_and_owing()
         memory = w.memory

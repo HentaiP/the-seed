@@ -1561,14 +1561,16 @@ class InMemoryStore(_StoreLogic):
     @contextlib.contextmanager
     def looked_at(self):
         """What the store holds now, for somebody who may only look at it (a world that was closed, a preview): another, in which every ledger
-        is split and what is owed is settled as it is looked at, and nothing is recorded. This one stays as it is."""
+        is split and what is owed is settled, and nothing is recorded. This one stays as it is."""
         shown = InMemoryStore(policy=self.policy)
         with self._mutex:
             shown.grouped, shown._owed = self.grouped, self._owed
             shown._events = {place: list(events) for place, events in self._events.items()}
             for name in ("_cores", "_logs", "_next", "_through", "_versions"):
                 setattr(shown, name, dict(getattr(self, name)))
-        shown._places()
+        for place, _ in shown._places()[0]:
+            with contextlib.suppress(MemoryRuleError):   # (one that cannot be settled is refused when it is looked at)
+                shown._ready(place)
         shown._only_shown = True
         yield shown
 
