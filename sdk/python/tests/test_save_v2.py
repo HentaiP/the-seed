@@ -1572,6 +1572,22 @@ class RefusalScopeTests(TwoZoneCase):
         self.assertEqual((session.world.flags, session.world.shared_flags), ({"tide_message_delivered"}, set()))
         self.assert_zone_a_refuses(root)
 
+    def test_a_missing_shared_flag_owner_is_refused_even_when_no_snapshot_can_be_read(self):
+        self.share_nothing()
+        root = self.open_save()
+        self.play_relic(root)
+        index = self.base / "save" / "index.json"
+        data = json.loads(index.read_text(encoding="utf-8"))
+        (index.parent / data["zones"]["zone-a"]["file"]).unlink()
+        zone, lock = self.load("zone-b")
+        session, game = self.session(zone, []), SaveGame(root)
+        self.assertEqual(game.read_for(session.world)["zones"], {})
+        data["shared_flags"] = ["zone-c/relic_found"]
+        index.write_text(json.dumps(data), encoding="utf-8")
+        for read, args in ((game.read_for, (session.world,)), (game.resume, (session, lock))):
+            with self.subTest(read=read.__name__), self.assertRaisesRegex(SaveError, "a shared flag is not established"):
+                read(*args)
+
     def test_a_list_the_snapshots_do_not_hold_is_refused_whatever_the_pack_shares_now(self):
         root = self.played_in_both()
         self.share_nothing()

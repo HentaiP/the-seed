@@ -1110,8 +1110,7 @@ class SaveGame:
                 unread[zid] = ref
         save = {"schema": SAVE_SCHEMA, "pack": index["pack"], "current_zone": index["current_zone"],
                 "elapsed_minutes": index["elapsed_minutes"], "shared_flags": index["shared_flags"], "zones": zones}
-        if zones:
-            _validate_v2(save, INDEX_FILE, unread=unread)
+        _validate_v2(save, INDEX_FILE, unread=unread)
         return _Found({**save, UNREAD: unread} if unread else save, _digest(raw), None, files)
 
     def _read_zone(self, zid: str, ref: dict, limit: int) -> dict:
