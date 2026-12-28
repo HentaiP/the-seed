@@ -9,6 +9,8 @@ stops part way, and how fast a world of short days forgets.
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import itertools
 import json
 import re
@@ -530,6 +532,47 @@ class WholeChangeTests(StoreCase):
             store.forget(NPC, event_ids=[e.id for e in store.events(NPC) if e.turn > 1])
         self.assertTrue(list(self.save_dir.rglob(stores_mod.CHANGE)))
         return store
+
+    def test_a_change_no_store_wrote_is_refused_and_never_written_out(self):
+        """One that holds more of a file than is read back would stop the memory for good once it was written out; and what is not said
+        as a store says it (a length that is `true`, a file twice, nesting without end) is no change either."""
+        self.played().close()
+        place = self.save_dir / "memory" / NPC / "players" / "alice"
+        before = {name: (place / name).read_bytes() for name in stores_mod.NPC_FILES}
+        held = {name: hashlib.sha256(data).hexdigest() for name, data in before.items()}
+
+        def change(*files) -> bytes:
+            return json.dumps([[name, size, held[name] if was is None else was] for name, size, was, _ in files]).encode() \
+                + b"\n" + b"".join(body for *_, body in files)
+        most = {"core.md": stores_mod.MAX_CORE_BYTES, "consolidation.md": stores_mod.MAX_LOG_BYTES, "events.jsonl": stores_mod.MAX_LEDGER_BYTES,
+                "intents.jsonl": stores_mod.MAX_LEDGER_BYTES}
+        wrong = [change((name, size + 1, None, b"x" * (size + 1))) for name, size in most.items()]
+        wrong += [change(("core.md", True, None, b"x")), change(("core.md", 1, None, b"x"), ("core.md", 1, None, b"y")),
+                  change(("core.md", 1, 5, b"x")), change(("core.md", 1.0, None, b"x")), change(("core.md", -1, None, b"")),
+                  b"[" * 100_000, b"[" * 100_000 + b"\n", b"[[NaN, 1, 1]]\nx", b" " * 5000 + b"[]\n", b"\xff\n", b"", b"5\n"]
+        for data in wrong:
+            with self.subTest(data[:60]):
+                (place / stores_mod.CHANGE).write_bytes(data)
+                store = self.stores()[1][1]()
+                for use in (lambda: store.core(NPC, audience="player:alice"), lambda: store.events(NPC), lambda: store.consolidate(NPC, now_minute=10),
+                            lambda: store.forget(NPC, all=True)):
+                    with contextlib.suppress(MemoryRuleError):              # (a consolidation says which group it left out)
+                        self.assertTrue(use().failures)
+                self.assertEqual({name: (place / name).read_bytes() for name in before}, before)
+                store.close()
+        (place / stores_mod.CHANGE).write_bytes(change(("core.md", most["core.md"], None, b"x" * most["core.md"])))     # as much as is read
+        store = self.stores()[1][1]()
+        store.consolidate(NPC, now_minute=10)
+        self.assertFalse((place / stores_mod.CHANGE).exists())
+        store.forget_audience("player:alice")
+        self.assertFalse((place / "core.md").exists())
+
+    def test_a_change_no_store_wrote_does_not_keep_a_players_words(self):
+        self.played().close()
+        place = self.save_dir / "memory" / NPC / "players" / "alice"
+        (place / stores_mod.CHANGE).write_bytes(b"[[\n")
+        self.stores()[1][1]().forget_audience("player:alice")
+        self.assertFalse((place / stores_mod.LEDGER).exists())
 
     def test_what_comes_after_goes_on_from_the_change(self):
         store = self.left_open()

@@ -1313,6 +1313,20 @@ class BackupPeriodTests(GroupCase):
                 if kind == "sqlite":
                     self.assertFalse([n for n in files_below(self.save) if n.endswith(".tmp")])
 
+    def test_a_time_that_is_none_takes_no_backup(self):
+        """Nothing is later than NaN: every backup would have been past its period."""
+        for kind, store in self.stores():
+            with self.subTest(kind):
+                for turn in (1, 2):
+                    store.record(ev("玩家說：「不久以前。」", A, turn=turn))
+                store.consolidate(NPC, now_minute=10)
+                kept = store.log(NPC)
+                self.assertIn("## 整理", kept)
+                for before in (float("nan"), True, None, "0"):
+                    with self.assertRaises(MemoryRuleError):
+                        store.expire_log(before)
+                self.assertEqual(store.log(NPC), kept)
+
     def test_when_an_entry_was_written_is_read_off_its_own_line_alone(self):
         entry = stamped("## 忘記\n\n- 移除事件：1 筆\n\n", self.NOW)
         self.assertEqual(written_at(entry), self.NOW)

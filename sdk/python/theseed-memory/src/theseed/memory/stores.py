@@ -138,7 +138,8 @@ NPC_FILES = (CORE, LEDGER, INTENTS, LOG)
 MAX_LEDGER_BYTES = 16 * 1024 * 1024
 MAX_CORE_BYTES = 256 * 1024
 MAX_LOG_BYTES = 1024 * 1024
-MAX_CHANGE_BYTES = 2 * MAX_LEDGER_BYTES + MAX_CORE_BYTES + MAX_LOG_BYTES + 4096       # one change of all the files
+MAX_CHANGE_HEAD = 4096           # the first line of a change: which files it is of, how long each is and what each was
+MAX_CHANGE_BYTES = 2 * MAX_LEDGER_BYTES + MAX_CORE_BYTES + MAX_LOG_BYTES + MAX_CHANGE_HEAD       # one change of all the files
 LOG_TRIMMED = "（更早的整理紀錄已截去）\n\n"
 MAX_ENTRY_BYTES = MAX_LOG_BYTES - len(LOG_TRIMMED.encode("utf-8"))   # one entry: what a trimmed log always has room for
 EMBED_BATCH = 64
@@ -157,6 +158,7 @@ LOG_ENTRY_RE = re.compile(r"(?m)^(?=## (?:整理：|忘記|區域重置：|回�
 VERSION = "version"              # a group's version: a mark made when the group is, and how often it was written
 VERSION_RE = re.compile(r"\A([0-9a-f]{32}) ([1-9][0-9]{0,17})\n?\Z")
 IDS_LOCK = ".ids.lock"           # what the id counter the groups of an NPC share is changed under (never written)
+DIGEST_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 CHANGE = ".change"               # a change of several files of one memory, whole, until each of them is written (`_replace`)
 RETURN = "memory/.return"        # what the memory still owes a save it could not be brought back to (`_keep_return`)
 MAX_RETURN_BYTES = 8 * 1024 * 1024
@@ -356,6 +358,22 @@ def _configured(model) -> bool:
         return False
 
 
+def _most(name: str) -> int:
+    """The bytes the file `name` of a memory is written up to (`SqliteStore._replace`), and so all a change of it may hold."""
+    return {CORE: MAX_CORE_BYTES, LOG: MAX_LOG_BYTES}.get(name, MAX_LEDGER_BYTES)
+
+
+def _strict_json(text: str):
+    """The one JSON value of `text`, no key repeated, no NaN and nested as deep as a file of a store may be; ValueError otherwise."""
+    if json_nesting_exceeds(text):
+        raise ValueError("nesting is too deep")
+    return json.loads(text, object_pairs_hook=_unique, parse_constant=_not_json)
+
+
+def _not_json(name: str):
+    raise ValueError(f"{name} is not JSON")
+
+
 def parse_ledger(npc_id: str, data: bytes) -> tuple[list[MemoryEvent], list[str]]:
     """(events, lines that are not events of `npc_id`) of an events.jsonl. A line ends at a line feed and nowhere else:
     a text may hold U+2028, U+2029 or U+0085, which JSON leaves as they are."""
@@ -365,9 +383,7 @@ def parse_ledger(npc_id: str, data: bytes) -> tuple[list[MemoryEvent], list[str]
         if not raw.strip():
             continue
         try:
-            if json_nesting_exceeds(raw):
-                raise ValueError("nesting is too deep")
-            event = MemoryEvent.from_json(json.loads(raw, object_pairs_hook=_unique))
+            event = MemoryEvent.from_json(_strict_json(raw))
         except (ValueError, RecursionError):
             bad.append(raw)
             continue
@@ -1112,8 +1128,11 @@ class _StoreLogic:
         `time.time` gives it): the log is a backup of what consolidations and forgets removed, a player's words among
         it, and is kept for a period only (RFC-0003 §2.3, RFC-0004 §2.12). The ledger and the core impressions are not
         touched. An entry that does not say when it was written goes too. How many entries went; MemoryRuleError, once
-        the others are done, when a memory could not be reached. A single-player save's log has no such period."""
+        the others are done, when a memory could not be reached. A single-player save's log has no such period. A `before` that
+        is no time (NaN, which nothing is later than) is refused, and nothing goes."""
         self._writable()
+        if isinstance(before, bool) or not isinstance(before, (int, float)) or before != before:
+            raise MemoryRuleError("what is kept of the consolidation logs is said by a time in seconds")
         if not self.grouped:
             return 0
         places, complete = self._places()
@@ -1735,7 +1754,7 @@ class SqliteStore(_StoreLogic):
             turn, half_life, now_minute, zone_minutes = value
             return self._due(turn, half_life, now_minute, zone_minutes)
         try:
-            held = json.loads(data.decode("utf-8"), object_pairs_hook=_unique)
+            held = _strict_json(data.decode("utf-8"))
             behind = {place: due_of(due) for place, due in held["behind"].items()}
             unlisted = [due_of(due) for due in held["unlisted"]]
             reached = {place: check_minute(n) for place, n in held["reached"].items()}
@@ -2229,7 +2248,8 @@ class SqliteStore(_StoreLogic):
 
     def _changed(self, rel: str) -> dict[str, bytes] | None:
         """The files of a change of the memory in `rel` that was made and is not all written yet (`_replace`), by name; None
-        when there is none, or something else wrote one of them since: then it is over."""
+        when there is none, or something else wrote one of them since: then it is over. MemoryRuleError for one no store wrote:
+        a file it holds more of than is read back (`_most`) would stop the memory for good once it was written."""
         try:
             data = self.root.read_bytes(f"{rel}/{CHANGE}", limit=MAX_CHANGE_BYTES)
         except FileNotFoundError:
@@ -2237,8 +2257,11 @@ class SqliteStore(_StoreLogic):
         head, _, body = data.partition(b"\n")
         try:
             files, at = {}, 0
-            for name, size, before in json.loads(head):
-                if name not in NPC_FILES or not isinstance(size, int) or size < 0:
+            if len(head) > MAX_CHANGE_HEAD:
+                raise ValueError
+            for name, size, before in _strict_json(head.decode("ascii")):
+                if name not in NPC_FILES or name in files or isinstance(size, bool) or not isinstance(size, int) \
+                        or not 0 <= size <= _most(name) or not isinstance(before, str) or not DIGEST_RE.match(before):
                     raise ValueError
                 files[name] = body[at:at + size], before
                 at += size
@@ -2621,21 +2644,21 @@ class SqliteStore(_StoreLogic):
             entry = stamped(entry, self.clock())             # a group's backups are kept for a period (`expire_log`)
         held = "" if replace_log else self._read(rel, LOG, MAX_LOG_BYTES * 2).decode("utf-8", "replace")
         log = trim_log(held + entry)                                                             # oldest out first
-        files = [(LOG, log.encode("utf-8"), MAX_LOG_BYTES)]
+        files = [(LOG, log.encode("utf-8"))]
         if core is not None:
-            files.append((CORE, core.encode("utf-8"), MAX_CORE_BYTES))
+            files.append((CORE, core.encode("utf-8")))
         if intents is not None:
-            files.append((INTENTS, intents.encode("utf-8"), MAX_LEDGER_BYTES))
-        files.append((LEDGER, "".join(e.line() for e in events).encode("utf-8"), MAX_LEDGER_BYTES))   # last
-        for name, data, limit in files:
-            if len(data) > limit:
+            files.append((INTENTS, intents.encode("utf-8")))
+        files.append((LEDGER, "".join(e.line() for e in events).encode("utf-8")))                # last
+        for name, data in files:
+            if len(data) > _most(name):
                 raise MemoryRuleError(f"{name} of {_npc(place)} would be {len(data)} bytes, more than it is read back with "
-                                      f"({limit}): nothing was written")
+                                      f"({_most(name)}): nothing was written")
         self._hold_ids(rel, before)
         self._bump(rel)
         head = json.dumps([[name, len(data), hashlib.sha256(self._read_file(rel, name, MAX_LEDGER_BYTES)).hexdigest()]
-                           for name, data, _ in files], separators=(",", ":"))
-        self.root.write_atomic(f"{rel}/{CHANGE}", b"\n".join([head.encode("ascii"), b"".join(data for _, data, _ in files)]))
+                           for name, data in files], separators=(",", ":"))
+        self.root.write_atomic(f"{rel}/{CHANGE}", b"\n".join([head.encode("ascii"), b"".join(data for _, data in files)]))
         # the change is made: what is not written now is written later. But where it takes words away for good (`replace_log`) it is
         # not done before no file holds them
         with contextlib.suppress(() if replace_log else OSError):
