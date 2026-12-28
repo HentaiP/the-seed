@@ -2568,9 +2568,11 @@ class SharedWorld:
                 self._write_instead(state, left)
                 self._came_in(state, left)            # (inside: an interrupt between the two is judged by the file as well)
             except BaseException as failure:
-                there = self._is_there(state, instead)
+                self.needs_reopen = "what became of a new player's file is not settled yet"      # until all of this is done: another
+                there = self._is_there(state, instead)                                           # interrupt may stop it anywhere
                 if there:
                     self._came_in(state, left)
+                    self.needs_reopen = None
                 elif there is False:
                     self._put_back(instead, left)
                 if self.needs_reopen is not None and isinstance(failure, Exception):
@@ -2607,7 +2609,7 @@ class SharedWorld:
         again, read back and the same to the byte, world.json. The removal of whoever's file cannot be put back went on, and world.json
         does not name them: it would name a player who has no file, and no open would take the save. This world goes by what the save
         holds in the end, and when that cannot be told it has to be opened again. (Only an interrupt is raised.)"""
-        was, self.needs_reopen = self.needs_reopen, "whether what was left of a player is there still could not be told"
+        self.needs_reopen = "whether what was left of a player is there still could not be told"
         lost = []
         for pid in left:
             rel = f"{PLAYERS_DIR}/{pid}.json"
@@ -2638,7 +2640,7 @@ class SharedWorld:
                 continue
             for pid in gone:
                 self._gone(pid)
-            self.needs_reopen = was
+            self.needs_reopen = None
             return
 
     def _holds(self, rel: str, data: bytes | None) -> bool:

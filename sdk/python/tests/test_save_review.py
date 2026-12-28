@@ -709,6 +709,34 @@ class LeftByARemovalTests(QuickLocks):
         w.enter("Alice", "zone-a")
         self.assertEqual(w._unsettled, set())                                          # and one that is whole leaves nothing to be asked
 
+    def test_an_interrupt_while_what_went_is_put_back_leaves_a_save_that_opens(self):
+        """The new player's file cannot be written, and an interrupt comes in the middle of settling that, before or after each step of it: the
+        world has to be opened again, or it is settled. What the others go on to do never writes a save that does not open."""
+        steps = ("_is_there", "_put_back", "_came_in", "_gone")
+        for name, after in itertools.product(steps, (False, True)):
+            with self.subTest(name, after=after):
+                self.setUp()
+                w, real, put = self.left(owed=False), getattr(SharedWorld, name), SharedSave.write_player
+
+                def refused(this, data, **kw):
+                    if data["player_id"] == "Alice":
+                        raise DOWN
+                    return put(this, data, **kw)
+
+                def stopped(this, *args):
+                    if after:
+                        real(this, *args)
+                    raise KeyboardInterrupt
+                with mock.patch.object(SharedSave, "write_player", refused), mock.patch.object(SharedWorld, name, stopped):
+                    with contextlib.suppress(OSError, KeyboardInterrupt):
+                        w.add_player("Alice", "新來的", "zone-a")
+                with contextlib.suppress(WorldNeedsReopen):
+                    self.assertEqual(w.act("bob", "我看看。", script(*PLAIN)).status, "committed")
+                w.close()
+                again = SharedWorld.open(self.zones, self.save_dir, memory=False)
+                self.addCleanup(again.close)
+                self.assertIn("bob", again.players)
+
     def test_the_place_of_what_is_left_of_a_player_is_theirs_who_comes_in_for_them(self):
         with mock.patch.object(shared_mod, "MAX_PLAYERS", 2):
             w = self.left(owed=False)
