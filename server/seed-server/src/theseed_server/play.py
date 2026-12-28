@@ -2323,6 +2323,7 @@ class PlayService:
         self._job("support", self._expire_support, now)
         self._job("unsaved sessions", self._save_sessions_again)
         self._job("unwritten ends", self._retry_unwritten)
+        self._job("queues", self._start_waiting)
         self._job("clock", self.advance_clock, now)
         self._job("announcements", self._sync_announcements)
         self._job("commands", lambda: self.inbox.run(self))
@@ -3745,6 +3746,15 @@ class PlayService:
                 self.running.discard(turn)
                 if not turn.ended:
                     self._void(turn, "internal")
+
+    def _start_waiting(self) -> None:
+        """(the periodic work) Start a turn that waits at the head of its queue though the pool has room. `_schedule` starts
+        the heads there are when something changes; the turn behind one that could not be started was none yet. A round
+        tries one of a zone, so while no thread can be had the queues are not emptied at once."""
+        with self.lock:
+            if not self.closing and self.world_down is None and len(self.running) < self.cfg.max_running_turns \
+                    and any(q and q[0].status == "queued" for q in self.queues.values()):
+                self._schedule()
 
     def _reserve(self) -> float:
         return min(COMMIT_RESERVE_SECONDS, self.cfg.turn_timeout_seconds / 4)

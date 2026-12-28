@@ -22,8 +22,9 @@ from test_play import PlayCase, header  # noqa: E402
 from test_play_round6 import wait_for  # noqa: E402
 from theseed.core.text import fold_name  # noqa: E402
 from theseed.session.shared import SharedWorld, WorldNeedsReopen  # noqa: E402
-from theseed_server import play as play_module  # noqa: E402
+from theseed_server import play as play_module, play_admin  # noqa: E402
 from theseed_server.play import PlayError  # noqa: E402
+from theseed_server.play_admin import DONE, INBOX, TAKEN, Inbox  # noqa: E402
 from theseed_server.play_http import client_address, trusted_peer  # noqa: E402
 from theseed_server.play_store import StoreError  # noqa: E402
 
@@ -277,6 +278,58 @@ class ReopenWaitsTests(PlayCase):
         failed[0]._reopen_thread.join(10)
         self.assertEqual([world._life.refusal() is not None for world in worlds], [True, True])
         self.start()
+
+
+# --------------------------------------------------------------------------- what fails once holds up nothing after it
+
+
+class QueueGoesOnTests(PlayCase):
+    def test_the_turn_behind_one_that_could_not_be_started_is_started(self):
+        """It was no head of its queue when the starts were made, and nothing else would come: the periodic work looks."""
+        self.start()
+        a, *others = (self.player(str(1001 + n), name) for n, name in enumerate(("阿石", "小滿", "晨星", "拿起", "看著")))
+        entered, go = self.model.hold("#look")
+        first = self.act(a, "#look 看看")[3]["turn"]["id"]
+        self.assertTrue(entered.wait(10))
+        queued = [self.act(client, "#lit 點燈")[3]["turn"]["id"] for client in others]
+        real, failures = self.service._thread, [3]                            # (the end of a turn starts what may twice)
+
+        def no_thread(what, fn, *args):
+            if what == "turn" and failures[0]:
+                failures[0] -= 1
+                raise RuntimeError("can't start new thread")
+            return real(what, fn, *args)
+        self.service._thread = no_thread
+        go.set()
+        self.assertEqual(self.wait_turn(a, first)["status"], "committed")
+        self.assertTrue(wait_for(lambda: failures == [1]))
+        for client, turn in zip(others[:2], queued):
+            self.assertEqual(self.wait_turn(client, turn)["error"]["code"], "internal")
+        with self.service.lock:
+            self.assertEqual([t.id for t in self.service.queues["zone-a"]], queued[2:])
+        self.service.tick()                       # one a round: when no thread can be had, the queue is not emptied at once
+        self.assertEqual(self.wait_turn(others[2], queued[2])["error"]["code"], "internal")
+        self.assertEqual(self.service.turn_index[queued[3]].status, "queued")
+        self.service.tick()
+        self.assertEqual(self.wait_turn(others[3], queued[3])["status"], "committed")
+
+    def test_the_periodic_work_starts_nothing_that_is_not_to_be_started(self):
+        self.start(max_running_turns=1)
+        a, b = self.player("1001", "阿石"), self.player("1002", "小滿", zone="zone-b")
+        entered, go = self.model.hold("#look")
+        first = self.act(a, "#look 看看")[3]["turn"]["id"]
+        self.assertTrue(entered.wait(10))
+        second = self.act(b, "#look 看看")[3]["turn"]["id"]
+        with mock.patch.object(self.service, "_schedule", side_effect=AssertionError("nothing may start")):
+            self.service._start_waiting()                                     # the pool is full
+            self.service.world_down, down = "a test", self.service.world_down
+            self.service.running, running = set(), self.service.running
+            self.service._start_waiting()                                     # the world is down
+            self.service.world_down, self.service.running = down, running
+        go.set()
+        self.assertEqual([self.wait_turn(x, t)["status"] for x, t in ((a, first), (b, second))], ["committed"] * 2)
+        with mock.patch.object(self.service, "_schedule", side_effect=AssertionError("nothing waits")):
+            self.service._start_waiting()
 
 
 if __name__ == "__main__":
