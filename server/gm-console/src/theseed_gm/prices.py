@@ -31,7 +31,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from theseed.core.text import json_nesting_exceeds
+from theseed.core.text import decoded_strings, has_unpaired_surrogate, json_nesting_exceeds
 from theseed.fs import PackRoot
 
 MAX_FILE = 4 * 1024 * 1024
@@ -286,6 +286,8 @@ def parse(raw: bytes) -> PriceList:
         data = json.loads(text, parse_constant=no_constant, parse_float=_number)
         if not isinstance(data, dict):
             raise ValueError("not an object")
+        if any(map(has_unpaired_surrogate, decoded_strings(data))):       # (it could be neither written again nor shown)
+            raise PriceError("half a character, \\ud800 to \\udfff")
     except PriceError as failure:                 # NaN is not even itself: an entry that holds one would be new every day
         raise PriceError(f"the price list is not JSON ({failure}): that entry is taken out by hand") from None
     except (UnicodeDecodeError, ValueError, RecursionError):

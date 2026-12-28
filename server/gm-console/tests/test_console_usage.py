@@ -390,6 +390,10 @@ class UpdateTests(unittest.TestCase):
         with unittest.mock.patch.multiple(up, API=f"http://127.0.0.1:{server.server_address[1]}/v1/", MAX_ANSWER=1000,
                                           ANSWER_SECONDS=0.5):
             self.assertEqual(up.fetch("models"), [1])
+            said["body"] = b'{"data": [1, ' + b"9" * 5000 + b"]}"                              # one of them alone is no number
+            with unittest.mock.patch.object(up, "MAX_ANSWER", 6000):
+                self.assertEqual(up.fetch("models")[0], 1)
+            said["body"] = b'{"data": [1]}'
             for changed in ({"type": "text/html"}, {"status": 302}, {"status": 404}, {"body": b"x" * 2000}, {"body": b"[1]"},
                             {"body": b"{"}, {"body": b'{"data": [NaN]}'}, {"body": b'{"data": [-Infinity]}'}, {"body": b"\xff"}, {"body": b"[" * 900}, {"drip": True, "body": b"{"}):
                 kept = dict(said)
@@ -461,6 +465,21 @@ class UpdateTests(unittest.TestCase):
             code, _, err = self.run_it(day="2026-12-24")
             self.assertEqual((code, self.file.read_bytes()), (2, kept), number)
             self.assertIn(number, err)
+
+    def test_what_cannot_be_written_is_the_trouble_of_its_own_model(self):
+        """Half a character is JSON (`\\ud800`) and no UTF-8, and a number may be too long to read: the others are looked up all the same."""
+        for odd in ({"note": "\ud800"}, {"\udfff": 1}, {"min_prompt_tokens": up.parse_int("9" * 5000)}):
+            with self.subTest(ascii(odd)[:40]):
+                self.setUp()
+                self.answers["models"][0]["pricing"] = {**LOW, "overrides": [{**odd, **HIGH}]}
+                code, _, err = self.run_it(*self.MAPS)
+                self.assertEqual((code, {p["model"] for p in self.kept()}), (1, {"d", "e"}))
+                self.assertIn("t: vendor/text: ", err)
+        self.file.write_text(json.dumps({"prices": [entry("x", overrides=[{"note": "\ud800"}])]}), "utf-8")
+        before = self.file.read_bytes()
+        code, _, err = self.run_it(day="2026-12-24")
+        self.assertEqual((code, self.file.read_bytes()), (2, before))
+        self.assertIn("half a character", err)
 
     def test_a_model_mapped_late_gets_the_price_for_the_days_before(self):
         self.assertEqual(self.run_it("t=vendor/text", "--from", "2026-12-19")[0], 0)

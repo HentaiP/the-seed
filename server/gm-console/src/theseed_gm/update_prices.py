@@ -33,6 +33,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from theseed.core.numeric import parse_int
 from theseed.core.text import json_nesting_exceeds, safe_line
 from theseed.fs import SaveRoot
 from .prices import DATE_RE, FIELDS, MAX_FILE, PriceError, PriceList, entry_of, no_constant, price_of, read
@@ -77,7 +78,7 @@ def fetch(route: str) -> object:
         text = raw.decode("utf-8")
         if json_nesting_exceeds(text):
             raise ValueError("too deep")
-        return json.loads(text, parse_constant=no_constant)["data"]
+        return json.loads(text, parse_constant=no_constant, parse_int=parse_int)["data"]
     except (UnicodeDecodeError, ValueError, KeyError, TypeError, RecursionError):
         raise PriceError(f"{route}: not an answer about models") from None
 
@@ -106,9 +107,11 @@ def look_up(ids, get=fetch) -> tuple[dict[str, dict], dict[str, str]]:
             else:
                 given = _median(get(f"models/{urllib.parse.quote(ident, safe='/')}/endpoints"))
             given = {k: v for k, v in given.items() if v is not None}
-            try:
-                size = len(json.dumps(given, allow_nan=False))
-            except ValueError:                    # (1e999 is read as what no JSON can say)
+            try:                                  # as it will be written: what cannot be is this one's trouble, not the list's
+                size = len(json.dumps(given, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+            except UnicodeEncodeError:            # (half a character: JSON says it, UTF-8 does not)
+                raise PriceError(f"{ident}: text that is none") from None
+            except (ValueError, TypeError):       # (1e999, or a number too long to read: `parse_int`)
                 raise PriceError(f"{ident}: a number that is none") from None
             if size > MAX_ENTRY:
                 raise PriceError(f"{ident}: more than a price")
