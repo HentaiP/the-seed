@@ -592,6 +592,39 @@ def unfinished_of(players) -> list[dict]:
             for pid, rec in sorted(players.items()) for kind, work in sorted((rec.get("unfinished") or {}).items())]
 
 
+#: how every line of `play.erasure_log` begins (`PlayService._note_erasure`)
+ERASURE_BEGINS = b'{"player_id": "'
+
+
+def _erasure(line: bytes) -> tuple[str, str, float, str | None]:
+    """(player id, kind, time, operation) of a whole line of `play.erasure_log`; ValueError for anything else."""
+    try:
+        entry = json.loads(line.decode("utf-8"))
+        pid, kind, at, operation = entry["player_id"], entry["kind"], parse_rfc3339(entry["at"]), entry.get("operation")
+    except (KeyError, TypeError, AttributeError, RecursionError):
+        raise ValueError("no record") from None
+    if not isinstance(pid, str) or kind not in ("delete", "reset", "withdraw") or not _text_or_none(operation):
+        raise ValueError("no record")
+    return pid, kind, at, operation
+
+
+def _end_of_erasures(held: bytes) -> tuple[bytes, str]:
+    """(what stands after the last line feed of `play.erasure_log`, what it is): nothing (`""`), a `whole` record that lacks its line
+    feed alone, one this server's write was stopped in the middle of (`cut`), or something it never wrote (`else`)."""
+    end = held[held.rfind(b"\n") + 1:]
+    if not end:
+        return end, ""
+    with contextlib.suppress(ValueError):
+        _erasure(end)
+        return end, "whole"
+    if end.startswith(ERASURE_BEGINS) or ERASURE_BEGINS.startswith(end):
+        with contextlib.suppress(ValueError):     # (JSON, and none of ours: nobody was stopped in it)
+            json.loads(end.decode("utf-8"))
+            return end, "else"
+        return end, "cut"
+    return end, "else"
+
+
 def _word_of(failure: BaseException) -> str:
     """What went wrong, for a log and an operator: its type and the system's word for it, never the text it came with, which may
     hold a path, and a path a player."""
@@ -812,6 +845,7 @@ class PlayService:
                 if self.cfg.rate_limits.enabled else None
             self.players_unsaved = False                # the last write of players.json failed, or it is behind what a start read
             self._steps: dict[str, str] = {}            # player -> the step the taking out of their character is at
+            self._said_cut = False                      # that the erasure log ended in a line that was cut
             self.sessions: dict[str, dict] = self._read_sessions()
             self.sessions_unsaved = False               # the last write of them failed
             self.sessions_written = 0.0                 # when the use of a session was last written (or tried)
@@ -2979,7 +3013,8 @@ class PlayService:
         line at a time, whoever writes it (`erasure_lock`): what a failed write takes back is its own. The time is
         that of now, when it is done: a backup made while it was under way may hold what went after that file was copied, and is
         to have it done again. `operation`: the id of what is noted (`_begun`), which the line says too; a log that has it says
-        that the stop came right after the line, and takes no second one. Two of one player are two, in one second too.
+        that the stop came right after the line, and takes no second one. Two of one player are two, in one second too. Only a whole
+        line says anything: one a stop cut goes first (`_mend_erasures`).
         What a rollback does again has its line already, with the time it was asked for (`_redoing`; `_reset_since`, for a
         reset the backup was in the middle of, which the open of the world finishes): one of today would have a newer
         backup, put back later, lose what the player did since."""
@@ -2988,7 +3023,8 @@ class PlayService:
         if self.cfg.erasure_log is not None:
             with self.erasure_lock:
                 self._raise_generation()
-                if operation is not None and f'"operation": "{operation}"'.encode("ascii") in self._erasure_lines():
+                self._mend_erasures()
+                if operation is not None and self._is_noted(operation):
                     return
                 self._append_erasure({"player_id": pid, "kind": kind, "at": rfc3339(self.now()),
                                       **({} if operation is None else {"operation": operation})})
@@ -3001,6 +3037,48 @@ class PlayService:
         except FileNotFoundError:
             return b""
 
+    def _is_noted(self, operation: str) -> bool:
+        """(holding `erasure_lock`, the log mended) Whether a whole line of `play.erasure_log` is this operation's."""
+        for line in self._erasure_lines().splitlines():
+            if operation.encode("ascii") in line:
+                with contextlib.suppress(ValueError):
+                    if _erasure(line)[3] == operation:
+                        return True
+        return False
+
+    def _mend_erasures(self) -> None:
+        """(holding `erasure_lock`) The end of `play.erasure_log` as a write that was stopped left it: a line that is whole gets its
+        line feed, and one that was cut goes, for its work is not done and has its line written anew. What this server never
+        wrote stays where it is, there and in the middle, and a restore refuses it. All that is there is on the disk then: whoever
+        wrote it may have ended before it was."""
+        try:
+            fd = self.outside.open("", os.O_RDWR | os.O_APPEND)
+        except FileNotFoundError:
+            return
+        try:
+            size = os.lseek(fd, 0, os.SEEK_END)
+            start = max(0, size - 64 * 1024)      # (far more than a line)
+            os.lseek(fd, start, os.SEEK_SET)
+            held = b""
+            while more := os.read(fd, 64 * 1024 + 1 - len(held)):
+                held += more
+            end, what = _end_of_erasures(held) if not start or b"\n" in held else (b"", "")
+            if what == "whole":
+                _write_whole(fd, b"\n")
+            elif what == "cut":
+                os.ftruncate(fd, size - len(end))
+                self._say_cut()
+            os.fsync(fd)
+            self.outside.sync()
+        finally:
+            os.close(fd)
+
+    def _say_cut(self) -> None:
+        if not self._said_cut:
+            self._said_cut = True
+            self.log("the last line of play.erasure_log was cut short by a stop: it is no record, and what it was to note was not told "
+                     "as done")
+
     def _append_erasure(self, entry: dict) -> None:
         """(holding `erasure_lock`) One line at the end of `play.erasure_log`, whole and on the disk, or none of it."""
         line = json.dumps(entry, ensure_ascii=True) + "\n"
@@ -3008,7 +3086,7 @@ class PlayService:
         try:
             size = os.lseek(fd, 0, os.SEEK_END)
             if size and (os.lseek(fd, size - 1, os.SEEK_SET), os.read(fd, 1))[1] != b"\n":
-                line = "\n" + line                # the end of a line a stop cut: this one is not to be lost with it
+                line = "\n" + line                # what somebody else left there: this one is not to be lost with it
             try:
                 _write_whole(fd, line.encode("ascii"))
                 os.fsync(fd)
@@ -3025,7 +3103,8 @@ class PlayService:
         """(line of the log, player id, kind, time) of each deletion, reset and consent withdrawn `play.erasure_log` noted at
         `since` or later, in order: what a manual rollback does again. A consent withdrawn has one line a player a day
         (`set_consent`), so the lines of the whole day of `since` count for it: a later withdrawal of that day left no line
-        of its own (and a consent given anew before the backup is asked for again, never taken for given). StoreError when the log cannot be read or holds a
+        of its own (and a consent given anew before the backup is asked for again, never taken for given). The last line, when a stop
+        cut it, is none, and is passed over. StoreError when the log cannot be read or holds a
         line that is not one."""
         try:
             lines = self._erasure_lines()
@@ -3034,14 +3113,14 @@ class PlayService:
         if len(lines) > MAX_ERASURE_LOG:
             raise StoreError("play.erasure_log is larger than 64 MiB: start a new one once every backup is newer")
         out = []
+        end, what = _end_of_erasures(lines)
+        if what == "cut":
+            lines = lines[:-len(end)]
+            self._say_cut()
         for number, raw in enumerate(lines.splitlines(), 1):
             try:
-                entry = json.loads(raw.decode("utf-8"))
-                at = parse_rfc3339(entry["at"])
-                pid, kind = entry["player_id"], entry["kind"]
-                if not isinstance(pid, str) or kind not in ("delete", "reset", "withdraw"):
-                    raise ValueError(kind)
-            except (ValueError, KeyError, TypeError, UnicodeDecodeError):
+                pid, kind, at, _ = _erasure(raw)
+            except ValueError:
                 raise StoreError(f"play.erasure_log line {number} is not a deletion, a reset or a consent withdrawn "
                                  "this server noted") from None
             if at >= since or kind == "withdraw" and rfc3339(at)[:10] == rfc3339(since)[:10]:

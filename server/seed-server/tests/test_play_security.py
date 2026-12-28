@@ -1749,7 +1749,7 @@ class GenerationTests(SecurityCase):
         path.write_bytes(before + b'{"player_id": "p_')           # a line an older server left cut
         self.service.reset_character(a.player_id)
         lines = path.read_bytes().splitlines()
-        self.assertEqual((len(lines), json.loads(lines[-1])["player_id"]), (3, a.player_id))
+        self.assertEqual([json.loads(line)["player_id"] for line in lines], [b.player_id, a.player_id])       # (the cut one went)
 
     @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "it asks which file is written by its descriptor")
     def test_a_number_the_disk_takes_a_part_of_is_not_the_new_one(self):

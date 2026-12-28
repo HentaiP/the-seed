@@ -594,6 +594,127 @@ class TwoWaitTests(StepCase):
         self.assertEqual(self.in_the_log(second.player_id), ["delete"])
 
 
+# --------------------------------------------------------------------------- a line of the log that was cut
+
+
+class CutLineTests(StepCase):
+    """The process ends, or the power, in the middle of the log's last line. What is there of it is no record, whatever it names."""
+
+    def cut(self, kind: str):
+        """(<data> and the log's directory as they were when a `kind` had its line written and was not struck off, the log before
+        that line, the line)."""
+        self.start()
+        self.talked()
+        do = {"delete": self.service.delete_actions, "reset": self.service.reset_character}[kind]
+        self.service.delete_actions(self.a.player_id)      # (one that is done, before it)
+        before, kept, real = self.log_path.read_bytes(), self.base / "cut", self.service._note_erasure
+        shutil.rmtree(kept, True)
+
+        def note(*args):
+            real(*args)
+            shutil.copytree(self.data, kept / "data", ignore=shutil.ignore_patterns("*.lock"))
+            shutil.copytree(self.log_path.parent, kept / "outside")
+        with mock.patch.object(self.service, "_note_erasure", note):
+            do(self.a.player_id)
+        line = (kept / "outside" / self.log_path.name).read_bytes()[len(before):]
+        self.assertTrue(line.endswith(b"}\n") and line.count(b"\n") == 1)
+        return kept, before, line
+
+    def test_whichever_byte_it_stopped_at_the_line_is_written_once_and_whole(self):
+        for kind in ("delete", "reset"):
+            kept, before, line = self.cut(kind)
+            operation = json.loads(line)["operation"]
+            for n in range(len(line) + 1):
+                with self.subTest(kind=kind, bytes_of_the_line=n):
+                    self.as_it_was_at(kept)
+                    self.log_path.write_bytes(before + line[:n])
+                    self.start()
+                    lines = self.log_path.read_bytes()
+                    self.assertTrue(lines.startswith(before) and lines.endswith(b"\n"))
+                    entries = [json.loads(one) for one in lines.splitlines()]
+                    self.assertEqual([e["kind"] for e in entries], ["delete", kind])
+                    self.assertEqual([e["operation"] for e in entries].count(operation), 1)
+                    self.assertEqual(self.unfinished(), {})
+                    self.assertEqual(self.log.getvalue().count("the last line of play.erasure_log was cut short"), int(0 < n < len(line) - 1))
+                    self.assertEqual(len(self.service._erasures_since(0)), 2)
+            self.stopper()
+            shutil.rmtree(self.data)
+            self.log_path.unlink()
+            (self.log_path.parent / f"{self.log_path.name}.generation").unlink()
+
+    def test_a_restore_reads_past_a_line_that_was_cut_and_does_the_whole_ones_again(self):
+        self.start()
+        self.talked()
+        self.stopper()
+        since = self.backup("old")
+        self.later()
+        self.start()
+        self.service.delete_actions(self.a.player_id)
+        self.stopper()
+        whole = self.log_path.read_bytes()
+        for tail in (b"{", whole[:40], whole[:-2], whole[:-1]):
+            with self.subTest(tail):
+                self.put_back("old")
+                self.log_path.write_bytes(whole + tail)
+                self.assertIn(f"{2 if tail == whole[:-1] else 1} deletion(s)", self.after_restore(since))
+                self.assertEqual(self.holding(SECRET), [])
+        self.start()                                       # (and what is noted next stands on a line of its own)
+        self.service.delete_actions(self.a.player_id)
+        self.assertEqual([json.loads(one)["kind"] for one in self.log_path.read_bytes().splitlines()], ["delete"] * 3)
+
+    def test_what_somebody_else_wrote_there_is_left_and_refused_as_ever(self):
+        """A line that is broken and not the last, or the last and none this server begins that way."""
+        self.start()
+        self.talked()
+        self.service.delete_actions(self.a.player_id)
+        whole = self.log_path.read_bytes()
+        for held in (whole[:40] + b"\n" + whole, b"\n" + whole, whole + b"note: ask Lin", whole + b'{"player": "p_x"', whole + b"[]", whole + whole[:40] + b"\n"):
+            with self.subTest(held[-60:]):
+                self.log_path.write_bytes(held)
+                with self.assertRaisesRegex(play_module.StoreError, "is not a deletion, a reset or a consent withdrawn"):
+                    self.service._erasures_since(0)
+                self.service.delete_actions(self.a.player_id)       # it is done all the same, and takes none of it away
+                after = self.log_path.read_bytes()
+                self.assertTrue(after.startswith(held))
+                self.assertEqual(json.loads(after.splitlines()[-1])["kind"], "delete")
+
+    def test_an_operation_named_in_a_broken_line_is_not_noted(self):
+        kept, before, line = self.cut("delete")
+        self.as_it_was_at(kept)
+        broken = before + line[:-2] + b"\n" + before
+        self.log_path.write_bytes(broken)
+        self.start()
+        after = self.log_path.read_bytes()
+        self.assertTrue(after.startswith(broken))
+        self.assertEqual((json.loads(after[len(broken):])["operation"], self.unfinished()), (json.loads(line)["operation"], {}))
+
+    def test_a_consent_withdrawn_mends_it_too(self):
+        from theseed_server.settings import PlayConsent
+        self.play_overrides["consent"] = PlayConsent(enabled=True)
+        self.start()
+        a = self.player("1001", "阿石")
+        self.service.set_consent(a.player_id, {"collect": True})
+        self.log_path.write_bytes(b'{"player_id": "p_0", "kind": "withd')
+        self.service.set_consent(a.player_id, {"collect": False})
+        self.assertEqual([e["kind"] for e in self.erasures()], ["withdraw"])
+
+    def test_a_line_found_there_is_on_the_disk_before_the_work_is_struck_off(self):
+        """(the process that wrote it may have ended before it synced it)"""
+        kept, _, _ = self.cut("delete")
+        self.as_it_was_at(kept)
+        synced, real = [], os.fsync
+        log = os.stat(self.log_path)
+
+        def fsync(fd):
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) == (log.st_dev, log.st_ino):
+                synced.append(json.loads((self.data / "play" / "players.json").read_text("utf-8"))["players"][self.a.player_id].get("unfinished") is not None)
+            return real(fd)
+        with mock.patch.object(play_module.os, "fsync", fsync):
+            self.start()
+        self.assertEqual((synced[:1], self.unfinished()), ([True], {}))
+
+
 # --------------------------------------------------------------------------- what an operator is told of it
 
 
