@@ -46,9 +46,15 @@ export function createConversations({ names = [], zone, keep = 40, kept = null, 
   empty();
   let owned = !guests;         // what is here is the player's of whom the server says that they are here
   let theirEpoch = null;       // when it was theirs: words taken then and given back later are theirs as well
-  let aside = theirs;          // the unsent words of the player who was, as `unsent()` gives them
-  const again = (id) => `k${id}`;                              // as the bridge calls it on this page (`recall`)
-  let fromBefore = true;                                       // `aside` came with the page: its ids are of the page before
+  const again = (id) => `k${id}`;                              // as the bridge calls it on this page (recall)
+  function recalled(words) {
+    if (!words) return null;
+    return {
+      failed: words.failed.map((r) => ({ ...r, id: again(r.id), origins: r.origins.map(again) })),
+      drafts: words.drafts.map(([name, d]) => [name, d.from ? { ...d, from: { ...d.from, ids: d.from.ids.map(again) } } : d]),
+    };
+  }
+  let aside = recalled(theirs);                               // this page may be left before the player signs in
   const failed = () => [...records.values()].filter((r) => r.note?.type === 'failed');
   /** The player's own words that were not sent, as plain data; null when there are none. */
   function unsent() {
@@ -64,7 +70,7 @@ export function createConversations({ names = [], zone, keep = 40, kept = null, 
     owned = true;
     const words = aside;
     aside = null;                                              // (`theirEpoch` stays: words that are still on their way come back here)
-    return putBack(words, fromBefore ? again : (id) => id);
+    return putBack(words);
   }
   /** What the server said goes; the player's own words that were not sent stay. */
   function keepUnsent() {
@@ -72,7 +78,6 @@ export function createConversations({ names = [], zone, keep = 40, kept = null, 
       if (!owned) return;                                      // (nobody was confirmed since: a guest's stays a guest's)
       aside = unsent();
       theirEpoch = epoch;
-      fromBefore = false;
       clear();
       owned = false;
       return;
@@ -121,12 +126,11 @@ export function createConversations({ names = [], zone, keep = 40, kept = null, 
 
   const draft = (name) => drafts.get(name) ?? EMPTY;
   const untouched = (d) => d.from && d.text === d.from.text && d.mode === d.from.mode;
-  /** Unsent words as `unsent()` gave them, back in here. `as(id)`: the submission's id on this page. Which characters have a draft again. */
-  function putBack(words, as) {
+  /** Unsent words as `unsent()` gave them, back in here. Which characters have a draft again. */
+  function putBack(words) {
     const back = [];
-    for (const r of words?.failed ?? []) { const x = { ...r, id: as(r.id), parts: [], origins: r.origins.map(as) }; if (records.has(x.id)) continue; records.set(x.id, x); add(x.name, x); }
-    for (const [name, { from, ...d }] of words?.drafts ?? []) {
-      const was = { ...d, from: from && { ...from, ids: from.ids.map(as) } };
+    for (const r of words?.failed ?? []) { const x = { ...r, parts: [] }; if (records.has(x.id)) continue; records.set(x.id, x); add(x.name, x); }
+    for (const [name, was] of words?.drafts ?? []) {
       if (!draft(name).text.trim()) { drafts.set(name, was); back.push(name); continue; }
       if (draft(name).text === was.text) continue;
       // Something newer is written there: these are in the record. Given back from a submission, and not written on since, they
@@ -137,7 +141,7 @@ export function createConversations({ names = [], zone, keep = 40, kept = null, 
     }
     return back;
   }
-  putBack(kept, again);
+  putBack(recalled(kept));
 
   /** The player's own typing. Text given back and typed back to what it was still belongs to its submission. */
   function write(name, { mode = draft(name).mode, text = draft(name).text }) {

@@ -430,3 +430,24 @@ test('an answered send is not a draft after reload even when the bridge made it 
     assert.equal(p.api.posts().length, 1);
   }
 });
+
+test('a settled draft is gone also after an intervening signed-out page', async () => {
+  const p = await talking({ scenes: HERE });
+  const pending = p.api.rule('POST /turns', { hold: true });
+  await say(p, '買一個');
+  p.api.commit('t_1', '買好了');
+  p.api.signOut();
+  const q = await again(p);
+  pending.release();
+  p.api.signIn('p_a');
+  const r = await again(q); await pass(160);
+  assert.equal(r.shell.book.draft('守門人').text, '');
+  assert.equal(p.api.turnsOf('p_a').length, 1);
+});
+
+test('the scene uses the same single-line name as the turn', async () => {
+  const p = await talking({ scenes: list({ npcs: { guard: { name: '林\u3000安' } } }) });
+  await say(p, '你好'); await answer(p, 't_1', [{ kind: 'line', name: '林 安', text: '早安' }]);
+  assert.ok(p.shell.book.lines('林 安').length);
+  assert.equal(p.shell.book.lines('').length, 0);
+});

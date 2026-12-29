@@ -179,3 +179,8 @@ test('who made the scene: only words and a plain https address, of a length; a l
   for (const whole of ['ကြွေး', 'བསྒྲུབས']) assert.equal(by(whole).name, whole);                // (writing that stacks its marks)
   assert.equal(by('Zoë・Ngọc').name, 'Zoë・Ngọc');
 });
+
+test('two codes cannot be the same name after spaces are folded', () => {
+  const npcs = { a: { name: '林\u3000安' }, b: { name: '林 安' } };
+  assert.throws(() => readScene(list({ npcs }), 'one', PAGE), { code: 'bad_list' });
+});

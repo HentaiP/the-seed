@@ -16,6 +16,7 @@
 //       "npcs": { "musician": { "name": "老樂師", "role": "樂師", "voice": { "pitch": 0.9, "rate": 1, "prefer": ["…"], "tone": 300 },
 //         "pronoun": "他", "waits": [{ "act": "think", "text": "他想了一下。" }] } } } } }  what they do, and what is written, while an answer is awaited
 
+import { oneLine } from '../../bridge3d/src/turn-text.js';
 import { isCode, slug } from './protocol.js';
 
 export class SceneError extends Error {
@@ -82,7 +83,7 @@ export function readScene(list, id, page) {
   const npcs = new Map();
   const names = new Set();
   for (const [code, npc] of Object.entries(raw.npcs ?? {})) {
-    const name = text(npc?.name, 40);
+    const name = oneLine(text(npc?.name, 40));
     if (!isCode(code) || !name || names.has(name)) throw new SceneError('bad_list', `npcs.${code}`);
     names.add(name);
     const voice = npc.voice ?? {};

@@ -892,10 +892,10 @@ export function createBridge({
         else if (here) suggest(c, t);
       }
       const { sent, accepted = null, firstPart = null, done } = e.times;
+      const elapsed = (at) => sent == null || at === null ? null : at - sent;
       emit('turn-done', { ...about(e), parts: e.parts.slice(), suggestions: c.suggestions.slice(), state: t.state,
         corrected: corrected || Boolean(t.corrected),
-        timing: { acceptedMs: accepted === null ? null : accepted - sent, firstPartMs: firstPart === null ? null : firstPart - sent,
-          doneMs: done - sent } });
+        timing: { acceptedMs: elapsed(accepted), firstPartMs: elapsed(firstPart), doneMs: elapsed(done) } });
     }
     emit('state', snapshot());
     refresh(c);

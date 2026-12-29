@@ -1801,3 +1801,14 @@ test('a void corrected during backoff is delivered instead of sending again', as
   assert.equal(w.bridge.state.turnActive, false);
   w.bridge.close();
 });
+
+test('a correction from before reload has no elapsed times without its start', async () => {
+  const w = page({ recheckDelays: [] });
+  await w.bridge.connect(); await w.bridge.act('走'); await settle();
+  w.api.void('t_1'); w.api.streams.at(-1).now(); await settle();
+  const recall = w.bridge.remember(); w.bridge.close();
+  w.api.commit('t_1', REPLY, { corrected: { code: 'corrected' } });
+  const v = page({ api: w.api, who: null, recall });
+  await v.bridge.connect(); await settle(100);
+  assert.deepEqual(v.of('turn-done')[0].timing, { acceptedMs: null, firstPartMs: null, doneMs: null });
+});
