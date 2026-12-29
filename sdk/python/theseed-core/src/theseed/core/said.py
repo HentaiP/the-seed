@@ -38,10 +38,12 @@ def said_form(text: str) -> str:
     """What `text` says, whatever its spacing, the width and the kind of its pauses, its letters' case and the marks around it:
     two texts say the same when this is the same. A pause stays one, and so does what stands between two numbers (`3.5`)."""
     text = report_text(text).casefold()
-    while text and (is_mark(text[0]) or _PAUSE_RE.match(text[0])):
-        text = text[1:]
-    while text and (is_mark(text[-1]) or _PAUSE_RE.match(text[-1])):
-        text = text[:-1]
+    start, end = 0, len(text)
+    while start < end and (is_mark(text[start]) or _PAUSE_RE.match(text[start])):
+        start += 1
+    while end > start and (is_mark(text[end - 1]) or _PAUSE_RE.match(text[end - 1])):
+        end -= 1
+    text = text[start:end]
 
     def between(found) -> str:
         return text[found.start() - 1:found.start()] + text[found.end():found.end() + 1]

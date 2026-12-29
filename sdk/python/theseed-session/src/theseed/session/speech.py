@@ -23,32 +23,44 @@ _VALUE = r"\s*\\{0,8}[\"'“”‘「『\[{]"
 #: at the head of the text, of a sentence (`_PLAIN_FIELD`: a word in the marks of a story is one that is quoted) or after the end of another value
 #: (`", "line": "`, `"}, {"speaker": '`), where nothing may come any more too; or what is left of its end (`"}]`). A word a story
 #: or a speaker quotes is none, though it is also a field's name (`the word "present": it ...`)
-JSON_RE = re.compile(rf"[{{\[]\s*{_FIELD}|^\W{{0,8}}{_FIELD}{_VALUE}|[\n。！？!?.」』]\s*{_PLAIN_FIELD}{_VALUE}"
+JSON_RE = re.compile(rf"[{{\[]\s*{_FIELD}|^\W{{0,8}}{_FIELD}{_VALUE}|[\n。！？!?.」』][^\S\n]*{_PLAIN_FIELD}{_VALUE}"
                      rf"|\\{{0,8}}[\"'“”’」』]\s*[}}\],，][\s,，}}\]{{\[]*{_FIELD}(?:{_VALUE}|\s*(?:true|false|null)\b|\s*$)"
                      rf"|\\{{0,8}}[\"'”]\s*\}}[\s\]}},`]*$", re.I)
 
 _QUOTES = "「」『』\"'“”"
 _PAIRS = {"「": "」", "『": "』", "“": "”", "（": "）", "(": ")", "《": "》", "〈": "〉", "【": "】"}
 _CLOSERS = {closer: opener for opener, closer in _PAIRS.items()}
+_MARKS = frozenset(_QUOTES).union(_PAIRS, _CLOSERS)
 
 
 def of_no_pair(text: str) -> bool:
     """Whether the last character of `text` is a quotation mark or a bracket that is of no pair: one that opens, or one
     that closes what nothing before it opened. (`"` closes when it is the second, the fourth, ...; `'` is an apostrophe as
     often as a mark, and is never taken for one of a pair.)"""
-    last = text[-1:]
-    if last in _PAIRS or last == "'":
-        return True
-    if last == '"':
-        return text.count(last) % 2 == 1
-    opener = _CLOSERS.get(last)
-    if opener is None:
-        return False
-    depth = 0
-    for ch in text[:-1]:
-        depth += ch == opener
-        depth -= ch == last and depth > 0
-    return depth == 0
+    return bool(text and text[-1] in _MARKS and _paired_end(text) < len(text))
+
+
+def _paired_end(text: str, *, quotes_only: bool = False) -> int:
+    """End of the last word or matched pair. Each kind of bracket counts independently."""
+    depth = dict.fromkeys(_PAIRS, 0)
+    end, double = 0, False
+    for i, ch in enumerate(text, 1):
+        if ch in _PAIRS:
+            depth[ch] += 1
+            paired = False
+        elif ch in _CLOSERS:
+            opener = _CLOSERS[ch]
+            paired = depth[opener] > 0
+            if paired:
+                depth[opener] -= 1
+        elif ch == '"':
+            double = not double
+            paired = not double
+        else:
+            paired = ch != "'"
+        if not ch.isspace() and (paired or quotes_only and ch not in _QUOTES):
+            end = i
+    return end
 
 
 def unquoted(s: str) -> str:
@@ -58,8 +70,8 @@ def unquoted(s: str) -> str:
     `spoken`.)"""
     line = s.strip()
     text = line.lstrip(_QUOTES).strip()
-    while text and text[-1] in _QUOTES and of_no_pair(text):
-        text = text[:-1].rstrip()
+    if text and text[-1] in _QUOTES:
+        text = text[:_paired_end(text, quotes_only=True)]
     for mark in "『“":
         opened, closed, _ = text.partition(_PAIRS[mark])
         if closed and mark not in opened and mark in line[:len(line) - len(line.lstrip(_QUOTES))]:
@@ -70,11 +82,6 @@ def unquoted(s: str) -> str:
 
 
 SENTENCE_ENDS = tuple("。！？…—!?")          # what a sentence of a line ends with
-
-
-def _sentence_ends(text: str) -> bool:
-    """Whether `text` ends as a sentence does: with one of SENTENCE_ENDS, inside closing marks or not."""
-    return text.rstrip("』）)\"'”’ ").endswith(SENTENCE_ENDS)
 
 
 def runs_into_json(line: str) -> bool:
@@ -91,7 +98,7 @@ def spoken(line: str, speaker: tuple[str, ...] = ()) -> tuple[str, bool]:
 
     A quotation closed after a word (`「鐘」是老規矩`) is a word the speaker quotes: the line goes on, and is given whole, its
     opening mark too. In doubt is a line with anything to be seen outside its quotations once one was closed at the end of
-    a sentence (`_sentence_ends`), another opened after it or not: `「走吧。」老船家說：「不行。」` is not all his. So is one
+    a sentence (`SENTENCE_ENDS`), another opened after it or not: `「走吧。」老船家說：「不行。」` is not all his. So is one
     that closes a quotation it never opened. It is then given whole as well, that quotation in its own marks and without
     the 」 that close nothing, for a turn that has no attempt left. One that runs into the reply's own JSON
     (`runs_into_json`) says nothing at all: whose words the rest is is not for this to guess, and what stands before it may
@@ -101,12 +108,26 @@ def spoken(line: str, speaker: tuple[str, ...] = ()) -> tuple[str, bool]:
     text = unquoted(line)
     head = re.compile(rf"(?:{'|'.join(map(re.escape, sorted(filter(None, speaker), key=len, reverse=True)))})\s*[:：]\s*") \
         if any(speaker) else None
-    while head is not None and (found := head.match(text)):
-        text = unquoted(text[found.end():])
-    while of_no_pair(text):
-        text = text[:-1].rstrip()
+    at = 0
+    while head is not None and (found := head.match(text, at)):
+        at = found.end()
+        if at < len(text) and text[at] in _QUOTES:
+            # Only these three opening marks can be put back by unquoted.
+            end = at
+            while end < len(text) and text[end] in _QUOTES:
+                end += 1
+            if text[at] == '"' or "『" in text[at:end] or "“" in text[at:end]:
+                text, at = unquoted(text[at:]), 0
+            else:
+                at = end
+                while at < len(text) and text[at].isspace():
+                    at += 1
+    text = text[at:]
+    if text and text[-1] in _MARKS:
+        text = text[:_paired_end(text)]
     opening, kept, sure = "", [], True            # the mark the line began with, when it quotes a word there
     depth, ended = 1, None                        # the engine opens the line: where the quotation it is in was closed
+    last = ""
     for ch in text:
         if ch == "「":
             depth, ended = depth + 1, None if depth == 0 else ended
@@ -115,12 +136,14 @@ def spoken(line: str, speaker: tuple[str, ...] = ()) -> tuple[str, bool]:
             continue
         elif ch == "」":
             depth -= 1
-            if depth == 0 and not opening and not _sentence_ends("".join(kept)):
+            if depth == 0 and not opening and last not in SENTENCE_ENDS:
                 opening, depth = "「", 1          # a word, quoted: the line goes on
             elif depth == 0:
                 ended = len(kept)
         elif depth == 0 and not is_mark(ch):
             sure = False                          # outside every quotation: a direction, another's name, a warning
+        if ch not in "』）)\"'”’ ":
+            last = ch
         kept.append(ch)
     said = "".join(kept)
     if ended is None:

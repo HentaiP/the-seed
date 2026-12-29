@@ -49,7 +49,7 @@ _IDENTIFIER_RE = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+")
 _KEY_RE = re.compile(rf"(?<![A-Za-z0-9_])(?:{_FIELDS})\s*[:：=]\s*[\[{{]"
                      r"|(?<![A-Za-z0-9])set_flags(?![A-Za-z0-9])", re.I)
 _FIELD_HEAD_RE = re.compile(rf"\W*(?:{_FIELDS})(?=\s*[:：=]|[_\u3400-\u9fff])", re.I)
-_EDGE_RE = re.compile(r"^[\W_]+|[\W_]+$")
+_EDGE_RE = re.compile(r"^[\W_]+|(?<![\W_])[\W_]+$")
 
 _WIDE = (r"\u3041-\u309f\u30a1-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7a3\uf900-\ufaff\uff66-\uff9d"
          r"\U00020000-\U0003ffff")
@@ -123,9 +123,14 @@ def _less_quoted(text: str, known: str) -> str:
         text = pair.sub(lambda m: " " if len(_letters(m[1])) > 1 and m[1] in known else m[0], text)
     out, at = [], 0
     while at < len(text):
-        end = at
-        while end < len(text) and text[end].isalnum() and text[at:end + 1] in known:
-            end += 1
+        end, step = at, 1
+        while end + step <= len(text) and text[end:end + step].isalnum() and text[at:end + step] in known:
+            end += step
+            step *= 2
+        while step > 1:
+            step //= 2
+            if end + step <= len(text) and text[end:end + step].isalnum() and text[at:end + step] in known:
+                end += step
         alone = end - at > 1 and not text[at - 1:at].isalnum() and not text[end:end + 1].isalnum()
         if end - at >= QUOTED_RUN or alone:
             out.append(" ")

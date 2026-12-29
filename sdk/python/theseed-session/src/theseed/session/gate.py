@@ -14,9 +14,9 @@ from theseed.world.state import World, canonical_speaker, speakable
 from .speech import clean_line, of_no_pair, unquoted  # noqa: F401
 
 #: (an English word ends where its own characters do, and a Han character beside it is none of them, as it is to `\b`)
-MAGIC_RE = re.compile(r"魔法|法術|施法|咒語|火球|治癒術|治療術|(?<![a-z0-9_])(?:spells?|magic|fireball)(?![a-z0-9_])", re.I)
+MAGIC_RE = re.compile(r"魔法|法[術术]|施法|咒[語语]|火球|治[癒愈療疗][術术]|(?<![a-z0-9_])(?:spells?|magic|fireball)(?![a-z0-9_])", re.I)
 #: ... and before it is known what the characters beside an English word were (`_whole_word`)
-_MAGIC_TERM_RE = re.compile(r"魔法|法術|施法|咒語|火球|治癒術|治療術|(?P<word>spells?|magic|fireball)", re.I)
+_MAGIC_TERM_RE = re.compile(r"魔法|法[術术]|施法|咒[語语]|火球|治[癒愈療疗][術术]|(?P<word>spells?|magic|fireball)", re.I)
 CLAUSE_SPLIT_RE = re.compile(r"[，,；;。！？!?\n]|\.\s")
 NEG_BEFORE_RE = re.compile(r"(沒有|沒|無|不是|並非|不存在|不用|不靠|禁止|不能|無法|不會)(施放|使用|發動|召喚|念出)?(任何|半點|一絲|什麼)?\s*$"
                            r"|(?<![a-z])(no|not|without|never|cannot)\s+(any\s+|a\s+)?$", re.I)
@@ -259,9 +259,9 @@ def _folded(text: str) -> tuple[str, list[int]]:
     it was: 0 a letter or a sign of its own, 1 a symbol that shows one letter (`ⓜ`), 2 one that stands for several (`™`)."""
     out, kinds = [], []
     for ch in visible_form(text):
-        plain = unicodedata.normalize("NFKC", ch)
+        plain = "".join(c for c in unicodedata.normalize("NFKC", ch) if unicodedata.category(c) not in ("Mn", "Me"))
         out.append(plain)
-        kinds += [0 if ch.isalnum() or not any(map(str.isalnum, plain)) else min(len(plain), 2)] * len(plain)
+        kinds += [0 if ch.isascii() and ch.isalnum() or not any(map(str.isalnum, plain)) else min(len(plain), 2)] * len(plain)
     return "".join(out), kinds
 
 
@@ -282,8 +282,9 @@ def magic_violations(text: str) -> list[str]:
     ends = [(m.start(), m.end()) for m in CLAUSE_SPLIT_RE.finditer(text)] + [(len(text), len(text))]
     for at, (end, _) in zip([0, *(after for _, after in ends)], ends):
         clause = text[at:end]
+        forms = kinds[at:end]
         for m in _MAGIC_TERM_RE.finditer(clause):
-            if m["word"] and not _whole_word(clause, kinds[at:end], *m.span()):
+            if m["word"] and not _whole_word(clause, forms, *m.span()):
                 continue
             before = clause[max(0, m.start() - 24):m.start()]
             if NEG_BEFORE_RE.search(before) or ATTEMPT_BEFORE_RE.search(before):

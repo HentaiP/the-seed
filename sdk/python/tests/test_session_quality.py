@@ -163,6 +163,17 @@ class ChoiceTests(unittest.TestCase):
 class LineTests(unittest.TestCase):
     """A line of dialogue is what its speaker says: the engine writes the name and the quotation marks around it."""
 
+    def test_long_runs_leave_the_same_words_and_pairs(self):
+        from theseed.session.speech import runs_into_json, spoken
+        from theseed.core.said import said_form
+        for mark in ("）", "』", "」", "】", ")", "”", "'"):
+            self.assertEqual(spoken("問（誰）" + mark * 20000), ("問（誰）", True))
+        self.assertFalse(runs_into_json("\n" * 30000 + "x"))
+        self.assertTrue(runs_into_json("\n" * 30000 + '  "line": "走吧'))
+        self.assertEqual(spoken("小芮：" * 10000 + "走吧", ("小芮",)), ("走吧", True))
+        self.assertEqual(spoken("小芮：「" * 10000 + "走吧", ("小芮",)), ("走吧", True))
+        self.assertEqual(said_form("」" * 20000 + "走吧" + "!" * 20000), "走吧")
+
     WHO = ("寧卡", "旅店老闆", "npc-inn")
 
     def test_what_can_be_mended_is(self):
@@ -497,7 +508,7 @@ class MagicSpellingTests(unittest.TestCase):
     def test_no_spelling_of_it_gets_by(self):
         for text in ("施放ＭＡＧＩＣ", "施放magic打開門", "施放魔\ufe0f法打開門", "施放魔\u200b法打開門", "用Magic打開門", "唸出spell。", "丟出ｆｉｒｅｂａｌｌ吧",
                      "施放 magic™ 攻擊", "施放 magic℠ 攻擊", "施放™magic", "施放 magic\u24c7 攻擊", "施放ⓂⒶⒼⒾⒸ", "施放\u24dcagic", "施放ⓜⓐⓖⓘⓒ™",
-                     "施放𝐦𝐚𝐠𝐢𝐜", "施放magic℡"):
+                     "m\u0300agic", "魔\u0307法", "法术", "咒语", "治愈术", "治疗术", "magic²", "magicª", "施放𝐦𝐚𝐠𝐢𝐜", "施放magic℡"):
             with self.subTest(text):
                 self.assertTrue(magic_violations(text))
                 result, model = play(flagged(reply(choices=[text, *CHOICES[:2]])))
@@ -507,7 +518,7 @@ class MagicSpellingTests(unittest.TestCase):
 
     def test_what_says_there_is_none_or_only_tries_and_a_longer_word_pass(self):
         for text in ("這裡沒有魔法。", "這裡沒有magic。", "這裡沒有 magic。", "這裡沒有ＭＡＧＩＣ。", "你試圖施放魔法。", "你試圖 施法。", "there is no magic here",
-                     "這裡no magic。", "a magical evening", "He misspells it.", '{"magic_system": "x"}', "沒有魔\ufe0f法。",
+                     "這裡no magic。", "a magical evening", "magic2", "He misspells it.", '{"magic_system": "x"}', "沒有魔\ufe0f法。",
                      "這裡沒有 magic™。", "there is no magic™ here", "\u24dc\u24d0\u24d6\u24d8\u24d2\u24d0\u24db", "ｍａｇｉｃａｌ", "magic_system™"):
             with self.subTest(text):
                 expected = ["你試圖施放魔法"] if text == "你試圖施放魔法。" else []       # (as ever: 施放 stands between)
