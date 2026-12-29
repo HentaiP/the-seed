@@ -87,7 +87,7 @@ def _known(group: dict, use: str) -> dict:
             stated, silent = _whole(group.get(of)), _whole(group[missing])
             if (_count(group[missing]) is None or silent > out["n"] or stated > total
                     or bool(silent) != (stated < total) or stated and silent == out["n"]
-                    or total and (told or 0) > stated or group.get(of) is not None and _count(group[of]) is None):
+                    or (told or 0) > stated or group.get(of) is not None and _count(group[of]) is None):
                 invalid = True
                 stated, silent = 0, out["n"]
         elif told is None:
@@ -95,6 +95,7 @@ def _known(group: dict, use: str) -> dict:
         else:
             stated, silent = (total, 0) if out["n"] == 1 else (0, out["n"])
         if (told or 0) > stated:
+            invalid |= (told or 0) > total
             told, stated, silent = 0, 0, out["n"]
         out[f"{part}_told"], out[f"{part}_of"] = told or 0, stated
         if part == "cached":
@@ -102,7 +103,9 @@ def _known(group: dict, use: str) -> dict:
     written = group.get("written")                # (a line of before does not say of a decision whether a text model wrote it)
     out["written"] = _whole(written) if written is not None else out["n"] if use in WRITING else 0
     out["cut"] = out["length"] if written is not None or use in WRITING else 0
-    if invalid or out["cut"] > out["written"]:
+    out["inconsistent"] = invalid or out["cut"] > out["written"]
+    # Contradictory parts rule out a whole turn, but add no cost gap to two explicit zero totals.
+    if out["inconsistent"] and not out["input"] == out["output"] == 0:
         out["unknown"] = out["n"]
     return out
 
@@ -132,7 +135,7 @@ def _state(groups: list[dict], unfinished: int) -> str:
     """`whole`, `part` or `none` (nothing was asked): whether the sums of a line's calls are all it cost."""
     if not any(g["n"] for g in groups) and not unfinished:
         return "none"
-    return "part" if unfinished or any(g["open"] for g in groups) else "whole"
+    return "part" if unfinished or any(g["open"] or g["inconsistent"] for g in groups) else "whole"
 
 
 class Costs:

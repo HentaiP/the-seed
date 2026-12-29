@@ -743,6 +743,17 @@ class PageTests(ConsoleCase):
         today = self.usage()["today"]
         self.assertEqual((today["whole_turns"], today["part_turns"], today["no_cached"]), (3, 0, 0))
 
+    def test_parts_above_their_totals_are_not_whole_turns(self):
+        self.price([entry(cached=None, overrides=None)])
+        for group in (self.older(self.group(reasoning=501)), self.older(self.group(cached=1001)),
+                      self.group(output=0, reasoning=1), self.group(input=0, cached=1),
+                      self.older(self.group(n=2)), self.group(input=0, cached=0),
+                      self.group(input=0, output=0, cached=1, reasoning=0)):
+            self.line("2026-12-23 11:00", group)
+        today = self.usage()["today"]
+        self.assertEqual((today["whole_turns"], today["part_turns"]), (2, 5))
+        self.assertEqual(today["spent"]["all"]["gaps"], 4)
+
     def test_what_an_older_line_leaves_open_is_open(self):
         """Of several calls in one group of a server of before nobody knows how many stated the part."""
         group = self.older(self.group(again=True, n=3, input=3000, cached=800, reasoning=60))
