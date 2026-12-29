@@ -1498,6 +1498,8 @@ class Session:
                 rewrite_failed: bool = False, told_by_engine: bool = False) -> "TurnResult":
         """The end of a turn, of all that `act` accepted of one attempt: the last check, the turn's flag, its record, its memory and the
         clock, all of them or none."""
+        if cast and not cast.issubset(n.id for n in speakable(self.world)):
+            return self._discard(notes + ["（最終檢查拒絕：登場條件已不成立）"], REASON_COMMIT, retries=retries)
         final_ok, final_rej = self.world.check_flags(accepted_preview, cast=cast)  # revalidate before committing
         if final_rej:
             return self._discard(notes + ["（最終檢查拒絕：" + ", ".join(self._refused(final_rej)) + "）"], REASON_COMMIT, retries=retries)

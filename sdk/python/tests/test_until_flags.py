@@ -71,6 +71,20 @@ class UntilCase(KnownCase):
 
 
 class EndTests(UntilCase):
+    def test_a_direct_session_rechecks_the_cast_at_commit(self):
+        self.guard(until=["lantern_lit"])
+        self.reload()
+        model = script(*GUARD)
+        s = Session(World(self.zones["zone-a"], seed=1), model)
+        commit = s._commit
+
+        def meanwhile(*args, **options):
+            s.world.flags.add("lantern_lit")
+            return commit(*args, **options)
+        s._commit = meanwhile
+        self.assertEqual(s.act("我和守門人說話。").status, "discarded")
+        self.assertFalse(s.history)
+
     def test_an_npc_goes_for_whom_the_flag_holds(self):
         """A flag of the player's own ends it for them alone, a world flag for everyone; a shared flag of another zone the
         same way, each by its scope. Whom they met stays met, and is not among those who may appear."""
