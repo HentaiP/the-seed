@@ -66,19 +66,21 @@ const saysItIsNotThere = (err) => err instanceof ApiError && !err.network && err
  * is waited for before every repeat. It can return a corrected commit instead of a second send.
  */
 export function createTurnSubmitter({ postTurn, newId, sleep, maxAttempts = 5, onRetry = null,
-  now = Date.now, sentAt = undefined, recent = null, renewId = newId,
+  now = Date.now, sentAt = undefined, wasRefused = false, recent = null, renewId = newId,
   pick = (res) => res?.data?.turn, inProgress = { code: 'turn_in_progress', key: 'turn_id' } }) {
   let pending = null, first = sentAt, refused = false;
   const tooOld = () => !Number.isFinite(first) || Math.abs(now() - first) >= 86400000;
   return {
     get pending() { return pending; },
+    get refused() { return refused; },
     discard() { pending = null; },
     async submit(action, { beforeResend = null, ...how } = {}) {
       if (!pending || pending.action !== action) {
-        refused = false;
+        refused = wasRefused === true && Number.isFinite(sentAt);
         first = sentAt === undefined ? now() : sentAt;          // null: an older page kept the id without its age
         pending = { clientTurnId: newId(), action, uncertain: !Number.isFinite(first) };
-      } else if (refused && tooOld()) {
+      }
+      if (refused && tooOld()) {
         // Only a new press after an explicit refusal, never an automatic retry or an unanswered send.
         first = now();
         pending = { clientTurnId: renewId(first), action, uncertain: false };

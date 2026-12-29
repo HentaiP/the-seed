@@ -65,7 +65,7 @@ export const EVENTS = Object.freeze(['state', 'auth', 'identity', 'connection', 
 export const CORRECTABLE_VOID = new Set(['internal', 'server_restarted']);
 const RECENT_TURNS = 20;
 /** What another page of the same player needs to know of a submission that is not settled. */
-const KEPT = ['clientTurnId', 'sentAt', 'turnId', 'kind', 'npc', 'near', 'words', 'action', 'zone', 'voided', 'began'];
+const KEPT = ['clientTurnId', 'sentAt', 'refused', 'turnId', 'kind', 'npc', 'near', 'words', 'action', 'zone', 'voided', 'began'];
 
 /** A request the bridge refused or gave up by itself (`code`): nothing more is sent for it. */
 export class BridgeError extends Error {
@@ -584,7 +584,8 @@ export function createBridge({
     // A send that nobody has answered yet counts as one without an answer: the next page may find its turn by the id
     const e = conn?.current;
     const asked = e?.started && !e.turnId && e.clientTurnId && !memory.unsettled.has(e.action) ? [e] : [];
-    const plain = (list) => [...list].map((e) => Object.fromEntries([['id', e.submissionId], ...KEPT.map((k) => [k, e[k]])]));
+    const plain = (list) => [...list].map((e) => ({ id: e.submissionId, ...Object.fromEntries(KEPT.map((k) => [k, e[k]])),
+      refused: e.sender?.refused ?? e.refused }));
     return { player: memory.session.player_id, character: memory.character, unsettled: plain([...memory.unsettled.values(), ...asked]), open: plain(memory.open.values()) };
   }
   /** Whether the same words again would be one of these submissions, not another turn: its id is still there, or it is asked about first. */
@@ -703,7 +704,7 @@ export function createBridge({
     m.unsettled.delete(v.action);
     Object.assign(e, what, { action: v.action, zone, placed: false, resumed: false, conn: c });
     e.sender ??= createTurnSubmitter({
-      now, sentAt: e.sentAt ?? null, recent: () => ours(e.conn, (api) => api.listTurns({ limit: RECENT_TURNS })),
+      now, sentAt: e.sentAt ?? null, wasRefused: e.refused, recent: () => ours(e.conn, (api) => api.listTurns({ limit: RECENT_TURNS })),
       postTurn: (id, action, { beforeResend, checkAge }) => within(sendMs, (signal) => write(e.conn, (api) => {
         signal.throwIfAborted();                               // (given up before it was its turn: another try is under way)
         stillMeant(e.conn, e.zone);

@@ -1870,3 +1870,41 @@ test('an expired explicit refusal also renews the id kept by the bridge', async 
   assert.deepEqual(w.api.posts().map((r) => r.body.client_turn_id), ['id1', 'id2']);
   assert.deepEqual([kept.clientTurnId, kept.sentAt], ['id2', now]);
 });
+
+test('only a known refusal can renew an expired id across a reload', async () => {
+  for (const legacy of [false, true]) {
+    let now = 1000;
+    const w = page({ now: () => now });
+    await w.bridge.connect();
+    w.api.rule('POST /turns', { before: [503, 'world_paused'] });
+    await assert.rejects(w.bridge.act('走'), { code: 'world_paused' });
+    now += 86401000;
+    const recall = JSON.parse(JSON.stringify(w.bridge.remember()));
+    if (legacy) delete recall.unsettled[0].refused;
+    w.bridge.close();
+    const v = page({ api: w.api, who: null, recall, now: () => now, newId: () => 'fresh' });
+    await v.bridge.connect(); await settle();
+    if (legacy) await assert.rejects(v.bridge.act('走'), { code: 'retry_expired' });
+    else assert.equal((await v.bridge.act('走')).reused, false);
+    assert.deepEqual(w.api.posts().map((r) => r.body.client_turn_id), legacy ? ['id1'] : ['id1', 'fresh']);
+  }
+});
+
+test('a send already retried when the page goes no longer counts as refused', async () => {
+  let now = 1000;
+  const w = page({ now: () => now });
+  await w.bridge.connect();
+  w.api.rule('POST /turns', { before: [503, 'world_paused'] });
+  await assert.rejects(w.bridge.act('走'), { code: 'world_paused' });
+  const recall = w.bridge.remember();
+  w.bridge.close();
+  const v = page({ api: w.api, who: null, recall, now: () => now });
+  await v.bridge.connect(); await settle();
+  const late = w.api.rule('POST /turns', { hold: true });
+  const sent = v.bridge.act('走'); await settle();
+  const saved = v.bridge.remember().unsettled[0];
+  late.release(); await sent;
+  assert.equal(recall.unsettled[0].refused, true);
+  assert.notEqual(saved.refused, true);
+  assert.equal(saved.clientTurnId, 'id1');
+});
