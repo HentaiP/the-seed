@@ -28,7 +28,7 @@ from dataclasses import dataclass
 
 from theseed.core.errors import DuplicateKeyError, MalformedResponse, UnusableResponse, WrappedTooDeep
 from theseed.core.sections import SEC_NOTE, SEC_PLAN
-from theseed.core.text import called_in, dump_json, fold_name, has_visible_text, json_nesting_exceeds, name_in
+from theseed.core.text import _NameSet, _distinct_key, called_in, dump_json, fold_name, has_visible_text, json_nesting_exceeds, legacy_name_key, name_in, names_of
 from theseed.fs import LeaseEnded, SaveRoot
 from theseed.llm.client import (DECODE_ERRORS, TRANSPORT_ERRORS, bind_session, error_category, new_session_id,
                                 reply_fault)
@@ -175,12 +175,10 @@ def unseen_entities(choice: str, names: set[str], seen: str) -> list[str]:
     the story has not named yet gives away who the zone holds (the writer is shown the whole cast, the player is not)."""
     if not names:
         return []
-    choice, seen = fold_name(choice), fold_name(seen)
-
-    def new(name: str) -> bool:
-        mentions = called_in if len(name) == 1 else name_in
-        return mentions(name, choice) and not mentions(name, seen)
-    return sorted(n for n in names if new(fold_name(n)))
+    keys = {n: legacy_name_key(n) for n in names}
+    people = _NameSet(keys.values())
+    offered, known = people.in_text(choice, calling=True), people.in_text(seen, calling=True)
+    return sorted(n for n, key in keys.items() if offered(key) and not known(key))
 
 
 @dataclass(frozen=True)
@@ -625,6 +623,7 @@ class Session:
         known = {**self._recorded(self.told_history()), **self._ever_met()}
         gone = {n.name: (n.name, n.id, *n.aliases) for n in self._gone() if known.get(n.id) != n.name}
         names = {n.name for n in self.world.npcs}
+        exact = _NameSet(key for npc in self.world.npcs for key in names_of(npc)).exact
 
         def people(value) -> tuple[list, dict]:
             """(a list of people without them, whom it was without: each name -> what they are called)"""
@@ -641,7 +640,7 @@ class Session:
                 return text if not gone else dump_json({})            # (no plan of the engine's: nothing says what is in it)
             stage, out = people(kept.get("on_stage"))
             out = {**gone, **out}
-            told = {key: _without_names(kept[key], out.values()) for key in ("player_intent", "beat") if isinstance(kept.get(key), str)}
+            told = {key: _without_names(kept[key], out.values(), exact) for key in ("player_intent", "beat") if isinstance(kept.get(key), str)}
             if "on_stage" in kept and stage != kept["on_stage"]:
                 told["on_stage"] = stage
             return text if all(kept[key] == value for key, value in told.items()) else dump_json({**kept, **told})
@@ -1571,14 +1570,20 @@ class Session:
                           rewrite_failed=rewrite_failed, told_by_engine=told_by_engine)
 
 
-def _without_names(text: str, people) -> str:
+def _without_names(text: str, people, exact=()) -> str:
     """A text in which somebody stands for each of `people` (what each is called). Not for a name of one character, which is in
     many a word; a name in Latin letters is a word of its own."""
-    names = {fold_name(name) for called in people for name in called if len(name) > 1}
+    names = {legacy_name_key(name) for called in people for name in called if len(name) > 1}
+    if exact:
+        text = _mask_names(text, {_distinct_key(n) for n in names.intersection(exact)}, lambda s: _distinct_key(legacy_name_key(s)))
+    return _mask_names(text, {fold_name(n) for n in names.difference(exact)}, fold_name)
+
+
+def _mask_names(text, names, fold):
     names.discard("")
     if not names:
         return text
-    folded = fold_name(text)
+    folded = fold(text)
     hits = []
     for name in names:
         start = folded.find(name)
@@ -1598,7 +1603,7 @@ def _without_names(text: str, people) -> str:
         offset = after
         if ch.isspace():
             space = span
-        elif part := fold_name(ch):
+        elif part := fold(ch):
             if spans and space is not None:
                 spans.append(space)
             spans.extend([span] * len(part))

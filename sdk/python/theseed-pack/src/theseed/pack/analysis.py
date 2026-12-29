@@ -7,7 +7,7 @@ from heapq import merge
 
 from theseed.core.ids import NAME_RE, WINDOWS_DEVICE_STEMS
 from theseed.core.limits import ValidationLimits
-from theseed.core.text import _list_text, _show, fold_name as spoken_name, legacy_name_key as fold_name, name_in, names_of, tells_of, visible_form
+from theseed.core.text import _NameSet, _list_text, _show, legacy_name_key as fold_name, name_in, names_of, tells_of, visible_form
 from theseed.core.types import Zone
 
 from .places import extract_places, hidden_places, names_too_short, notes_on_places, opening
@@ -461,13 +461,14 @@ def titles_too_soon(zones: list[Zone], limits: ValidationLimits | None = None) -
         waiting = [(zone, npc, names_of(npc)) for zone in pack for npc in zone.npcs if npc.requires_flags]
         for zone in pack if waiting else ():
             met = {name for npc in zone.npcs for name in names_of(npc)}       # (theirs is the card of this zone: `_named_here`)
+            keys = _NameSet((n for _, _, names in waiting for n in names), among=met)
             for quest in zone.quests:
                 if left is not None and (left := left - len(waiting)) < 0:
                     return [*out, "the titles of quests that name an NPC of another zone were not all looked "
                                                            f"for: that needs more than {limits.max_graph_steps} steps"]
-                title = spoken_name(quest.title)
+                mentions = keys.in_text(quest.title)
                 for other_zone, npc, names in waiting:
-                    hit = next((n for n in names if n not in met and name_in(spoken_name(n), title)), None)
+                    hit = next((n for n in names if n not in met and mentions(n)), None)
                     if other_zone is zone or hit is None:
                         continue
                     found += 1
@@ -542,16 +543,17 @@ class _Untold:
         self.by: dict[str, list[_Told]] = {}
         self._surely: dict[str, frozenset[str]] | None = None
         here = _named_here(zone, node)
+        keys = _NameSet((n for names, _ in waiting for n in names), among=here)
         for quest in zone.quests:
             untold = [flag for flag in dict.fromkeys(quest.flags) if not rules.get(flag, {}).get("trigger")]
             if not untold:
                 continue
             charge(len(waiting) + len(here) + len(untold))
-            title = spoken_name(quest.title)
+            mentions = keys.in_text(quest.title)
             all_of = {node(p) for p in _flags_named(quest.meta.get("prerequisites"), known)}
-            all_of.update(*(needs for name, needs in here.items() if name_in(spoken_name(name), title)))
+            all_of.update(*(needs for name, needs in here.items() if mentions(name)))
             for names, needs in waiting:
-                if any(name not in here and name_in(spoken_name(name), title) for name in names):
+                if any(name not in here and mentions(name) for name in names):
                     all_of |= needs
             own = set(quest.flags)
             one_of = {frozenset(node(ref) for ref in rule.get("requires_flags", ()) if isinstance(ref, str) and ref not in own)

@@ -32,6 +32,13 @@ class UnseenEntityTests(unittest.TestCase):
             self.assertTrue(tells_of([legacy_name_key(a)], b))
         self.assertNotEqual(legacy_name_key("İvan"), legacy_name_key("Ivan"))
 
+    def test_a_last_letter_also_distinguishes_two_people(self):
+        names = {"Ali", "Alİ"}
+        self.assertEqual(unseen_entities("找 Ali", names, "Alİ"), ["Ali"])
+        self.assertEqual(unseen_entities("找 Alİ", names, "Ali"), ["Alİ"])
+        self.assertEqual(unseen_entities("找 Alİna", names, ""), [])
+        self.assertEqual(unseen_entities("找 Ali", {"Alİ"}, ""), ["Alİ"])
+
     def test_names_in_choices_and_in_the_story_are_read_the_same_way(self):
         names = world_entity_names(SimpleNamespace(npcs=[SimpleNamespace(name=n) for n in ("Ivan", "霜", "瑟倫")]))
         for choice, name in (("找Ｉvan", "Ivan"), ("找霜", "霜"), ("找瑟\u200b倫", "瑟倫")):

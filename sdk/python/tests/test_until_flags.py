@@ -682,6 +682,54 @@ class FormatTests(UntilCase):
     def errors(self, zone="zone-a") -> list[str]:
         return validate_zone(self.pack, f"zones/{zone}").errors
 
+    def test_similar_names_in_quests_and_choices(self):
+        for here, later in (("Ivan", "İvan"), ("İvan", "Ivan")):
+            card(self.zone_dir("zone-a"), "npc-first", here)
+            card(self.zone_dir("zone-a"), "npc-next", later, requires=["relic_found"])
+            path = self.quest("quest-help", rules=[("helped", "{}")])
+            path.write_text(path.read_text("utf-8").replace("quest-help的委託", here + " 的委託"), "utf-8")
+            self.reload()
+            for shared_game in (False, True):
+                with self.subTest(here=here, shared=shared_game):
+                    reply = scene(here + " 接過你手中的油燈。", [here])
+                    reply["choices"] = ["去找" + later, "跟著" + here, "走回岸邊"]
+                    model = script(plan("幫忙", [here], ["helped"]), reply)
+                    if shared_game:
+                        w = self.make_world(save=False, memory=False)
+                        result = w.act("alice", "我把燈還給 " + here, model, attempts=1)
+                    else:
+                        result = Session(World(self.zones["zone-a"]), model, attempts=1).act("我把燈還給 " + here)
+                    self.assertEqual(result.flags_set, ("helped",))
+                    self.assertEqual(result.choices, ("跟著" + here, "走回岸邊"))
+
+    def test_a_trigger_can_name_the_person_already_here(self):
+        from theseed.pack.triggers import triggers_not_told
+        card(self.zone_dir("zone-a"), "npc-first", "Ivan")
+        card(self.zone_dir("zone-a"), "npc-next", "İvan", requires=["relic_found"])
+        self.quest("quest-help", rules=[("helped", '{trigger: "幫 Ivan 拿油燈"}'), ("met", '{trigger: "找 İvan"}')])
+        self.reload()
+        world = World(self.zones["zone-a"])
+        self.assertEqual((world.trigger_of("helped"), world.trigger_of("met")), ("幫 Ivan 拿油燈", ""))
+        self.assertFalse(any("helped" in warning for warning in triggers_not_told(world.zone)))
+
+    def test_only_the_departed_spelling_is_masked(self):
+        card(self.zone_dir("zone-a"), "npc-first", "Ivan")
+        self.guard(name="İvan", until=["lantern_lit"])
+        self.reload()
+        s = Session(World(self.zones["zone-a"]), None)
+        s.world.flags.add("lantern_lit")
+        s.planner_history = [{"role": "assistant", "content": json.dumps({"beat": "Ivan 和 İvan"})}]
+        self.assertEqual(json.loads(s._planner_sent()[0][0]["content"])["beat"], "Ivan 和 那個人")
+
+    def test_distinct_names_do_not_create_a_quest_cycle(self):
+        card(self.zone_dir("zone-a"), "npc-first", "Ivan")
+        card(self.zone_dir("zone-a"), "npc-next", "İvan", requires=["helped"])
+        path = self.quest("quest-help", rules=[("helped", "{}")])
+        path.write_text(path.read_text("utf-8").replace("quest-help的委託", "Find Ivan"), "utf-8")
+        self.assertEqual(self.errors(), [])
+        path.write_text(path.read_text("utf-8").replace("Find Ivan", "Find İvan"), "utf-8")
+        self.assertTrue(any("helped" in e for e in self.errors()))
+
     def test_a_quest_title_waits_for_the_same_names_as_in_play(self):
         self.guard(name="İpek", requires=["meet"], after=None)
         path = self.quest("quest-find", rules=[("meet", "{}")])

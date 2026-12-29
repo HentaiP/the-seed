@@ -1352,7 +1352,7 @@ class _SharedZoneWorld(World):
         self.last_reply = player.last_replies.get(zid, "")
 
     def absent_names(self) -> set[str]:
-        return set(self._absent)
+        return copy.copy(self._absent)
 
     def _view_flags(self, layer: WorldLayer) -> set[str]:
         self._world_flags = set(layer.world_flags.get(self.zone_key, ()))
@@ -2465,11 +2465,11 @@ class SharedWorld:
         zone.shared_flags = set(layer.shared_flags) | set(state.shared_flags)
         return zone
 
-    def _absent(self, state: PlayerState, layer: WorldLayer) -> frozenset[str]:
+    def _absent(self, state: PlayerState, layer: WorldLayer) -> set[str]:
         """What the NPCs of any zone who do not appear to the player, by these two layers, are called (RFC-0004 §2.4: whom the
         opening card keeps back too)."""
         zones = [(self._zone_as_seen(zid, state, layer), zid == state.zone_id) for zid in dict.fromkeys((*self._gated, state.zone_id))]
-        return frozenset(names_absent((zone.zone.npcs, zone.ref_is_set, here) for zone, here in zones))
+        return names_absent((zone.zone.npcs, zone.ref_is_set, here) for zone, here in zones)
 
     def _write_accepted(self, players: list[PlayerState], before: dict) -> None:
         """(an open that accepted a pack change) Write the players who lost a flag the pack no longer declares, then

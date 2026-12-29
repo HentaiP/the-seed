@@ -17,7 +17,7 @@ import re
 import unicodedata
 
 from theseed.core.numeric import MAX_NUMBER
-from theseed.core.text import has_unpaired_surrogate, names_of, tells_of
+from theseed.core.text import _NameSet, has_unpaired_surrogate, names_of, tells_of
 from theseed.core.types import Npc, Persona, Phase, Quest, Zone
 from theseed.pack.places import MAP_SECTION_RE, PLACE_RE, extract_places, opening, opening_as_read  # noqa: F401 - the first two are for old imports
 
@@ -563,7 +563,7 @@ def names_absent(zones) -> set[str]:
                 absent.update(names_of(npc))
             elif here:
                 there.update(names_of(npc))
-    return absent - there
+    return _NameSet(absent - there, among=there)
 
 
 def speakable(world: World) -> list[Npc]:

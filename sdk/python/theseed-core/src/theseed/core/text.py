@@ -335,10 +335,40 @@ def names_of(npc) -> list[str]:
     return [name for name in dict.fromkeys(names) if name]
 
 
+def _distinct_key(key: str) -> str:
+    """Keep a folded letter and its mark together at word boundaries (Ali is not a prefix of Alİ)."""
+    return unicodedata.normalize("NFC", key.replace("i\u0307", "İ"))
+
+
+class _NameSet(set):
+    """Legacy keys to look for, keeping distinct spellings when a looser match would name two people."""
+
+    def __init__(self, keys, *, among=()):
+        super().__init__(keys)
+        self.exact = set()
+        first = {}
+        for key in self.union(among) if self else ():
+            other = first.setdefault(fold_name(key), key)
+            if key != other:
+                self.exact.update((key, other))
+
+    def in_text(self, text: str, *, calling=False):
+        """A test for each legacy key in one text. A player calling a single letter needs a word of its own."""
+        loose = fold_name(text)
+        strict = _distinct_key(legacy_name_key(text)) if self.exact else ""
+
+        def mentions(key):
+            if key in self.exact:
+                return name_in(_distinct_key(key), strict)
+            name = fold_name(key)
+            return (called_in if calling and len(name) == 1 else name_in)(name, loose)
+        return mentions
+
+
 def tells_of(names, text: str) -> bool:
     """Whether a text says one of these folded names (`name_in`)."""
-    said = fold_name(text)
-    return any(name_in(fold_name(name), said) for name in names)
+    keys = names if isinstance(names, _NameSet) else _NameSet(names)
+    return any(map(keys.in_text(text), keys))
 
 
 def called_in(name: str, text: str) -> bool:
