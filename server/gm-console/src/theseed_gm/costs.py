@@ -192,6 +192,8 @@ class Costs:
                         raise ValueError("not an outcome")
                     outcome = safe_line(said["outcome"])[:40]
                     was = safe_line(said["corrects"]["outcome"])[:40] if said.get("corrects") is not None else None
+                    if not isinstance(said["calls"], list):
+                        raise ValueError("not a list of calls")
                     groups = [g for g in said["calls"] if isinstance(g, dict)]
                     entries = [prices.entry(g["model"], at) if isinstance(g.get("model"), str) else None for g in groups]
                     key = json.dumps([said["at"], kind, said.get("zone"), said["calls"], said.get("unfinished")], sort_keys=True)

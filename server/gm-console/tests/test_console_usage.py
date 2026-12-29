@@ -1168,6 +1168,12 @@ class PageTests(ConsoleCase):
         self.assertEqual((got["state"], got["today"]["turns"], got["today"]["bad"]), ("ok", 1, 6))      # (its last line has no end)
         self.assertEqual(got["today"]["input"], 1000)
 
+    def test_calls_must_be_a_list_even_when_empty(self):
+        for calls in ("", {}, []):
+            self.line("2026-12-23 10:00", calls=calls)
+        today = self.usage()["today"]
+        self.assertEqual((today["turns"], today["bad"]), (1, 2))
+
     def test_a_line_that_is_no_json_is_a_line_nobody_can_read(self):
         """`NaN` and `Infinity` are not JSON, and the server writes neither. Taken for a line with nothing in it, its turn would
         look like one that cost nothing; it is said to be lost instead, and the lines around it count."""
