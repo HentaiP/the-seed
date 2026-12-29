@@ -46,6 +46,12 @@ class PlayChecks(PlayCase):
                     root.remove(name)
             self.assertEqual(play.unfinished_on_disk(files), [])
 
+    def test_consent_window_expires(self):
+        service = self.start()
+        service.consent_changes.take("player", self.now() - 61)
+        service._expire_sessions(self.now())
+        self.assertFalse(service.consent_changes.events)
+
 
 if __name__ == "__main__":
     unittest.main()

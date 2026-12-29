@@ -2657,7 +2657,7 @@ class PlayService:
                 del self.pending[k]
             for window in (self.turn_minute, self.support_minute, self.reads, self.characters, self.auth_failures,
                            self.callbacks, self.callbacks_all, self.travels, self.name_failures, self.voids,
-                           self.support_failures, self.refunds, self.support_refunds):
+                           self.support_failures, self.refunds, self.support_refunds, self.consent_changes):
                 window.prune(now)
             stale = [k for k, s in self.sessions.items()
                      if now >= s["created"] + self.cfg.session_max_seconds
