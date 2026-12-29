@@ -114,6 +114,27 @@ class SaveGameTests(TempPack):
         self.addCleanup(root.close)
         return root
 
+    def test_warn_when_the_downgrade_guard_cannot_be_written(self):
+        from unittest import mock
+        session, lock = self.played()
+        game = SaveGame(self.open_save())
+        write = SaveRoot.write_atomic
+
+        def blocked(root, rel, data):
+            if rel == "world.json":
+                raise OSError("in use")
+            return write(root, rel, data)
+
+        with mock.patch.object(SaveRoot, "write_atomic", blocked), self.assertLogs("theseed.session.save") as log:
+            first_write(game, session, lock)
+        self.assertIn("world.json", log.output[0])
+        self.assertIn("0.1.0", log.output[0])
+        fresh = Session(World(self.load()[0]), None)
+        self.assertEqual(game.resume(fresh, lock), [])
+        self.assertEqual(fresh.turn, 2)
+        game.write(fresh, lock)
+        self.assertTrue((self.base / "save" / "world.json").exists())
+
     def test_a_save_round_trips(self):
         session, lock = self.played()
         game = SaveGame(self.open_save())
