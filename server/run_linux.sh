@@ -603,20 +603,24 @@ check_erasure() (
         esac
         if has_acl "$parent"; then refuse "$parent" "an access list may allow changes"; fi
     done
-    cd "$SEED_ERASURE" && [ "$(identity .)" = "$erasure_id" ] && [ "$(owner .)" = "$uid" ] && ls . >/dev/null ||
+    cd "$SEED_ERASURE" && [ "$(identity .)" = "$erasure_id" ] && [ "$(owner .)" = "$uid" ] ||
         refuse "$SEED_ERASURE" "changed or cannot be listed"
-    for file in ./* ./.[!.]* ./..?*; do
-        if [ ! -e "$file" ] && [ ! -L "$file" ]; then continue; fi
-        if has_control "$file"; then refuse "$SEED_ERASURE" "control character in a name"; fi
-        if [ -L "$file" ] || [ ! -f "$file" ] || [ "$(links "$file")" != 1 ] ||
-                [ "$(owner "$file")" != "$uid" ] || has_acl "$file"; then
-            refuse "$SEED_ERASURE/${file#./}" "expected a private regular file of one name owned by the server user"
-        fi
-        case $(mode "$file") in
-            -???--[xsS-]--[xtT-]) ;;
-            *) refuse "$SEED_ERASURE/${file#./}" "others may read or write it" ;;
-        esac
-    done
+    check_entries() (
+        ls "$1" >/dev/null || refuse "$1" "cannot be listed"
+        for file in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+            if [ ! -e "$file" ] && [ ! -L "$file" ]; then continue; fi
+            if has_control "$file"; then refuse "$SEED_ERASURE" "control character in a name"; fi
+            if [ -L "$file" ] || [ "$(owner "$file")" != "$uid" ] || has_acl "$file"; then
+                refuse "$SEED_ERASURE/${file#./}" "expected a private entry owned by the server user"
+            fi
+            case $(mode "$file") in
+                d???------) check_entries "$file" || exit 2 ;;
+                -???--[xsS-]--[xtT-]) [ "$(links "$file")" = 1 ] || refuse "$file" "more than one name" ;;
+                *) refuse "$SEED_ERASURE/${file#./}" "not a private directory or regular file" ;;
+            esac
+        done
+    )
+    check_entries .
 )
 check_erasure
 make_private "$SEED_DATA" "$data_id" "the token"
