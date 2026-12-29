@@ -885,8 +885,14 @@ class PlayService:
             # every record is read before the world is made or opened: one that refuses the start has changed nothing
             self.players: dict[str, dict] = self._read_players()   # a record of the wrong shape: no start
             state, announcements = self._read_service_records()   # so are these (one line, never a traceback)
-            self.daily = Daily(self.files, self.cfg.rate_limits.daily_reset_timezone) \
-                if self.cfg.rate_limits.enabled else None
+            # Even with limits off, settle earlier charges before their records disappear.
+            try:
+                self.daily = Daily(self.files, self.cfg.rate_limits.daily_reset_timezone)
+            except StoreError:
+                if self.cfg.rate_limits.enabled:
+                    raise
+                self.daily = None
+                self.log("the daily counts could not be read while rate limits are off")
             self.players_unsaved = False                # the last write of players.json failed, or it is behind what a start read
             self._steps: dict[str, str] = {}            # player -> the step the taking out of their character is at
             self._said_cut = False                      # that the erasure log ended in a line that was cut
@@ -5179,10 +5185,11 @@ class PlayService:
             self.log(f"a turn's quota could not be given back: {type(failure).__name__}")
 
     def _give_back(self, pid: str, kind: str, quota: dict, ident: str) -> None:
-        if not self.limits_on:
+        if self.daily is None:
             return
-        minute, _ = self._windows(kind)
-        minute.give_back(pid, quota["minute"])
+        if self.limits_on:
+            minute, _ = self._windows(kind)
+            minute.give_back(pid, quota["minute"])
         self.daily.undo(pid, kind, quota["day"], ident)
         self.daily.save()
 

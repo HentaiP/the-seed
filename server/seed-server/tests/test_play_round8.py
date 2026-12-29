@@ -70,6 +70,17 @@ class PlayChecks(PlayCase):
                 root.release_lock(str(i))
             self.assertFalse(root._taking)
 
+    def test_daily_counts_survive_deletion_with_limits_off(self):
+        from theseed_server.settings import RateLimits
+        limits = RateLimits(enabled=True)
+        self.start(rate_limits=limits)
+        a = self.player("1001", "阿石")
+        self.play_turn(a, "#look 看看")
+        self.restart()
+        self.service.delete_actions(a.player_id)
+        self.restart(rate_limits=limits)
+        self.assertEqual(self.service.daily.count(a.player_id, "turns", self.now()), 1)
+
     def test_bad_restore_times(self):
         import argparse
         from theseed_server.settings import _backup_time
