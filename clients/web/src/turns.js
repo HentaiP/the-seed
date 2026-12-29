@@ -100,6 +100,7 @@ export function createTurnSubmitter({ postTurn, newId, sleep, maxAttempts = 5, o
         } catch (err) { unasked = err; throw err; }
       });
       for (let attempt = 1; ; attempt += 1) {
+        const previous = refused;
         try {
           checkAge();
           if (attempt > 1) { await look?.(); checkAge(); }
@@ -110,6 +111,7 @@ export function createTurnSubmitter({ postTurn, newId, sleep, maxAttempts = 5, o
           pending = null;
           return { kind: 'accepted', turn, reused: res.status === 200, clientTurnId, headers: res.headers ?? null };
         } catch (err) {
+          if (err === expired || err === unasked || err?.code === 'view_changed') refused = previous;
           if (err === expired) {
             const items = (await recent?.())?.data?.items;
             const turn = Array.isArray(items) && items.find((t) => t?.client_turn_id === clientTurnId);

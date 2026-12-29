@@ -552,3 +552,27 @@ test('aborted streams and polls never deliver a resolved event', async () => {
     assert.deepEqual(seen, []);
   }
 });
+
+test('a refused id stays refused if the next press stops before acceptance', async () => {
+  for (const reason of ['expired', 'view_changed']) {
+    let now = 0;
+    const posts = [];
+    const sender = createTurnSubmitter({ now: () => now, newId: ids(), sleep: noSleep,
+      postTurn: async (id, action, { checkAge }) => {
+        if (!posts.length) { posts.push(id); throw apiErr(503, 'world_paused'); }
+        if (now < 86400000) {
+          now += 2000;
+          if (reason === 'expired') checkAge();
+          throw apiErr(409, 'view_changed');
+        }
+        posts.push(id);
+        return { status: 202, data: { turn: { id: 't' } } };
+      } });
+    await assert.rejects(sender.submit('走'), { code: 'world_paused' });
+    now = 86399000;
+    await assert.rejects(sender.submit('走'), { code: reason === 'expired' ? 'retry_expired' : reason });
+    assert.equal(sender.refused, true);
+    await sender.submit('走');
+    assert.deepEqual(posts, ['id-1', 'id-2']);
+  }
+});
