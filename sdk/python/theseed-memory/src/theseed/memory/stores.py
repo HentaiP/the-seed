@@ -512,7 +512,7 @@ class _StoreLogic:
         self._deleting: set[str] = set()     # the groups of a player whose memory is being deleted
         self._deletions: dict[str, int] = {}      # how many deletions of a group this store has finished
         self._gate = threading.Lock()        # held while the two above are read or changed together
-        self._one_deletion = threading.Lock()     # one deletion at a time: a mark is lifted by the one that set it
+        self._sweep_lock = threading.Lock()       # a return or deletion through its final update of Owed
 
     def group_by_audience(self) -> None:
         """Keep every NPC's memory in one group per audience from now on (a shared world, RFC-0003 §2.3). Nothing is
@@ -1190,7 +1190,7 @@ class _StoreLogic:
         memory an earlier version kept in one ledger is split before (`_split`: the player's words may be in it). What
         could not be reached is said once everything else is done, as `forget_audience` says."""
         removed = unreached = 0
-        with self._one_deletion:
+        with self._sweep_lock:
             with self._gate:
                 self._deleting.add(group)
             try:
@@ -1334,10 +1334,14 @@ class _StoreLogic:
         (for the memories a zone owns): what the core impressions are rebuilt at (RFC-0002 §2.8). Without them, each
         NPC's are rebuilt at the newest minute it keeps."""
         due_now = self._due(turn, half_life, now_minute, zone_minutes)
+        with self._sweep_lock:
+            return self._return_to(due_now)
+
+    def _return_to(self, due_now: tuple) -> int:
+        turn = due_now[0]
         places, complete = self._places()
-        if not complete:                          # what was not listed is brought back when it is used
-            with self._mutex:
-                self._owed = self._owed.unlisted_too(due_now)
+        if not complete:                          # readers too must know what the listing missed
+            self._owe(lambda owed: owed.unlisted_too(due_now))
         gone, failed, outcome = 0, 0, []
         for place, usable in places:
             due = min([due_now] + [d for d in [self._pending(place)] if d is not None], key=lambda d: d[0])

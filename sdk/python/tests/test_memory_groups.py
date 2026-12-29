@@ -105,6 +105,41 @@ class GroupCase(unittest.TestCase):
 
 
 class SeparateGroupTests(GroupCase):
+    def test_returns_do_not_overtake_each_other(self):
+        from concurrent.futures import ThreadPoolExecutor
+        store = self.sqlite()
+        store.record(ev(SECRET, A, turn=3))
+        place = NPC + "/players/alice"
+        ready, release, started = threading.Event(), threading.Event(), threading.Event()
+        original = store._discard_place
+
+        def pause(*args, **kw):
+            count = original(*args, **kw)
+            ready.set()
+            release.wait(5)
+            return count
+
+        def rewind(turn):
+            if turn == 1:
+                started.set()
+            with self.assertRaises(MemoryRuleError):
+                store.discard_after(turn)
+        with mock.patch.object(store, "_places", side_effect=[([(place, True)], False), ([], False)]), \
+                mock.patch.object(store, "_discard_place", pause), ThreadPoolExecutor(2) as pool:
+            first = pool.submit(rewind, 5)
+            try:
+                self.assertTrue(ready.wait(5))
+                second = pool.submit(rewind, 1)
+                self.assertTrue(started.wait(5))
+                from concurrent.futures import wait
+                wait([second], timeout=0.2)
+            finally:
+                release.set()
+            first.result()
+            second.result()
+        self.assertEqual(store.events(NPC, audience=A), [])
+
+
     def test_erasure_after_reading_a_missing_npc(self):
         for kind, store in self.stores():
             with self.subTest(kind):
