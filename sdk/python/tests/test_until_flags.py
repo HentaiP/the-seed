@@ -99,6 +99,11 @@ class EndTests(UntilCase):
         self.assertEqual(_without_names("Mira Bellows，Ａ！", [("Mira", "Mira Bell")]), "那個人 Bellows，Ａ！")
         self.assertEqual(_without_names("Café、Cafe\u0301！", [("Café",)]), "那個人、那個人！")
 
+    def test_one_visible_letter_is_not_a_name_to_mask(self):
+        from theseed.session.engine import _without_names
+        for alias in ("A\u200b", "A\u0331", "青\ufe0f"):
+            self.assertEqual(_without_names("Mira 畫青石，a stone", [("Mira", alias)]), "那個人 畫青石，a stone")
+
     def test_no_names_need_no_history(self):
         from unittest.mock import patch
         from theseed.session import engine

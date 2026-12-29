@@ -1573,7 +1573,8 @@ class Session:
 def _without_names(text: str, people, exact=()) -> str:
     """A text in which somebody stands for each of `people` (what each is called). Not for a name of one character, which is in
     many a word; a name in Latin letters is a word of its own."""
-    names = {legacy_name_key(name) for called in people for name in called if len(name) > 1}
+    keys = (legacy_name_key(name) for called in people for name in called)
+    names = {key for key in keys if len(_distinct_key(key)) > 1}
     if exact:
         text = _mask_names(text, {_distinct_key(n) for n in names.intersection(exact)}, lambda s: _distinct_key(legacy_name_key(s)))
     return _mask_names(text, {fold_name(n) for n in names.difference(exact)}, fold_name)
