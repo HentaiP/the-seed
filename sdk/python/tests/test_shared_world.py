@@ -1384,6 +1384,16 @@ class SharedSaveTests(SharedCase):
 
 
 class ImportSaveTests(SharedCase):
+    def test_bad_event_text_is_rejected(self):
+        w = self.make_world(memory=False)
+        self.assertTrue(w.act("alice", "點燈。", script(*LIT)).committed)
+        w.close()
+        data = self.ledger("world.json")
+        data["events"][0]["text"] += "\ud800"
+        (self.save_dir / "world.json").write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaises(SaveError):
+            SharedWorld.open(self.zones, self.save_dir, memory=False).close()
+
     def test_a_non_directory_is_not_missing_memory(self):
         legacy = self.build_legacy_save()
         SharedWorld.import_save(self.zones, legacy, self.save_dir, player_id="alice").close()
