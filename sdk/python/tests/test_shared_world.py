@@ -1394,6 +1394,16 @@ class ImportSaveTests(SharedCase):
         with self.assertRaises(SaveError):
             SharedWorld.open(self.zones, self.save_dir, memory=False).close()
 
+    def test_retry_checks_the_actual_destination(self):
+        legacy = self.build_legacy_save()
+        target = self.base / "partial"
+        with mock.patch.object(shared_mod.SharedSave, "write_player", side_effect=OSError(28, "full")):
+            with self.assertRaises(OSError):
+                SharedWorld.import_save(self.zones, legacy, target, player_id="alice")
+        vendor = TierPolicy({"npc-harbor-keeper": "VENDOR"}, {"npc-harbor-keeper": "zone-a"})
+        with mock.patch.object(shared_mod, "_policy_for", return_value=vendor), self.assertRaises(SharedWorldError):
+            SharedWorld.import_save(self.zones, legacy, target, player_id="bob").close()
+
     def test_a_non_directory_is_not_missing_memory(self):
         legacy = self.build_legacy_save()
         SharedWorld.import_save(self.zones, legacy, self.save_dir, player_id="alice").close()

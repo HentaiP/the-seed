@@ -1673,7 +1673,7 @@ def _imported_minute(world_minute: int, rule, clock: int, elapsed: int) -> int:
     return max(0, min(clock, clock - (elapsed - world_minute)))
 
 
-def _copy_memory(src: SaveRoot, store: SqliteStore, audience: str, turn: int, half_life: int,
+def _copy_memory(src: SaveRoot, places: list[str], store: SqliteStore, audience: str, turn: int, half_life: int,
                  last_minute: int, elapsed: int) -> int:
     """Copy the NPC memory of a single-player save (`src`'s `memory/`) into the shared save `store` is over (a
     SqliteStore with the pack's policy), every event given the audience `audience`, the player who owned the
@@ -1696,16 +1696,13 @@ def _copy_memory(src: SaveRoot, store: SqliteStore, audience: str, turn: int, ha
     one would leave the NPC no id to give). SaveError when something cannot be read or written, or a ledger with its
     audiences would be larger than a store reads back. Returns how many events were copied."""
     copied = 0
-    known = set(store.policy.known()) if store.policy is not None else set()
     try:                                          # as the save's own session would find it, and nothing of it is changed
         source = SqliteStore(src, policy=store.policy, read_only=True)
         source.discard_after(turn, half_life=half_life)
     except (MemoryRuleError, OSError) as failure:
         raise SaveError(f"the memory of the save cannot be read ({failure})") from None
-    for place in _memory_places(src):
+    for place in places:
         npc_id = place.rsplit("/", 1)[-1]
-        if npc_id not in known or store._owner_rule(place) is None:
-            continue
         try:
             events, log = source.events(npc_id), source.log(npc_id)
         except OSError as failure:
@@ -2179,6 +2176,12 @@ class SharedWorld:
                 sources = _memory_places(legacy) if _has_memory(legacy) else []
                 target = place.hold()                    # only now: a save that is refused leaves nothing there, not even
                 _check_import_place(target, player_id)   # a lock file; and the place judged again, held
+                if sources:
+                    policy = _policy_for(zones)
+                    copier = SqliteStore(target.root, policy=policy)
+                    stack.callback(copier.close)
+                    known = set(policy.known())
+                    sources = [base for base in sources if base.rsplit("/", 1)[-1] in known and copier._owner_rule(base) is not None]
                 stale = sorted(set(_memory_places(target.root)) - set(sources))
                 if stale:
                     raise SharedWorldError(f"the target directory holds the memory of {stale[0]!r}, which the save has "
@@ -2187,12 +2190,8 @@ class SharedWorld:
                 target.sweep()
                 target.root.write_atomic(IMPORT_MARK, IMPORT_MARK_BYTES)      # before anything else is written there
                 if sources:
-                    copier = SqliteStore(target.root, policy=_policy_for(zones))
-                    try:
-                        _copy_memory(legacy, copier, f"player:{player_id}", turns,
-                                     memory_pace.half_life(_zone_cycle_minutes(zones[current])), minute, elapsed)
-                    finally:
-                        copier.close()
+                    _copy_memory(legacy, sources, copier, f"player:{player_id}", turns,
+                                 memory_pace.half_life(_zone_cycle_minutes(zones[current])), minute, elapsed)
             finally:
                 stack.close()
             store, owned = _own_store(memory, target, zones)
