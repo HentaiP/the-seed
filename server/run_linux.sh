@@ -318,11 +318,13 @@ done
 # same directory, or of one above it (a bind mount), is that directory still.
 if stat -L -c '%d:%i' / >/dev/null 2>&1; then
     identity() { stat -L -c '%d:%i' "$1"; }     # GNU stat
+    links() { stat -c '%h' "$1"; }
     owner() { stat -L -c '%u' "$1"; }          # the user id of its owner
     itself() { stat -c '%d:%i' "$1"; }          # of what the path names itself: a link there is not followed
     opened() { stat -c '%d:%i' -; }             # of what standard input is open on
 else
     identity() { stat -L -f '%d:%i' "$1"; }     # BSD stat (macOS)
+    links() { stat -f '%l' "$1"; }
     owner() { stat -L -f '%u' "$1"; }
     itself() { stat -f '%d:%i' "$1"; }
     opened() { stat -f '%d:%i'; }               # no operand: standard input
@@ -581,6 +583,42 @@ make_private() {
         esac
     fi
 }
+# The log may have any name. Inspect existing files, never repair them.
+check_erasure() (
+    [ -n "$SEED_ERASURE" ] || exit 0
+    refuse() {
+        say "$NAME: $1 is not safe for the erasure log ($2); nothing was started" >&2
+        exit 2
+    }
+    parent=$SEED_ERASURE
+    while [ "$parent" != / ]; do
+        parent=$(dirname "$parent")
+        case $(owner "$parent") in
+            0|"$uid") ;;
+            *) refuse "$parent" "not owned by root or the server user" ;;
+        esac
+        case $(mode "$parent") in
+            d???[r-]-[xsS-][r-]-[x-]|d????????[tT]) ;;
+            *) refuse "$parent" "others may replace a directory" ;;
+        esac
+        if has_acl "$parent"; then refuse "$parent" "an access list may allow changes"; fi
+    done
+    cd "$SEED_ERASURE" && [ "$(identity .)" = "$erasure_id" ] && [ "$(owner .)" = "$uid" ] && ls . >/dev/null ||
+        refuse "$SEED_ERASURE" "changed or cannot be listed"
+    for file in ./* ./.[!.]* ./..?*; do
+        if [ ! -e "$file" ] && [ ! -L "$file" ]; then continue; fi
+        if has_control "$file"; then refuse "$SEED_ERASURE" "control character in a name"; fi
+        if [ -L "$file" ] || [ ! -f "$file" ] || [ "$(links "$file")" != 1 ] ||
+                [ "$(owner "$file")" != "$uid" ] || has_acl "$file"; then
+            refuse "$SEED_ERASURE/${file#./}" "expected a private regular file of one name owned by the server user"
+        fi
+        case $(mode "$file") in
+            -???--[xsS-]--[xtT-]) ;;
+            *) refuse "$SEED_ERASURE/${file#./}" "others may read or write it" ;;
+        esac
+    done
+)
+check_erasure
 make_private "$SEED_DATA" "$data_id" "the token"
 if [ -n "$SEED_ERASURE" ]; then
     make_private "$SEED_ERASURE" "$erasure_id" "the erasure log"
@@ -606,6 +644,7 @@ if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
     docker build -f "$HERE/Dockerfile" -t "$IMAGE" "$REPO"
 fi
 start() {     # start -f FILE...: start the container with these compose files; status is what became of it
+    check_erasure
     docker compose "$@" --env-file "$ENV_FILE" up -d
     container=$(docker compose "$@" --env-file "$ENV_FILE" ps -q seed-server)
     shown=$container
@@ -628,6 +667,7 @@ if [ -n "$once" ]; then
 fi
 if [ "$only" = 1 ]; then
     # a container of its own, removed when it ends: compose run publishes no port, and the server listens on none
+    check_erasure
     if docker compose "$@" -f "$HERE/compose.options.yaml" --env-file "$ENV_FILE" run --rm -T seed-server; then
         echo "seed-server: the restore is done, and nobody was served; look the data over, then start it without --after-restore and --restore-only"
         exit 0

@@ -914,6 +914,43 @@ class ShellScript(ScriptCase):
     def mounted(self, path):
         return os.path.realpath(path)
 
+    def test_an_erasure_file_with_an_allow_acl_is_never_repaired(self):
+        kind = self.acls()
+        erasure = self.erasure_dir()
+        log = erasure / "erasure.log.generation"
+        log.touch(mode=0o600)
+        self.give_acl(kind, log)
+        code, out, err, calls = self.start_with_erasure(str(erasure), protect=True)
+        self.assertEqual((code, calls), (2, []), err)
+        self.assertTrue(self.has_acl(kind, log))
+
+    def test_erasure_files_must_be_private_and_have_one_name(self):
+        erasure = self.erasure_dir()
+        for name, mode in (("erasure.log", 0o640), (".generation", 0o602)):
+            log = erasure / name
+            log.touch()
+            log.chmod(mode)
+            with self.subTest(name=name):
+                code, out, err, calls = self.start_with_erasure(str(erasure), protect=True)
+                self.assertEqual((code, calls), (2, []), err)
+                self.assertEqual(stat.S_IMODE(log.stat().st_mode), mode)
+            log.chmod(0o600)
+        os.link(log, self.root / "another")
+        code, out, err, calls = self.start_with_erasure(str(erasure))
+        self.assertEqual((code, calls), (2, []), err)
+        (self.root / "another").unlink()
+        self.assertEqual(self.start_with_erasure(str(erasure), image="present")[0], 0)
+
+    def test_erasure_ancestors_must_not_allow_replacement(self):
+        parent = self.root / "shared"
+        parent.mkdir()
+        erasure = self.erasure_dir(parent / "here")
+        parent.chmod(0o777)
+        code, out, err, calls = self.start_with_erasure(str(erasure), protect=True)
+        self.assertEqual((code, calls), (2, []), err)
+        parent.chmod(0o1777)
+        self.assertEqual(self.start_with_erasure(str(erasure), image="present")[0], 0)
+
     def test_a_link_to_an_erasure_log_directory_mounts_the_directory_it_leads_to(self):
         erasure = self.erasure_dir()
         alias = self.alias(erasure)
@@ -1780,6 +1817,19 @@ class PowerShellScript(ScriptCase):
 
     def mounted(self, path):
         return self.docker_path(path)
+
+    def test_owner_rights_are_the_trusted_owners(self):
+        erasure = self.erasure_dir()
+        icacls(str(erasure), "/grant", f"*{OWNER_RIGHTS}:(OI)(CI)F")
+        self.assertEqual(self.start_with_erasure(str(erasure), image="present")[0], 0)
+
+    def test_erasure_ancestors_must_not_allow_replacement(self):
+        parent = self.root / "shared"
+        parent.mkdir()
+        erasure = self.erasure_dir(parent / "here")
+        icacls(str(parent), "/grant", f"*{EVERYONE}:(DC)")
+        code, out, err, calls = self.start_with_erasure(str(erasure), protect=True)
+        self.assertEqual((code, calls), (2, []), err)
 
     def test_a_junction_as_the_erasure_log_directory_is_refused(self):
         """As for Data: a junction (or a link) given as the erasure log's directory is refused before its access list

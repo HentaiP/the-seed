@@ -489,9 +489,9 @@ $Reach = 0x1 -bor 0x2 -bor 0x4 -bor 0x40 -bor 0x10000 -bor 0x40000 -bor 0x80000 
 
 function Get-Others([string]$Path) {
     # Who else an Allow entry of $Path's access list lets read or change it ($Reach), $Path itself or what it will hold,
-    # besides you, SYSTEM, Administrators and CREATOR OWNER (whoever creates a file there: you): one object per SID,
+    # besides you, SYSTEM, Administrators, CREATOR OWNER and OWNER RIGHTS (owners checked first): one object per SID,
     # Explicit when one of its entries is $Path's own rather than inherited (as every entry is once inheritance is off).
-    $mine = @($Me, "S-1-5-18", "S-1-5-32-544", "S-1-3-0")
+    $mine = $Trusted + @("S-1-3-0", "S-1-3-4")
     $found = [ordered]@{}
     $rules = (Get-Acl -LiteralPath $Path).GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
     foreach ($rule in $rules) {
@@ -640,6 +640,27 @@ function Assert-ErasureItself {
     }
 }
 
+function Assert-ErasureAncestors {
+    # Deleting the child or replacing a parent changes what gets mounted. Creating a sibling does not.
+    $replace = 0x40 -bor 0x10000 -bor 0x40000 -bor 0x80000 -bor 0x10000000
+    $owners = $Trusted + @("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464")  # TrustedInstaller
+    $parent = [System.IO.Directory]::GetParent($ErasurePath)
+    while ($null -ne $parent) {
+        $path = $parent.FullName
+        $acl = Get-Acl -LiteralPath $path -ErrorAction Stop
+        if ($owners -notcontains $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value) {
+            Stop-Script "$path has an untrusted owner above the erasure log; nothing was started"
+        }
+        foreach ($rule in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+            if ($rule.AccessControlType -ne "Allow" -or ($rule.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly)) { continue }
+            if (([int]$rule.FileSystemRights -band $replace) -and ($owners -notcontains $rule.IdentityReference.Value) -and $rule.IdentityReference.Value -ne "S-1-3-4") {
+                Stop-Script "$path lets others replace a directory above the erasure log; nothing was started"
+            }
+        }
+        $parent = $parent.Parent
+    }
+}
+
 function Assert-ErasureOwner {
     foreach ($path in @($ErasurePath) + (Get-Held $ErasurePath)) {
         try {
@@ -700,6 +721,7 @@ if ($Erasure) {
     if (-not $ErasureInspected -or $ErasureInspected -ne $chains["erasure"][0]) {
         Stop-Script "$ErasurePath changed after it was compared with the other mounts (it was $($chains["erasure"][0]), it is now $ErasureInspected); nothing was started"
     }
+    Assert-ErasureAncestors
     Assert-ErasureOwner
     $erasureExposed = Get-ErasureExposure $ErasurePath
     if ($null -ne $erasureExposed -and -not $ProtectData) {
@@ -793,7 +815,15 @@ for ($start = 0; $start -lt $starts.Count; $start++) {
         # its owner and access list were looked at above: the server need not. The path is where compose.erasure.yaml mounts
         # it: of no other directory was anything looked at. Said to this one start alone, for the
         # environment is that of the window the script was called in, and a start by hand after it was not looked at
-        if ($Erasure) { $env:SEED_ERASURE_CHECKED = "/erasure" }
+        if ($Erasure) {
+            Assert-ErasureAncestors
+            Assert-ErasureItself
+            if ((Get-Identity $ErasurePath) -ne $ErasureInspected) { Stop-Script "the erasure directory changed; nothing was started" }
+            Assert-ErasureOwner
+            if ($null -ne (Get-ErasureExposure $ErasurePath)) { Stop-Script "$ErasurePath is no longer private; nothing was started" }
+            Assert-ErasureHeld
+            $env:SEED_ERASURE_CHECKED = "/erasure"
+        }
         $code = Invoke-Native docker (@("compose") + $files + @("--env-file", $EnvFile, "up", "-d"))
     } finally { $env:SEED_ERASURE_CHECKED = $null }
     if ($code -ne 0) { Stop-Script "docker compose up failed (exit code $code)" $code }
