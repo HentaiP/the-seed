@@ -418,7 +418,7 @@ test('a draft kept before a first character survives a reload and the player can
 });
 
 test('an answered send is not a draft after reload even when the bridge made it one line', async () => {
-  for (const words of ['早　安', 'cafe\u0301']) {
+  for (const words of ['早\u3000安', 'cafe\u0301']) {
     const p = await talking({ scenes: HERE });
     const pending = p.api.rule('POST /turns', { hold: true });
     await say(p, words);
