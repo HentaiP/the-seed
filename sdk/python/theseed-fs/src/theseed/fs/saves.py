@@ -49,6 +49,7 @@ import os
 import stat
 import threading
 import time
+import weakref
 from pathlib import Path
 
 from . import _posix, _windows
@@ -191,7 +192,7 @@ class SaveRoot(PackRoot):
         self._lockers: dict[str, int] = {}            # and the process that took it
         self._leases: dict[str, Lease] = {}           # lock file -> who may write what it guards (`take_lease`)
         self._giving = threading.Lock()
-        self._taking: dict[str, threading.Lock] = {}  # lock file -> one thread at a time takes it to hold (`hold_lock`)
+        self._taking = weakref.WeakValueDictionary()  # only takers and waiters keep the per-file mutex alive
         self._keeping = threading.RLock()             # held while it is said which are held, and while the root is closed
 
     @classmethod

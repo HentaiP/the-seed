@@ -63,6 +63,13 @@ class PlayChecks(PlayCase):
                 else:
                     self.assertFalse(list(folder.iterdir()))
 
+    def test_unused_lock_slots_are_released(self):
+        with SaveRoot.open(self.base) as root:
+            for i in range(20):
+                root.hold_lock(str(i))
+                root.release_lock(str(i))
+            self.assertFalse(root._taking)
+
     def test_consent_window_expires(self):
         service = self.start()
         service.consent_changes.take("player", self.now() - 61)
