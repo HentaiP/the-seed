@@ -571,6 +571,44 @@ class WhoseRecordTests(ReleaseCase):
             self.assertTrue(self.service._is_noted("last"))
             self.assertEqual(len(self.service._erasures_since(0)), 2)
 
+    def test_unreadable_legacy_copy_defers_trimming_not_startup(self):
+        a, b, _ = self.with_a_conversation()
+        old = self.play_file(f"support/{a.player_id}.json")
+        del old["player_id"]
+        self.clock[0] += DAY
+        name = f"quarantine/{b.player_id}.json.{int(self.now())}.12345678.support.bad"
+        (self.data / "play" / "quarantine").mkdir(exist_ok=True)
+        self.write_play_file(name, old)
+        read = play_module.Files.read_there
+
+        def denied(files, rel, **kw):
+            if rel == name:
+                raise PermissionError
+            return read(files, rel, **kw)
+
+        with mock.patch.object(play_module.Files, "read_there", denied):
+            self.start()
+            self.assertIn("PermissionError", self.log.getvalue())
+            path = "/play/v1/support/messages"
+            with mock.patch.object(play_module, "SUPPORT_RECORDS_KEPT", 1):
+                for user, status in (("1001", 503), ("1002", 202)):
+                    client = self.login(user)
+                    sent = client.call("POST", path, {"client_message_id": str(uuid.uuid4()), "text": "你好"})
+                    self.assertEqual(sent[0], status)
+                self.wait_message(client, sent[3]["message"]["id"])
+            self.clock[0] += self.service.cfg.support_retention_days * DAY - 1
+            self.service.sweep_retention()
+            self.assertEqual(self.login("1001").call("GET", "/play/v1/support/messages")[3]["items"], [])
+            self.assertTrue(self.play_file(f"support/{a.player_id}.json")["messages"])
+            self.restart()
+            with self.assertRaises(play_module.PlayError) as caught:
+                self.service.delete_actions(a.player_id)
+            self.assertIn("quarantine", caught.exception.message)
+        self.service.sweep_retention()
+        self.assertFalse(self.service.messages[a.player_id]["messages"])
+        self.assertEqual(self.play_file(name)["player_id"], a.player_id)
+        self.assertEqual(self.service.delete_actions(a.player_id)["set_aside"], 1)
+
     def test_previously_quarantined_support(self):
         a, b, place = self.with_a_conversation()
         old = self.play_file(f"support/{a.player_id}.json")

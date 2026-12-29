@@ -830,6 +830,7 @@ class PlayService:
         self.now = now
         self.log = log or (lambda line: None)
         self.lock = threading.Condition(threading.RLock())
+        self._copies_lock = threading.Lock()       # before self.lock: marking and removing set-aside copies
         self.erasure_lock = threading.RLock()       # one write of the erasure log or the generation at a time
         self.consenting: set[str] = set()           # players whose withdrawal is being noted, outside the lock
         self.data = data
@@ -922,7 +923,8 @@ class PlayService:
                 judged.append(self._judge_turns(world, unfinished))
                 self._hand_over_gates(world, judged[0]["recover"] + judged[0]["correct"])
                 self._set_unreadable_aside(world)
-                self._identify_copies(messages)
+                self._unmatched = {mid: pid for pid, box in messages.items() for mid in _message_ids(box)}
+                self._identify_copies()
             self.world = self._open_world(pack_lock, verify=verify)
             self._begin(judged[0], messages, state, announcements, background)
         except BaseException:
@@ -1850,9 +1852,19 @@ class PlayService:
                 read[pid] = {"seq": 0, "messages": []}
         return read
 
-    def _identify_copies(self, messages: dict[str, dict]) -> None:
-        """Before a conversation is trimmed, mark its legacy copies, including those set aside by earlier starts."""
-        owners = {mid: pid for pid, box in messages.items() for mid in _message_ids(box)}
+    def _identify_copies(self) -> None:
+        """Keep the originals until their legacy copies are marked. Never write one back across a deletion."""
+        if not self._unmatched:
+            return
+        with self._copies_lock:
+            try:
+                self._mark_copies(self._unmatched)
+            except OSError as failure:
+                self.log(f"identifying set-aside support records deferred until the next sweep: {type(failure).__name__}")
+            else:
+                self._unmatched = {}
+
+    def _mark_copies(self, owners: dict[str, str]) -> None:
         if not owners or self.files.there(QUARANTINE) is None:
             return
         for entry in PackRoot.listdir(self.files.root, QUARANTINE, limit=65536):
@@ -2299,8 +2311,11 @@ class PlayService:
         kept = list(box["messages"])
         payload = self._bounded(kept, SUPPORT_RECORDS_KEPT, SUPPORT_FILE_BYTES,
                                 lambda m: m.get("status") != "pending", lambda: {**box, "player_id": pid, "messages": kept})
+        dropped = {m["id"] for m in box["messages"]} - {m["id"] for m in kept}
+        if not dropped.isdisjoint(self._unmatched):
+            raise StoreError("support messages are still needed to identify set-aside copies")
         self.files.write_bytes(f"support/{pid}.json", payload)
-        for gone in {m["id"] for m in box["messages"]} - {m["id"] for m in kept}:
+        for gone in dropped:
             self.message_index.pop(gone, None)
         box["messages"][:] = kept
 
@@ -5256,6 +5271,7 @@ class PlayService:
         self._sweep_temps()
         action_cutoff = now - self.cfg.action_retention_days * 86400
         self._expire_set_aside(now)
+        self._identify_copies()
         trims = []                                # registered in `trimming`, not let go yet
         try:
             self._sweep(now, action_cutoff, trims)
@@ -5340,7 +5356,7 @@ class PlayService:
                     trims.append((pid, counts))
             support_cutoff = self._support_cutoff(now)
             for pid, box in self.messages.items():
-                old = [m for m in box["messages"] if m["created_at"] < support_cutoff]
+                old = [m for m in box["messages"] if m["created_at"] < support_cutoff and m["id"] not in self._unmatched]
                 if old:
                     before, box["messages"] = box["messages"], [m for m in box["messages"] if m not in old]
                     try:
@@ -5465,7 +5481,8 @@ class PlayService:
                     raise StoreError("the end of a message is not written yet")
             # (without the lock, for nobody else waits for it; the player's own work is held off: `deleting`, `busy`)
             step = "quarantine"                   # before their conversation goes, which says what of it lies there
-            set_aside = self._remove_set_aside(pid)
+            with self._copies_lock:
+                set_aside = self._remove_set_aside(pid)
             with self.lock:
                 step = "quota"
                 if self.daily is not None:        # first: a count whose record is gone would be given back at a start
