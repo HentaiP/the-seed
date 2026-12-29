@@ -242,7 +242,7 @@ appears_when:                       # 選填：登場條件（requires_flags、u
 
 `publicly_known`（選填，布林，預設 `false`）：來到這一區的人本來就會知道有這個人、也知道他叫什麼，例如店主、城門守衛。它只讓玩家 API 的名單在見面之前就列出他的名稱，不影響登場判定、模型輸入與存檔，也只對寫了它的這張卡所在的區域有效。名稱裡有身分、陣營或結局的人不要標。`seed audit --strict` 與共用世界會拒絕：
 
-- `appears_when` 含 `player` 旗標（`scope` 沒寫就是 `player`）。
+- `appears_when.requires_flags` 含 `player` 旗標（`scope` 沒寫就是 `player`）。只在 `until_flags` 使用不受此限：他原本人人都能見到，離場後才從該玩家的名單消失。
 - `name` 裡含有任何有登場條件的其他 NPC 的 id、名稱或別名（全包、完整子字串）。
 - `name` 裡含有同一區另一位沒標 `publicly_known` 的 NPC 的 id、名稱或別名（例如公開了「老樂師的徒弟」，卻沒公開老樂師）。那位在別區時只是警告，不擋。
 - 同一個 `npc_id` 在別區的卡有登場條件。
