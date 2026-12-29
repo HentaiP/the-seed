@@ -462,6 +462,15 @@ class SignInTests(PlayCase):
         self.assertEqual(set(parts[1:]), {"Max-Age=300", "Path=/", "Secure", "HttpOnly", "SameSite=Lax"})
         self.assertNotIn("Domain", oauth[0])
 
+    def test_a_short_session_does_not_clear_its_own_cookie(self):
+        from theseed_server import play_http
+        self.start(session_idle_seconds=0.5, session_max_seconds=0.9)
+        with unittest.mock.patch.object(play_http, "cookie", wraps=play_http.cookie) as cookie:
+            client = self.login("1001")
+        self.assertEqual(cookie.call_args.args[2], 1)
+        self.clock[0] += 1
+        self.assertEqual(client.call("GET", "/play/v1/session")[0], 401)
+
     def test_a_signed_in_player_gets_a_strict_host_cookie_and_only_its_hash_is_kept(self):
         """RFC §5: after the Discord sign-in, GET /session is 200 with a csrf; the cookie is HttpOnly, Secure,
         SameSite=Strict and __Host-; the store holds the session's hash alone; the OAuth token is never kept."""

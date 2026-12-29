@@ -356,7 +356,7 @@ class PlayRoutes:
             assert code in LOGIN_ERRORS
             target += ("&" if "?" in target else "?") + f"login_error={code}"      # (`return_paths`: a name of its own is none of an entry's)
         else:
-            headers.append(("Set-Cookie", cookie(SESSION_COOKIE, value, int(self.cfg.session_max_seconds), "Strict")))
+            headers.append(("Set-Cookie", cookie(SESSION_COOKIE, value, max(1, int(self.cfg.session_max_seconds)), "Strict")))
         h.reply(302, headers=[("Location", target)] + headers)
 
     # ------------------------------------------------------------------ the routes
