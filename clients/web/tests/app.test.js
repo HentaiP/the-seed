@@ -1350,3 +1350,46 @@ test('a day asleep after a lost response: read the accepted id instead of postin
   assert.equal(api.posts().length, 1);
   assert.match(p.$('story-log').textContent, /成交了/);
 });
+
+test('a failed send before history arrives does not strand the active turn', async () => {
+  const api = playApi({ ids: true });
+  api.signIn('p_a'); api.otherTab('p_a', '前一句');
+  const list = api.rule(/^GET \/turns$/, { hold: true });
+  const p = await open(api);
+  api.rule('POST /turns', { before: 'network', times: 5 });
+  await p.say('下一句'); await settle(160);
+  list.release(); await settle(100);
+  assert.equal(api.streams.length, 1);
+  await p.end('先前的回答');
+  assert.match(p.$('story-log').textContent, /先前的回答/);
+  assert.equal(p.$('action-input').value, '下一句');
+});
+
+test('a temporary error checking a correction leaves the next check scheduled', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const p = await open(api);
+  const later = [], timeout = globalThis.setTimeout;
+  globalThis.setTimeout = (fn, ms, ...a) => ms === 5000 ? (later.push(fn), 0) : timeout(fn, ms, ...a);
+  await p.say('走');
+  api.void('t_1'); api.streams.at(-1).now(); await settle(80);
+  api.rule('GET /turns/t_1', { before: 'network' });
+  p.late.length = 0;                 // discard the slow-turn hint, also at 20 seconds
+  await later.shift()();
+  api.commit('t_1', '已經走了', { corrected: { code: 'corrected' } });
+  const next = p.late.find(([ms]) => ms === 20000);
+  assert.ok(next);
+  await next[1](); await settle(80);
+  assert.match(p.$('story-log').textContent, /已經走了/);
+});
+
+test('a proxy 404 is no proof a voided turn is gone', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const p = await open(api);
+  await p.say('走');
+  api.void('t_1'); api.streams.at(-1).now(); await settle(80);
+  api.commit('t_1', '已經走了', { corrected: { code: 'corrected' } });
+  globalThis.fetch = (url, init) => String(url).endsWith('/turns/t_1') ? new Response('proxy', { status: 404 }) : api.fetch(url, init);
+  await p.say('走');
+  assert.equal(api.posts().length, 1);
+  assert.equal(p.$('action-input').value, '走');
+});

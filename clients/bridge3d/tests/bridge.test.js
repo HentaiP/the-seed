@@ -1825,3 +1825,14 @@ test('a day asleep after a lost response: the bridge finds the turn without anot
   assert.equal((await send).turnId, 't_1');
   assert.equal(w.api.posts().length, 1);
 });
+
+test('a proxy 404 is no proof a voided turn is gone', async () => {
+  const api = playApi({ ids: true });
+  const w = page({ api, recheckDelays: [], fetchImpl: (url, init) =>
+    String(url).endsWith('/turns/t_1') ? new Response('proxy', { status: 404 }) : api.fetch(url, init) });
+  await w.bridge.connect(); await w.bridge.act('走'); await settle();
+  api.void('t_1'); api.streams.at(-1).now(); await settle();
+  api.commit('t_1', REPLY, { corrected: { code: 'corrected' } });
+  await assert.rejects(w.bridge.act('走'), { status: 404, network: true });
+  assert.equal(api.posts().length, 1);
+});

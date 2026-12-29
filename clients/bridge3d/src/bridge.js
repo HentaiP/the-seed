@@ -483,7 +483,7 @@ export function createBridge({
         if (e.voided) continue;                                  // (kept: the same words again ask about it first)
         await patiently(c, (api) => api.getTurn(e.turnId)).then(
           ({ data: d }) => { if (ended(d?.turn) && e !== c.current && m.open.has(e.turnId)) deliver(c, e, d.turn); },
-          (err) => { if (err?.status !== 404) throw err; m.open.delete(e.turnId); });
+          (err) => { if (err?.status !== 404 || err.code !== 'turn_not_found') throw err; m.open.delete(e.turnId); });
       }
       if (c.current || readOpening(c.me?.opening)) return;
       const newest = items.find((t) => t.status === 'committed' && t.state?.location?.zone === c.me?.location?.zone);        // only those of a turn in this zone
@@ -771,7 +771,7 @@ export function createBridge({
       const { data } = await within(lookMs, (signal) => call(c, (api) => api.getTurn(e.turnId, { signal })), c.signal);
       if (e.voided && data?.turn?.status === 'committed') deliver(c, e, data.turn);
     } catch (err) {
-      if (c.signal.aborted || err?.status !== 404) throw err;
+      if (c.signal.aborted || err?.status !== 404 || err.code !== 'turn_not_found') throw err;
       if (e.voided) {
         e.voided = false;
         c.memory.open.delete(e.turnId);

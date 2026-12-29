@@ -6,7 +6,7 @@ import { createApi, rateLimitFrom, within, ApiError } from './api.js';
 import { applyI18n, h, setChildren } from './dom.js';
 import { t, has, progressText, LOCALE, weatherText } from './strings.js';
 import { initialTurnState, turnReducer, visibleNarration, isActive, isTerminal, isWriting, Phase } from './turn-state.js';
-import { createSlowWatch, createTurnSends, createSupportSender, isLastTurn, whyAgain, followStream, readPatiently, sseStream, turnPoller, nextTurnsPage,
+import { createSlowWatch, createTurnSends, createSupportSender, isLastTurn, isRetryable, whyAgain, followStream, readPatiently, sseStream, turnPoller, nextTurnsPage,
   SUPPORT_EVENTS, SUPPORT_TERMINAL } from './turns.js';
 import { validateCharacterName, validateAppearance, validateAction, validateSupportText, countChars, normalName,
   describeNameChar, NAME_MAX, APPEARANCE_MAX, ACTION_MAX } from './validate.js';
@@ -894,6 +894,7 @@ async function submitAction(text) {
     const back = giveBack(v.action);
     if (sends.uncertain(v.action) || !back) openEntries.set(v.action, liveEntry); else openEntries.delete(v.action);       // (else they are nowhere but in this entry: the next send does not write over it)
     dispatch({ type: 'submit_failed', error: err });
+    if (me?.active_turn) attachTurn(me.active_turn, true);
     return;
   }
   openEntries.delete(v.action);
@@ -924,7 +925,7 @@ async function standing(ids, mine) {
   for (const id of ids.slice().reverse()) {
     let tr = null;
     try { tr = (await within(LOOK_MS, (signal) => api.getTurn(id, { signal }), mine.life.signal)).data?.turn ?? null; } catch (err) {
-      if (!(err instanceof ApiError) || err.status !== 404) throw err;
+      if (!(err instanceof ApiError) || err.status !== 404 || err.code !== 'turn_not_found') throw err;
       noMoreDoubt(id);
     }
     if (life !== mine.life) throw new DOMException('Aborted', 'AbortError');
@@ -969,7 +970,7 @@ async function attachTurn(turnId, resumed) {
 
 /** The current turn cannot be followed. Not found may only mean that another player is signed in now: ask first. */
 async function turnLost(err) {
-  const missing = err instanceof ApiError && err.status === 404;
+  const missing = err instanceof ApiError && err.status === 404 && err.code === 'turn_not_found';
   const mine = life;
   if (missing && !await checkSession().catch(() => life === mine)) return;
   showNotice(missing ? t('turn.lost') : errorText(err), 'error');
@@ -1033,7 +1034,7 @@ function scheduleCorrectionCheck(turnId, attempt) {
       const { data } = await api.getTurn(turnId);
       tr = data?.turn ?? null;
     } catch (err) {
-      handleAuthError(err);
+      if (!handleAuthError(err) && (isRetryable(err) || err.status === 429)) scheduleCorrectionCheck(turnId, attempt + 1);
       return;
     }
     if (!tr) return;
