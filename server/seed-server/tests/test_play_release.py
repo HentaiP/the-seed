@@ -596,6 +596,24 @@ class WhoseRecordTests(ReleaseCase):
         self.start()
         self.assertEqual(self.service.delete_actions(a.player_id)["set_aside"], 1)
 
+    def test_retention_before_a_sweep(self):
+        self.support = test_play.EchoSupport()
+        self.start(action_retention_days=1, support_retention_days=1)
+        a = self.player("1001", "阿石")
+        turn = self.play_turn(a, "#look 看看")
+        path = "/play/v1/support/messages"
+        mid = a.call("POST", path, {"client_message_id": str(uuid.uuid4()), "text": "問題"})[3]["message"]["id"]
+        self.wait_message(a, mid)
+        self.clock[0] += 86401
+        a = self.login("1001")
+        for url in (path + "/" + mid, "/play/v1/turns/" + turn["id"]):
+            with self.subTest(url=url):
+                self.assertEqual(a.call("GET", url)[0], 404)
+                self.assertEqual(self.events(a, url + "/events")[0], 404)
+        self.assertEqual(a.call("GET", path)[3]["items"], [])
+        self.assertEqual(self.service.support_context(a.player_id).turns, ())
+        self.assertIn(mid, self.service.message_index)
+
     def test_delete_after_the_original_message_expired_also_takes_a_legacy_copy(self):
         a, b, place = self.with_a_conversation()
         old = self.play_file(f"support/{a.player_id}.json")

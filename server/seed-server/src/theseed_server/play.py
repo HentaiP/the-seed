@@ -4007,7 +4007,7 @@ class PlayService:
         return None
 
     def _visible(self, pid: str, now: float) -> list[Turn]:
-        cutoff = now - TURN_RECORD_DAYS * 86400
+        cutoff = now - min(TURN_RECORD_DAYS, self.cfg.action_retention_days) * 86400
         return [t for t in self.turns.get(pid, [])[-TURN_RECORDS_SHOWN:] if t.rec["created_at"] >= cutoff]
 
     def _own_turn(self, pid: str, turn_id: str) -> Turn:
@@ -4815,15 +4815,14 @@ class PlayService:
         """(the events whose id is past `sent`, whether the stream is done: it ended, the turn or message is gone, the
         session no longer lets the player in, or the server is stopping), waiting at most `timeout` for one."""
         def look():
-            if kind == "turn":
-                turn = self.turn_index.get(ident)
-                if turn is None or turn.player != pid:
-                    return [], True
-                return [e for e in self._turn_events(turn) if e["id"] > sent], turn.status in TERMINAL
-            found = self.message_index.get(ident)
-            if found is None or found[0] != pid:
+            try:
+                if kind == "turn":
+                    turn = self._own_turn(pid, ident)
+                    return [e for e in self._turn_events(turn) if e["id"] > sent], turn.status in TERMINAL
+                message = self._own_message(pid, ident)
+                return [e for e in self._message_events(message) if e["id"] > sent], message["status"] != "pending"
+            except PlayError:
                 return [], True
-            return [e for e in self._message_events(found[1]) if e["id"] > sent], found[1]["status"] != "pending"
         until = time.monotonic() + max(0.0, timeout)
         with self.lock:
             while True:
@@ -4843,9 +4842,12 @@ class PlayService:
     def _messages_of(self, pid: str) -> dict:
         return self.messages.setdefault(pid, {"seq": 0, "messages": []})
 
+    def _support_cutoff(self, now: float) -> float:
+        return now - self.cfg.support_retention_days * 86400
+
     def _own_message(self, pid: str, message_id: str) -> dict:
         found = self.message_index.get(message_id)
-        if found is None or found[0] != pid:
+        if found is None or found[0] != pid or found[1]["created_at"] < self._support_cutoff(self.now()):
             raise PlayError(404, "message_not_found", "找不到這則訊息。")
         return found[1]
 
@@ -5008,12 +5010,12 @@ class PlayService:
             me = self.me_view(pid)["me"]
         except PlayError:
             me = None
-        now = self.now()
         with self.lock:
+            now = self.now()
             turns = tuple({"seq": t.rec["seq"], "status": t.status, "action": t.rec.get("action"),
                            "narration": told(t.rec)[0] if t.status == "committed" else None}
                           for t in self._visible(pid, now)[-20:])
-            since = now - self.cfg.support_retention_days * 86400          # (whether a sweep came to it yet or not)
+            since = self._support_cutoff(now)          # (whether a sweep came to it yet or not)
             conversation = tuple({"at": rfc3339(m["created_at"]), "text": m["text"], "reply": m.get("reply")}
                                  for m in self._messages_of(pid)["messages"]
                                  if m["id"] != exclude and m["status"] == "answered" and m["created_at"] >= since)[-SUPPORT_HISTORY:]
@@ -5122,7 +5124,8 @@ class PlayService:
 
     def messages_view(self, pid: str, after: str | None, limit: int) -> dict:
         with self.lock:
-            items = self._messages_of(pid)["messages"]
+            since = self._support_cutoff(self.now())
+            items = [m for m in self._messages_of(pid)["messages"] if m["created_at"] >= since]
             start = 0
             if after is not None:
                 found = re.fullmatch(r"c_(0|[1-9][0-9]{0,15})", after)
@@ -5322,7 +5325,7 @@ class PlayService:
                 if counts is not None:
                     self.trimming.add(pid)
                     trims.append((pid, counts))
-            support_cutoff = now - self.cfg.support_retention_days * 86400
+            support_cutoff = self._support_cutoff(now)
             for pid, box in self.messages.items():
                 old = [m for m in box["messages"] if m["created_at"] < support_cutoff]
                 if old:
