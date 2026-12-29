@@ -398,7 +398,7 @@ docker exec "$(docker ps -q --filter label=com.docker.compose.service=seed-serve
 
 代理不只一層時（例如對外的通道把連線交給本機的反向代理），要讓轉給伺服器的那一層信任前一層並沿用它補上的 `X-Forwarded-For`；否則每個玩家的位址都會是前一層的本機位址，所有人共用登入的位址上限，任何人連送幾次登入就能擠掉別人正在進行的登入。上線前從外部登入一次，確認存取日誌的 `/play` 記的是真實的用戶端位址。代理自己的存取日誌若會記查詢字串，`/play/v1/auth/callback` 不要記（裡面有一次性的 `code` 與 `state`）。伺服器的存取日誌每個請求重新判定位址，在讀到位址前就被拒的請求（例如 framing 錯誤）記對端位址，不會沿用同一條連線上前一個請求的用戶端。
 
-對外部署時建議開 `play.rate_limits.enabled`，至少用 `turns_per_day` 當費用上限。每個排隊中的回合有一條計時器執行緒，最多 `zone_queue_max`×區域數；區域多時調低 `zone_queue_max`，避免超過容器的 `pids_limit`（256）。
+對外部署時建議開 `play.rate_limits.enabled`，至少用 `turns_per_day` 當費用上限。所有區域的排隊共用一條計時器執行緒，不會隨排隊的回合增加。
 
 ### 營運端的資料義務（RFC-0004 §2.5、§2.12、§2.14）
 
