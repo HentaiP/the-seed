@@ -1018,6 +1018,8 @@ class MemoryClockTests(unittest.TestCase):
         self.assertTrue(ferry and warden)
         self.assertEqual({e.world_minute for e in ferry}, {35})            # VENDOR: the zone's minute
         self.assertEqual({e.world_minute for e in warden}, {5000})          # COMPANION: elapsed minutes
+        self.assertEqual(ferry[0].text.split("，")[0], warden[0].text.split("，")[0])
+        self.assertIn("存檔累計第 5000 分鐘", s._recall([WARDEN], "油", False, [])[0])
         self.assertEqual((s.elapsed_minutes, s.world.minute), (5010, 45))
         self.assertEqual(s._recall_query("潮水", False, FERRY).now_minute, 45)
         self.assertEqual(s._recall_query("潮水", False, WARDEN).now_minute, 5010)

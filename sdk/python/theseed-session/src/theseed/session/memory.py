@@ -144,13 +144,12 @@ def turn_events(world: World, *, turn: int, minute: int, cast: set[str], records
         npc = by_id.get(npc_id)
         if npc is None or not records(npc_id):
             continue
-        when = minute if minute_of is None else minute_of(npc_id)
-        confirmed = _text(engine_facts(world, minute=when, cast=cast, flags=flags))
+        confirmed = _text(engine_facts(world, minute=minute, cast=cast, flags=flags))
 
-        def facts(part: list[str], public: bool, when=when) -> str | None:
+        def facts(part: list[str], public: bool) -> str | None:
             if not public:
-                return confirmed if part is flags else _text(engine_facts(world, minute=when, cast=cast, flags=part))
-            return _text(engine_facts(world, minute=when, cast=public_cast, flags=part, public=True))
+                return confirmed if part is flags else _text(engine_facts(world, minute=minute, cast=cast, flags=part))
+            return _text(engine_facts(world, minute=minute, cast=public_cast, flags=part, public=True))
 
         mine = spoken.get(npc_id, [])
         # RFC-0003 §2.3: an NPC some players alone meet keeps what it witnessed as the player's; another's public event
@@ -220,6 +219,10 @@ def memory_block(world: World, npc, core: str, recalled: list) -> str:
     """One NPC's memory for the writer: delimiters with its validated ASCII id, then one-line JSON values only (its
     name, its core impressions, every recalled memory with where it came from and when), so no remembered text can start
     a line, close the block or open a section."""
+    return _memory_block(world, npc, core, recalled, False)
+
+
+def _memory_block(world: World, npc, core: str, recalled: list, elapsed: bool) -> str:
     if not NAME_RE.fullmatch(npc.id):
         raise ValueError(f"NPC id {npc.id!r} is not a valid name")
     lines = [f"===== memory: {npc.id} =====", dump_json({"npc_id": npc.id, "name": npc.name})]
@@ -227,6 +230,8 @@ def memory_block(world: World, npc, core: str, recalled: list) -> str:
     if core:
         lines.append(dump_json({"核心印象": core}))
     for item in recalled:
-        lines.append(dump_json({"來源": item.layer, "時間": time_label(world, item.event.world_minute), "內容": item.text}))
+        minute = item.event.world_minute
+        when = f"存檔累計第 {minute} 分鐘" if elapsed else time_label(world, minute)
+        lines.append(dump_json({"來源": item.layer, "時間": when, "內容": item.text}))
     lines.append(f"===== /memory: {npc.id} =====")
     return "\n".join(lines)

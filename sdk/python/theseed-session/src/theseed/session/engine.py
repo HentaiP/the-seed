@@ -43,7 +43,7 @@ from .gate import (BODY_CHARS, OWN_BEAT, OWN_INTENT, THERE, THERE_CHARS, THERE_M
                    message_body, render_body, render_turn, shape_fault, shape_schema, too_similar, turn_schema, valid_plan,
                    valid_turn)
 from .looking import look_scene, looks_at_nothing, only_looks
-from .memory import CORE_PROMPT_CHARS, core_in_prompt, memory_block, recall_text, speaker_of, turn_events
+from .memory import CORE_PROMPT_CHARS, core_in_prompt, _memory_block, recall_text, speaker_of, turn_events
 from .prompts import (MAGIC_RULES, MEMORY_RULE, PERSONA_RULE, PLANNER_PROMPT, SHARED_MEMORY_RULE, WRITER_FLAG_RULE,
                       build_turn_message, flags_withheld, history_words, persona_prompt_block, player_words, quests_planned, quests_told, system_rules)
 from .prompts import OUTPUT_LANGUAGE
@@ -966,7 +966,8 @@ class Session:
                     core = shown = core_in_prompt(renumbered(core))
                 kept = [item for item in found if item.event.id not in in_core      # the request's core says it
                         and not in_core.intersection(stand_ins.get(item.event.id, ()))]
-                block = memory_block(self.world, npc, core, kept) if shown or kept else ""
+                elapsed = not self.memory_policy.rule(npc.id).zone_scoped and self.elapsed_minutes != self.world.minute
+                block = _memory_block(self.world, npc, core, kept, elapsed) if shown or kept else ""
             except Exception as failure:          # that NPC's memory is left out this turn; the others are not
                 if notes is not None:
                     notes.append(f"（記憶：{npc.name}本回合不帶記憶（{error_category(failure)}））")
