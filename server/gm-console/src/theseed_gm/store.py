@@ -180,7 +180,7 @@ def _quota(data: dict) -> dict:
     out = {}
     for pid, entry in data["counts"].items():
         used = {kind: entry.get(kind, 0) for kind in ("turns", "support")}
-        if not isinstance(entry["day"], str) or any(whole(n) is None for n in used.values()):
+        if not isinstance(entry["day"], str) or any(whole(n) is None or n < 0 for n in used.values()):
             raise ValueError("not a count")
         out[pid] = {"day": entry["day"], **used}
     return out

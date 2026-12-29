@@ -677,7 +677,7 @@ class PageTests(ConsoleCase):
         page, path = f"/api/players/{self.stone.player_id}", self.play / "quota.json"
         data = json.loads(path.read_text("utf-8"))
         entry = data["counts"][self.stone.player_id]
-        for wrong in ({"turns": "3"}, {"turns": True}, {"support": 1.5}, {"turns": None}, {"day": 5}):
+        for wrong in ({"turns": "3"}, {"turns": True}, {"support": 1.5}, {"turns": -5}, {"support": -1}, {"turns": None}, {"day": 5}):
             path.write_text(json.dumps({**data, "counts": {self.stone.player_id: {**entry, **wrong}}}), "utf-8")
             got = self.get(page)
             self.assertEqual((got["player"]["quota"], got["quota_state"], self.get("/api/players")["quota_state"]), (None, "damaged", "damaged"), wrong)
