@@ -7,7 +7,7 @@ from heapq import merge
 
 from theseed.core.ids import NAME_RE, WINDOWS_DEVICE_STEMS
 from theseed.core.limits import ValidationLimits
-from theseed.core.text import _list_text, _show, legacy_name_key as fold_name, name_in, names_of, tells_of, visible_form
+from theseed.core.text import _list_text, _show, fold_name as spoken_name, legacy_name_key as fold_name, name_in, names_of, tells_of, visible_form
 from theseed.core.types import Zone
 
 from .places import extract_places, hidden_places, names_too_short, notes_on_places, opening
@@ -465,9 +465,9 @@ def titles_too_soon(zones: list[Zone], limits: ValidationLimits | None = None) -
                 if left is not None and (left := left - len(waiting)) < 0:
                     return [*out, "the titles of quests that name an NPC of another zone were not all looked "
                                                            f"for: that needs more than {limits.max_graph_steps} steps"]
-                title = fold_name(quest.title)
+                title = spoken_name(quest.title)
                 for other_zone, npc, names in waiting:
-                    hit = next((n for n in names if n not in met and name_in(n, title)), None)
+                    hit = next((n for n in names if n not in met and name_in(spoken_name(n), title)), None)
                     if other_zone is zone or hit is None:
                         continue
                     found += 1
@@ -547,11 +547,11 @@ class _Untold:
             if not untold:
                 continue
             charge(len(waiting) + len(here) + len(untold))
-            title = fold_name(quest.title)
+            title = spoken_name(quest.title)
             all_of = {node(p) for p in _flags_named(quest.meta.get("prerequisites"), known)}
-            all_of.update(*(needs for name, needs in here.items() if name_in(name, title)))
+            all_of.update(*(needs for name, needs in here.items() if name_in(spoken_name(name), title)))
             for names, needs in waiting:
-                if any(name not in here and name_in(name, title) for name in names):
+                if any(name not in here and name_in(spoken_name(name), title) for name in names):
                     all_of |= needs
             own = set(quest.flags)
             one_of = {frozenset(node(ref) for ref in rule.get("requires_flags", ()) if isinstance(ref, str) and ref not in own)

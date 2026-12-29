@@ -633,6 +633,13 @@ class FormatTests(UntilCase):
     def errors(self, zone="zone-a") -> list[str]:
         return validate_zone(self.pack, f"zones/{zone}").errors
 
+    def test_a_quest_title_waits_for_the_same_names_as_in_play(self):
+        self.guard(name="İpek", requires=["meet"], after=None)
+        path = self.quest("quest-find", rules=[("meet", "{}")])
+        self.assertEqual(self.errors(), [])
+        path.write_text(path.read_text("utf-8").replace("quest-find的委託", "Find Ipek"), "utf-8")
+        self.assertTrue(any("meet" in e for e in self.errors()), self.errors())
+
     def test_what_may_be_written(self):
         path = self.guard(until=["lantern_lit"])
         self.assertEqual(self.errors(), [])
