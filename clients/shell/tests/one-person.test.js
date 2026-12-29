@@ -446,3 +446,14 @@ test('one answer is half read, and another of the same person has come meanwhile
   assert.equal(phase(p), 'read');
   for (const w of ['第二句的回答', '回答的下一頁', '第一句後來的回答']) assert.ok(text(p, 'live').includes(w), w);
 });
+
+test('pagehide during logout never keeps a pending send as guest writing', async () => {
+  const p = await talking({ scenes: HERE });
+  const pending = p.api.rule('POST /turns', { hold: true });
+  await say(p, '甲送出中的話');
+  assert.equal(pending.held.length, 1);
+  p.shell.bridge.on('state', ({ status }) => { if (status === 'login') p.window.dispatchEvent(event('pagehide')); });
+  await p.shell.bridge.logout();
+  pending.release();
+  assert.doesNotMatch(p.window.sessionStorage.getItem(KEY) ?? '', /甲送出中的話/);
+});

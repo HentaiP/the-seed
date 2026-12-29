@@ -59,15 +59,15 @@ export function createPlayer({ zone, names, returnTo = null, store = null, store
     const turns = bridge.remember(at + KEPT_MS);
     let words = book.owned ? book.unsent() : book.aside;
     if (book.owned && !turns) return null;                    // (it cannot be said whose they are)
-    if (out) for (const { name, mode, text } of sending) {
+    if (out && turns) for (const { name, mode, text } of sending) {
       words ??= { drafts: [], failed: [] };
       if (words.drafts.some(([n]) => n === name)) continue;
-      const e = turns?.unsettled.find((x) => (x.npc ?? x.near) === name && x.words === text.trim());
+      const e = turns.unsettled.find((x) => (x.npc ?? x.near) === name && x.words === text.trim());
       words.drafts.push([name, { mode, text, from: e ? { ids: [e.id], mode, text } : null }]);
     }
     const guest = book.owned ? null : book.unsent();
     const theirs = turns && (words || turns.open.length || turns.unsettled.length);
-    if (!theirs) return guest || words ? { at: guestAt ?? wall(), turns: null, words: guest ?? words, guest: null } : null;
+    if (!theirs) return guest ? { at: guestAt ?? wall(), turns: null, words: guest, guest: null } : null;
     return { at, turns, words, guest: guest && { at: guestAt ?? wall(), words: guest } };
   }
   const put = (x) => { if (!x) { tab.drop(); return true; } if (!tab.write(x)) return false; if (!book.owned) guestAt = x.guest?.at ?? (x.turns ? null : x.at); return true; };
