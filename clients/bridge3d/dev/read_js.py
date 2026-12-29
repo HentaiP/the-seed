@@ -275,14 +275,17 @@ def called(tokens: list[Token], get, strings: list[Said]) -> None:
     requests: list[Call] = []
     imports: list[Call] = []                     # the import() calls whose first argument this is in, however deep
     ends = closed_by(tokens)
-    nonempty = -1                               # last token that rules out a prefix made of empty strings
     for i, token in enumerate(tokens):
         within = open_[-1] if open_ else Bracket()
         if token.kind == "string":
             if token.text[0] == "}":             # (a further part of a template)
                 here = open_.pop()
-                if nonempty >= here.template:
-                    here = Bracket(behind=True)
+                # A named dynamic prefix is allowed as in a + '/x'. Otherwise keep checking the tail unless
+                # the entire interpolation is one nonempty literal.
+                if here.template == i - 2 and here.template >= 0:
+                    part = tokens[i - 1]
+                    if part.kind == "word" or part.kind == "string" and strings[part.said].whole and strings[part.said].value:
+                        here = Bracket(behind=True)
             else:
                 here = put(within, operator(tokens, i))
             if token.text[0] != "}" or here.call and strings[token.said].value:
@@ -298,16 +301,16 @@ def called(tokens: list[Token], get, strings: list[Said]) -> None:
                     strings[token.said] = strings[token.said]._replace(how=f"{here.call.token.text}(", begin=here.call.token.at, requested=here.call.token.text == "URL" and bool(requests))
             if token.text.endswith("${") and token.text[0] in "`}":
                 open_.append(Bracket(behind=True) if strings[token.said].value else here._replace(template=i))
-            if strings[token.said].value:
-                nonempty = i
             continue
-        if token.text not in ("(", ")", "+", "await"):
-            nonempty = i
         if token.kind != "mark":
             continue
         elif token.text in "([{":
-            before = tokens[i - 1] if i else None
-            of = tokens[i - 2] if before and before.text == "?." and i > 1 else before
+            j = i - 1
+            if j >= 0 and tokens[j].text == "?.":
+                j -= 1
+            while j >= 0 and tokens[j].text == ")":       # (fetch)(…), (0, fetch)(…)
+                j -= 1
+            of = tokens[j] if j >= 0 else None
             if token.text == "(" and of and of.kind == "word" and (of.text in JS_CALLS or (of.text == "import" and of.name)):
                 open_.append(Bracket(Call(of, len(open_))))
                 if of.text == "import":
@@ -334,12 +337,21 @@ def called(tokens: list[Token], get, strings: list[Said]) -> None:
                 imports.pop()
             elif requests[-1:] == [call]:
                 requests.pop()
+            if call.token.text != "URL" or get(i + 1).text == ")":
+                continue
             j = i + 1
             while get(j).text == "(":
                 j += 1
-            if [get(k).text for k in range(j, j + 5)] == ["import", ".", "meta", ".", "url"] and get(j + 5).text in (",", ")"):
+            after = j + 5
+            base = [get(k).text for k in range(j, after)]
+            while j > i + 1 and ends[j - 1] == after:
+                j -= 1
+                after += 1
+            if j == i + 1 and base == ["import", ".", "meta", ".", "url"] and get(after).text in (",", ")"):
                 for said in call.said:
                     strings[said] = strings[said]._replace(here=True)
+            elif requests:
+                raise Unread(token.at, "a URL in a request: write import.meta.url as its base")
 
 
 def put(within: Bracket, is_: str) -> Bracket:

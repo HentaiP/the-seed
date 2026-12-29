@@ -60,6 +60,22 @@ class DeployFiles(unittest.TestCase):
         manifest = Path(said.splitlines()[-1])
         return self.dir / out / manifest.name.removesuffix(".manifest.json"), manifest
 
+    def test_a_request_checks_the_tail_of_an_uncertain_template(self):
+        for prefix in ("[]", "'' || ''", "null ?? ''", "false ? 'x' : ''", "([])", "f()"):
+            for tail in ("../../../other/secret.json", "/other-scene/secret", "https://other.example/x"):
+                with self.subTest(prefix=prefix, tail=tail):
+                    body = ("fetch(`${" + prefix + "}" + tail + "`)").encode()
+                    self.assertTrue(d.troubles("main.js", body) or d.strangers("main.js", body, {"index.html"}, set()))
+
+    def test_a_request_checks_the_base_of_a_url(self):
+        for ask in ("fetch", "new Request", "navigator.sendBeacon", "importScripts", "(fetch)", "(0, fetch)"):
+            for base in ("'/other-scene/'", "'/other-scene/secret'", "'a/../../../../../other/'", "'https://other.example/'", "choose()"):
+                with self.subTest(ask=ask, base=base):
+                    body = f"{ask}(new URL('x', {base}))".encode()
+                    self.assertTrue(d.troubles("main.js", body) or d.strangers("main.js", body, {"index.html"}, set()))
+        for call in ("(fetch)", "(0, fetch)", "((window.fetch))"):
+            self.assertTrue(d.code_troubles(f"{call}('https://other.example/')"), call)
+
     def test_url_in_a_request_keeps_the_request_context(self):
         url = 'new URL("https://example.org/x")'
         for call in ("fetch", "new Request", "navigator.sendBeacon", "importScripts", "fetch?."):
