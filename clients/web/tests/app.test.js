@@ -1393,3 +1393,25 @@ test('a proxy 404 is no proof a voided turn is gone', async () => {
   assert.equal(api.posts().length, 1);
   assert.equal(p.$('action-input').value, '走');
 });
+
+test('a late withdrawal rechecks the choice after another tab moved', async () => {
+  for (const granted of [true, false]) {
+    const api = playApi({ ids: true });
+    const player = api.signIn('p_a');
+    player.consent = { state: 'granted', version: 1, current_version: 1, question: '可以嗎？', notice: '說明' };
+    const p = await open(api);
+    const late = api.rule('PUT /me/consent', { hold: true });
+    p.$('btn-consent').click(); p.$('btn-consent-decline').click(); await settle();
+    assert.equal(late.held.length, 1);
+    player.zone = 'z-2'; player.version += 1;
+    if (granted) player.consent.state = 'granted';
+    p.$('btn-refresh-status').click(); await settle(80);
+    const reads = api.count('GET /me');
+    late.release(); await settle(100);
+    p.$('btn-consent').click();
+    assert.equal(p.$('consent-current').textContent, t('consent.current.' + player.consent.state));
+    assert.ok(api.count('GET /me') > reads);
+    if (granted) assert.notEqual(p.$('notice').textContent, t('consent.saved.declined'));
+    assert.equal(api.count('PUT /me/consent'), 1);
+  }
+});

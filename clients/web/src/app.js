@@ -308,19 +308,19 @@ function onReturn() {
   if (session && document.visibilityState === 'visible') lookAgain.call();
 }
 
+const olderMe = (next) => typeof session?.view === 'string' && next?.state_version < me?.state_version;
+
 /** Take a `/me`. False when it is of another view: then this life is over. */
 function takeMe(next, revision) {
   if (!isSameView(session, next)) { leaveFor(next); return false; }
   restarts = 0;
   played = true;
   // An answer that left before a newer turn or move is older: the newer state stays. (Without a view a lower number may be another character's.)
-  const older = typeof session?.view === 'string' && next.state_version < me?.state_version;
-  // Consent writes do not advance state_version. A late read may still bring a newer location, but not an older answer.
-  if (older && revision !== null) return true;
-  if (!older && next.location?.zone !== me?.location?.zone) turnSuggestions = [];
+  // Consent writes invalidate earlier reads even when the write's own snapshot is already out of date.
   if (revision === null) consentRevision += 1;
-  if (older) me = { ...me, consent: next.consent };
-  else me = revision === null || revision === consentRevision ? next : { ...next, consent: me?.consent };
+  if (olderMe(next)) return true;
+  if (next.location?.zone !== me?.location?.zone) turnSuggestions = [];
+  me = revision === null || revision === consentRevision ? next : { ...next, consent: me?.consent };
   return true;
 }
 
@@ -1531,10 +1531,20 @@ async function answerConsent(collect) {
       return;
     }
     const next = data?.me ?? data;
+    const stale = olderMe(next);
     if (next && typeof next === 'object' && !takeMe(next, null)) return;
+    if (stale) {
+      const revision = consentRevision;
+      const { data: fresh } = await api.getMe();
+      if (!fresh?.me) throw new ApiError({ network: true });
+      if (!takeMe(fresh.me, revision)) return;
+      if (mustAsk(readConsent(me?.consent))) { consentSaving = false; openConsent(true); return; }
+    }
     endConsent(true);
     if (!ui.viewPlay.hidden) renderMe();
-    showNotice(t(collect ? 'consent.saved.granted' : 'consent.saved.declined'));
+    const current = readConsent(me?.consent);
+    showNotice(t(!current ? 'consent.gone' : current.state === (collect ? 'granted' : 'declined')
+      ? `consent.saved.${current.state}` : consentStateKey(current)));
   } catch (err) {
     if (handleAuthError(err)) return;
     if (err instanceof ApiError && err.code === 'not_found') {

@@ -68,11 +68,12 @@ export function createConsent({ $, bridge, opened, closed, toast, signal }) {
     $('consent-error').hidden = true;
     choices(false);
     try {
-      const { asked, status } = await bridge.answerConsent(collect, { version: mine.version });
+      const { asked, status, consent } = await bridge.answerConsent(collect, { version: mine.version });
       if (question !== mine || (asked && status === 'consent')) return;
       required = false;
       if (dialog.open) dialog.close();
-      toast(t(!asked ? 'consent.gone' : collect ? 'consent.saved.granted' : 'consent.saved.declined'));
+      toast(t(!asked || !consent ? 'consent.gone' : consent.state === (collect ? 'granted' : 'declined')
+        ? `consent.saved.${consent.state}` : consentStateKey(consent)));
     } catch (err) {
       const current = bridge.state.consent;
       if (signal.aborted || latest !== mine || !current || keyOf(current) !== mine.key) return;

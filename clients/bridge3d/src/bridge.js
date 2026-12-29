@@ -187,10 +187,9 @@ export function createBridge({
     // An answer that left before a newer turn or move is older: the newer state stays (state_version, §2.4). Without a
     // view a lower number may be another character's (as in the text client).
     const older = typeof c.session?.view === 'string' && me.state_version < c.me?.state_version;
-    if (older && revision !== null) return true;
     if (revision === null) c.consentRevision += 1;
-    if (older) me = { ...c.me, consent: me.consent };
-    else if (revision !== null && revision !== c.consentRevision) me = { ...me, consent: c.me?.consent };
+    if (older) return true;
+    if (revision !== null && revision !== c.consentRevision) me = { ...me, consent: c.me?.consent };
     const moved = c.me?.location?.zone !== me.location?.zone;
     c.me = me;
     c.memory.character = true;

@@ -444,3 +444,19 @@ test('a failed withdrawal follows the same notice when reopened unless answered 
     second.release(); await pass(150);
   }
 });
+
+test('a late withdrawal never reports the opposite of the newer choice', async () => {
+  const p = await OPEN.資料使用();
+  const player = p.api.player('p_a');
+  player.consent.state = 'granted'; await look(p);
+  const late = p.api.rule('PUT /me/consent', { hold: true });
+  p.$('btn-consent-decline').click(); await pass();
+  player.version += 1; player.consent.state = 'granted'; await look(p);
+  const states = [];
+  p.shell.bridge.on('state', (s) => states.push(s.consent?.state));
+  p.told.length = 0;
+  late.release(); await pass(200);
+  assert.ok(!states.includes('declined'));
+  assert.ok(!p.told.includes(t('consent.saved.declined')));
+  assert.equal(p.shell.bridge.state.consent.state, 'granted');
+});
