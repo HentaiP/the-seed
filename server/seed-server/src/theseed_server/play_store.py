@@ -183,12 +183,25 @@ class Files:
         never read again, until its retention period ends: `PlayService.sweep_retention`):
         `<name>.<stamp>.<hex>.<kind>.bad`, `kind` the directory it came from (`turns`, `support`)."""
         import os
-        self.root.makedirs(QUARANTINE)
         kind, _, name = rel.rpartition("/")
-        source = self.root.path / rel
         suffix = f".{kind}" if SET_ASIDE_KIND_RE.match(kind) else ""
-        target = self.root.path / QUARANTINE / f"{name}.{int(stamp)}.{secrets.token_hex(4)}{suffix}.bad"
-        os.replace(source, target)
+        target = f"{name}.{int(stamp)}.{secrets.token_hex(4)}{suffix}.bad"
+        with self.root.sub(kind) as source, self.root.sub(QUARANTINE, create=True) as destination:
+            if source.fd is None:                # no dir_fd on Windows
+                os.replace(source.path / name, destination.path / target)
+            else:
+                os.replace(name, target, src_dir_fd=source.fd, dst_dir_fd=destination.fd)
+
+    def finish_conflicts(self) -> None:
+        """Even after a restart with no more files to move, persist both sides before dropping the note."""
+        import os
+        if self.root.fd is not None:
+            for place in (QUARANTINE, "support"):
+                if self.there(place) is not None:
+                    with self.root.sub(place) as directory:
+                        os.fsync(directory.fd)
+            os.fsync(self.root.fd)               # quarantine itself may be new
+        self.remove(CONFLICTS)
 
     def remove(self, rel: str) -> None:
         self.root.remove(rel)

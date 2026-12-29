@@ -1615,6 +1615,8 @@ class PlayService:
                                  f"be {what} ({system_word(failure)}): make <data> writable and start again") from None
         if self.conflicts:
             note(lambda: self.files.write(CONFLICTS, {"support": self.conflicts}), "written")
+            if self.root.fd is not None:          # write_atomic syncs the directory only best-effort
+                note(lambda: os.fsync(self.root.fd), "synced")
         left = []
         for rel, where in self.unreadable:
             kind, _, name = rel.partition("/")
@@ -1636,7 +1638,7 @@ class PlayService:
             self.log(f"a player's {kind} record could not be read and was set aside: {code} (StoreError)")
         self.unreadable = left
         if self.conflicts:                        # all of them are: none is left that could be taken for its file's own
-            note(lambda: self.files.remove(CONFLICTS), "removed")
+            note(self.files.finish_conflicts, "cleared")
 
     def _read_turns(self) -> list[Turn]:
         """Every player's turn records, into `turns` and `turn_index` (a record that cannot be read is left out,

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import shutil
 import sys
 import threading
@@ -358,6 +359,46 @@ class WhoseRecordTests(ReleaseCase):
         self.assert_only_its_owner_reads_it(a, b, kept=False)
         self.assertEqual(len(list((self.data / "play" / "quarantine").iterdir())), 2)
         self.stopper()
+
+    @unittest.skipUnless(os.name == "posix", "directory descriptors")
+    def test_conflicts_wait_for_both_directories_even_after_a_restart(self):
+        a, b, _ = self.with_a_conversation()
+        self.play_overrides = {}
+        box = self.play_file(f"support/{a.player_id}.json")
+        del box["player_id"]
+        for player in (a, b):
+            self.write_play_file(f"support/{player.player_id}.json", box)
+        play = self.data / "play"
+        marker = play / "conflicts.json"
+        move, sync = os.replace, os.fsync
+        events = []
+
+        def replace(src, dst, **kw):
+            if str(dst).endswith(".bad"):
+                events.append(("move", kw.get("src_dir_fd") is not None, kw.get("dst_dir_fd") is not None))
+            return move(src, dst, **kw)
+
+        def fsync(fd):
+            for name in ("quarantine", "support"):
+                directory = play / name
+                if directory.exists() and os.path.samestat(directory.stat(), os.fstat(fd)):
+                    self.assertTrue(marker.is_file())
+                    events.append(name)
+                    if name == "support":
+                        raise OSError(5, "I/O error")
+            return sync(fd)
+
+        with mock.patch.object(os, "replace", replace), mock.patch.object(os, "fsync", fsync):
+            for attempt in range(2):
+                events.clear()
+                with self.assertRaises(StoreError):
+                    self.start()
+                self.assertTrue(marker.is_file())
+                self.assertEqual(events, [("move", True, True)] * (2 if not attempt else 0) + ["quarantine", "support"])
+        self.start()
+        self.assertFalse(marker.exists())
+        for client in (a, b):
+            self.assertEqual(client.call("GET", "/play/v1/support/messages")[3]["items"], [])
 
     def test_two_alike_are_nobodys_wherever_setting_them_aside_stops(self):
         """Once the first is moved the other looks like anybody's own: what is under way is noted before, and done first."""
