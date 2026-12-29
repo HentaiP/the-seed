@@ -892,6 +892,16 @@ class PageTests(ConsoleCase):
         today = self.get("/api/usage")["today"]
         self.assertEqual((today["length"], today["length_share"]), (2, 0.0))
 
+    def test_inconsistent_auxiliary_counts_are_not_whole_turns(self):
+        bad = [dict(n=True), dict(cached_input=True), dict(no_cached=2), dict(reasoning_output=501),
+               dict(length=-1), dict(written=2), dict(error=1, length=1), dict(cached_input=500),
+               dict(no_cached=1), dict(reasoning_output=None)]
+        for change in bad:
+            self.line("2026-12-23 11:00", self.group(**change))
+        today = self.usage()["today"]
+        self.assertEqual((today["whole_turns"], today["part_turns"]), (0, len(bad)))
+        self.assertGreaterEqual(today["spent"]["all"]["gaps"], len(bad))
+
     def test_invalid_counts_do_not_make_a_whole_turn(self):
         for bad in (True, 1e300):
             self.line("2026-12-23 11:00", self.group(input=bad, cached=0))

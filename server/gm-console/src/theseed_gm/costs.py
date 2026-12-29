@@ -76,12 +76,20 @@ def _known(group: dict, use: str) -> dict:
     open. `cut` is how many of the calls known to write text (`written`) were cut at the limit of their length."""
     out = {k: _whole(group.get(k)) for k in ("n", "length", "error", "unknown")}
     out.update({k: _count(group.get(k)) for k in COUNTS}, open_input=0, no_cached=0)
-    if any(group.get(k) is not None and out[k] is None for k in COUNTS):
-        out["unknown"] = max(out["unknown"], out["n"])
+    invalid = not out["n"] or any(group.get(k) is not None and out[k] is None for k in COUNTS)
+    out["n"] = out["n"] or 1  # a group represents at least one call
+    invalid |= any(k in group and (_count(group[k]) is None or group[k] > out["n"])
+                   for k in ("length", "error", "unknown", "written"))
+    invalid |= out["length"] + out["error"] > out["n"]
     for part, (whole, of, missing) in PARTS.items():
         total, told = out[whole] or 0, out[part]
         if missing in group:
             stated, silent = _whole(group.get(of)), _whole(group[missing])
+            if (_count(group[missing]) is None or silent > out["n"] or stated > total
+                    or bool(silent) != (stated < total) or stated and silent == out["n"]
+                    or total and (told or 0) > stated or group.get(of) is not None and _count(group[of]) is None):
+                invalid = True
+                stated, silent = 0, out["n"]
         elif told is None:
             stated, silent = 0, out["n"] if total else 0
         else:
@@ -94,6 +102,8 @@ def _known(group: dict, use: str) -> dict:
     written = group.get("written")                # (a line of before does not say of a decision whether a text model wrote it)
     out["written"] = _whole(written) if written is not None else out["n"] if use in WRITING else 0
     out["cut"] = out["length"] if written is not None or use in WRITING else 0
+    if invalid or out["cut"] > out["written"]:
+        out["unknown"] = out["n"]
     return out
 
 
