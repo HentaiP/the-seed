@@ -520,8 +520,12 @@ def zone_dirs_by_id(pack_root, zone_id: str, manifest: str | None = None) -> lis
         head = manifest.rpartition("/")[0]
         home = os.path.normpath(os.path.join(pack.path, *head.split("/")) if head else pack.path)
     with pack:
-        for directory in find_zone_dirs(pack.path, pack=pack):
-            zone = load_zone_at(directory, pack, limits=ValidationLimits())
+        limits = ValidationLimits()
+        session = ValidationSession(limits)
+        for directory in find_zone_dirs(pack.path, meter=Meter(limits), pack=pack):
+            zone = load_zone_at(directory, pack, limits=limits, session=session)
+            if zone.stopped:
+                raise BudgetSpent("the pack exceeded its validation budget")
             stated = zone.env.get("zone_id") if isinstance(zone.env, dict) else None
             stated = stated or zone.readme_meta.get("zone_id")
             if (stated if isinstance(stated, str) else "") == zone_id:
@@ -618,7 +622,11 @@ def run(args: argparse.Namespace, ap: argparse.ArgumentParser) -> int:
                   file=sys.stderr)
             return 2
         current, manifest = place
-        candidates = zone_dirs_by_id(args.pack_root, current, manifest)
+        try:
+            candidates = zone_dirs_by_id(args.pack_root, current, manifest)
+        except BudgetSpent as failure:
+            print(f"seed play: {failure}: give --zone explicitly", file=sys.stderr)
+            return 2
         if len(candidates) != 1:
             what = ("no zone of the pack states" if not candidates else
                     f"{len(candidates)} zones of the pack state")

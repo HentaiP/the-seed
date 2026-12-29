@@ -515,6 +515,16 @@ class SharedFlagEngineTests(TwoZoneCase):
 # --------------------------------------------------------------------------- save v2
 
 class SaveV2Tests(TwoZoneCase):
+    def test_zone_lookup_has_one_budget(self):
+        from theseed.cli import runtime
+        from theseed.core.errors import BudgetSpent
+        from theseed.core.limits import ValidationLimits
+        self.assertEqual(runtime.zone_dirs_by_id(self.pack, "zone-a"), [self.zone_a_dir])
+        for limit in (ValidationLimits(max_entries=1), ValidationLimits(yaml_total_docs=5)):
+            with mock.patch.object(runtime, "ValidationLimits", return_value=limit), self.assertRaises(BudgetSpent):
+                runtime.zone_dirs_by_id(self.pack, "zone-a")
+
+
     def test_a_direct_resume_counts_the_other_zones_turns(self):
         root = self.open_save()
         self.play_relic(root)
