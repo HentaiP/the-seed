@@ -82,6 +82,15 @@ class EndTests(UntilCase):
         self.assertEqual(s.act("我點亮燈籠。").status, "discarded")
         self.assertEqual(s.turn, 0)
 
+    def test_composition_before_a_departed_name(self):
+        from theseed.session.engine import _without_names
+        from theseed.core.text import legacy_name_key
+        exact = {legacy_name_key(n) for n in ("Ali", "Alİ")}
+        for prefix in ("\u1100\u200b\u1161" * 4, "가\u0300\u11a8 ", "Ali 和 "):
+            with self.subTest(prefix):
+                self.assertEqual(_without_names(prefix + "Alİ", [("Alİ",)], exact), prefix + "那個人")
+
+
     def test_mask_spelling(self):
         from theseed.session.engine import _without_names
         text = "Mira、mira、ＭＩＲＡ、Mi\u200bra 與 Miracle"

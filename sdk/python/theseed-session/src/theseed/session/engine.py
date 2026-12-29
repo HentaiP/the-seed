@@ -1596,7 +1596,8 @@ def _mask_names(text, names, fold):
         return text
     # Source spans of folded letters. NFKC may compose several letters or expand one.
     source = [i for i, ch in enumerate(text) for _ in unicodedata.normalize("NFKD", ch)]
-    spans, offset, space = [], 0, None
+    # The final NFC pass can join letters separated by a now invisible character.
+    units, offset, space = [], 0, None
     for ch in unicodedata.normalize("NFKC", text):
         after = offset + len(unicodedata.normalize("NFKD", ch))
         span = source[offset], source[after - 1] + 1
@@ -1604,10 +1605,15 @@ def _mask_names(text, names, fold):
         if ch.isspace():
             space = span
         elif part := fold(ch):
-            if spans and space is not None:
-                spans.append(space)
-            spans.extend([span] * len(part))
+            if units and space is not None:
+                units.append(space)
+            units.extend([span] * len(unicodedata.normalize("NFD", part)))
             space = None
+    spans, offset = [], 0
+    for ch in folded:
+        after = offset + len(unicodedata.normalize("NFD", ch))
+        spans.append((units[offset][0], units[after - 1][1]))
+        offset = after
     kept, at = [], 0
     for start, end in sorted(hits):
         if spans[start][0] >= at:
