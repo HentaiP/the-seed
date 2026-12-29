@@ -16,8 +16,9 @@ import stat
 import threading
 import time
 import urllib.parse
+from pathlib import Path
 
-from theseed.core.text import display_text, safe_line
+from theseed.core.text import display_text, json_nesting_exceeds, safe_line
 from theseed.fs import PackRoot
 
 from .settings import Settings, Source
@@ -51,14 +52,8 @@ def one_line(text) -> str:
 def tail(path, limit: int) -> tuple[bytes, bool]:
     """(the last `limit` bytes of a regular file, whether there was more before them). Never waits on a pipe, and never
     follows a link, whichever name it has: one put in the place of a log could show a player's records."""
-    if stat.S_ISLNK(os.lstat(path).st_mode):      # (where the open below cannot refuse one itself)
-        raise OSError("a link")
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-                 | getattr(os, "O_BINARY", 0) | getattr(os, "O_CLOEXEC", 0))
-    with os.fdopen(fd, "rb") as f:
-        info = os.fstat(f.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
-            raise OSError("not a regular file of one name")
+    path = Path(path)
+    with PackRoot.open(path.parent) as root, root.opened_alone(path.name) as f:
         return _end_of(f, limit)
 
 
@@ -115,14 +110,20 @@ def read_log(path) -> dict:
             if root is None:
                 newest, ends = os.lstat(path).st_mtime, [tail(path, LOG_TAIL)]
             else:
-                files = sorted((look(root, e.name).st_mtime, e.name) for e in root.listdir()
-                               if e.kind == "file" and LOG_NAME_RE.search(e.name))[-LOG_FILES:]
-                if not files:
-                    return {"state": "missing"}
-                newest, ends = files[-1][0], []
-                for _, name in files:
-                    with root.opened_alone(name) as f:
-                        ends.append(_end_of(f, LOG_TAIL))
+                for attempt in range(2):             # a rotation may have renamed a file just listed
+                    try:
+                        files = sorted((look(root, e.name).st_mtime, e.name) for e in root.listdir()
+                                       if e.kind == "file" and LOG_NAME_RE.search(e.name))[-LOG_FILES:]
+                        if not files:
+                            return {"state": "missing"}
+                        newest, ends = files[-1][0], []
+                        for _, name in files:
+                            with root.opened_alone(name) as f:
+                                ends.append(_end_of(f, LOG_TAIL))
+                        break
+                    except FileNotFoundError:
+                        if attempt:
+                            raise
         lines, seen = [], set()
         for raw, cut in ends:
             before = 0.0                          # a line without a time stands with the one before it
@@ -299,6 +300,8 @@ def list_source(source: Source) -> dict:
     for line in reversed(lines[-ENTRIES_SHOWN:]):
         text, at = line.decode("utf-8", "replace"), None
         try:
+            if json_nesting_exceeds(text):
+                raise ValueError("too deep")
             entry = json.loads(text)
             if isinstance(entry, dict):
                 at = _line_time(entry)

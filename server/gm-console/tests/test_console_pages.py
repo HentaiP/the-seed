@@ -745,6 +745,33 @@ class PageTests(ConsoleCase):
         self.console(server={"logs": str(logs)})
         self.assertIn("delete-actions (1797874520000-0000abcd.json)", self.get("/api/overview")["log"]["troubles"][0]["text"])
 
+    def test_a_log_rotated_between_listing_and_open_is_found_again(self):
+        from theseed_gm import sources
+        folder = self.base / "logs"
+        folder.mkdir()
+        log = folder / "server.log"
+        log.write_text("seed-server: a write failed\n", "utf-8")
+        look = sources.look
+
+        def rotate(root, name):
+            result = look(root, name)
+            if log.exists():
+                log.rename(folder / "server.log.1")
+            return result
+
+        with unittest.mock.patch.object(sources, "look", rotate):
+            self.assertEqual(sources.read_log(folder)["state"], "ok")
+
+    def test_a_single_source_is_opened_beneath_its_parent_and_deep_lines_are_plain_text(self):
+        from theseed_gm import sources
+        path = self.base / "one.jsonl"
+        path.write_text(json.dumps({"data": "["}) + "\n" + '{"a":' + "[" * 30 + "]" * 30 + "}\n", "utf-8")
+        with unittest.mock.patch.object(sources.PackRoot, "open", wraps=sources.PackRoot.open) as opened:
+            rows = sources.list_source(sources.Source("one", "One", path, "jsonl"))["entries"]
+            opened.assert_called_once_with(path.parent)
+        self.assertTrue(rows[0]["text"].startswith('{"a":'))
+        self.assertEqual(rows[1]["text"], "data: [")
+
     def test_logs_that_overlap_and_one_just_rotated(self):
         """Snapshots of `docker logs` begin alike; a rotation has just renamed the only log there was."""
         logs = self.base / "logs"
