@@ -348,9 +348,12 @@ class _NameSet(set):
         self.exact = set()
         first = {}
         for key in self.union(among) if self else ():
-            other = first.setdefault(fold_name(key), key)
+            folded = fold_name(key)
+            other = first.setdefault(folded, key)
             if key != other:
                 self.exact.update((key, other))
+            if key != folded and len(_distinct_key(key)) == 1:
+                self.exact.add(key)             # İ is not the English pronoun I
 
     def in_text(self, text: str, *, calling=False):
         """A test for each legacy key in one text. A player calling a single letter needs a word of its own."""

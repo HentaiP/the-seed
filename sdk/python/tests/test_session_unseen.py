@@ -32,6 +32,12 @@ class UnseenEntityTests(unittest.TestCase):
             self.assertTrue(tells_of([legacy_name_key(a)], b))
         self.assertNotEqual(legacy_name_key("İvan"), legacy_name_key("Ivan"))
 
+    def test_a_single_initial_is_not_a_pronoun(self):
+        for name, letter in (("İ", "I"), ("ǰ", "J")):
+            self.assertEqual(unseen_entities(f"{letter} ask the guard", {name}, ""), [])
+            self.assertEqual(unseen_entities("找" + name, {name}, letter + " look around"), [name])
+            self.assertEqual(unseen_entities("找" + name, {name}, "找" + name), [])
+
     def test_a_last_letter_also_distinguishes_two_people(self):
         names = {"Ali", "Alİ"}
         self.assertEqual(unseen_entities("找 Ali", names, "Alİ"), ["Ali"])
