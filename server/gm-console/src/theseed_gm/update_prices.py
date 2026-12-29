@@ -29,14 +29,13 @@ import statistics
 import sys
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 from pathlib import Path
 
 from theseed.core.numeric import parse_int
 from theseed.core.text import json_nesting_exceeds, safe_line
 from theseed.fs import SaveRoot
-from .prices import DATE_RE, FIELDS, MAX_FILE, PriceError, PriceList, entry_of, no_constant, price_of, read
+from .prices import DATE_RE, FIELDS, MAX_FILE, PriceError, PriceList, entry_of, no_constant, price_of, read, unique_keys
 
 API = "https://openrouter.ai/api/v1/"
 LISTS = ("models", "embeddings/models")
@@ -78,13 +77,16 @@ def fetch(route: str) -> object:
         text = raw.decode("utf-8")
         if json_nesting_exceeds(text):
             raise ValueError("too deep")
-        return json.loads(text, parse_constant=no_constant, parse_int=parse_int)["data"]
+        return json.loads(text, parse_constant=no_constant, parse_int=parse_int, object_pairs_hook=unique_keys)["data"]
     except (UnicodeDecodeError, ValueError, KeyError, TypeError, RecursionError):
         raise PriceError(f"{route}: not an answer about models") from None
 
 
 def look_up(ids, get=fetch) -> tuple[dict[str, dict], dict[str, str]]:
     """({id: its prices, as an entry holds them}, {id: why there are none})."""
+    ids = tuple(ids)
+    if any(not isinstance(ident, str) or not ID_RE.fullmatch(ident) for ident in ids):
+        raise PriceError("a model id must be vendor/name")
     listed, trouble = {}, {}
     for route in LISTS:
         try:
@@ -105,7 +107,7 @@ def look_up(ids, get=fetch) -> tuple[dict[str, dict], dict[str, str]]:
             elif trouble:                         # (it may be on the list that did not come)
                 raise PriceError("; ".join(trouble.values()))
             else:
-                given = _median(get(f"models/{urllib.parse.quote(ident, safe='/')}/endpoints"))
+                given = _median(get(f"models/{ident}/endpoints"))
             given = {k: v for k, v in given.items() if v is not None}
             try:                                  # as it will be written: what cannot be is this one's trouble, not the list's
                 size = len(json.dumps(given, ensure_ascii=False, allow_nan=False).encode("utf-8"))

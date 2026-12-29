@@ -265,6 +265,13 @@ class PriceList:
         return next((e for e in reversed(self.entries.get(model, [])) if e.since <= day), None)
 
 
+def unique_keys(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise PriceError("a repeated key")
+    return obj
+
+
 def no_constant(name: str):
     """(what `json.loads` asks of `NaN`, `Infinity` and `-Infinity`, which are not JSON)"""
     raise PriceError(f"{name} is not JSON")
@@ -283,7 +290,7 @@ def parse(raw: bytes) -> PriceList:
         text = raw.decode("utf-8")
         if json_nesting_exceeds(text):
             raise ValueError("too deep")
-        data = json.loads(text, parse_constant=no_constant, parse_float=_number)
+        data = json.loads(text, parse_constant=no_constant, parse_float=_number, object_pairs_hook=unique_keys)
         if not isinstance(data, dict):
             raise ValueError("not an object")
         if any(map(has_unpaired_surrogate, decoded_strings(data))):       # (it could be neither written again nor shown)

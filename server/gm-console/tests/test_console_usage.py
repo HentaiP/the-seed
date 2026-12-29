@@ -334,6 +334,18 @@ class UpdateTests(unittest.TestCase):
             with self.assertRaises(PriceError):
                 PriceList({"prices": [], "models": bad})
 
+    def test_invalid_saved_ids_make_no_request(self):
+        for ident in ("../../other/path", "vendor/text:free", "vendor/.."):
+            get = unittest.mock.Mock(return_value=[])
+            with self.assertRaises(PriceError):
+                up.look_up([ident], get)
+            get.assert_not_called()
+
+    def test_price_keys_may_not_repeat(self):
+        self.file.write_bytes(b'{"prices":[],"prices":[]}')
+        with self.assertRaises(PriceError):
+            read(self.file)
+
     def test_an_answer_that_is_no_price_is_not_taken(self):
         self.run_it(*self.MAPS)
         before = self.kept()
@@ -396,7 +408,7 @@ class UpdateTests(unittest.TestCase):
             with unittest.mock.patch.object(up, "MAX_ANSWER", 6000):
                 self.assertEqual(up.fetch("models")[0], 1)
             said["body"] = b'{"data": [1]}'
-            for changed in ({"type": "text/html"}, {"status": 302}, {"status": 404}, {"body": b"x" * 2000}, {"body": b"[1]"},
+            for changed in ({"body": b'{"data": [], "data": []}'}, {"type": "text/html"}, {"status": 302}, {"status": 404}, {"body": b"x" * 2000}, {"body": b"[1]"},
                             {"body": b"{"}, {"body": b'{"data": [NaN]}'}, {"body": b'{"data": [-Infinity]}'}, {"body": b"\xff"}, {"body": b"[" * 900}, {"drip": True, "body": b"{"}):
                 kept = dict(said)
                 said.update(changed)
