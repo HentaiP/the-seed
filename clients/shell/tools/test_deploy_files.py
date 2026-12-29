@@ -73,6 +73,8 @@ class DeployFiles(unittest.TestCase):
                 with self.subTest(ask=ask, base=base):
                     body = f"{ask}(new URL('x', {base}))".encode()
                     self.assertTrue(d.troubles("main.js", body) or d.strangers("main.js", body, {"index.html"}, set()))
+        self.assertTrue(d.code_troubles("importScripts('a', new URL('b', base))"))
+        self.assertTrue(d.code_troubles("importScripts('a', 'https://other.example/b')"))
         for call in ("(fetch)", "(0, fetch)", "((window.fetch))"):
             self.assertTrue(d.code_troubles(f"{call}('https://other.example/')"), call)
 

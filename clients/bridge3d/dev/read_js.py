@@ -332,6 +332,8 @@ def called(tokens: list[Token], get, strings: list[Said]) -> None:
                     requests.pop()
         elif token.text == "," and within.call and within.call.first and within.call.opened == len(open_) - 1:
             call = within.call
+            if call.token.text == "importScripts":       # every argument names a script
+                continue
             call.first = False
             if imports[-1:] == [call]:
                 imports.pop()
