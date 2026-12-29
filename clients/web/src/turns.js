@@ -250,10 +250,10 @@ export async function followStream({ stream, poll, onEvent, onConnection = () =>
   let end = null;
   let failures = 0;
   let mode = null;
-  const reach = (next) => { if (next !== mode) { mode = next; onConnection(next); } };
+  const reach = (next) => { if (!signal?.aborted && next !== mode) { mode = next; onConnection(next); } };
 
   const handle = (ev) => {
-    if (end) return;
+    if (end || signal?.aborted) return;
     if (ev.id !== null && lastId !== null && ev.id <= lastId) return;
     if (ev.id !== null) lastId = ev.id;
     if (!known.has(ev.type)) return;
@@ -264,10 +264,18 @@ export async function followStream({ stream, poll, onEvent, onConnection = () =>
   const useless = (err) => err instanceof ApiError && !err.network && ([406, 429, 503].includes(err.status) || err.code === 'view_unchecked');
   const checkAbort = () => { if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError'); };
 
+  function deliver(snapshot) {
+    for (const ev of [].concat(snapshot ?? [])) {
+      checkAbort();
+      onEvent(ev);
+      if (ev.terminal) end = ev;
+    }
+  }
+
   /** Ask once how things stand; whether they are over. A failure to answer says nothing. */
   async function look() {
     try {
-      for (const ev of [].concat(await poll({ signal }) ?? [])) { onEvent(ev); if (ev.terminal) end = ev; }
+      deliver(await poll({ signal }));
     } catch (err) {
       checkAbort();
       if (isAbort(err) || fatal(err) || !(err instanceof ApiError)) throw err;
@@ -284,6 +292,7 @@ export async function followStream({ stream, poll, onEvent, onConnection = () =>
     let ended = false;
     try {
       await stream({ lastEventId: lastId, signal, onEvent: (raw) => handle(typedEvent(raw)), onOpen: () => { if (again) reach('stream'); } });
+      checkAbort();
       ended = true;
     } catch (err) {
       checkAbort();
@@ -315,10 +324,7 @@ export async function followStream({ stream, poll, onEvent, onConnection = () =>
         reach('reconnecting');
         wait = backoffDelay(failed, err?.retryAfter ?? null, { base: pollIntervalMs * 2, cap: 30000 });
       }
-      for (const ev of [].concat(snapshot ?? [])) {
-        onEvent(ev);
-        if (ev.terminal) end = ev;
-      }
+      deliver(snapshot);
       if (end) break;
       if (failed === 0) reach('polling');           // (of a turn that is over nothing more is said than its end)
       await sleep(wait);

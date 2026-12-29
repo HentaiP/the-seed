@@ -151,3 +151,16 @@ test('a partial line and the data of one event are bounded; an overflowing retry
     assert.throws(() => { for (let i = 0; i < 65; i++) parser.feed(text); }, RangeError);
   }
 });
+
+test('abort after enqueue or during dispatch stops even the rest of that chunk', async () => {
+  for (const early of [false, true]) {
+    const abort = new AbortController(), seen = [];
+    let input;
+    const body = new ReadableStream({ start(c) { input = c; } });
+    const reading = readSse({ body }, { signal: abort.signal, onEvent(ev) { seen.push(ev.data); abort.abort(); } });
+    input.enqueue(new TextEncoder().encode('data: first\n\ndata: second\n\n'));
+    if (early) abort.abort();
+    await assert.rejects(reading, { name: 'AbortError' });
+    assert.deepEqual(seen, early ? [] : ['first']);
+  }
+});

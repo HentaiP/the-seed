@@ -129,11 +129,14 @@ export async function readSse(response, { onEvent, onComment, signal } = {}) {
   try {
     for (;;) {
       const { value, done } = await reader.read();
-      if (done) break;
-      for (const ev of parser.feed(decoder.decode(value, { stream: true }))) onEvent?.(ev);
-      if (signal?.aborted) break;
+      signal?.throwIfAborted();
+      const text = done ? decoder.decode() : decoder.decode(value, { stream: true });
+      for (const ev of parser.feed(text)) {
+        signal?.throwIfAborted();
+        onEvent?.(ev);
+      }
+      if (done || signal?.aborted) break;
     }
-    for (const ev of parser.feed(decoder.decode())) onEvent?.(ev);
     parser.end();
   } catch (err) {
     abort();

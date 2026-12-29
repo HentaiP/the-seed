@@ -538,3 +538,17 @@ test('an expired explicit refusal gets a new id only on a manual send', async ()
     assert.deepEqual(posts, ['id-1', 'id-2']);
   }
 });
+
+test('aborted streams and polls never deliver a resolved event', async () => {
+  for (const mode of ['stream', 'poll', 'fallback']) {
+    const abort = new AbortController(), seen = [];
+    const run = followStream({ signal: abort.signal, sleep: noSleep, onEvent: (e) => seen.push(e.type),
+      stream: async ({ onEvent }) => {
+        if (mode === 'fallback') throw apiErr(406, 'not_acceptable');
+        if (mode === 'stream') { abort.abort(); onEvent({ event: 'narration', data: '{}' }); }
+      },
+      poll: async () => { abort.abort(); return { type: 'snapshot', terminal: true }; } });
+    await assert.rejects(run, { name: 'AbortError' });
+    assert.deepEqual(seen, []);
+  }
+});
