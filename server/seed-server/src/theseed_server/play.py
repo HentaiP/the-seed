@@ -3071,7 +3071,7 @@ class PlayService:
                 if isinstance(failure, WorldNeedsReopen):
                     self._world_failed(failure)
                 with self.lock:
-                    work = self._begun(pid, "reset")
+                    work = self._begun(pid, "reset") or self._begun(pid, "create")
                 error = NotStarted if work is None else PlayError
                 raise error(500, "reset_incomplete", f"重置沒有完成（players：{_word_of(failure)}），什麼都還沒有改變，請處理後再執行"
                                 "一次 reset。" if work is None else f"重置沒有完成（{work.get('step')}：{_word_of(failure)}）。伺服器會自己"

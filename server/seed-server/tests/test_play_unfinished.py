@@ -492,6 +492,20 @@ class CreationStepTests(StepCase):
         self.assertEqual((status, body["error"]["code"]), (503, "server_busy"))
         self.assertEqual(self.create(a, "阿石")[0], 201)
 
+    def test_reset_of_an_unfinished_creation_has_already_begun(self):
+        self.start()
+        pid = self.login("1001").player_id
+        with self.service.lock:
+            self.service._begin_work(pid, "create")
+        self.service.world.add_player(pid, "阿石", "zone-a")
+        with mock.patch.object(self.service, "_end_work", side_effect=OSError("full")), self.assertRaises(PlayError) as caught:
+            self.service.reset_character(pid)
+        self.assertNotIn(pid, self.service.world.players)
+        self.assertNotIsInstance(caught.exception, play_module.NotStarted)
+        self.assertEqual(caught.exception.code, "reset_incomplete")
+        self.service.reset_character(pid)
+        self.assertIsNone(self.service._begun(pid, "create"))
+
     def test_a_disk_that_stays_full_is_made_good_by_the_periodic_work(self):
         self.start()
         a, b = self.login("1001"), self.login("1002")
