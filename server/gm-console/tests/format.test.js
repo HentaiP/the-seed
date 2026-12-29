@@ -232,3 +232,19 @@ test('a dismissed content request cannot show old text after collapse', async ()
   await old;
   assert.deepEqual(box.items, []);
 });
+
+test('a player page never labels a new character’s turns as the previous character’s', async () => {
+  const pages = readFileSync(new URL('pages.js', src), 'utf8');
+  const source = pages.slice(pages.indexOf('function contentCard'), pages.indexOf('function typedName'));
+  let ask;
+  const make = new Function('h', 'card', 'hint', 'button', 'askReason', 'post', 'show', 'get', 'clock', 'bdi', 'TURN',
+    source + ';return contentCard;');
+  const card = make((tag, props, ...children) => ({ children }), (...args) => args, x => x, (label, click) => click,
+    opts => { ask = opts; }, async () => ({ state: 'ok', turns: [{ action: 'new text' }] }),
+    (box, ...items) => { box.items = items; }, async () => ({ state: 'ok', player: { character: 'new' } }),
+    String, String, {})({ id: 'a', character: 'old' });
+  card[2]();
+  await ask.send('reason', () => true);
+  assert.doesNotMatch(JSON.stringify(card.at(-1)), /new text/);
+  assert.match(JSON.stringify(card.at(-1)), /重新整理/);
+});

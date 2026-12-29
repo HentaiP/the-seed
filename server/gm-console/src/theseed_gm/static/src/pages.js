@@ -154,6 +154,14 @@ function contentCard(p) {
       send: async (reason, alive) => {
         const got = await post(`/api/players/${p.id}/content`, { reason });
         if (!alive()) return;
+        if (got.turns?.length) {
+          const current = await get(`/api/players/${p.id}`);
+          if (!alive()) return;
+          if (current.state !== 'ok' || current.player.character !== p.character) {
+            show(box, hint('無法確認是同一個角色，請重新整理玩家頁。'));
+            return;
+          }
+        }
         show(box, got.state !== 'ok' ? cannotRead('回合紀錄', got.state)
           : got.turns.length === 0 ? hint('沒有回合紀錄。')
             : got.turns.map((t) => h('article', { class: 'turn' },
