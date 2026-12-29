@@ -324,6 +324,16 @@ class WhatTheModelsSeeTests(unittest.TestCase):
         self.assertEqual(model_a.calls, model_b.calls)
         self.assertFalse(with_store.remembers())
 
+    def test_turning_memory_off_keeps_the_planners_own_history(self):
+        from theseed.session.engine import MEMORY_RULE
+        s, _ = session([plan("點頭", ["艾德溫"]), scene("艾德溫提起深藏的金鑰。", ["艾德溫"])],
+                       memory=InMemoryStore(policy=TierPolicy({WARDEN: "COMPANION"})))
+        s.world.personas = {}
+        self.assertTrue(s.act("我點頭。").committed)
+        s.memory = None
+        self.assertNotIn("金鑰", str(s.planner_messages("我轉身。")))
+        self.assertIn(MEMORY_RULE, s.writer_messages("我轉身。", [])[0]["content"])
+
     def test_a_zone_without_personas_keeps_the_planner_away_from_memory_too(self):
         store = InMemoryStore(policy=TierPolicy({WARDEN: "COMPANION"}))
         script = [plan("艾德溫補燈芯", ["艾德溫"]), scene("艾德溫在塔下補燈芯。", ["艾德溫"], [("艾德溫", "燈芯還在，油沒了。")]),

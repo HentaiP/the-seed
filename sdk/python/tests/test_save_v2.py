@@ -1709,6 +1709,24 @@ class ElapsedMinutesTests(TwoZoneCase):
     def elapsed(self) -> int:
         return json.loads((self.base / "save" / "index.json").read_text(encoding="utf-8"))["elapsed_minutes"]
 
+    def test_direct_resume_preserves_elapsed_time(self):
+        root = self.open_save()
+        self.play_relic(root)
+        zone, lock = self.load("zone-b")
+        s = self.session(zone, self.LOOK)
+        game = SaveGame(root)
+        game.resume(s, lock)
+        with mock.patch.object(s, "rewind_memory", return_value=[]) as rewind:
+            s.resume(s.world.snapshot(), s.turn)
+        self.assertEqual(s.elapsed_minutes, 10)
+        rewind.assert_called_once_with(1, now_minute=10, zone_minutes={"zone-a": 10, "zone-b": 0})
+        with self.assertRaises(ValueError):
+            s.resume(s.world.snapshot(), s.turn, elapsed_minutes=0)
+        self.assertTrue(s.act("四處看看。").committed)
+        s.resume(s.world.snapshot(), s.turn)
+        game.write(s, lock)
+        self.assertEqual(self.elapsed(), 20)
+
     def test_a_new_save_starts_at_the_world_clock_and_adds_each_turn(self):
         root = self.open_save()
         zone_a, lock_a = self.load("zone-a")

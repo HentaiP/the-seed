@@ -404,6 +404,7 @@ class Session:
         #: what the turn that is committing wrote (`Writing`), from its last check on
         self.writing: Writing | None = None
         self.planner_history: list[dict] = []
+        self._memory_in_history = False
         self.planner_recent = ""                  # the planner's own last plan text: what its place lookup matches
         self.last_outcome: dict | None = None     # what the engine confirmed for the last committed turn
         self.turn = 0
@@ -674,7 +675,7 @@ class Session:
                                  memory_block=memory_block, quests=quests_told(self.world, flags))
         if self.world.personas:
             msgs[0] = {"role": "system", "content": msgs[0]["content"] + "\n" + PERSONA_RULE}
-        if self.remembers():
+        if self.remembers() or self._memory_in_history or (self.planner_history and not self.world.personas):
             msgs[0] = {"role": "system", "content": msgs[0]["content"] + "\n" + MEMORY_RULE
                        + ("" if self.audience is None else "\n" + SHARED_MEMORY_RULE)}
         return msgs
@@ -689,7 +690,7 @@ class Session:
         (`unwritten_places`), so that both requests say the same; what is said is the player's words alone."""
         head = [{"role": "system", "content": PLANNER_PROMPT + "\n世界規則：" + self.magic_rule()}]
         quests = quests_planned(self.world)[0]
-        if not self.world.personas and not self.remembers():
+        if not self.world.personas and not self.remembers() and not self.planner_history:
             return head + self.messages_for(player_input, quests=quests)[1:]
         history, last = self._planner_sent()
         hist = [_as_sent(m) for m in history]
@@ -1174,7 +1175,7 @@ class Session:
         the memory when it is not `turn`: a save of several zones counts the turns it committed in all of them
         (`SaveGame`), so the memory is brought back to that count, never to this zone's own turn (which would discard
         what the other zones committed), and this session's turns are recorded after it (`memory_turn_base`).
-        `elapsed_minutes` and `zone_minutes` (the minute of each zone's snapshot; this zone's without them) are the
+        `elapsed_minutes` and `zone_minutes` (the minute of each zone's snapshot; inferred from the last save when held) are the
         save's clocks, which the memory is brought back at. The notes of the memory (none when nothing went).
 
         This sets what the session holds, and gives it no save: SaveGame.resume does both. SessionHalted when it may not change as
@@ -1200,6 +1201,21 @@ class Session:
         if elapsed_minutes is not None and (isinstance(elapsed_minutes, bool) or not isinstance(elapsed_minutes, int)
                                             or not 0 <= elapsed_minutes <= MAX_NUMBER):
             raise ValueError(f"elapsed_minutes must be an integer from 0 to {MAX_NUMBER}")
+        if lease is not None and lease.clocks:
+            saved = lease.clocks["now_minute"]
+            minutes = lease.clocks["zone_minutes"]
+            zid = self.world.zone_identity()[1]
+            local = minutes.get(zid, self._saved_minute)
+            minute = snapshot.get("minute") if isinstance(snapshot, dict) else None
+            if isinstance(minute, int) and not isinstance(minute, bool) and local is not None:
+                if minute < local:
+                    raise ValueError(NOT_BACK)
+                if elapsed_minutes is None:
+                    elapsed_minutes = min(MAX_NUMBER, saved + minute - local)
+                if zone_minutes is None:
+                    zone_minutes = {**minutes, **({zid: minute} if zid else {})}
+            if elapsed_minutes is None or elapsed_minutes < saved:
+                raise ValueError(NOT_BACK)
         if self.shown_only:                       # (it is only set, and writes nothing)
             return self._set(snapshot, turn, consolidated_day, shared_flags, memory_turn, elapsed_minutes, zone_minutes)
         with self.changing():                     # SessionHalted without a save it needs: SaveGame gives it one first
@@ -1229,6 +1245,7 @@ class Session:
             self.memory_turn_base = memory_turn - turn
             self.elapsed_minutes = self.world.minute if elapsed_minutes is None else elapsed_minutes
             self.history, self.planner_history, self.planner_recent = [], [], ""
+            self._memory_in_history = False
             self.last_outcome = self.last_plan = None
             self.withheld = self.withheld_plans = frozenset()
             self.withheld_last = False
@@ -1504,7 +1521,7 @@ class Session:
         if final_rej:
             return self._discard(notes + ["（最終檢查拒絕：" + ", ".join(self._refused(final_rej)) + "）"], REASON_COMMIT, retries=retries)
         body, passages = body_passages(obj)
-        planned = (plan is not None or told_by_engine and self.plan) and bool(self.world.personas or self.remembers())
+        planned = (plan is not None or told_by_engine and self.plan) and bool(self.world.personas or self.remembers() or self.planner_history)
         self.writing = Writing(text, passages, len(body), tuple(obj.get("choices") or ()), told_by_engine, 2 * planned)
         accepted, rejected = self.world.commit_flags(final_ok, cast=cast)
         if rejected:  # the commit itself is the final decision
@@ -1520,6 +1537,7 @@ class Session:
         self.history += [{"role": "user", "content": player_input},
                          {"role": "assistant", "content": text, BODY_CHARS: len(body), **({THERE: there} if there else {})}]
         if planned:
+            self._memory_in_history |= self.remembers()
             self._record_planner(player_input, plan, accepted, cast)
         self.turn += 1
         if self.memory is not None:
