@@ -1035,14 +1035,31 @@ def watch(manifest: Path, scenes: Path, state: Path, *, beside: str | None = Non
             found[name] = beside
     if not found:
         raise Refused(f"no scene of the list is version {version}" if beside is None else f"--beside is the address of version {version}, …/{version}/, beside a scene of the list: {beside}")
+    copies = {}
+    for name, base in found.items():
+        copies.setdefault(base, []).append(name)
+    result, messages = 0, []
+    for base, names in copies.items():
+        single = len(copies) == 1
+        record = state if single else state.with_name(state.name + "." + hashlib.sha256(base.encode()).hexdigest()[:16])
+        code, lines = watch_copy(base, names, said_all["files"], scenes, record, everything, pause, now)
+        if code and result != 1:
+            result = code
+        if not single:
+            messages.append(base)
+        messages.extend(lines)
+    return result, messages
+
+
+def watch_copy(base, names, listed, scenes, state, everything, pause, now):
+    """One address has its own count of missed checks, even when the files are identical elsewhere."""
     try:
         last, _, unread = state.read_text().strip().partition(" ")
         last, unread = float(last), int(unread or 0)
     except (OSError, ValueError):
         last = unread = 0
     whole = everything or not 0 <= now() - last < DAY
-    files = {safe(path): said for path, said in said_all["files"].items() if whole or path.endswith(RUNS)}
-    base = next(iter(found.values()))
+    files = {safe(path): said for path, said in listed.items() if whole or path.endswith(RUNS)}
 
     def round_of(paths):
         wrong, silent, until = {}, {}, time.monotonic() + ALL_SECONDS
@@ -1072,9 +1089,9 @@ def watch(manifest: Path, scenes: Path, state: Path, *, beside: str | None = Non
     elif not wrong:
         if whole or unread:
             state.write_text(str(now() if whole else last))
-        return 0, [f"as listed: {len(files)} of {len(said_all['files'])} files"]
+        return 0, [f"as listed: {len(files)} of {len(listed)} files"]
     try:
-        closed = [name for name in found if close_scene(scenes, name)]
+        closed = [name for name in names if close_scene(scenes, name)]
     except (OSError, Refused) as failure:
         return 1, [*said, f"NOT CLOSED, do it by hand: {failure}"]
     return 1, [*said, f"closed: {', '.join(closed) or '(it was already)'}"]

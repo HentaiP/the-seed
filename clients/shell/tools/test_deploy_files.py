@@ -1122,6 +1122,20 @@ print("done")
             with self.assertRaisesRegex(d.Refused, why):
                 d.checked_assets(wrong)
 
+    def test_watch_checks_each_copy_and_closes_only_the_wrong_one(self):
+        made, manifest, scenes, how = self.watched()
+        other = self.serve(made.parent, lambda path: {})       # no CORS
+        data = json.loads(scenes.read_bytes())
+        data["scenes"]["b"]["url"] = f"{other}/{made.name}/docs/one/index.html"
+        scenes.write_text(json.dumps(data), encoding="utf-8")
+        code, said, _ = self.watch(manifest, scenes)
+        self.assertEqual(code, 1, said)
+        self.assertIn(other, said)
+        self.assertIn("closed: b", said)
+        after = json.loads(scenes.read_bytes())["scenes"]
+        self.assertNotIn("closed", after["a"])
+        self.assertTrue(after["b"]["closed"])
+
     def watched(self):
         """A packed scene given out, the list that shows it, and how it is answered."""
         made, manifest = self.pack()
