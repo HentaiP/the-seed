@@ -502,10 +502,16 @@ class World:
     # travel between zones (/play v1 additions §1, §2) ------------------------------------------------------------
     def destinations(self, player: dict) -> list[dict]:
         """Zones visited, and the next open zone after the furthest one visited (world-pack order); not the current."""
-        furthest = max((ZONE_ORDER.index(z) for z in player["visited"] if z not in self.open_zones), default=0)
-        following = next((z for z in ZONE_ORDER[furthest + 1:] if ZONES[z]["open"]), None)
-        return [{"zone_id": z, "name": ZONES[z]["name"], "visited": z in player["visited"], **({"direct": True} if z in self.open_zones and z != following else {})}
-                for z in ZONE_ORDER if (z in player["visited"] or z == following or z in self.open_zones) and z != player["zone"]]
+        own = set(player["visited"]) - player["direct"]
+        furthest = max(map(ZONE_ORDER.index, own), default=-1)
+        available = {z for z in (*player["visited"], *self.open_zones) if ZONES[z]["open"]}
+        own.update(available.intersection(ZONE_ORDER[:furthest + 1]))
+        later = ZONE_ORDER[furthest + 1:]
+        following = next((z for z in later if ZONES[z]["open"]), None)
+        if following and (following == later[0] or following not in self.open_zones and following not in player["direct"]):
+            own.add(following)
+        return [{"zone_id": z, "name": ZONES[z]["name"], "visited": z in player["visited"], **({} if z in own else {"direct": True})}
+                for z in ZONE_ORDER if (z in own or z in available) and z != player["zone"]]
 
     def opening_of(self, player: dict) -> dict | None:
         """Shown from entering a zone (the first one, or by the gate) until its first committed turn."""
@@ -787,7 +793,7 @@ class Handler(BaseHTTPRequestHandler):
                 pid = f"p_{secrets.token_hex(6)}"
                 w.by_discord[discord_id] = pid
                 w.players[pid] = {"id": pid, "display_name": display, "character": None, "made": None, "met": {}, "zone": START_ZONE,
-                                  "visited": [START_ZONE], "opening": None,
+                                  "visited": [START_ZONE], "direct": set(), "opening": None,
                                   "quests": [], "flags": [], "state_version": 0, "active_turn": None,
                                   "turn_ids": {}, "seq": 0, "rate": deque(), "consent": None}
             w.sessions[hashlib.sha256(token.encode()).hexdigest()] = {"player_id": pid, "csrf": secrets.token_urlsafe(24)}
@@ -1063,9 +1069,14 @@ class Handler(BaseHTTPRequestHandler):
             if w.reopening:
                 self.fail(503, "server_busy", WORLD_REOPENING, retry_after=5)
                 return
-            if zone_id not in {d["zone_id"] for d in w.destinations(player)}:
+            dest = next((d for d in w.destinations(player) if d["zone_id"] == zone_id), None)
+            if not dest:
                 self.fail(422, "invalid_destination", "不能前往那裡。")
                 return
+            if dest.get("direct"):
+                player["direct"].add(zone_id)
+            else:
+                player["direct"].discard(zone_id)
             w.enter(player, zone_id)
             player["state_version"] += 1
             w.version += 1

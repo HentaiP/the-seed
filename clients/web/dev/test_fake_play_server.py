@@ -363,6 +363,20 @@ class FakePlayServerTest(unittest.TestCase):
         self.assertEqual(again["state"]["flags"], [{"id": "asked_around", "zone": "zone-001"},
                                                    {"id": "asked_around", "zone": "zone-002"}])
 
+    def test_a_first_step_that_is_open_to_all_counts_as_a_step(self):
+        self.server.world.open_zones = {"zone-002"}
+        c = self.player()
+        travel = c.call("POST", "/play/v1/travel", {"zone_id": "zone-002"})[1]["me"]["travel"]
+        self.assertIn("zone-004", [d["zone_id"] for d in travel["destinations"]])
+
+    def test_a_shortcut_does_not_advance_the_route(self):
+        self.server.world.open_zones = {"zone-004"}
+        c = self.player()
+        travel = c.call("POST", "/play/v1/travel", {"zone_id": "zone-004"})[1]["me"]["travel"]
+        self.assertIn("zone-002", [d["zone_id"] for d in travel["destinations"]])
+        travel = c.call("POST", "/play/v1/travel", {"zone_id": "zone-002"})[1]["me"]["travel"]
+        self.assertTrue(next(d for d in travel["destinations"] if d["zone_id"] == "zone-004").get("direct"))
+
     def test_travel_gate(self):
         c = self.player()
         travel = c.call("GET", "/play/v1/me")[1]["me"]["travel"]
