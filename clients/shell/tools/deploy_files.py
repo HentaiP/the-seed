@@ -354,7 +354,7 @@ def code_reasons(code: str):
     for pattern, why in CODE:
         yield from ((m.start(), why) for m in pattern.finditer(clean))
     for said in strings:
-        asks = said.how not in ("", "URL(")                      # (a URL may be made for a link)
+        asks = said.requested or said.how not in ("", "URL(")                      # (a URL may be made for a link)
         if is_external(said.value + "x" * (asks or not said.whole)):       # (more may be put behind it)
             if asks:
                 yield said.at, f"a {'module' if said.how in MODULE else 'file'} of another site"
@@ -496,7 +496,9 @@ def code_asks(code: str, path: str, files: set[str], deepest: str):
         elif path.startswith(THREE + "/") or OWN.match(clean_url(said.value)) or is_external(said.value):
             continue                                             # (not ours to judge; not a path)
         elif said.how == "URL(":
-            if said.here or re.match(r"[/\\]", clean_url(said.value)):
+            if said.requested and not said.here:
+                yield Asked(said.at, "asks for", said.value, [path, *pages])
+            elif said.here or re.match(r"[/\\]", clean_url(said.value)):
                 yield Asked(said.at, "makes a URL of", said.value, [path])
             else:
                 yield from maybe(said.at, said.value, deepest, said.whole, [path, *pages])

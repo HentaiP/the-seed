@@ -60,6 +60,21 @@ class DeployFiles(unittest.TestCase):
         manifest = Path(said.splitlines()[-1])
         return self.dir / out / manifest.name.removesuffix(".manifest.json"), manifest
 
+    def test_url_in_a_request_keeps_the_request_context(self):
+        url = 'new URL("https://example.org/x")'
+        for call in ("fetch", "new Request", "navigator.sendBeacon", "importScripts", "fetch?."):
+            with self.subTest(call):
+                self.assertTrue(d.code_troubles(f"{call}({url})"))
+        self.assertTrue(d.code_troubles(f"fetch(new Request({url}))"))
+        self.assertTrue(d.code_troubles("fetch(`${" + url + "}`)"))
+        self.assertEqual(d.code_troubles(f"const link = {url}; fetch(path, {url})"), [])
+        path = "docs/one/main.js"
+        files = {path, "index.html"}
+        for base in ("location.href", "String(import.meta.url)"):
+            with self.subTest(base):
+                self.assertTrue(d.strangers(path, f'fetch(new URL("../data.json", {base}))'.encode(), files, set()))
+        self.assertEqual(d.strangers(path, b'fetch(new URL("../data.json", import.meta.url))', files, set()), [])
+
     def test_a_scene_is_its_listed_files_ready_for_a_static_host(self):
         made, manifest = self.pack()
         listed = json.loads(manifest.read_text(encoding="utf-8"))["files"]

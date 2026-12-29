@@ -70,6 +70,7 @@ class Said(NamedTuple):
     alone: bool = True                           # it is all of that: 'a' + b is another name
     begin: int = 0                               # of the `import` or the call, and where that ends when nothing else is in it (else 0)
     close: int = 0
+    requested: bool = False                      # of a new URL(…): inside the first argument of a network request
     here: bool = False                           # of a new URL(…): it is relative to import.meta.url
 
 
@@ -271,6 +272,7 @@ def called(tokens: list[Token], get, strings: list[Said]) -> None:
     """`import('…')`, `fetch('…', …)`, `fetch?.(('…'))`, `new URL(a ? '…' : '…', import.meta.url)`: the strings that may be the first argument. Of an
     import() it is every string anywhere in it: a name that is put together or chosen there is one nobody can follow."""
     open_: list[Bracket] = []
+    requests: list[Call] = []
     imports: list[Call] = []                     # the import() calls whose first argument this is in, however deep
     ends = closed_by(tokens)
     nonempty = -1                               # last token that rules out a prefix made of empty strings
@@ -293,7 +295,7 @@ def called(tokens: list[Token], get, strings: list[Said]) -> None:
                     raise Unread(token.at, f"{here.unsure} in the first argument of {here.call.token.text}(): nobody can say what becomes of the string; write the address itself there")
                 elif here.call:
                     here.call.said.append(token.said)
-                    strings[token.said] = strings[token.said]._replace(how=f"{here.call.token.text}(", begin=here.call.token.at)
+                    strings[token.said] = strings[token.said]._replace(how=f"{here.call.token.text}(", begin=here.call.token.at, requested=here.call.token.text == "URL" and bool(requests))
             if token.text.endswith("${") and token.text[0] in "`}":
                 open_.append(Bracket(behind=True) if strings[token.said].value else here._replace(template=i))
             if strings[token.said].value:
@@ -310,6 +312,8 @@ def called(tokens: list[Token], get, strings: list[Said]) -> None:
                 open_.append(Bracket(Call(of, len(open_))))
                 if of.text == "import":
                     imports.append(open_[-1].call)
+                elif of.text != "URL":
+                    requests.append(open_[-1].call)
                 continue
             is_, picked = operator(tokens, i), within.picked or get(ends[i] + 1).text in ("[", ".", "?.")
             if not is_ or is_ == "?." or token.text == "{" and not picked:       # (a call, a member, a block; an object is no address, but one of its values may be)
@@ -318,13 +322,18 @@ def called(tokens: list[Token], get, strings: list[Said]) -> None:
                 open_.append(put(within, is_)._replace(values=token.text == "{", picked=picked))
         elif token.text in ")]}":
             call = open_.pop().call
-            if call and call.opened == len(open_) and imports[-1:] == [call]:
-                imports.pop()
+            if call and call.opened == len(open_):
+                if imports[-1:] == [call]:
+                    imports.pop()
+                elif requests[-1:] == [call]:
+                    requests.pop()
         elif token.text == "," and within.call and within.call.first and within.call.opened == len(open_) - 1:
             call = within.call
             call.first = False
             if imports[-1:] == [call]:
                 imports.pop()
+            elif requests[-1:] == [call]:
+                requests.pop()
             j = i + 1
             while get(j).text == "(":
                 j += 1
