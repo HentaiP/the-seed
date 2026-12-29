@@ -525,6 +525,12 @@ class MagicSpellingTests(unittest.TestCase):
         self.assertFalse(Q._placeholder("風" + "!" * 20000 + "雨"))
         self.assertTrue(Q._placeholder("!" * 20000 + "choice" + "!" * 20000))
 
+    def test_latin_letters_in_a_word(self):
+        for text in ("émagic", "magicé", "e\u0301magic", "fireballñ", "ßspell"):
+            self.assertFalse(magic_violations(text), text)
+        for text in ("™magic", "施放magic", "magic²"):
+            self.assertTrue(magic_violations(text), text)
+
     def test_simplified_denials_and_attempts(self):
         for phrase in ("没有法术", "没有任何法術", "没念出咒语", "无魔法", "不会施法", "不能使用治疗术", "无法发动法术",
                        "并非魔法", "没有召唤火球", "没有半点魔法", "没有一丝魔法",

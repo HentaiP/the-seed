@@ -265,7 +265,7 @@ def _folded(text: str) -> tuple[str, list[int]]:
     for ch in visible_form(text):
         plain = "".join(c for c in unicodedata.normalize("NFKC", ch) if unicodedata.category(c) not in ("Mn", "Me"))
         out.append(plain)
-        kinds += [0 if ch.isascii() and ch.isalnum() or not any(map(str.isalnum, plain)) else min(len(plain), 2)] * len(plain)
+        kinds += [0 if ch == plain or not any(map(str.isalnum, plain)) else min(len(plain), 2)] * len(plain)
     return "".join(out), kinds
 
 
@@ -273,8 +273,11 @@ def _whole_word(text: str, kinds: list[int], start: int, end: int) -> bool:
     """Whether the English word at `text[start:end]` is one: it ends where its own characters do. A Han character beside it
     is none of them, and neither is a symbol (`magic™`, `magicⓡ`), unless the word goes on in the same symbols."""
     def goes_on(inside: int, beside: int) -> bool:
-        return 0 <= beside < len(text) and (text[beside].isascii() and text[beside].isalnum() or text[beside] == "_") \
-            and (kinds[beside] == 0 or kinds[beside] == kinds[inside] == 1)
+        if not 0 <= beside < len(text):
+            return False
+        ch = text[beside]
+        letter = ch.isascii() and ch.isalnum() or ch == "_" or unicodedata.name(ch, "").startswith("LATIN ")
+        return letter and (kinds[beside] == 0 or kinds[beside] == kinds[inside] == 1)
     return not goes_on(start, start - 1) and not goes_on(end - 1, end)
 
 
