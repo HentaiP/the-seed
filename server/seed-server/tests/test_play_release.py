@@ -571,6 +571,31 @@ class WhoseRecordTests(ReleaseCase):
             self.assertTrue(self.service._is_noted("last"))
             self.assertEqual(len(self.service._erasures_since(0)), 2)
 
+    def test_previously_quarantined_support(self):
+        a, b, place = self.with_a_conversation()
+        old = self.play_file(f"support/{a.player_id}.json")
+        del old["player_id"]
+        self.clock[0] += 86400
+        name = f"quarantine/{b.player_id}.json.{int(self.clock[0])}.12345678.support.bad"
+        (self.data / "play" / "quarantine").mkdir(exist_ok=True)
+        self.write_play_file(name, old)
+        self.start()
+        self.clock[0] += self.service.cfg.support_retention_days * 86400 - 1
+        self.service.sweep_retention()
+        self.assertFalse(self.service.messages[a.player_id]["messages"])
+        self.restart()
+        self.assertEqual(self.service.delete_actions(a.player_id)["set_aside"], 1)
+        self.assertFalse((self.data / "play" / name).exists())
+
+    def test_damaged_text_in_a_legacy_copy(self):
+        a, b, place = self.with_a_conversation()
+        old = self.play_file(f"support/{a.player_id}.json")
+        del old["player_id"]
+        old["extra"] = "\ud800"
+        (place / f"{b.player_id}.json").write_text(json.dumps(old), "utf-8")
+        self.start()
+        self.assertEqual(self.service.delete_actions(a.player_id)["set_aside"], 1)
+
     def test_delete_after_the_original_message_expired_also_takes_a_legacy_copy(self):
         a, b, place = self.with_a_conversation()
         old = self.play_file(f"support/{a.player_id}.json")

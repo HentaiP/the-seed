@@ -915,7 +915,8 @@ class PlayService:
             def verify(world):
                 judged.append(self._judge_turns(world, unfinished))
                 self._hand_over_gates(world, judged[0]["recover"] + judged[0]["correct"])
-                self._set_unreadable_aside(world)       # last of all that may refuse, first of all that is written
+                self._set_unreadable_aside(world)
+                self._identify_copies(messages)
             self.world = self._open_world(pack_lock, verify=verify)
             self._begin(judged[0], messages, state, announcements, background)
         except BaseException:
@@ -1635,9 +1636,6 @@ class PlayService:
                 held = False
             code = "unchecked" if held else "set_aside"
             try:
-                if rel in self.copy_owners:
-                    data = self.files.read_there(rel, limit=PLAYER_FILE_BYTES)
-                    self.files.write(rel, {**data, "player_id": self.copy_owners[rel]})
                 patiently(lambda rel=rel: self.files.set_aside(rel, self.now()))
             except OSError as failure:
                 raise StoreError(f"a player's {kind} record is damaged and could not be moved to <data>/{PLAY_DIR}/"
@@ -1843,16 +1841,29 @@ class PlayService:
             if pid in places and f"support/{pid}.json" not in noted:
                 self.unreadable.append((f"support/{pid}.json", places[pid]))
                 read[pid] = {"seq": 0, "messages": []}
-        # A legacy copy may outlive the message identifying its owner.
-        self.copy_owners = {}
-        if self.conflicts:
-            owners = {mid: pid for pid, box in read.items() for mid in _message_ids(box)}
-            for pid in self.conflicts:
-                data = held.get(pid, {})
-                known = {owners[mid] for mid in _message_ids(data) if mid in owners}
-                if data.get("player_id") is None and len(known) == 1:
-                    self.copy_owners[f"support/{pid}.json"] = known.pop()
         return read
+
+    def _identify_copies(self, messages: dict[str, dict]) -> None:
+        """Before a conversation is trimmed, mark its legacy copies, including those set aside by earlier starts."""
+        owners = {mid: pid for pid, box in messages.items() for mid in _message_ids(box)}
+        if not owners or self.files.there(QUARANTINE) is None:
+            return
+        for entry in PackRoot.listdir(self.files.root, QUARANTINE, limit=65536):
+            found = SET_ASIDE_RE.match(entry.name) if entry.kind == "file" else None
+            if not found or found["kind"] == "turns":
+                continue
+            rel = f"{QUARANTINE}/{entry.name}"
+            try:
+                data = self.files.read_there(rel, limit=PLAYER_FILE_BYTES)
+            except StoreError:
+                continue
+            if data.get("player_id") is None:
+                known = {owners[mid] for mid in _message_ids(data) if mid in owners}
+                if len(known) == 1:
+                    data["player_id"] = known.pop()
+                    # Damaged text can contain an unpaired surrogate: keep it escaped.
+                    text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+                    self.files.write_bytes(rel, (text + "\n").encode("utf-8", "backslashreplace"))
 
     def _conflicts_begun(self) -> set[str]:
         held = self.files.read(CONFLICTS, {"support": []}).get("support")        # (StoreError for one that cannot be read)
