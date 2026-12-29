@@ -347,7 +347,10 @@ def _lines_of(tokens: list[Token], i: int) -> list[Token]:
     """The first paragraph of the list item that token `i` opens, and the second if it follows at once: their text."""
     if i + 2 >= len(tokens) or tokens[i + 2].type != "inline":
         return []
-    more = tokens[i + 4:i + 6]
+    at = i + 4
+    while at < len(tokens) and tokens[at].type == "html_block" and not _uncommented(tokens[at].content).strip():
+        at += 1
+    more = tokens[at:at + 2]
     return [tokens[i + 2], *(more[1:] if len(more) == 2 and more[0].type == "paragraph_open" else ())]
 
 

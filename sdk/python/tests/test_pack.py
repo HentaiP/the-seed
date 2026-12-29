@@ -33,6 +33,12 @@ ZONE = "zones/zone-001"
 
 
 class PackTreeCase(unittest.TestCase):
+    def test_a_comment_before_a_hidden_marker_hides_the_whole_item(self):
+        from theseed.pack.places import extract_places, hidden_places
+        body = "## 地圖\n\n- **舊場**\n\n  <!-- 待編輯 -->\n\n  隱藏：第二章才開放\n  - **密室**：暗號山海。\n- **碼頭**：公開"
+        self.assertEqual(list(extract_places(body)), ["碼頭"])
+        self.assertEqual(hidden_places(body), ["舊場", "密室"])
+
     def test_the_opening_and_map_must_be_public(self):
         from theseed.pack.places import extract_places, notes_on_places, opening
         for tag in ("textarea", "details"):
