@@ -3027,7 +3027,8 @@ class PlayService:
                     self._world_failed(failure)
                 with self.lock:
                     work = self._begun(pid, "reset")
-                raise PlayError(500, "reset_incomplete", f"重置沒有完成（players：{_word_of(failure)}），什麼都還沒有改變，請處理後再執行"
+                error = NotStarted if work is None else PlayError
+                raise error(500, "reset_incomplete", f"重置沒有完成（players：{_word_of(failure)}），什麼都還沒有改變，請處理後再執行"
                                 "一次 reset。" if work is None else f"重置沒有完成（{work.get('step')}：{_word_of(failure)}）。伺服器會自己"
                                 "再試，也可以處理後再執行一次 reset；重新啟動伺服器也會把它做完。") from None
             finally:
@@ -5472,7 +5473,8 @@ class PlayService:
             with self.lock:
                 self._stopped(pid, "delete", step, failure)
                 goes_on = self._begun(pid, "delete") is not None
-            raise PlayError(500, "delete_incomplete", f"刪除沒有完成（{step}：{why}）" + (
+            error = PlayError if goes_on else NotStarted
+            raise error(500, "delete_incomplete", f"刪除沒有完成（{step}：{why}）" + (
                 "。伺服器會自己再試；一直沒有完成時，請處理後再執行一次 delete-actions。" if goes_on else
                 "，什麼都還沒有刪除，請處理後再執行一次 delete-actions。")) from failure
         return {"turns": gone_turns, "messages": gone_messages, "set_aside": set_aside, "memories": forgotten}

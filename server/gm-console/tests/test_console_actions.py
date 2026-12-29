@@ -223,6 +223,17 @@ class ActionTests(ConsoleCase):
         self.assertEqual(answer["code"], "turn_in_progress")
         self.assertEqual(self.me()[0], 200)
 
+    def test_a_removal_that_could_not_be_started_has_to_be_sent_again(self):
+        for action in ("delete-actions", "reset"):
+            with self.failing_write("players.json"):
+                answer = self.do(f"{self.base_path}/{action}", confirm="阿石", reason=REASON, until=("refused", "incomplete"))
+                self.assertEqual((answer["state"], answer["code"]), ("refused", "not_started"))
+
+    def test_an_unfinished_deletion_has_no_completion_date(self):
+        with unittest.mock.patch.object(self.service.world, "trim_history", side_effect=OSError("full")):
+            self.do(f"{self.base_path}/delete-actions", confirm="阿石", reason=REASON, until=("incomplete",))
+            self.assertIsNone(self.get(self.base_path)["player"]["deleted_at"])
+
     def test_a_command_done_in_part_is_not_done(self):
         with unittest.mock.patch.object(self.service, "_write_messages", side_effect=OSError("disk full")):
             answer = self.do(f"{self.base_path}/delete-actions", confirm="阿石", reason=REASON, until=("incomplete",))

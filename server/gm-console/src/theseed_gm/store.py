@@ -76,7 +76,7 @@ def _players(data: dict) -> dict:
                     "mark": character_mark(pid, rec),
                     "member": rec.get("member") is True, "created_at": number(rec.get("created_at")),
                     "character_at": number((character or {}).get("created_at")),
-                    "deleted_at": number(rec.get("actions_deleted_at")),
+                    "deleted_at": None if "delete" in (rec.get("unfinished") or {}) else number(rec.get("actions_deleted_at")),
                     "consent": (consent["collect"] is True, whole(consent["version"]), number(consent["at"]))
                     if isinstance(consent, dict) else None}
         if out[pid]["name"] is not None and not isinstance(out[pid]["name"], str):
