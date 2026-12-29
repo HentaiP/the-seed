@@ -142,6 +142,15 @@ class AccessTests(ConsoleCase):
                 rest += got
             return first, rest
 
+    def test_the_console_requires_a_whole_header_block(self):
+        head = "GET /api/status HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in self.good_headers().items())
+        for line in ("Not a header", "X: a\r\n folded", "X: a\u0001b", ("X: " + "x" * 33000 + "\r\n") * 2):
+            with self.subTest(line[:15]):
+                answer, body = self.wire(head + line + "\r\n\r\n")
+                self.assertTrue(answer.startswith(b"HTTP/1.1 403 "), answer[:60])
+                self.assertEqual(body, b"403\n")
+        self.assertTrue(self.wire(head + "X: ok\r\n\r\n")[0].startswith(b"HTTP/1.1 200 "))
+
     def test_what_is_no_request_of_a_known_version_gets_the_one_answer_with_its_headers(self):
         for line in ("GET / HTTP/2.0", "GET / HTTP/x", "GET", "PUT /", "HEAD / HTTP/2.0", "BREW / HTTP/1.1"):
             with self.subTest(line):

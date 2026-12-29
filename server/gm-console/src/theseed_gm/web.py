@@ -44,6 +44,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from theseed.core.text import fold_name, json_nesting_exceeds, name_in, safe_line
+from theseed_server.app import HeaderLineError, HeaderLines, header_problem
 from theseed_server.play_names import plain_text
 
 from . import __version__, confine, sources
@@ -472,6 +473,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
         `_body` sends it, once everything that could refuse the request let it through."""
         self.expects_continue = True
         return True
+
+    def parse_request(self) -> bool:
+        """Read the same bounded, unfolded headers as the server, with the console's one refusal."""
+        lines = HeaderLines(self.rfile)
+        self.rfile = lines
+        try:
+            if not super().parse_request():
+                return False
+            if self.request_version != "HTTP/0.9" and header_problem(self.headers) is None:
+                return True
+        except HeaderLineError:
+            pass
+        finally:
+            self.rfile = lines.stream
+        self.send_error(403)
+        return False
 
     def handle_one_request(self) -> None:
         self.command, self.expects_continue = None, False

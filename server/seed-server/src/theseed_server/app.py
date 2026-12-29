@@ -423,6 +423,22 @@ class HeaderLines:
         self.stream.close()
 
 
+def header_problem(headers) -> str | None:
+    """Why this request's header block cannot be taken whole (None when it can). Its physical lines were already
+    judged as they were read (`HeaderLines`); this asks the same of what the email-style parser made of them. The
+    parser takes a line that is no header (no colon, a space before it, a continuation first) and every line after
+    it for the body: whatever Content-Length or Origin stood there is unseen, so it is a defect, never a shorter
+    block. A name must be a token and a value one line of text: no folding, no control character."""
+    if headers.defects or headers.get_payload():
+        return "a header line is not a header"
+    for name, value in headers.items():
+        if not FIELD_NAME_RE.match(name):
+            return "a header name is not a token"
+        if not FIELD_VALUE_RE.match(value):
+            return "a header value is folded or holds a control character"
+    return None
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "seed-server"
@@ -524,24 +540,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.expects_continue = True
         return True
 
-    def header_problem(self) -> str | None:
-        """Why this request's header block cannot be taken whole (None when it can). Its physical lines were already
-        judged as they were read (`HeaderLines`); this asks the same of what the email-style parser made of them. The
-        parser takes a line that is no header (no colon, a space before it, a continuation first) and every line after
-        it for the body: whatever Content-Length or Origin stood there is unseen, so it is a defect, never a shorter
-        block. A name must be a token and a value one line of text: no folding, no control character."""
-        headers = self.headers
-        if headers.defects or headers.get_payload():
-            return "a header line is not a header"
-        for name, value in headers.items():
-            if not FIELD_NAME_RE.match(name):
-                return "a header name is not a token"
-            if not FIELD_VALUE_RE.match(value):
-                return "a header value is folded or holds a control character"
-        return None
-
     def _headers_whole(self) -> bool:
-        problem = self.header_problem()
+        problem = header_problem(self.headers)
         if problem is None:
             return True
         self.reply(400, f"400 {problem}\n".encode())         # an error: the connection is closed after it
