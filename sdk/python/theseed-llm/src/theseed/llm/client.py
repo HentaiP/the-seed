@@ -33,6 +33,7 @@ import os
 import re
 import secrets
 import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -40,6 +41,7 @@ import urllib.request
 import uuid
 
 from theseed.core.errors import DuplicateKeyError, UnusableResponse
+from theseed.core.numeric import finite_number
 from theseed.core.text import _short, decoded_nodes, json_nesting_exceeds
 
 from .contracts import Capability
@@ -72,11 +74,11 @@ def parse_extra_body(text: str) -> dict:
         raise ValueError("not valid JSON (nesting is too deep)") from None
     if not isinstance(extra, dict):
         raise ValueError("must be a JSON object")
+    check_extra_body(extra)
     try:
         check_decoded_json(extra)
     except UnusableResponse as e:
         raise ValueError(f"{e} (at most {MAX_RESPONSE_DEPTH} levels, valid Unicode text)") from None
-    check_extra_body(extra)
     return extra
 
 
@@ -521,8 +523,8 @@ def decode_json_response(data: bytes, *, check: bool = True):
         value = decode_strict(data)
     except DuplicateKeyError:
         failed = DuplicateKeyError(REPEATED_KEY)
-    except UnusableResponse:
-        failed = UnusableResponse("nesting is too deep")
+    except UnusableResponse as error:
+        failed = UnusableResponse(str(error))
     except RecursionError:
         failed = UnusableResponse("nesting is too deep")
     except ValueError:
@@ -580,6 +582,8 @@ class Endpoint:
     def __init__(self, base_url: str, *, api_key: str | None = None, timeout: float = 600, user_agent: str | None = None,
                  headers=None, session_id: str | None = None):
         parsed, _ = check_endpoint_url(base_url)
+        if not finite_number(timeout) or not 0 < timeout <= threading.TIMEOUT_MAX:
+            raise ValueError("timeout must be a positive number of seconds within the platform limit")
         if api_key is not None and api_key != "" and (not isinstance(api_key, str) or not _KEY_RE.match(api_key)):
             raise ValueError(BAD_KEY) from None
         self._base = f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}"

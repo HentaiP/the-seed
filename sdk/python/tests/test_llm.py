@@ -93,6 +93,28 @@ class ResponseTests(unittest.TestCase):
     anywhere is DuplicateKeyError (never a format failure that a retry would answer), an integer too long to read is
     INVALID_NUMBER in its own field; and what is raised carries nothing of the response or of the endpoint."""
 
+    def test_non_json_constants_and_excessive_nesting_in_reply_text(self):
+        from unittest.mock import patch
+        from theseed.llm.replies import decode_strict, parse_model_json
+        for constant in ("NaN", "Infinity", "-Infinity"):
+            with self.assertRaises(UnusableResponse):
+                decode_strict(constant)
+            with self.assertRaises(UnusableResponse) as caught:
+                parse_model_json('{"set_flags": ["f"], "extra": ' + constant + '}')
+            self.assertEqual(caught.exception.candidate["set_flags"], ["f"])
+        deep = "[" * 100000 + "]" * 100000
+        with patch.object(json.JSONDecoder, "decode", side_effect=AssertionError), self.assertRaises(UnusableResponse):
+            parse_model_json(deep)
+        with self.assertRaises(MalformedResponse) as caught:
+            parse_model_json('{"set_flags": ["f"]} ' + deep)
+        self.assertEqual(caught.exception.candidate, {"set_flags": ["f"]})
+
+    def test_endpoint_requires_a_usable_deadline(self):
+        from theseed.llm.client import Endpoint
+        for timeout in (None, True, False, float("nan"), float("inf"), 10 ** 400, -1):
+            with self.subTest(timeout), self.assertRaises(ValueError):
+                Endpoint("http://localhost", timeout=timeout)
+
     SENTINEL = "SENTINEL-7f3a"
     REPLY = json.dumps('{"a": 1}')
 
