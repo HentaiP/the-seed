@@ -871,8 +871,11 @@ export function createBridge({
       if (c.me) {
         const here = t.state?.location?.zone === c.me.location?.zone;
         const active_turn = c.me.active_turn === e.turnId ? null : c.me.active_turn;
-        c.me = { ...withTurnState(c.me, t.state), active_turn, opening: here ? null : c.me.opening };
-        if (here) suggest(c, t);
+        const next = withTurnState(c.me, t.state);
+        const moved = next.location?.zone !== c.me.location?.zone;
+        c.me = { ...next, active_turn, opening: here || moved ? null : c.me.opening };
+        if (moved) { c.suggestions = []; c.suggestedAt = -1; }
+        else if (here) suggest(c, t);
       }
       const { sent, accepted = null, firstPart = null, done } = e.times;
       emit('turn-done', { ...about(e), parts: e.parts.slice(), suggestions: c.suggestions.slice(), state: t.state,

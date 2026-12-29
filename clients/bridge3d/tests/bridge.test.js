@@ -1766,3 +1766,21 @@ for (const failure of [[401, 'unauthenticated'], [503, 'logged_out_unsaved'], [5
     assert.deepEqual(w.of('identity').map((e) => e.reason), ['player_changed']);
   });
 }
+
+test('only a turn that moves the player clears the other zone’s opening', async () => {
+  for (const newer of [true, false]) {
+    const w = page();
+    w.api.player('p_a').opening = 'z-1';
+    await w.bridge.connect();
+    assert.ok(w.bridge.state.opening);
+    await w.bridge.talk('守門人', '在嗎');
+    await settle();
+    w.api.rule('GET /me', { before: 'network', times: 10 });
+    w.api.commit('t_1', REPLY, { state: { state_version: newer ? 4 : 2, location: { zone: 'z-2' } } });
+    w.api.streams.at(-1).now();
+    await settle();
+    assert.equal(w.bridge.state.zone.id, newer ? 'z-2' : 'z-1');
+    assert.equal(Boolean(w.bridge.state.opening), !newer);
+    assert.deepEqual(w.of('turn-done')[0].suggestions, newer ? [] : ['往前走']);
+  }
+});
