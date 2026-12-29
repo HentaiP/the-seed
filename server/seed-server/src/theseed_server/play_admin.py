@@ -72,6 +72,7 @@ import sys
 import threading
 import time
 
+from theseed.core.errors import BudgetSpent
 from theseed.fs import PackRoot, SaveRoot
 from theseed.fs.access import _scan_beneath
 
@@ -177,6 +178,11 @@ class Inbox:
     """The server's side of the operator commands."""
 
     def _names(self, rel: str) -> list[str]:
+        if rel == TAKEN or rel == INBOX and self.earlier is None:
+            try:
+                return [e.name for e in self.root.listdir(rel, limit=4096) if e.kind == "file" and COMMAND_RE.match(e.name)]
+            except BudgetSpent:
+                pass                              # collect only command names from a large start snapshot
         if self.root.look(rel) is None:
             return []
 
