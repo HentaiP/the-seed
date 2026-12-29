@@ -145,7 +145,7 @@ export function createApi({ fetchImpl = (...a) => globalThis.fetch(...a), base =
         if (typeof id === 'string') err.details = { [busy.key]: id };
       }
     }
-    if (err.code === 'view_changed') viewChanged?.(method);
+    if (err.code === 'view_changed') viewChanged?.(method, path, err.status);
     return err;
   }
 

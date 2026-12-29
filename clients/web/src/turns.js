@@ -54,8 +54,16 @@ export function backoffDelay(attempt, retryAfterSeconds = null, { base = 1000, c
 
 /** A failure that does not say whether the server took the request, or (view_unchecked) what became of it. */
 export const leavesItOpen = (err) => err instanceof ApiError && (err.network || err.status === 500 || err.code === 'view_unchecked');
-/** A refusal the server gives only after it compared the id (§2.5): it holds no turn of that id. */
-const saysItIsNotThere = (err) => err instanceof ApiError && !err.network && err.code !== 'view_changed' && [409, 422, 429, 503].includes(err.status);
+/** Only a refusal after comparing the id proves that it has no turn. A stopped attempt or a refusal
+ * before that comparison leaves the earlier outcome alone. A local interruption after dispatch proves nothing. */
+function afterFailure(err, previous, notSent) {
+  if (notSent || err?.notAccepted === true) return previous;
+  if (err instanceof ApiError && !err.network) {
+    if (err.status === 401 || err.status === 403 || (err.status === 409 && err.code === 'view_changed')) return previous;
+    if ([409, 422, 429, 503].includes(err.status)) return 'refused';
+  }
+  return 'unknown';
+}
 
 /**
  * Keeps one pending (client_turn_id, action) pair. Sending the same action again — automatically after a lost
@@ -100,7 +108,7 @@ export function createTurnSubmitter({ postTurn, newId, sleep, maxAttempts = 5, o
         } catch (err) { unasked = err; throw err; }
       });
       for (let attempt = 1; ; attempt += 1) {
-        const previous = refused;
+        const previous = refused ? 'refused' : mine.uncertain ? 'unknown' : 'new';
         try {
           checkAge();
           if (attempt > 1) { await look?.(); checkAge(); }
@@ -111,7 +119,9 @@ export function createTurnSubmitter({ postTurn, newId, sleep, maxAttempts = 5, o
           pending = null;
           return { kind: 'accepted', turn, reused: res.status === 200, clientTurnId, headers: res.headers ?? null };
         } catch (err) {
-          if (err === expired || err === unasked || err?.code === 'view_changed') refused = previous;
+          const outcome = afterFailure(err, previous, err === expired || err === unasked);
+          refused = outcome === 'refused';
+          mine.uncertain = outcome === 'unknown';
           if (err === expired) {
             const items = (await recent?.())?.data?.items;
             const turn = Array.isArray(items) && items.find((t) => t?.client_turn_id === clientTurnId);
@@ -127,8 +137,6 @@ export function createTurnSubmitter({ postTurn, newId, sleep, maxAttempts = 5, o
             pending = null;
             return { kind: 'in_progress', turnId: err.details[inProgress.key], clientTurnId };
           }
-          if (err === unasked) { /* it says nothing about the send before it */ } else if (leavesItOpen(err)) mine.uncertain = true;
-          else if (saysItIsNotThere(err)) { mine.uncertain = false; refused = true; }
           if (err instanceof ApiError && err.code === 'idempotency_conflict') pending = null;
           if (isRetryable(err) && attempt < maxAttempts) {
             onRetry?.(attempt + 1, err);

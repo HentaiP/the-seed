@@ -224,9 +224,9 @@ export function createBridge({
       open: new Map(),                                         // turn id → submission whose end is not known, or not final
       told: new Map() };                                       // turn id → the submission its end was said for
     const controller = new AbortController();
-    const c = conn = { session, memory, signal: controller.signal, end: (code) => controller.abort(new BridgeError(code)),
+    const c = conn = { session, memory, signal: controller.signal, end: (code, notAccepted) => controller.abort(new BridgeError(code, { notAccepted })),
       api: client(controller.signal, { guard, sameSession: () => stillTheirs(c),
-        viewChanged: (method) => { if (conn === c) changedView(method === 'POST'); } }), me: null, suggestions: [], suggestedAt: -1,
+        viewChanged: (method, path, status) => { if (conn === c) changedView(method === 'POST' && path === '/turns' && status === 409); } }), me: null, suggestions: [], suggestedAt: -1,
       current: null, moving: false, consentRevision: 0, answering: Promise.resolve(), npcs: null, here: null, asked: 0, noNpcs: false };
     c.api.setCsrf(session.csrf);
     c.api.setView(session.view);
@@ -243,7 +243,7 @@ export function createBridge({
     const c = conn;
     conn = null;
     const e = c?.current;
-    if (c) { c.current = null; c.memory.told.clear(); c.end(code); }   // what was said goes with the scene's records
+    if (c) { c.current = null; c.memory.told.clear(); c.end(code, refused || !e?.asking); }   // what was said goes with the scene's records
     if (e?.started && !e.turnId && ['view_changed', 'signed_out', 'not_member'].includes(code)) {
       c.memory.unsettled.set(e.action, e);                     // now, not when its request has ended: it may be found first
       emit('turn-failed', { ...about(e), error: new BridgeError(code), uncertain: (e.asking && !refused) || Boolean(e.sender.pending?.uncertain) });
@@ -642,8 +642,8 @@ export function createBridge({
   /** After every wait and before every send: the player can still play, and is where the words were said. */
   function stillMeant(c, zone) {
     stillOurs(c);
-    if (status !== Status.READY) throw new BridgeError(status === Status.OFFLINE ? 'offline' : 'not_ready', { status });
-    if (zoneOf(c.me) !== zone) throw new BridgeError('zone_changed');
+    if (status !== Status.READY) throw new BridgeError(status === Status.OFFLINE ? 'offline' : 'not_ready', { status, notAccepted: true });
+    if (zoneOf(c.me) !== zone) throw new BridgeError('zone_changed', { notAccepted: true });
   }
 
   /** `/me` says where the player is, and nobody moves during a turn: that is the turn's zone. */

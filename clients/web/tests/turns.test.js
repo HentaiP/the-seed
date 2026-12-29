@@ -581,3 +581,39 @@ test('a snapshot of a different turn cannot end polling for this one', async () 
   const poll = turnPoller(async () => ({ data: { turn: { id: 'other', status: 'committed' } } }), 'mine');
   assert.equal(await poll(), null);
 });
+
+test('renewal after a day depends on what is known about the id, not the interruption name', async () => {
+  const refused = apiErr(503, 'world_paused');
+  const local = (code) => Object.assign(new Error(code), { code });
+  // First outcome, then what interrupted the retry, then whether a new press can use a new id.
+  for (const [first, interrupted, renew] of [
+    [refused, apiErr(409, 'view_changed'), true], [net(), apiErr(409, 'view_changed'), false],
+    [refused, local('view_changed'), false], [refused, local('signed_out'), false],
+    [refused, local('not_member'), false], [refused, new DOMException('gone', 'AbortError'), false],
+    [refused, net(), false], [refused, apiErr(500, 'internal'), false], [refused, apiErr(200, 'view_unchecked'), false],
+    [net(), apiErr(422, 'invalid_action'), true], [net(), apiErr(429, 'rate_limited'), true],
+    [refused, 'expired', true], [net(), 'expired', false], [refused, 'preflight', true], [net(), 'preflight', false],
+  ]) {
+    let now = 0;
+    const posts = [];
+    const sender = createTurnSubmitter({ newId: ids(), maxAttempts: 1, now: () => now, sleep: noSleep,
+      postTurn: async (id, action, { checkAge, beforeResend }) => {
+        posts.push(id);
+        if (posts.length === 1) throw first;
+        if (posts.length === 2) {
+          if (interrupted === 'expired') { now = 86400000; checkAge(); }
+          if (interrupted === 'preflight') await beforeResend();
+          throw interrupted;
+        }
+        return { status: 202, data: { turn: { id: 't_2' } } };
+      } });
+    await assert.rejects(sender.submit('走'));
+    await assert.rejects(sender.submit('走', { beforeResend: async () => { throw net(); } }));
+    now = 86400001;
+    const why = [first.code, interrupted.code ?? interrupted, interrupted.name].join('/');
+    assert.equal(sender.refused, renew, why);
+    if (renew) await sender.submit('走');
+    else await assert.rejects(sender.submit('走'), { code: 'retry_expired' });
+    assert.deepEqual(posts, renew ? ['id-1', 'id-1', 'id-2'] : ['id-1', 'id-1'], why);
+  }
+});

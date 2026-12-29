@@ -1929,3 +1929,40 @@ test('reloading during takeover settles the original submission once, even outsi
     v.bridge.close();
   }
 });
+
+test('a retry accepted before a local view change is looked up after a day, not sent as a new turn', async () => {
+  let now = 1000;
+  const w = page({ now: () => now });
+  await w.bridge.connect(); await settle();
+  w.api.rule('POST /turns', { before: [503, 'world_paused'] });
+  await assert.rejects(w.bridge.act('買一個'), { code: 'world_paused' });
+  const late = w.api.rule('POST /turns', { hold: true });
+  const send = w.bridge.act('買一個'); send.catch(() => {}); await settle();
+  w.api.commit('t_1');
+  w.holdNaps = true;
+  const offline = w.api.rule(/^GET \/turns$/, { before: 'network', times: 10 });
+  w.api.signIn('p_a'); await w.bridge.connect(); await settle();
+  late.release();
+  await assert.rejects(send, { code: 'view_changed' });
+  assert.equal(w.of('turn-failed').at(-1).uncertain, true);
+  const kept = w.bridge.remember().unsettled[0];
+  offline.stop(); now += 86400001;
+  const result = await w.bridge.act('買一個');
+  assert.deepEqual([kept.refused, result.turnId, result.reused, w.api.posts().map((r) => r.body.client_turn_id),
+    w.api.turnsOf('p_a').map((t) => t.status)], [false, 't_1', true, ['id1', 'id1'], ['committed']]);
+});
+
+test('a real view refusal of a retry keeps a previous explicit refusal', async () => {
+  let now = 1000;
+  const w = page({ now: () => now });
+  await w.bridge.connect(); await settle();
+  w.api.rule('POST /turns', { before: [503, 'world_paused'] });
+  await assert.rejects(w.bridge.act('走'), { code: 'world_paused' });
+  w.api.signIn('p_a');
+  await assert.rejects(w.bridge.act('走'), { code: 'view_changed' });
+  await settle(120);
+  assert.equal(w.api.posts().at(-1).status, 409);
+  now += 86400001;
+  await w.bridge.act('走');
+  assert.deepEqual(w.api.posts().map((r) => r.body.client_turn_id), ['id1', 'id1', 'id2']);
+});
