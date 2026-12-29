@@ -73,7 +73,8 @@ export function readScene(list, id, page) {
   if (url.username || url.password) throw new SceneError('bad_list', 'url');
   // Only what somebody has read is opened, and only that version of it: another one is not reviewed by changing the address
   const local = url.protocol === 'http:';
-  if (!(local && raw.reviewed === true) && !(typeof raw.reviewed === 'string' && /^[0-9a-f]{16}$/.test(raw.reviewed) && url.pathname.split('/').includes(raw.reviewed))) {
+  const version = /^\/(?:[\w.~-]+\/)*?([0-9a-f]{16})\//.exec(url.pathname);
+  if (!(local && raw.reviewed === true) && (!version || raw.reviewed !== version[1])) {
     throw new SceneError('unreviewed', `"reviewed" has to be the version in its url`);
   }
   url.hash = '';

@@ -147,7 +147,7 @@ test('voices: asked for before the first line, and known by either way of writin
 
 test('only what somebody has read is opened, and only that version of it', () => {
   const other = 'fedcba9876543210';
-  for (const more of [{ reviewed: undefined }, { reviewed: true }, { reviewed: other }, { reviewed: V.slice(0, 15) }, { reviewed: V.toUpperCase() }, { reviewed: [V] }, { url: `https://scenes.example/one/${other}/index.html` },
+  for (const more of [{ url: `https://scenes.example/one/${other}/${V}/index.html` }, { reviewed: undefined }, { reviewed: true }, { reviewed: other }, { reviewed: V.slice(0, 15) }, { reviewed: V.toUpperCase() }, { reviewed: [V] }, { url: `https://scenes.example/one/${other}/index.html` },
     { url: `https://scenes.example/one/index.html?v=${V}` }, { url: `https://scenes.example/one/x${V}/index.html` }]) {
     assert.throws(() => readScene(list(more), 'one', PAGE), { code: 'unreviewed' }, JSON.stringify(more));
   }
