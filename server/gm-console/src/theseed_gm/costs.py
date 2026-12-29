@@ -76,6 +76,8 @@ def _known(group: dict, use: str) -> dict:
     open. `cut` is how many of the calls known to write text (`written`) were cut at the limit of their length."""
     out = {k: _whole(group.get(k)) for k in ("n", "length", "error", "unknown")}
     out.update({k: _count(group.get(k)) for k in COUNTS}, open_input=0, no_cached=0)
+    if any(group.get(k) is not None and out[k] is None for k in COUNTS):
+        out["unknown"] = max(out["unknown"], out["n"])
     for part, (whole, of, missing) in PARTS.items():
         total, told = out[whole] or 0, out[part]
         if missing in group:

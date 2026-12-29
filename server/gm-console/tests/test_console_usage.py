@@ -880,6 +880,13 @@ class PageTests(ConsoleCase):
         today = self.get("/api/usage")["today"]
         self.assertEqual((today["length"], today["length_share"]), (2, 0.0))
 
+    def test_invalid_counts_do_not_make_a_whole_turn(self):
+        for bad in (True, 1e300):
+            self.line("2026-12-23 11:00", self.group(input=bad, cached=0))
+        today = self.usage()["today"]
+        self.assertEqual((today["whole_turns"], today["part_turns"], today["per_turn"]), (0, 2, None))
+        self.assertGreater(today["cost"], 0)
+
     def test_an_impossible_day_cannot_be_today(self):
         self.clock[0] = utc("2026-02-28 18:00")
         self.line("2026-02-28 11:00", self.group())
