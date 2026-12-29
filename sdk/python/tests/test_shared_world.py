@@ -1353,6 +1353,19 @@ class SharedSaveTests(SharedCase):
 
 
 class ImportSaveTests(SharedCase):
+    def test_unclaimed_pack_change_files_are_not_a_new_world(self):
+        legacy = self.build_legacy_save()
+        for importing in (False, True):
+            target = self.base / str(importing)
+            note = target / "pack-change" / "notes.md"
+            note.parent.mkdir(parents=True)
+            note.write_bytes(b"mine")
+            with self.subTest(importing), self.assertRaises(SharedWorldError):
+                w = SharedWorld.import_save(self.zones, legacy, target, player_id="alice") if importing else \
+                    SharedWorld.create(self.zones, target)
+                w.close()
+            self.assertEqual(note.read_bytes(), b"mine")
+
     def test_an_interrupted_import_keeps_the_log_and_the_ledger_together(self):
         legacy = self.build_legacy_save()
         npc = "npc-harbor-keeper"

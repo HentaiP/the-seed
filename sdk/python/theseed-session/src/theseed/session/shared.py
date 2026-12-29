@@ -3419,6 +3419,13 @@ def _check_place(save: SharedSave) -> None:
                                "directory of its own")
     if save.has_world():
         raise SharedWorldError("a shared world save already exists in that directory")
+    if _there(save.root, CHANGE_DIR) is not None:
+        try:
+            if not save.root.listdir(CHANGE_DIR, limit=1):
+                return
+        except (OSError, BudgetSpent):
+            pass
+        raise SharedWorldError(f"the directory already holds {CHANGE_DIR}: a shared world needs a directory of its own")
 
 
 def _check_new_place(save: SharedSave) -> None:
