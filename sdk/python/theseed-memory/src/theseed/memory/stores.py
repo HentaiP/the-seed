@@ -2097,7 +2097,7 @@ class SqliteStore(_StoreLogic):
                 place = f"{base}/{PLAYERS_DIR}/{entry.name}"
                 if entry.kind == "dir" and self._left(f"memory/{place}"):
                     continue
-                if folded is not None and folded[entry.name.casefold()] == 1:
+                if entry.kind == "dir" and folded is not None and folded[entry.name.casefold()] == 1:
                     self._dirs.setdefault(place, f"memory/{place}")
                 out.append(place)
         return out
@@ -2154,11 +2154,14 @@ class SqliteStore(_StoreLogic):
                     raise MemoryRuleError("an unusable directory")
                 self._split(base)
                 self._sweep_left(base)
-                groups = ([base] if self._holds_ledger(base) else []) + self._groups(base, checked=True)
+                if self.root.look(f"memory/{base}/{PLAYERS_DIR}") not in (None, "dir"):
+                    complete = False
+                groups = ([base] if self._holds_ledger(base) else []) + self._groups(base, usable=False, checked=True)
+                batch = [(place, self.root.look(f"memory/{place}") == "dir") for place in groups]
             except Exception:
                 complete = False
                 continue
-            yield [(place, True) for place in groups], True
+            yield batch, True
         if not complete:
             yield [], False
 
@@ -2327,6 +2330,9 @@ class SqliteStore(_StoreLogic):
         def named(entries, is_id) -> list[tuple[str, bool]]:
             """(name, checked) of the directories of `entries` named by an id: checked when no sibling's name differs
             from it only in case."""
+            nonlocal complete
+            if any(entry.kind != "dir" and is_id(entry.name) for entry in entries):
+                complete = False
             folded = Counter(entry.name.casefold() for entry in entries)
             return [(entry.name, folded[entry.name.casefold()] == 1) for entry in entries
                     if entry.kind == "dir" and is_id(entry.name)]

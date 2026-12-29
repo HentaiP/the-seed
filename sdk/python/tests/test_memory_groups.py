@@ -154,6 +154,26 @@ class SeparateGroupTests(GroupCase):
                 if kind == "sqlite":
                     self.assertNotIn(place, (self.memory_dir / ".return").read_text(encoding="utf-8"))
 
+    def test_a_group_shaped_file_is_not_a_complete_listing(self):
+        for i, name in enumerate((NPC, NPC + "/players", NPC + "/players/alice", NPC + "/world", "zones/zone-a")):
+            with self.subTest(name):
+                save = self.base / str(i)
+                store = self.sqlite(save=save)
+                target = save / "memory" / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b"not a directory")
+                place = NPC + "/players/alice"
+                store._owe(lambda o: o.waits(place, (2, 1440)))
+                with self.assertRaises(MemoryRuleError):
+                    store.discard_after(5)
+                with self.assertRaises(MemoryRuleError):
+                    store.expire_log(100)
+                if name.startswith(NPC) and not name.endswith("/world"):
+                    with self.assertRaises(MemoryRuleError):
+                        store.forget_audience(A)
+                    self.assertEqual(store._owed.due(place)[0], 2)
+
+
     def test_erasure_forgets_the_name_even_on_an_incomplete_return(self):
         store = self.sqlite()
         store.record(ev(SECRET, A))
