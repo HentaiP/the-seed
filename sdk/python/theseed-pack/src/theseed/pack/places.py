@@ -358,8 +358,7 @@ def _lines_of(tokens: list[Token], i: int) -> list[Token]:
     for _ in range(2):
         while at < len(tokens) and tokens[at].type == "html_block" and not _uncommented(tokens[at].content).strip():
             at += 1
-        allowed = ("paragraph_open",) if lines else ("paragraph_open", "heading_open")
-        if at + 1 >= len(tokens) or tokens[at].type not in allowed or tokens[at + 1].type != "inline":
+        if at + 1 >= len(tokens) or tokens[at].type not in ("paragraph_open", "heading_open") or tokens[at + 1].type != "inline":
             break
         lines.append(tokens[at + 1])
         at += 3
