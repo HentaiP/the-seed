@@ -1184,6 +1184,30 @@ print("done")
         self.assertTrue(after["b"]["closed"])
         self.assertNotIn("closed", after["d"])
 
+    def test_page_once_for_both_the_headers_and_the_contents(self):
+        made, manifest, policy = self.shell_pack()
+        asked = []
+        def instead(path):
+            asked.append(path)
+            return {"status": 500} if asked.count(path) > 1 else {}
+        headers = {"Content-Security-Policy": policy, "Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff",
+                   "Referrer-Policy": "no-referrer"}
+        url = self.serve(made, lambda path: {"Cache-Control": "no-cache"} if path == "/index.html" else headers, instead=instead)
+        self.assertIn("no Referrer-Policy: no-referrer  /index.html", d.check(manifest, url))
+        self.assertEqual(asked.count("/index.html"), 1)
+
+    def test_remote_size_is_bounded_by_the_manifest(self):
+        from unittest.mock import patch
+        manifest = self.dir / "manifest"
+        manifest.write_text(json.dumps({"kind": "scene", "files": {"x.js": d.entry(b"x")}}))
+        answer = io.BytesIO(b"x" * 8000000)
+        answer.headers = Message()
+        answer.headers["Access-Control-Allow-Origin"] = "*"
+        with patch.object(urllib.request, "build_opener") as opener:
+            opener.return_value.open.return_value = contextlib.nullcontext(answer)
+            self.assertEqual(d.check(manifest, "https://scene.example"), ["different  x.js"])
+            self.assertEqual(answer.tell(), 2)
+
     def test_watch_checks_each_copy_and_closes_only_the_wrong_one(self):
         made, manifest, scenes, how = self.watched()
         other = self.serve(made.parent, lambda path: {})       # no CORS

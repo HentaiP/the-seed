@@ -806,14 +806,35 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def fetch(base: str, path: str, scene: bool = False) -> tuple[bytes, object] | None:
-    """What is at an address: the body and the headers. `scene`: asked for as the frame does, which has no origin."""
+def remote_entry(answer, said: dict, path: str) -> dict:
+    """At most one byte more than promised, without holding a whole model in memory."""
+    limit = said["bytes"]
+    if type(limit) is not int or limit < 0:
+        raise Refused(f"{path}: invalid size")
+    digest = hashlib.sha256()
+    size = 0
+    until = time.monotonic() + LOOK_SECONDS
+    while size <= limit and (piece := answer.read(min(65536, limit + 1 - size))):
+        digest.update(piece)
+        size += len(piece)
+        if time.monotonic() > until:
+            raise TimeoutError(f"{path}: too slow")
+    return {"bytes": size, "sha256": digest.hexdigest()}
+
+
+def fetch(base: str, path: str, said: dict, scene: bool = False) -> tuple[dict, object]:
+    """The entry and headers of one response. A frame has no origin."""
     request = urllib.request.Request(f"{base.rstrip('/')}/{quote(path)}", headers={"Cache-Control": "no-cache", "Origin": "null"} if scene else {"Cache-Control": "no-cache"})
+    with urllib.request.build_opener(NoRedirect).open(request, timeout=30) as answer:
+        return remote_entry(answer, said, path), answer.headers
+
+
+def checked_response(base, path, said, scene=False):
     try:
-        with urllib.request.build_opener(NoRedirect).open(request, timeout=30) as answer:
-            return answer.read(), answer.headers
-    except urllib.error.HTTPError:
-        return None
+        return fetch(base, path, said, scene)
+    except urllib.error.HTTPError as failure:
+        failure.close()
+        return None, None
 
 
 def header_values(headers, name: str) -> list[str]:
@@ -874,18 +895,20 @@ def check(manifest: Path, where: str, beside: list[str] = ()) -> list[str]:
     files, kind = said_all["files"], said_all.get("kind")
     remote = where.startswith(("https://", "http://"))
     wrong = []
+    pages = {}
     for path, said in files.items():
         safe(path)
         if remote:
-            fetched = fetch(where, path, kind == "scene")
-            body, headers = fetched if fetched is not None else (None, None)
-            if body is not None and kind == "scene":
+            actual, headers = checked_response(where, path, said, kind == "scene")
+            if kind == "shell" and path.endswith(".html"):
+                pages[path] = headers
+            if actual is not None and kind == "scene":
                 origins = header_values(headers, "Access-Control-Allow-Origin")
                 if len(origins) > 1:
                     wrong.append(f"more than one Access-Control-Allow-Origin header  {path}")
                 elif origins != ["*"]:
                     wrong.append(f"no Access-Control-Allow-Origin: *  {path}")
-            if body is not None and kind == "shell":
+            if actual is not None and kind == "shell":
                 controls = header_values(headers, "Cache-Control")
                 if len(controls) > 1:
                     wrong.append(f"more than one Cache-Control header  {path}")
@@ -896,21 +919,24 @@ def check(manifest: Path, where: str, beside: list[str] = ()) -> list[str]:
                     wrong.append(f"no Cache-Control: no-cache  {path}")
         else:
             file = Path(where) / path
-            body = file.read_bytes() if file.is_file() and not file.is_symlink() else None
-        if body is None:
+            actual = entry(file.read_bytes()) if file.is_file() and not file.is_symlink() else None
+        if actual is None:
             wrong.append(f"missing    {path}")
-        elif entry(body) != said:
+        elif actual != said:
             wrong.append(f"different  {path}")
     if remote and kind == "shell":
         for page in ("", "index.html", "clients/shell/", "clients/shell/index.html", "clients/shell/signed-in.html"):
-            found = fetch(where, page)
-            if found is None:
-                if not page.endswith(".html"):                    # (those were said above)
+            if page.endswith(".html"):
+                headers = pages.get(page)
+                if headers is None:
+                    continue                                     # already reported above
+            else:
+                expected = files[f"{page}index.html"]
+                actual, headers = checked_response(where, page, expected)
+                if actual is None:
                     wrong.append(f"missing    /{page}")
-                continue
-            body, headers = found
-            if not page.endswith(".html"):
-                if entry(body) != files.get(f"{page}index.html"):
+                    continue
+                if actual != expected:
                     wrong.append(f"different  /{page} is not {page}index.html")
                 controls = header_values(headers, "Cache-Control")
                 if len(controls) > 1:
@@ -996,21 +1022,16 @@ class Unreachable(Exception):
 
 def look(base: str, path: str, said: dict) -> str | None:
     """What is wrong with one file of a scene where it is given out, or None."""
-    request = urllib.request.Request(f"{base.rstrip('/')}/{quote(path)}", headers={"Cache-Control": "no-cache", "Origin": "null"})
     try:
-        with urllib.request.build_opener(NoRedirect).open(request, timeout=30) as answer:
-            body, headers, until = b"", answer.headers, time.monotonic() + LOOK_SECONDS
-            while len(body) <= said["bytes"] and (piece := answer.read(min(65536, said["bytes"] + 1 - len(body)))):      # (no more than it should be, and not for ever)
-                body += piece
-                if time.monotonic() > until:
-                    raise Unreachable(f"{path}: too slow")
+        actual, headers = fetch(base, path, said, True)
     except urllib.error.HTTPError as failure:
+        failure.close()
         if failure.code in (404, 410) or 300 <= failure.code < 400:
             return f"missing    {path}"
         raise Unreachable(f"{path}: {failure.code}") from None
     except (OSError, ValueError, http.client.HTTPException) as failure:
         raise Unreachable(f"{path}: {type(failure).__name__}") from None
-    if entry(body) != said:
+    if actual != said:
         return f"different  {path}"
     origins = header_values(headers, "Access-Control-Allow-Origin")
     if len(origins) > 1:
