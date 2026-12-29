@@ -34,6 +34,18 @@ class PlayChecks(PlayCase):
             with self.assertRaises(OSError):
                 play_admin.hold_server_lock(root).release()
 
+    def test_world_recovery_is_unfinished(self):
+        with SaveRoot.open(self.base) as root:
+            files = Files(root)
+            root.write_atomic("players.json", b'{"players":{}}')
+            for name in ("world/import.json", "world/memory/.return", "world/pack-change/backup"):
+                with self.subTest(name=name):
+                    root.write_atomic(name, b"x")
+                    with self.assertRaisesRegex(StoreError, "unfinished"):
+                        play.unfinished_on_disk(files)
+                    root.remove(name)
+            self.assertEqual(play.unfinished_on_disk(files), [])
+
 
 if __name__ == "__main__":
     unittest.main()
