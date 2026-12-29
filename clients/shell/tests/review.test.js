@@ -451,3 +451,19 @@ test('the scene uses the same single-line name as the turn', async () => {
   assert.ok(p.shell.book.lines('林 安').length);
   assert.equal(p.shell.book.lines('').length, 0);
 });
+
+test('an older tab with no character flag keeps the draft before first creation', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a').character = false;
+  const p = await talking({ scenes: HERE, api, who: null });
+  input(p).write('還沒說');
+  p.window.dispatchEvent(event('pagehide'));
+  const tab = p.window.sessionStorage;
+  p.shell.dispose();
+  const saved = JSON.parse(tab.getItem(KEY));
+  delete saved.turns.character;
+  tab.setItem(KEY, JSON.stringify(saved));
+  const q = await open({ scenes: HERE, api, who: null, tab });
+  assert.equal(q.shell.book.draft('守門人').text, '還沒說');
+  await q.shell.bridge.createCharacter('旅人甲');
+  assert.equal(api.player('p_a').name, '旅人甲');
+});

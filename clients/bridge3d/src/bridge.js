@@ -590,7 +590,9 @@ export function createBridge({
   }
   /** Whether the same words again would be one of these submissions, not another turn: its id is still there, or it is asked about first. */
   const holds = (ids) => Boolean(memory) && [...memory.unsettled.values(), ...[...memory.open.values()].filter((e) => e.voided)].some((e) => ids.includes(e.submissionId));
-  function recalled({ player, character = true, unsettled, open, until }) {
+  function recalled({ player, character, unsettled, open, until }) {
+    // Older tabs kept no flag. A turn proves there was a character; a draft alone does not.
+    if (character === undefined && (unsettled.length || open.length)) character = true;
     const again = ({ id, ...what }) => submission({ ...Object.fromEntries(KEPT.map((k) => [k, what[k]])), submissionId: `k${id}` });     // (an id of its own on this page)
     return { session: { player_id: player }, character, told: new Map(), until,
       unsettled: new Map(unsettled.map(again).map((e) => [e.action, e])), open: new Map(open.map(again).map((e) => [e.turnId, e])) };
