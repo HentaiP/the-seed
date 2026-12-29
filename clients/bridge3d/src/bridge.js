@@ -1025,14 +1025,17 @@ export function createBridge({
     });
     c.answering = answer.catch(() => {});
     let asked = true;
+    let older = false;                                         // an answer older than what is known here says nothing of now
     try {
       const { data } = await answer;
       if (data?.me) takeMe(c, data.me, null);
+      older = Boolean(data?.me) && c.me !== data.me;
     } catch (err) {
       if (err instanceof ApiError && err.code === 'consent_changed') { await refreshMe(c); stillOurs(c); }
       if (!(err instanceof ApiError) || err.code !== 'not_found') throw err;
       asked = false;
     }
+    if (older && !(await refreshMe(c))) { stillOurs(c); throw new ApiError({ network: true }); }
     const state = await connect();
     stillOurs(c);
     return { ...state, asked };
