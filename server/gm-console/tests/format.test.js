@@ -203,3 +203,27 @@ test('a failed session refresh never claims a new token or repeats the command',
     fetch.mock.restore();
   }
 });
+
+test('a dismissed content request cannot show old text after collapse', async () => {
+  const pages = readFileSync(new URL('pages.js', src), 'utf8');
+  const source = pages.slice(pages.indexOf('function contentCard'), pages.indexOf('function typedName'));
+  let ask, release;
+  const button = (label, click) => ({ label, click });
+  const show = (box, ...items) => { box.items = items; };
+  const make = new Function('h', 'card', 'hint', 'button', 'askReason', 'post', 'show', source + ';return contentCard;');
+  const result = { state: 'ok', turns: [] };
+  const card = make(() => ({}), (...args) => args, x => x, button, opts => { ask = opts; },
+    () => new Promise(resolve => { release = resolve; }), show)({ id: 'a' });
+  const box = card.at(-1);
+  card[2].click();
+  const old = ask.send('first', () => false);
+  const finish = release;
+  card[2].click();
+  const current = ask.send('next', () => true);
+  release(result);
+  await current;
+  box.items.at(-1).click();
+  finish(result);
+  await old;
+  assert.deepEqual(box.items, []);
+});

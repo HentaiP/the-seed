@@ -216,7 +216,7 @@ export function askReason({ title, note: about, button, send }) {
     input.disabled = true;
     close.textContent = '關閉';                      // (it is recorded by now, whether the answer is looked at or not)
     try {
-      const value = await send(input.value);
+      const value = await send(input.value, alive);
       if (alive()) { closeDialog(); return value; }
     } catch (failure) {
       if (!alive()) return null;

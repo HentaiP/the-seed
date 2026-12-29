@@ -151,8 +151,9 @@ function contentCard(p) {
     button('查看內容', () => askReason({
       title: '查看回合內容', button: '記錄並查看',
       note: `會顯示這位玩家最近 ${p.content_turns} 個回合的行動原文與敘事。`,
-      send: async (reason) => {
+      send: async (reason, alive) => {
         const got = await post(`/api/players/${p.id}/content`, { reason });
+        if (!alive()) return;
         show(box, got.state !== 'ok' ? cannotRead('回合紀錄', got.state)
           : got.turns.length === 0 ? hint('沒有回合紀錄。')
             : got.turns.map((t) => h('article', { class: 'turn' },
