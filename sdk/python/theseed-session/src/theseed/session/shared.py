@@ -75,7 +75,7 @@ from typing import NamedTuple
 
 from theseed.core.errors import BudgetSpent
 from theseed.core.ids import NAME_RE
-from theseed.core.text import fold_name, has_visible_text, json_nesting_exceeds, safe_line
+from theseed.core.text import fold_name, has_visible_text, json_nesting_exceeds, legacy_name_key, safe_line
 from theseed.fs import Lease, LeaseEnded, LeaseHeld
 from theseed.fs.saves import TEMP_PREFIX, SaveRoot
 from theseed.memory import AUDIENCE_RE, LeasedMemory, ReturnNotKept, SqliteStore, TierPolicy, audience_visible, belongs, is_anothers
@@ -682,13 +682,13 @@ def _check_player_id(player_id) -> str:
     return player_id
 
 
-def _check_player_name(name) -> str:
+def _check_player_name(name, *, key=fold_name) -> str:
     """`name` when it may be a display name: 1 to 64 characters of visible text on one line, no space around it and
     single spaces inside it (an event's text keeps one space wherever a name had more), and at least MIN_NAME_CHARS
     characters once folded (`fold_name`). What else a name may be is the host's policy."""
     if (not isinstance(name, str) or not 1 <= len(name) <= 64 or not has_visible_text(name)
             or not LINE_BREAKS.isdisjoint(name) or name != " ".join(name.split())
-            or len(fold_name(name)) < MIN_NAME_CHARS):
+            or len(key(name)) < MIN_NAME_CHARS):
         raise SharedWorldError(f"a player name is up to 64 characters of visible text on one line, single spaces "
                                f"between its words and none around them, and at least {MIN_NAME_CHARS} characters "
                                "once folded")
@@ -699,7 +699,8 @@ class _Names:
     """The ids (case folded) and display names (`fold_name`) of the players of a world, each folded once, to tell
     whether another may join (`clash`) in one lookup each, however many players there are."""
 
-    def __init__(self, players=()):
+    def __init__(self, players=(), *, key=fold_name):
+        self.key = key
         self.ids: dict[str, str] = {}
         self.names: dict[str, str] = {}
         for state in players:
@@ -707,13 +708,13 @@ class _Names:
 
     def add(self, player_id: str, name: str) -> None:
         self.ids.setdefault(player_id.casefold(), player_id)
-        self.names.setdefault(fold_name(name), player_id)
+        self.names.setdefault(self.key(name), player_id)
 
     def same(self, player_id: str, name: str) -> tuple[str, str] | None:
         """What of `player_id` / `name` a player here has too ("id" or "name"), and that player's id; None when they may
         join: two ids that differ only in case are one file on some file systems, and two names that fold
         alike (`fold_name`: compatibility forms, invisible characters and case) cannot be told apart by a reader."""
-        for what, other in (("id", self.ids.get(player_id.casefold())), ("name", self.names.get(fold_name(name)))):
+        for what, other in (("id", self.ids.get(player_id.casefold())), ("name", self.names.get(self.key(name)))):
             if other is not None and other != player_id:
                 return what, other
         return None
@@ -818,7 +819,7 @@ def _validate_player(data, where: str, *, allow_previous: bool) -> None:
     except SharedWorldError:
         raise SaveError(f"{where}: player_id must be a player id") from None
     try:
-        _check_player_name(data["name"])
+        _check_player_name(data["name"], key=legacy_name_key)
     except SharedWorldError as failure:
         raise SaveError(f"{where}: name: {failure}") from None
     if not isinstance(data["zone"], str):
@@ -1979,7 +1980,7 @@ class SharedWorld:
             notes += _share_as_declared(worlds, layer)
             _check_layer(worlds, layer)
             players: dict[str, PlayerState] = {}
-            index = _Names()
+            index = _Names(key=legacy_name_key)
             rolled, saves, removing, reshared, undone, owed = [], [], set(), 0, set(), set()
             ahead: list[PlayerState] = []         # whose cursor was past the end of the event log
             lighter: list[PlayerState] = []       # the players who lost a flag the pack no longer declares, and where

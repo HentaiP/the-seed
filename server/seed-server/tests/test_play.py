@@ -816,6 +816,26 @@ class CharacterTests(PlayCase):
         self.assert_error(self.create(a, "另一個名字"), 409, "character_exists")
         self.assertEqual(self.create(b, "小滿")[0], 201)
 
+    def test_saved_names_that_now_fold_alike_still_play_by_id(self):
+        self.start()
+        a, b = self.player("1001", "Ivan"), self.player("1002", "Ivax")
+        self.stopper()
+        # Recreate two names that used to be distinct on disk.
+        for path in (self.base / "data" / "play").rglob("*.json"):
+            text = path.read_text("utf-8")
+            if "Ivax" in text:
+                path.write_text(text.replace("Ivax", "İvan"), "utf-8")
+        self.start()
+        for client, name in ((a, "Ivan"), (b, "İvan")):
+            again = self.login(client.user)
+            self.assertEqual(again.player_id, client.player_id)
+            self.assertEqual(again.call("GET", "/play/v1/character")[3]["character"]["name"], name)
+        with self.assertRaises(KeyError):   # ambiguous: an operator must use an id
+            self.service.find_player("name:ivan")
+        c = self.login("1003")
+        self.assert_error(self.create(c, "Admİn"), 422, "invalid_name")
+        self.assert_error(self.create(c, "İVAN"), 409, "name_taken")
+
     def test_a_name_of_the_wrong_form_is_invalid_name_format(self):
         self.start()
         a = self.login("1001")

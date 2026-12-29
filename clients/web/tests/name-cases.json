@@ -1,5 +1,13 @@
 {
   "about": "Character names and whether the server's rule (play_names.py: NFC, strip, name_problem over a fixed code point table) takes them. This server copy is the source of truth the web client's copy (clients/web/tests/name-cases.json, read by tests/validate.test.js) is synced from; the fake /play server (clients/web/dev/test_fake_play_server.py) checks the same list. Reserved names are not here: they are a separate check.",
+  "fold": [
+    {"name": "Admİn", "key": "admin"},
+    {"name": "ǰack", "key": "jack"},
+    {"name": "ẖero", "key": "hero"},
+    {"name": "ẗom", "key": "tom"},
+    {"name": "ẘren", "key": "wren"},
+    {"name": "ẙak", "key": "yak"}
+  ],
   "accept": [
     {"name": "艾琳", "why": "Han"},
     {"name": "あや", "why": "hiragana"},

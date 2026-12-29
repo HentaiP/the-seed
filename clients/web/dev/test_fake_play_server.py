@@ -203,6 +203,9 @@ class FakePlayServerTest(unittest.TestCase):
                                    "opening", "travel"})
 
     def test_the_shared_name_cases(self):
+        for case in NAME_CASES["fold"]:
+            self.assertEqual(name_key(case["name"]), case["key"])
+            self.assertEqual(check_name(case["name"], [case["key"]]), (None, "reserved"))
         for case in NAME_CASES["accept"]:
             self.assertIsNotNone(check_name(case["name"], [])[0], case)
         for case in NAME_CASES["reject"]:

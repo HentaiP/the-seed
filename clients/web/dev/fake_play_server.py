@@ -159,7 +159,8 @@ def name_key(name: str) -> str:
     spaces one and none around."""
     seen = "".join(ch for ch in unicodedata.normalize("NFKC", name) if unicodedata.category(ch) not in ("Cf", "Mn", "Me")
                    and not any(low <= ord(ch) <= high for low, high in INVISIBLE_RANGES))
-    return " ".join(seen.casefold().split())
+    bare = "".join(ch for ch in seen.casefold() if unicodedata.category(ch) not in ("Mn", "Me"))
+    return " ".join(bare.split())
 
 
 def name_letter(ch: str) -> bool:

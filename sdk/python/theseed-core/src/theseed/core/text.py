@@ -302,6 +302,13 @@ def fold_name(text: str) -> str:
     a stray accent does not hide a name), folded for case, its runs of whitespace made one space and its ends
     stripped. A mark that is part of a letter in its script (one NFKC does not compose) is set aside too: the
     comparison then matches a little more than it must, never less."""
+    # Case folding can itself leave a mark (İ, ǰ). Keep ignoring marks in the source too:
+    # U+0345 would otherwise turn into a letter.
+    return "".join(ch for ch in legacy_name_key(text) if unicodedata.category(ch) not in ("Mn", "Me"))
+
+
+def legacy_name_key(text: str) -> str:
+    """The key for NPCs, pack text and existing player files, where Ivan and İvan can coexist."""
     folded = visible_form(unicodedata.normalize("NFKC", text))
     bare = "".join(ch for ch in folded if unicodedata.category(ch) not in ("Mn", "Me"))
     return " ".join(bare.casefold().split())
@@ -316,13 +323,13 @@ def names_of(npc) -> list[str]:
     """What an NPC is called where an author's words may give them away (a name of one character counts wherever it stands: rather too
     little told than too much; whether a player calls somebody is `called_in`), folded, each once: the id, the name and the aliases; but
     no alias that is one Latin letter or digit alone (`A walk` says nobody's name). Looked for with `name_in`."""
-    names = map(fold_name, (npc.id, npc.name, *(a for a in npc.aliases if len(fold_name(a)) != 1 or not _latin_or_digit(fold_name(a)))))
+    names = map(legacy_name_key, (npc.id, npc.name, *(a for a in npc.aliases if len(legacy_name_key(a)) != 1 or not _latin_or_digit(legacy_name_key(a)))))
     return [name for name in dict.fromkeys(names) if name]
 
 
 def tells_of(names, text: str) -> bool:
     """Whether a text says one of these folded names (`name_in`)."""
-    said = fold_name(text)
+    said = legacy_name_key(text)
     return any(name_in(name, said) for name in names)
 
 
@@ -331,7 +338,7 @@ def called_in(name: str, text: str) -> bool:
     as `name_in`, and for a name of one character, which is in
     many a word, only where it stands like a name: with no other letter before it but a word that leads to one, and after it
     nothing or a word that follows one (`霜的`; not 「霜降」)."""
-    name, text = fold_name(name), fold_name(text)
+    name, text = legacy_name_key(name), legacy_name_key(text)
     if len(name) != 1:
         return name_in(name, text)
     return re.search(rf"(?:^|[^\w]|[的是在和與跟找給叫由被向對問]){re.escape(name)}(?=$|[^\w]|[的是在和與跟住說會要去呢])", text) is not None

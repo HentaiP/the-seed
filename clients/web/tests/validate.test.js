@@ -40,6 +40,10 @@ test('accepts Han, kana, Latin, digits and their mixtures, at lengths 2 and 24',
 });
 
 test('the shared name cases: the client takes exactly the names the server takes', () => {
+  for (const { name, key } of CASES.fold) {
+    assert.equal(nameKey(name), key);
+    assert.equal(validateCharacterName(name, [key]).reason, 'reserved');
+  }
   for (const c of CASES.accept) {
     const r = validateCharacterName(c.name);
     assert.equal(r.ok, true, `${JSON.stringify(c.name)} (${c.why}) should be accepted, got ${r.reason}`);
@@ -179,7 +183,7 @@ test('stripping follows the server (Python str.strip), not String.prototype.trim
   assert.equal(validateCharacterName('\x1c艾琳').ok, true);
 });
 
-test('nameKey folds width and case the same way for comparison (NFKC, casefold, NFKC)', () => {
+test('nameKey folds width and case the same way for comparison (NFKC, casefold, remove marks)', () => {
   assert.equal(nameKey('ＡＢＣ'), nameKey('abc'));
   assert.notEqual(nameKey('ab'), nameKey('ac'));
   assert.equal(nameKey('Straße'), nameKey('STRASSE'));       // casefold, not just lower-casing

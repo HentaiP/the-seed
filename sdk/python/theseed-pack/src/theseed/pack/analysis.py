@@ -7,7 +7,7 @@ from heapq import merge
 
 from theseed.core.ids import NAME_RE, WINDOWS_DEVICE_STEMS
 from theseed.core.limits import ValidationLimits
-from theseed.core.text import _list_text, _show, fold_name, name_in, names_of, tells_of, visible_form
+from theseed.core.text import _list_text, _show, legacy_name_key as fold_name, name_in, names_of, tells_of, visible_form
 from theseed.core.types import Zone
 
 from .places import extract_places, hidden_places, names_too_short, notes_on_places, opening

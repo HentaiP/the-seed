@@ -146,7 +146,7 @@ python3 clients/web/dev/test_fake_play_server.py   # 假伺服器從登入到登
 
 ## 角色名規則
 
-與 seed-server 的 `play_names.py` 相同：NFC 正規化、去掉頭尾空白（照 Python `str.strip()` 的空白定義，所以 U+FEFF 不會被去掉）後 2～24 字；每個字都要在一張**固定的碼位範圍表**裡（`src/validate.js` 的 `NAME_LETTER_RANGES`，與伺服器的 `_LETTER_RANGES` 逐段相同）：漢字（基本區、擴充 A～I、相容區與補充）、平假名、片假名（含語音擴充）、半形片假名、拉丁字母（基本、Latin-1 字母、擴充 A／B／Additional、全形）、ASCII 與全形數字，加上 `々 〆 ー ｰ ゝ ゞ ヽ ヾ ﾞ ﾟ`。單一空格、`·`、`・`、`-` 只能夾在兩個字之間；`ﾞ`、`ﾟ` 只能緊接在能加它的半形片假名後面，合起來算一個字；`Ŀ`、`ŀ` 後面視同已經有一個分隔符（比對時是 `l·`）。比對是否同名用 NFKC → casefold → NFKC。
+與 seed-server 的 `play_names.py` 相同：NFC 正規化、去掉頭尾空白（照 Python `str.strip()` 的空白定義，所以 U+FEFF 不會被去掉）後 2～24 字；每個字都要在一張**固定的碼位範圍表**裡（`src/validate.js` 的 `NAME_LETTER_RANGES`，與伺服器的 `_LETTER_RANGES` 逐段相同）：漢字（基本區、擴充 A～I、相容區與補充）、平假名、片假名（含語音擴充）、半形片假名、拉丁字母（基本、Latin-1 字母、擴充 A／B／Additional、全形）、ASCII 與全形數字，加上 `々 〆 ー ｰ ゝ ゞ ヽ ヾ ﾞ ﾟ`。單一空格、`·`、`・`、`-` 只能夾在兩個字之間；`ﾞ`、`ﾟ` 只能緊接在能加它的半形片假名後面，合起來算一個字；`Ŀ`、`ŀ` 後面視同已經有一個分隔符（比對時是 `l·`）。比對是否同名用 NFKC → casefold → 去掉剩餘的結合音標。
 
 不在表裡的一律拒絕，例如 Latin 修飾字母 `ʰ`、序數指示 `ª º`、下標字母 `ₐ`、`µ × ÷`、半形中點 `･`、`〇`、變體假名、其他文字系統，以及任何位置的 U+FEFF。判斷只查這張表，不問執行環境的 Unicode 資料庫，所以任何瀏覽器、Node 或 Python 版本結果都一樣。
 

@@ -5588,7 +5588,8 @@ class PlayService:
                 return self.by_discord[ref[8:]]
             if ref.startswith("name:"):
                 wanted = fold_name(ref[5:])
-                for pid, rec in self.players.items():
-                    if rec.get("character") and fold_name(rec["character"]["name"]) == wanted:
-                        return pid
+                found = [pid for pid, rec in self.players.items()
+                         if rec.get("character") and fold_name(rec["character"]["name"]) == wanted]
+                if len(found) == 1:  # two legacy names can now fold alike; require an id then
+                    return found[0]
         raise KeyError(ref)

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A turn's text and who says what in it (RFC-0004 §2.15, §2.16): the passages the engine records as it
 renders the text, what a shared world tells its host of them before the commit, replies a host holds back from the
-models, and the display names of one zone, told apart folded (`fold_name`).
+models, and the display names of one zone, told apart folded (`legacy_name_key`).
 
     python sdk/python/tests/test_passages.py
 """
@@ -23,7 +23,7 @@ from theseed.pack import run_audit, validate_zone  # noqa: E402
 from theseed.session import Session  # noqa: E402
 from theseed.session.gate import CHOICES_HEAD  # noqa: E402
 from theseed.session.shared import SharedWorld, reply_digest  # noqa: E402
-from theseed.world import World  # noqa: E402
+from theseed.world import World, zones_of_pack  # noqa: E402
 
 KEEPER = "老船家"
 
@@ -200,6 +200,14 @@ class ZoneNameTests(SharedCase):
         for n, name in enumerate(names):
             add_npc(self.pack / "zones" / "zone-b", f"npc-{n}", name, [])
         return validate_zone(self.pack, "zones/zone-b").errors
+
+    def test_existing_npc_names_keep_the_pack_comparison(self):
+        self.assertEqual(self.errors("Ivan", "İvan"), [])
+        self.zones, self.lock = zones_of_pack(self.pack)
+        self.make_world(memory=False).close()
+        self.assertIn("alice", self.on_disk(memory=False).players)
+        text, code = run_audit(self.pack, strict=True)
+        self.assertEqual(code, 0, text)
 
     def test_two_names_the_gate_reads_alike(self):
         for pair in (("Ann", "Ａｎｎ"), ("Ann", "ANN"), ("José", "Jose\u0301"), ("Max", "Max\u0301"), ("潮鐘守", "潮\u200d鐘守")):

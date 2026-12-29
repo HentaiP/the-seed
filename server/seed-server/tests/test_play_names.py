@@ -92,6 +92,11 @@ def interpreters() -> list[str]:
 
 
 class NameCasesTests(unittest.TestCase):
+    def test_marks_left_by_case_folding_are_not_part_of_a_name(self):
+        for case in load_cases()["fold"]:
+            self.assertIsNone(name_problem(normal_name(case["name"])))
+            self.assertEqual(fold_name(case["name"]), case["key"])
+
     def test_every_accept_case_is_accepted(self):
         for case in load_cases()["accept"]:
             with self.subTest(name=case["name"]):

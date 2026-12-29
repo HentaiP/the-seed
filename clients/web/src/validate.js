@@ -127,11 +127,12 @@ export function normalName(raw) {
 }
 
 /**
- * The form two names are compared in: the server's NFKC → casefold → NFKC. JavaScript has no casefold; for the
- * letters a name may hold, lower-casing plus folding ß (and ẞ, which lowers to ß) to "ss" gives the same result.
+ * JavaScript has no casefold. Among the allowed letters, ß expands to ss and five lowercase
+ * letters decompose under casefold but not toLowerCase. Leave out marks after folding, as for İ.
  */
 export function nameKey(name) {
-  return String(name).normalize('NFKC').toLowerCase().replace(/ß/g, 'ss').normalize('NFKC');
+  return String(name).normalize('NFKC').toLowerCase().replace(/ß/g, 'ss')
+    .replace(/[ǰẖẗẘẙ]/gu, ch => ch.normalize('NFD')).replace(/[\p{Mn}\p{Me}]/gu, '');
 }
 
 /**
