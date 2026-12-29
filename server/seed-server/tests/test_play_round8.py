@@ -195,6 +195,19 @@ class PlayChecks(PlayCase):
         service._expire_sessions(self.now())
         self.assertFalse(service.consent_changes.events)
 
+    def test_variation_selectors_follow_their_base(self):
+        from theseed_server.settings import PlayConsent
+        self.start(consent=PlayConsent(question="\u1820\u180b?"))
+        for selector in "\u180b\u180c\u180d\u180f":
+            text = "\u1820" + selector
+            self.assertEqual(plain_text(text, max_chars=10), text)
+            self.assertIsNone(plain_text("a" + selector, max_chars=10))
+        for text in ("神\ufe00", "∩\ufe00", "☀\ufe0e", "1\ufe0f\u20e3", "揮手 \ufe0f"):
+            self.assertEqual(plain_text(text, max_chars=10), text)
+        for selector in ("\u180b", "\u180f", "\ufe00", "\ufe0e", "\ufe0f", "\U000e0100"):
+            for text in (selector, selector + "a", "a\n" + selector, "☀\ufe0f" + selector):
+                self.assertIsNone(plain_text(text, max_chars=10))
+
     def test_ideographic_variation_in_a_notice_and_a_message_sent_again(self):
         import uuid
         from test_play import EchoSupport

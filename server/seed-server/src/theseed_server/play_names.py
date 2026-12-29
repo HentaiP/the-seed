@@ -153,6 +153,17 @@ def _control(ch: str) -> bool:
     return unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Co", "Cn") or ch in ("\u2028", "\u2029")
 
 
+def _variation(base: str, selector: str) -> bool:
+    """Check the base, not whether a font has the particular glyph."""
+    if base == " " and selector in ("\ufe0e", "\ufe0f"):  # shared text cases: presentation after a space
+        return True
+    if selector in "\u180b\u180c\u180d\u180f":
+        return base.isalpha() and unicodedata.name(base, "").startswith("MONGOLIAN ")
+    if "\U000e0100" <= selector <= "\U000e01ef":
+        return unicodedata.name(base, "").startswith(("CJK UNIFIED IDEOGRAPH-", "CJK COMPATIBILITY IDEOGRAPH-"))
+    return "\ufe00" <= selector <= "\ufe0f" and unicodedata.category(base)[0] in "LNSP"
+
+
 def plain_text(value: str, *, max_chars: int, max_lines: int | None = None, newlines: bool = True) -> str | None:
     """`value` NFC-normalised and stripped when it is 1 to `max_chars` characters with visible text and no control character (line feeds
     allowed when `newlines`, at most `max_lines` lines; a CR LF is taken as one line feed), else None."""
@@ -161,12 +172,9 @@ def plain_text(value: str, *, max_chars: int, max_lines: int | None = None, newl
     if not 1 <= len(text) <= max_chars or not has_visible_text(text):
         return None
     for i, ch in enumerate(text):
-        if "\U000e0100" <= ch <= "\U000e01ef" and i and unicodedata.name(text[i - 1], "").startswith(
-                ("CJK UNIFIED IDEOGRAPH-", "CJK COMPATIBILITY IDEOGRAPH-")):
-            continue
         if ch == "\n" and newlines:
             continue
-        if _control(ch) or not visible_form(ch) and ch not in ("\ufe0e", "\ufe0f"):
+        if _control(ch) or not visible_form(ch) and not (i and _variation(text[i - 1], ch)):
             return None
     if max_lines is not None and text.count("\n") + 1 > max_lines:
         return None
