@@ -393,8 +393,11 @@ class Actions:
         of a removal is over and it can be neither seen nor taken back."""
         if not op["recorded"]:
             if self._outcome(op, op["state"], op["code"]) and op.get("answered"):
-                with SaveRoot.open(self.data) as data, data.sub(PLAY_DIR) as root:
-                    root.remove(f"{DONE}/{op['file']}")
+                try:
+                    with SaveRoot.open(self.data) as data, data.sub(PLAY_DIR) as root:
+                        root.remove(f"{DONE}/{op['file']}")
+                except OSError:                     # recorded; the server also removes old answers
+                    pass
         if not op["open"]:
             return
         try:

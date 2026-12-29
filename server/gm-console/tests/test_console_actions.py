@@ -824,6 +824,16 @@ class ActionTests(ConsoleCase):
         self.assertFalse(path.exists())
         self.assertCountEqual([e.get("result") for e in self.audit_lines()], [None, None, "done", "not_sent"])
 
+    def test_a_recorded_retry_survives_an_answer_that_cannot_be_removed(self):
+        actions = self.gm.actions
+        ident = self.op()
+        self.do("/api/world/pause", op=ident)
+        with actions.cond, unittest.mock.patch.object(SaveRoot, "remove", side_effect=PermissionError("busy")):
+            op = actions.ops[ident]
+            op["recorded"] = False
+            actions._collect(op)
+            self.assertTrue(op["recorded"])
+
     def test_a_large_month_is_read_from_the_end(self):
         from theseed_gm.actions import Actions
         self.do("/api/world/pause")
