@@ -468,7 +468,7 @@ def _trimmed(state: "PlayerState", keep, planner_keep, replies_kept=None) -> "Pl
     there as well), and the last reply of every zone but those `replies_kept` holds (it quotes the narration);
     `trim_history` applies it. A last reply may be older than the last message of its zone, for a look the engine told leaves
     it as it was (`engine.Session._commit`): it stays only where a message is seen to be its own, one of those that stay when
-    any do. Where no message of the zone was left to tell, nothing says how old it is, and it goes."""
+    any do. With no message kept, an explicitly requested reply stays only if the original history vouched for it."""
     own = {zid for zid, text in state.last_replies.items() if _is_of(text, state.talk(zid).history)}
     for zid, talk in list(state.talks.items()):
         kept, planner_kept = keep(zid), planner_keep(zid)
@@ -2855,7 +2855,7 @@ class SharedWorld:
                     self._forget_words(player_id)
                     self._sweep_temps()
             with self._writing():                 # (a closed world has let go of its stores: 0 would be no answer)
-                return sum(store.forget_audience(f"player:{player_id}") for store in self._stores())
+                return self._across_stores(lambda store: store.forget_audience(f"player:{player_id}"))
         finally:
             with self._state_lock:
                 if not known and player_id not in self.players:
@@ -2870,7 +2870,20 @@ class SharedWorld:
         memory, or a store that keeps no such backups); a store that could not reach all of it raises, once the others
         are done."""
         with self._writing():
-            return sum(store.expire_log(before) for store in self._stores() if hasattr(store, "expire_log"))
+            return self._across_stores(lambda store: store.expire_log(before) if hasattr(store, "expire_log") else 0)
+
+    def _across_stores(self, remove) -> int:
+        """Try every store before reporting the first failure."""
+        total, first = 0, None
+        for store in self._stores():
+            try:
+                total += remove(store)
+            except Exception as failure:
+                if first is None:
+                    first = failure
+        if first is not None:
+            raise first
+        return total
 
     def _stores(self) -> list:
         """Every memory this world answers for: the one it plays with, and its save's own when that is another

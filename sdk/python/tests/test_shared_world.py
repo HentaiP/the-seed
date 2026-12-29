@@ -229,6 +229,30 @@ class SharedCase(unittest.TestCase):
 
 
 class ScopeTests(SharedCase):
+    def test_a_reply_kept_without_history_must_belong_to_the_original_history(self):
+        w = self.make_world()
+        state = w.players["alice"].copy()
+        state.last_replies["zone-a"] = "舊事"
+        state.talks["zone-a"] = shared_mod.ZoneTalk()
+        state.talks["zone-a"].history = [{"role": "assistant", "content": "舊事"}]
+        shared_mod._trimmed(state, lambda z: 0, lambda z: 0, {"zone-a"})
+        self.assertEqual(state.last_replies, {"zone-a": "舊事"})
+        shared_mod._trimmed(state, lambda z: 0, lambda z: 0, {"zone-a"})
+        self.assertEqual(state.last_replies, {})
+
+    def test_erasure_and_expiry_reach_the_idle_store_even_when_the_first_fails(self):
+        from unittest.mock import Mock
+        w = self.make_world()
+        first, idle = Mock(), Mock()
+        for call, arg, method, value in ((w.forget_player_memory, "alice", "forget_audience", "player:alice"),
+                                         (w.expire_memory_backups, 10, "expire_log", 10)):
+            getattr(first, method).side_effect = OSError("first")
+            getattr(idle, method).return_value = 1
+            with self.subTest(method), mock.patch.object(w, "_stores", return_value=[first, idle]):
+                with self.assertRaisesRegex(OSError, "first"):
+                    call(arg)
+                getattr(idle, method).assert_called_once_with(value)
+
     def test_the_shared_world_fixture_passes_the_strict_audit(self):
         report, code = run_audit(self.pack, strict=True)
         self.assertEqual(code, 0, report)
