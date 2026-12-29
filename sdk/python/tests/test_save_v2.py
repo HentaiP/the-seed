@@ -537,6 +537,12 @@ class SaveV2Tests(TwoZoneCase):
                 self.assertEqual(s.standing(), "over")
             SaveGame(root).resume(s, lock)
 
+    def test_an_interruption_after_restore_also_stops_play(self):
+        s, _ = self.play_relic(self.open_save())
+        with mock.patch.object(s.world, "phase", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            s.resume(s.world.snapshot(), s.turn)
+        self.assertEqual(s.standing(), "over")
+
     def test_a_direct_return_rebuilds_the_owners_shared_flags(self):
         root = self.open_save()
         zone, lock = self.load("zone-a")

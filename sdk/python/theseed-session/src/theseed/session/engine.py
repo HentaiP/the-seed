@@ -1169,7 +1169,7 @@ class Session:
         none), or past the day the world is in (a pack whose days grew longer), the day the world is in counts as
         handled. And the memory is brought back to that save, what it holds of a later turn discarded
         (`rewind_memory`). `shared_flags` is the save's shared flag list (`<owner>/<flag>` names), carried across
-        zones; it replaces the world's shared flags before the snapshot is checked. `memory_turn` is the commit point of
+        zones; without it this zone's own shared flags follow the snapshot and the others stay. `memory_turn` is the commit point of
         the memory when it is not `turn`: a save of several zones counts the turns it committed in all of them
         (`SaveGame`), so the memory is brought back to that count, never to this zone's own turn (which would discard
         what the other zones committed), and this session's turns are recorded after it (`memory_turn_base`).
@@ -1212,33 +1212,35 @@ class Session:
         held = self.world.shared_flags
         if shared_flags is not None:
             self.world.shared_flags = {f for f in shared_flags if isinstance(f, str)}
+        changed = True
         try:
-            self.world.restore(snapshot)
-        except BaseException:                   # a snapshot that does not fit changes nothing, the shared list included
-            self.world.shared_flags = held
-            raise
-        if shared_flags is None:
-            zid = self.world.zone_id
-            self.world.shared_flags = {ref for ref in held if ref.partition("/")[0] != zid}
-            self.world.shared_flags.update(f"{zid}/{f}" for f in self.world.flags if self.world.shared_owner.get(f) == zid and zid)
-        self.turn = turn
-        self.memory_turn_base = memory_turn - turn
-        self.elapsed_minutes = self.world.minute if elapsed_minutes is None else elapsed_minutes
-        self.history, self.planner_history, self.planner_recent = [], [], ""
-        self.last_outcome = self.last_plan = None
-        self.withheld = self.withheld_plans = frozenset()
-        self.withheld_last = False
-        self.met = None
-        self._pending_memory = None
-        self._consolidations = []
-        day = self.world.phase()[2]
-        self._day = day if consolidated_day is None else min(consolidated_day, day)
-        zone_id = self.world.zone_identity()[1]
-        here = {zone_id: self.world.minute} if zone_id else {}
-        try:
+            try:
+                self.world.restore(snapshot)
+            except ValueError:                    # checked before the world changes
+                self.world.shared_flags = held
+                changed = False
+                raise
+            if shared_flags is None:
+                zid = self.world.zone_id
+                self.world.shared_flags = {ref for ref in held if ref.partition("/")[0] != zid}
+                self.world.shared_flags.update(f"{zid}/{f}" for f in self.world.flags if zid and self.world.shared_owner.get(f) == zid)
+            self.turn = turn
+            self.memory_turn_base = memory_turn - turn
+            self.elapsed_minutes = self.world.minute if elapsed_minutes is None else elapsed_minutes
+            self.history, self.planner_history, self.planner_recent = [], [], ""
+            self.last_outcome = self.last_plan = None
+            self.withheld = self.withheld_plans = frozenset()
+            self.withheld_last = False
+            self.met = None
+            self._pending_memory = None
+            self._consolidations = []
+            day = self.world.phase()[2]
+            self._day = day if consolidated_day is None else min(consolidated_day, day)
+            zone_id = self.world.zone_identity()[1]
+            here = {zone_id: self.world.minute} if zone_id else {}
             return self.rewind_memory(memory_turn, now_minute=self.elapsed_minutes, zone_minutes=zone_minutes or here)
         except BaseException:
-            if self.lease is not None:
+            if changed and self.lease is not None:
                 self.lease.stopped = "memory return interrupted: resume the save from disk before playing"
             raise
 
