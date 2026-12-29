@@ -988,19 +988,21 @@ def scene_lock(scenes: Path):
         yield
 
 
-def close_scene(scenes: Path, name: str, applies=None) -> bool:
-    """Say `"closed": true` for one scene, and change nothing else. Written beside it, then put in its place."""
+def close_scene(scenes: Path, name: str | None, applies=None) -> bool | list[str]:
+    """Close one name, or return all names closed at a watched address, in one replacement."""
     with scene_lock(scenes):
         return _close_locked(scenes, name, applies)
 
 
-def _close_locked(scenes: Path, name: str, applies=None) -> bool:
+def _close_locked(scenes: Path, name: str | None, applies=None) -> bool | list[str]:
     before = read_json(text_of(scenes.read_bytes()))
-    scene = before["scenes"].get(name)
-    if scene is None or scene.get("closed") is True or (applies and not applies(scene)):
-        return False
+    closed = [key for key, scene in before["scenes"].items() if scene.get("closed") is not True
+              and (applies(scene) if name is None else key == name and (not applies or applies(scene)))]
+    if not closed:
+        return False if name is not None else []
     after = read_json(json.dumps(before))
-    after["scenes"][name]["closed"] = True
+    for key in closed:
+        after["scenes"][key]["closed"] = True
     handle, other = tempfile.mkstemp(prefix=".scenes-", dir=scenes.parent)
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as out:
@@ -1010,13 +1012,13 @@ def _close_locked(scenes: Path, name: str, applies=None) -> bool:
             os.fsync(out.fileno())
         os.chmod(other, scenes.stat().st_mode & 0o777)
         back = read_json(Path(other).read_text(encoding="utf-8"))
-        if back["scenes"][name].pop("closed") is not True or back != {**before, "scenes": {**before["scenes"], name: {k: v for k, v in before["scenes"][name].items() if k != "closed"}}}:
+        if back != after:
             raise Refused("the list would have changed in more than that")
         os.replace(other, scenes)
     except BaseException:
         Path(other).unlink(missing_ok=True)
         raise
-    return True
+    return True if name is not None else closed
 
 
 LOOK_SECONDS = 60                                                # for one file
@@ -1079,17 +1081,14 @@ def watch(manifest: Path, scenes: Path, state: Path, *, beside: str | None = Non
             return beside
         return None
 
-    found = {name: base for name, scene in read_json(text_of(scenes.read_bytes()))["scenes"].items() if (base := address(scene))}
-    if not found:
+    copies = dict.fromkeys(base for scene in read_json(text_of(scenes.read_bytes()))["scenes"].values() if (base := address(scene)))
+    if not copies:
         raise Refused(f"no scene of the list is version {version}" if beside is None else f"--beside is the address of version {version}, …/{version}/, beside a scene of the list: {beside}")
-    copies = {}
-    for name, base in found.items():
-        copies.setdefault(base, []).append(name)
     result, messages = 0, []
-    for base, names in copies.items():
+    for base in copies:
         single = len(copies) == 1
         try:
-            code, lines = watch_copy(base, names, address, said_all["files"], scenes, state, single, everything, pause, now)
+            code, lines = watch_copy(base, address, said_all["files"], scenes, state, single, everything, pause, now)
         except OSError as failure:
             code, lines = 2, [f"cannot check {base}: {failure}"]
         if code == 1 or result == 0 or (result == 3 and code == 2):
@@ -1136,7 +1135,7 @@ def record_visit(state, whole, silent, now):
         return unread
 
 
-def watch_copy(base, names, address, listed, scenes, state, single, everything, pause, now):
+def watch_copy(base, address, listed, scenes, state, single, everything, pause, now):
     """One address has its own count of missed checks, even when the files are identical elsewhere."""
     trouble = None
     try:
@@ -1179,7 +1178,7 @@ def watch_copy(base, names, address, listed, scenes, state, single, everything, 
             return 3, [*said, f"nothing was changed ({unread} times after one another)"]
         said.append(f"not to be read {unread} times after one another")
     try:
-        closed = [name for name in names if close_scene(scenes, name, lambda scene: address(scene) == base)]
+        closed = close_scene(scenes, None, lambda scene: address(scene) == base)
     except (OSError, Refused) as failure:
         return 1, [*said, f"NOT CLOSED, do it by hand: {failure}"]
     return 1, [*said, f"closed: {', '.join(closed) or '(it was already)'}"]

@@ -1208,6 +1208,27 @@ print("done")
         self.assertEqual(state.read_text().split()[-1], "3")
         self.assertTrue(json.loads(scenes.read_bytes())["scenes"]["a"]["closed"])
 
+    def test_watch_closes_current_names_at_the_wrong_address_together(self):
+        from unittest.mock import patch
+        _, manifest, scenes, how = self.watched()
+        how["headers"] = {}
+        data = json.loads(scenes.read_bytes())
+        entries = data["scenes"]
+
+        def change(_):
+            entries["renamed"] = entries.pop("a")
+            entries["added"] = {**entries["renamed"], "closed": False}
+            entries["a"] = entries["b"]
+            scenes.write_text(json.dumps(data))
+
+        with patch.object(d.time, "sleep", change), patch.object(os, "replace", wraps=os.replace) as replace:
+            code, lines = d.watch(manifest, scenes, self.dir / "state")
+        self.assertEqual(code, 1, lines)
+        after = json.loads(scenes.read_bytes())["scenes"]
+        self.assertEqual({k for k, v in after.items() if v.get("closed")}, {"renamed", "added"})
+        self.assertIn("closed: renamed, added", lines)
+        replace.assert_called_once()
+
     def test_list_changes_while_a_wrong_file_is_checked_again(self):
         from unittest.mock import patch
         _, manifest, scenes, how = self.watched()
