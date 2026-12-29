@@ -247,6 +247,14 @@ def body_problem(narration: str, body: str, context: Context = Context()) -> tup
 def choice_problem(choice: str, body: str = "", context: Context = Context()) -> str | None:
     """Why an offered action is none, as a code, or None: no letters, a single one, a number, a placeholder, a piece of
     the reply's JSON, a passage of prose, or (by language) another writing system."""
+    return _choice_problem(choice, context, _mostly_han(body, context))
+
+
+def _mostly_han(body: str, context: Context) -> bool:
+    return context.language in _HAN_LANGUAGES and 2 * len(_HAN_RE.findall(body)) > len(_letters(body))
+
+
+def _choice_problem(choice: str, context: Context, mostly_han: bool) -> str | None:
     seen = visible_form(choice)
     letters = _letters(seen)
     if len(letters) < 2 or all(ch.isdigit() for ch in letters):
@@ -259,8 +267,7 @@ def choice_problem(choice: str, body: str = "", context: Context = Context()) ->
         return "schema"
     if length_units(seen) > MAX_CHOICE_UNITS:
         return "long"
-    if context.language in _HAN_LANGUAGES and not _HAN_RE.search(seen) \
-            and 2 * len(_HAN_RE.findall(body)) > len(_letters(body)):
+    if mostly_han and not _HAN_RE.search(seen):
         return "script"
     return "script" if _script_problem(seen, context) else None
 
@@ -269,11 +276,12 @@ def usable_choices(choices: list[str], body: str = "", context: Context = Contex
     """The offered actions that are actions, in order; the others are left out, each judged on its own. A string that
     holds several, joined as a turn shows them (`CHOICE_SEPARATOR`), loses only the parts that are none."""
     usable = []
+    mostly_han = _mostly_han(body, context)
     for choice in choices:
         parts = choice.split(CHOICE_SEPARATOR)
-        kept = [part.strip() for part in parts if choice_problem(part, body, context) is None]
+        kept = [part.strip() for part in parts if _choice_problem(part, context, mostly_han) is None]
         whole = choice if len(kept) == len(parts) else CHOICE_SEPARATOR.join(kept)
-        if whole and choice_problem(whole, body, context) is None:
+        if whole and _choice_problem(whole, context, mostly_han) is None:
             usable.append(whole)
     return usable
 

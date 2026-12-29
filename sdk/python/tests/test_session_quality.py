@@ -128,6 +128,12 @@ class BodyTests(unittest.TestCase):
 
 
 class ChoiceTests(unittest.TestCase):
+    def test_choices_scan_the_body_once(self):
+        from unittest.mock import patch
+        with patch.object(Q, "_letters", wraps=Q._letters) as letters:
+            self.assertEqual(Q.usable_choices(["Go／" * 100 + "回頭"], GOOD, HANT), ["回頭"])
+            self.assertLessEqual(sum(c.args[0] == GOOD for c in letters.call_args_list), 1)
+
     def test_what_is_no_action(self):
         long_han, long_words = "你把東西一件一件攤在牆影下的草地上。" * 6, "you lay the things out one by one " * 12
         for text in ("...", "x", "Y", "3", "1.", "xxx", "present", "choices_extra", "choice_2", "placeholder 1", "選項一", "N/A",
