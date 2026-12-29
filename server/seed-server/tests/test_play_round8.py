@@ -58,6 +58,19 @@ class PlayChecks(PlayCase):
                 self.assertIsNone(plain_text(text, max_chars=10))
         self.assertEqual(plain_text("☀️", max_chars=10), "☀️")
 
+    def test_waiting_turns_share_one_timer(self):
+        service = self.start(queue_timeout_seconds=1)
+        a, b, c = [self.player(str(1001 + i), name) for i, name in enumerate(("阿石", "小滿", "小松"))]
+        started, release = self.model.hold("#bell")
+        self.addCleanup(release.set)
+        with mock.patch.object(service, "_timer", wraps=service._timer) as timer:
+            self.act(a, "#bell 敲鐘")
+            self.assertTrue(started.wait(10))
+            waiting = [(p, self.act(p, "#look 看看")[3]["turn"]["id"]) for p in (b, c)]
+            self.assertLessEqual(sum(call.args[1] == "queue timer" for call in timer.call_args_list), 1)
+            for p, tid in waiting:
+                self.assertEqual(self.wait_turn(p, tid)["error"]["code"], "queue_timeout")
+
 
 if __name__ == "__main__":
     unittest.main()

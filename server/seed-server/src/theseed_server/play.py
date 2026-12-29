@@ -1006,6 +1006,7 @@ class PlayService:
         self.rechecking: set[str] = set()           # players Discord is being asked about now, and the threads that ask
         self.recheckers = 0
         self.failing: dict[str, str] = {}           # the pieces of the periodic work that failed last time (`_job`)
+        self._queue_timer: threading.Timer | None = None
         self._ticker = None
         self._stop = threading.Event()
         if self.cfg.name_guard_window is not None:
@@ -1897,6 +1898,8 @@ class PlayService:
                 return
             self._closed = True
             self.closing = True
+            if self._queue_timer is not None:
+                self._queue_timer.cancel()
             for turn in self.turn_index.values():
                 for timer in turn.timers:
                     timer.cancel()
@@ -4127,25 +4130,24 @@ class PlayService:
             if sent_id != client_id:
                 rec["client_turn_id_sent"] = sent_id
             turn = Turn(rec)
-            # the queue timer first: a turn that could not have one would wait in its queue without a timeout
-            timer = self._timer(self.cfg.queue_timeout_seconds, "queue timer", self._queue_timeout, turn)
-            try:
-                timer.start()
-            except RuntimeError as failure:       # no thread now: nothing of the turn is kept
-                self._return_quota(pid, quota, tid)
-                self.log(f"a turn's queue timer could not start: {type(failure).__name__}")
-                raise PlayError(503, "server_busy", "伺服器忙碌中，請稍後再送。", retry_after=5) from None
-            turn.timers.append(timer)
+            turn.deadline = time.monotonic() + self.cfg.queue_timeout_seconds
+            if self._queue_timer is None:
+                timer = self._timer(self.cfg.queue_timeout_seconds, "queue timer", self._expire_queues)
+                try:
+                    timer.start()
+                except RuntimeError as failure:
+                    self._return_quota(pid, quota, tid)
+                    self.log(f"the queue timer could not start: {type(failure).__name__}")
+                    raise PlayError(503, "server_busy", "伺服器忙碌中，請稍後再送。", retry_after=5) from None
+                self._queue_timer = timer
             self.turn_seq[pid] = seq
             turns = self.turns.setdefault(pid, [])
             turns.append(turn)
             try:
                 self._write_turns(pid)
             except Exception as failure:          # noqa: BLE001 - there is no turn: the file is the one before it
-                timer.cancel()
                 turns.remove(turn)
                 self.turn_seq[pid] = seq - 1
-                rec["status"] = "voided"          # (for its timer alone, should it have fired: nobody holds the turn)
                 self._return_quota(pid, quota, tid)
                 self.log(f"a new turn could not be recorded: {type(failure).__name__}")
                 raise self._turn_not_kept() from None
@@ -4173,7 +4175,10 @@ class PlayService:
             if len(self.running) >= self.cfg.max_running_turns:
                 break
             try:
-                self._start(turn)
+                if turn.deadline <= time.monotonic():
+                    self._void(turn, "queue_timeout")
+                else:
+                    self._start(turn)
             except Exception as failure:          # noqa: BLE001 - this turn ends; the others go on
                 self.log(f"a turn could not be started: {type(failure).__name__}")
                 self.running.discard(turn)
@@ -4239,10 +4244,22 @@ class PlayService:
                 self._arm(turn)
             return True
 
-    def _queue_timeout(self, turn: Turn) -> None:
+    def _expire_queues(self) -> None:
+        """One timer for all zones. A later arrival cannot have an earlier deadline."""
         with self.lock:
-            if turn.status == "queued" and not turn.ended and not self.closing:
-                self._void(turn, "queue_timeout")
+            while not self.closing:
+                waiting = [turn for queue in self.queues.values() for turn in queue if turn.status == "queued"]
+                if not waiting:
+                    self._queue_timer = None
+                    return
+                now = time.monotonic()
+                left = min(turn.deadline for turn in waiting) - now
+                if left > 0:
+                    self.lock.wait(left)
+                    continue
+                for turn in waiting:
+                    if turn.deadline <= now:
+                        self._void(turn, "queue_timeout")
                 self._schedule()
 
     def _turn_timeout(self, turn: Turn, armed: int | None = None) -> None:
