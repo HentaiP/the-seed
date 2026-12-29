@@ -887,6 +887,12 @@ class PageTests(ConsoleCase):
         self.assertEqual((today["whole_turns"], today["part_turns"], today["per_turn"]), (0, 2, None))
         self.assertGreater(today["cost"], 0)
 
+    def test_impossible_price_and_check_dates(self):
+        bad = "2026-02-30"
+        self.assertFalse(PriceList({"prices": [], "checked": {"m": bad}}).checked)
+        with self.assertRaises(PriceError):
+            PriceList({"prices": [entry(since=bad)]})
+
     def test_an_impossible_day_cannot_be_today(self):
         self.clock[0] = utc("2026-02-28 18:00")
         self.line("2026-02-28 11:00", self.group())

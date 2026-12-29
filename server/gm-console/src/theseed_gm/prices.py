@@ -24,6 +24,7 @@ The list is made and kept by `theseed_gm.update_prices`, a program of its own: n
 
 from __future__ import annotations
 
+import datetime
 import json
 import math
 import re
@@ -186,10 +187,17 @@ class Entry:
         return None
 
 
+def _day(text) -> bool:
+    try:
+        return isinstance(text, str) and bool(DATE_RE.match(text)) and datetime.date.fromisoformat(text).isoformat() == text
+    except ValueError:
+        return False
+
+
 def entry_of(given) -> Entry:
     if not isinstance(given, dict) or not all(isinstance(given.get(k), str) and given[k] for k in ("model", "id", "from")):
         raise PriceError("an entry names its model, its id and the day it began")
-    if not DATE_RE.match(given["from"]):
+    if not _day(given["from"]):
         raise PriceError("an entry begins on a day (YYYY-MM-DD)")
     base = _rate_of(given, {k: k for k in FIELDS}, None)
     if base is None:
@@ -242,7 +250,7 @@ class PriceList:
         if not isinstance(data.get("prices"), list) or not isinstance(data.get("checked", {}), dict):
             raise PriceError("the price list is {\"prices\": [...], \"checked\": {...}}")
         self.data = data
-        self.checked = {k: v for k, v in data.get("checked", {}).items() if isinstance(v, str) and DATE_RE.match(v)}
+        self.checked = {k: v for k, v in data.get("checked", {}).items() if _day(v)}
         retired = data.get("retired", [])
         if not isinstance(retired, list) or not all(isinstance(m, str) for m in retired):
             raise PriceError("retired is a list of models")
