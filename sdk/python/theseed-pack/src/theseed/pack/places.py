@@ -31,10 +31,9 @@ README_CHARS = 131_072
 #: what the label of a list item says, or its text at once or in brackets, of what is not to be known: it is nothing to the
 #: engine. No word of English, which may be in a name (`Hidden Cove Inn`)
 _HIDDEN_RE = re.compile("隱藏|隐藏")
-#: A heading may also explain what its public map leaves out (不含隱藏地點).
-_HIDDEN_MAP_RE = re.compile(rf"(?:^|[（：:，,｜|—–-]|(?:{MAP_SECTION_RE.pattern}))(?:隱藏|隐藏)"
-                            r"(?:中|區域?|区域?|地點|地点)?(?:[）：:，,｜|—–-]|$)"
-                            rf"|^(?:隱藏|隐藏)(?:{MAP_SECTION_RE.pattern})", re.I)
+#: A heading that says 隱藏 hides its map, unless it only says that the map leaves such places out (不含隱藏地點).
+_HIDDEN_MAP_RE = re.compile("".join(f"(?<!{no})" for no in ("不含", "不包含", "不包括", "未列", "未列出", "沒有", "没有", "無", "无"))
+                            + "(?:隱藏|隐藏)")
 _HIDDEN_AT_ONCE_RE = re.compile(r"[：:，,—–-]*（?(?:隱藏|隐藏)")
 _HIDDEN_IN_BRACKETS_RE = re.compile(r"[^。；;：:]{0,200}（(?:隱藏|隐藏)")
 #: ... and beside a name in bold, anywhere in the first sentence, when the brackets say no more than that

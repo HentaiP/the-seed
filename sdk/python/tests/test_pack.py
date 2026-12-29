@@ -35,9 +35,10 @@ ZONE = "zones/zone-001"
 class PackTreeCase(unittest.TestCase):
     def test_a_public_map_can_explain_what_it_omits(self):
         from theseed.pack.places import extract_places
-        for title in ("公開地圖（不含隱藏地點）", "地圖（沒有隱藏地點）", "公开地图 Map（不含隐藏地点）", "公開地圖"):
+        for title in ("公開地圖（不含隱藏地點）", "地圖（沒有隱藏地點）", "公开地图 Map（不含隐藏地点）", "地圖（未列出隱藏地點）", "公開地圖"):
             self.assertEqual(list(extract_places(f"## {title}\n- **舊燈塔**：海邊。")), ["舊燈塔"], title)
-        for title in ("地圖（隱藏）", "Map [隐藏]", "隱藏地圖", "地圖：隱藏", "地圖【隱藏區域】", "地圖 隱藏", "Map｜隱藏"):
+        for title in ("地圖（隱藏）", "Map [隐藏]", "隱藏地圖", "地圖：隱藏", "地圖【隱藏區域】", "地圖 隱藏", "Map｜隱藏",
+                      "隱藏區域地圖", "隱藏的地圖", "地圖（隱藏內容）", "地圖（GM、隱藏）", "地圖／隱藏"):
             self.assertFalse(extract_places(f"## {title}\n- **鹽窖**：暗號。"), title)
 
     def test_heading_hides_its_children(self):
