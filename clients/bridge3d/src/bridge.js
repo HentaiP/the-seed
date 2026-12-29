@@ -756,6 +756,11 @@ export function createBridge({
       if (e.voided && data?.turn?.status === 'committed') deliver(c, e, data.turn);
     } catch (err) {
       if (c.signal.aborted || err?.status !== 404) throw err;
+      if (e.voided) {
+        e.voided = false;
+        c.memory.open.delete(e.turnId);
+        return false;                                        // gone, not corrected: allow a new submission
+      }
     } finally { c.moving = false; }
     if (e.voided && c.current) throw new BridgeError('turn_in_progress', { turnId: c.current.turnId });
     return !e.voided;

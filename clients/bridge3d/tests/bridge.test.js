@@ -1734,3 +1734,19 @@ test('cancelled while the player was signed out: that it had begun is known of t
     assert.deepEqual(v.of('turn-void').map((e) => [e.error.code, e.began]), [['cancelled', true]], String(next));
   }
 });
+
+test('a missing voided turn is forgotten and the words are sent as a new turn', async () => {
+  const w = page({ recheckDelays: [] });
+  await w.bridge.connect();
+  await w.bridge.act('走');
+  await settle();
+  w.api.void('t_1');
+  w.api.streams[0].now();
+  await settle();
+  const { submissionId } = w.of('turn-void')[0];
+  assert.ok(w.bridge.holds([submissionId]));
+  w.api.rule('GET /turns/t_1', { before: [404, 'turn_not_found'] });
+  assert.deepEqual(await w.bridge.act('走'), { turnId: 't_2', reused: false });
+  assert.equal(w.bridge.holds([submissionId]), false);
+  w.bridge.close();
+});
