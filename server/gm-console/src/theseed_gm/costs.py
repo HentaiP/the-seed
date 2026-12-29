@@ -156,6 +156,7 @@ class Costs:
             *lines, rest = raw.split(b"\n")
             # a last line without its end is being written, or was cut for good: looked at again when the file has changed
             calls, ended, left, bad, rough = {}, {}, {}, int(bool(rest.strip())), False
+            available = {}   # multiplicity of matching, not yet reversed lines of this day
             for line in lines:
                 if not line.strip():
                     continue
@@ -167,10 +168,19 @@ class Costs:
                     at = float(calendar.timegm(time.strptime(said["at"], "%Y-%m-%dT%H:%M:%SZ")))
                     kind = said["kind"] if said["kind"] in ("turn", "support") else "other"
                     zone = safe_line(said["zone"])[:120] if isinstance(said.get("zone"), str) else None
+                    if not isinstance(said["outcome"], str) or (said.get("corrects") is not None
+                            and not isinstance(said["corrects"]["outcome"], str)):
+                        raise ValueError("not an outcome")
                     outcome = safe_line(said["outcome"])[:40]
                     was = safe_line(said["corrects"]["outcome"])[:40] if said.get("corrects") is not None else None
                     groups = [g for g in said["calls"] if isinstance(g, dict)]
                     entries = [prices.entry(g["model"], at) if isinstance(g.get("model"), str) else None for g in groups]
+                    key = json.dumps([said["at"], kind, said.get("zone"), said["calls"], said.get("unfinished")], sort_keys=True)
+                    if was is not None:
+                        if not available.get((key, said["corrects"]["outcome"])):
+                            raise ValueError("unmatched correction")
+                        available[key, said["corrects"]["outcome"]] -= 1
+                    available[key, said["outcome"]] = available.get((key, said["outcome"]), 0) + 1
                 except (UnicodeDecodeError, ValueError, KeyError, TypeError, RecursionError):
                     bad += 1
                     continue

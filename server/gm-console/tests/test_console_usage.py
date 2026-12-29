@@ -984,6 +984,17 @@ class PageTests(ConsoleCase):
         self.assertEqual((month["whole_turns"], month["part_turns"], month["unpriced"]), (4, 0, []))
         self.assertAlmostEqual(month["per_turn"], self.OFF, 15)
 
+    def test_only_a_matching_line_can_be_corrected_once(self):
+        at = "2026-12-23 11:00"
+        self.line(at, self.group(), outcome=1)
+        self.line(at, self.group(), corrects={"outcome": []})
+        self.line(at, self.group(), outcome="voided")
+        self.line(at, self.group(n=2), corrects={"outcome": "voided"})
+        for _ in range(2):
+            self.line(at, self.group(), corrects={"outcome": "voided"})
+        today = self.usage()["today"]
+        self.assertEqual((today["lost"], today["voided"], today["turns"], today["n"]), (4, 0, 1, 1))
+
     def test_a_correction_takes_the_first_line_back(self):
         calls = [self.group(), self.group("embedding", "embed", output=0, reasoning=0)]
         self.line("2026-12-23 11:00", *calls, outcome="voided", reason="internal")

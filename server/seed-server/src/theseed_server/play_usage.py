@@ -63,6 +63,7 @@ class Tally:
         self.calls: list[tuple[CallUsage, bool]] = []
         self.asked: set[str] = set()
         self.open = pending                       # calls that have not come back
+        self.appended = False                     # confirmed on disk; accessed only by flush
         self.ended: tuple | None = None           # (outcome, reason) its line was handed over with
 
     def metered(self, models):
@@ -188,6 +189,7 @@ class UsageLog:
             from zoneinfo import ZoneInfo
             self.zone = ZoneInfo(timezone)
         self.lock = threading.Lock()
+        self.writing = threading.Lock()
         self.waiting: list[tuple[Tally, float, dict]] = []
         self.begun: dict[Tally, tuple] = {}       # (of messages) taken note of and not ended yet: kind, when, `ended`
         self.over = False                         # the last lines are written: what ends later was told as unfinished
@@ -263,24 +265,34 @@ class UsageLog:
                     with tally.lock:
                         tally.open = 0
                 self.close(tally, kind, began, how or "failed", None if how else "server_restarted")
+        with self.writing:
+            self._write(last)
+
+    def _write(self, last: bool) -> None:
         with self.lock:
             self.over = self.over or last
             ready = [one for one in self.waiting if last or not one[0].open]
             self.waiting = [one for one in self.waiting if not any(one is r for r in ready)]
-        by_day: dict[str, list[bytes]] = {}
+        by_day: dict[str, dict[Tally, bytes]] = {}
         for tally, began, said in ready:
             try:
+                if "corrects" in said and not tally.appended:
+                    # A failed append may have written some lines. Neither replay nor reverse an uncertain line.
+                    raise ValueError("previous append not confirmed")
+                tally.appended = False
                 calls, unfinished = tally.line()
                 hour = time.strftime("%Y-%m-%dT%H:00:00Z", time.gmtime(began))
                 line = {"at": hour, **said, "calls": calls, "unfinished": unfinished}
-                by_day.setdefault(self._day(began), []).append(
+                by_day.setdefault(self._day(began), {})[tally] = (
                     (json.dumps(line, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8"))
             except Exception as failure:          # noqa: BLE001 - this line; the others are written
                 self._lost(failure)
         for day, lines in by_day.items():
             try:
                 # the line feed first: a line a stop cut short stays alone (an empty line is none)
-                self.root.append(f"{USAGE_DIR}/{day}.jsonl", b"\n" + b"".join(lines))
+                self.root.append(f"{USAGE_DIR}/{day}.jsonl", b"\n" + b"".join(lines.values()))
+                for tally in lines:
+                    tally.appended = True
             except Exception as failure:          # noqa: BLE001 - lost, and said so: never worth more
                 self.log(f"the model usage of {len(lines)} turn(s) or message(s) could not be written: "
                          f"{type(failure).__name__}")

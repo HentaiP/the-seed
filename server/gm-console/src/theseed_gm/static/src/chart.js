@@ -14,7 +14,7 @@ const pressed = new Map();                           // chart -> the bar last pr
  */
 export function bars(id, items, label, ...legend) {
   const step = WIDTH / items.length;
-  const sum = (item) => item.parts.reduce((n, [, value]) => n + value, 0);
+  const sum = (item) => item.parts.reduce((n, [, value]) => n + Math.max(0, value), 0);
   const top = Math.max(...items.map(sum)) || 1;
   const line = h('p', { class: 'chart-said', role: 'status', 'aria-live': 'polite' });
   const hits = new Map();
@@ -28,7 +28,7 @@ export function bars(id, items, label, ...legend) {
     let y = HEIGHT - FOOT;
     const stack = item.parts.map(([kind, value]) => {
       const size = (value / top) * (HEIGHT - FOOT - 6);
-      y -= size;
+      if (size > 0) y -= size;
       return size > 0 && svg('rect', { class: `bar ${kind}`, x: i * step + 2, y, width: step - 4, height: size });
     });
     const last = i > items.length - 3;

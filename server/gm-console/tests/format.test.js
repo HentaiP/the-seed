@@ -170,3 +170,19 @@ test('every code has words, and one that has none is shown as it is', () => {
   for (const action of ['reset', 'delete-actions', 'move', 'notice', 'pause', 'resume', 'revoke-sessions']) assert.ok(s.ACTION[action], action);
   for (const state of ['waiting', 'done', 'refused', 'incomplete', 'unknown', 'not_sent', 'cancelled']) assert.ok(s.RESULT[state], state);
 });
+
+test('negative segments do not change the scale or baseline', async () => {
+  const code = readFileSync(new URL('chart.js', src), 'utf8').replace("import { h, show, svg } from './dom.js';", `
+    export const rects = [];
+    function svg(tag, attrs) {
+      if (tag === 'rect' && attrs.class.startsWith('bar ')) rects.push(attrs);
+      return { setAttribute() {} };
+    }
+    function h() {}
+    function show() {}`);
+  const { bars, rects } = await import('data:text/javascript,' + encodeURIComponent(code));
+  bars('test', [{ key: 'one', parts: [['a', -1], ['b', 2]] }], 'test');
+  assert.equal(rects.length, 1);
+  assert.equal(rects[0].y + rects[0].height, 144);
+  assert.ok(rects[0].y >= 0);
+});

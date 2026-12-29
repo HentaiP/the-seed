@@ -670,6 +670,15 @@ class CorrectionTests(UsageCase):
         self.ended(tally, status="committed")
         self.assertEqual(len(self.lines()), 2)
 
+    def test_an_unconfirmed_append_is_not_corrected(self):
+        self.start()
+        tally = self.tally()
+        self.ended(tally)
+        with unittest.mock.patch.object(SaveRoot, "append", side_effect=OSError("disk full")):
+            self.service.usage.flush()
+        self.ended(tally, status="committed")
+        self.assertEqual(self.lines(), [])
+
     def test_one_corrected_before_its_line_was_written_is_one_line(self):
         self.start()
         tally = self.tally()
