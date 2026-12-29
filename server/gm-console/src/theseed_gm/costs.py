@@ -105,7 +105,9 @@ def _known(group: dict, use: str) -> dict:
     out["cut"] = out["length"] if written is not None or use in WRITING else 0
     out["inconsistent"] = invalid or out["cut"] > out["written"]
     # Contradictory parts rule out a whole turn, but add no cost gap to two explicit zero totals.
-    if out["inconsistent"] and not out["input"] == out["output"] == 0:
+    if out["input"] == out["output"] == 0:
+        out["no_cached"] = 0
+    elif out["inconsistent"]:
         out["unknown"] = out["n"]
     return out
 

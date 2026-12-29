@@ -743,6 +743,15 @@ class PageTests(ConsoleCase):
         today = self.usage()["today"]
         self.assertEqual((today["whole_turns"], today["part_turns"], today["no_cached"]), (3, 0, 0))
 
+    def test_zero_totals_with_impossible_cached_input_have_no_price_gap(self):
+        group = self.group(input=0, output=0, cached=1, reasoning=0)
+        for call in (group, self.older(group)):
+            self.line("2026-12-23 11:00", call)
+        today = self.usage()["today"]
+        self.assertEqual((today["whole_turns"], today["part_turns"]), (0, 2))
+        self.spent(today, "all", 0, 0, 2)
+        self.assertEqual(today["no_cached"], 0)
+
     def test_parts_above_their_totals_are_not_whole_turns(self):
         self.price([entry(cached=None, overrides=None)])
         for group in (self.older(self.group(reasoning=501)), self.older(self.group(cached=1001)),
