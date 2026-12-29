@@ -33,6 +33,14 @@ ZONE = "zones/zone-001"
 
 
 class PackTreeCase(unittest.TestCase):
+    def test_heading_hides_its_children(self):
+        from theseed.pack.places import extract_places, hidden_places
+        for comment in ("", "<!-- GM -->\n  "):
+            body = f"## 地圖\n- {comment}### **密道（隱藏）**\n  - **石室**：暗號山海。\n- ### **碼頭**：坐船。"
+            with self.subTest(comment):
+                self.assertEqual(list(extract_places(body)), ["碼頭"])
+                self.assertEqual(hidden_places(body), ["密道", "石室"])
+
     def test_comment_before_hidden_name(self):
         from theseed.pack.places import extract_places, hidden_places
         body = "## 地圖\n- <!-- GM -->\n  **密道（隱藏）**\n  - **石室**：暗號山海。\n- **碼頭**：公開"

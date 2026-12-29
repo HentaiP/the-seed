@@ -344,12 +344,13 @@ def _name(label: str) -> str:
 
 
 def _lines_of(tokens: list[Token], i: int) -> list[Token]:
-    """The first paragraph of the list item that token `i` opens, and the second if it follows at once: their text."""
+    """The first paragraph or heading of the list item that token `i` opens, and the second if it follows at once: their text."""
     at, lines = i + 1, []
     for _ in range(2):
         while at < len(tokens) and tokens[at].type == "html_block" and not _uncommented(tokens[at].content).strip():
             at += 1
-        if at + 1 >= len(tokens) or tokens[at].type != "paragraph_open" or tokens[at + 1].type != "inline":
+        allowed = ("paragraph_open",) if lines else ("paragraph_open", "heading_open")
+        if at + 1 >= len(tokens) or tokens[at].type not in allowed or tokens[at + 1].type != "inline":
             break
         lines.append(tokens[at + 1])
         at += 3
