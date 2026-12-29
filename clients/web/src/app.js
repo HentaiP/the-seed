@@ -251,7 +251,7 @@ function startAgain(refused = false) {
   newLife();
   restarts += 1;
   if (restarts > 3) { showLoadingError(new ApiError({ code: 'view_changed' })); return; }     // (a server that never agrees)
-  if (refused) showNotice(t(unsure ? 'error.view_changed.unsure' : 'error.view_changed') + (unsure ? t('turn.uncertain') : ''), 'error');
+  if (refused || unsure) showNotice(t(unsure ? 'error.view_changed.unsure' : 'error.view_changed') + (unsure ? t('turn.uncertain') : ''), 'error');
   start();
 }
 

@@ -1128,3 +1128,16 @@ test('the answer to a cancellation comes when another turn is waited for: it say
   await p.say('再往前'); late.release(); await settle(80);
   assert.doesNotMatch(p.$('notice').textContent, words('turn.cancelRequested'));       // (hidden again at once here: what it said is still in it)
 });
+
+test('a background view change warns when pending words return to an empty input', async () => {
+  const api = playApi({ ids: true });
+  api.signIn('p_a');
+  const p = await open(api);
+  const post = api.rule('POST /turns', { hold: true, before: 'network' });
+  await p.say('甲句');
+  api.rule('GET /me', { before: [409, 'view_changed'] });
+  p.looked(); await settle(120);
+  post.release(); await settle(120);
+  assert.equal(p.$('action-input').value, '甲句');
+  assert.match(p.$('notice').textContent, words('error.view_changed.unsure', 'turn.uncertain'));
+});
