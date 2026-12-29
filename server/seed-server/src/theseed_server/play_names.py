@@ -154,16 +154,16 @@ def _control(ch: str) -> bool:
 
 
 def plain_text(value: str, *, max_chars: int, max_lines: int | None = None, newlines: bool = True) -> str | None:
-    """`value` NFC-normalised and stripped when it is 1 to `max_chars` characters with no control character (line feeds
+    """`value` NFC-normalised and stripped when it is 1 to `max_chars` characters with visible text and no control character (line feeds
     allowed when `newlines`, at most `max_lines` lines; a CR LF is taken as one line feed), else None."""
-    from theseed.core.text import has_visible_text
+    from theseed.core.text import has_visible_text, visible_form
     text = unicodedata.normalize("NFC", value).replace("\r\n", "\n").strip()
     if not 1 <= len(text) <= max_chars or not has_visible_text(text):
         return None
     for ch in text:
         if ch == "\n" and newlines:
             continue
-        if _control(ch) or "\U000e0100" <= ch <= "\U000e01ef":
+        if _control(ch) or not visible_form(ch) and ch not in ("\ufe0e", "\ufe0f"):
             return None
     if max_lines is not None and text.count("\n") + 1 > max_lines:
         return None
