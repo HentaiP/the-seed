@@ -173,6 +173,8 @@ def unseen_entities(choice: str, names: set[str], seen: str) -> list[str]:
     """The names in an offered action that nothing the player has been shown says: the turn's own text, the player's
     line, the zone's name and opening, and the turns kept in the history. An action that sends the player to a person
     the story has not named yet gives away who the zone holds (the writer is shown the whole cast, the player is not)."""
+    if not names:
+        return []
     choice, seen = fold_name(choice), fold_name(seen)
 
     def new(name: str) -> bool:
@@ -1446,11 +1448,13 @@ class Session:
                     cand = {**cand, "choices": shown_choices}
                     offered = offered_choices(shown_choices, magic=no_magic)
                     magical = len(shown_choices) - len(offered)
-                    seen = "\n".join([body, player_input, self.world.zone.name or "",
-                                       opening_text(self.world.zone.readme_body or "", OPENING_CHARS)]
-                                      + [m["content"] for m in told if isinstance(m.get("content"), str)])
                     entities = world_entity_names(self.world)
-                    known = [c for c in offered if not unseen_entities(c, entities, seen)]
+                    known = offered
+                    if entities and offered:
+                        seen = "\n".join([body, player_input, self.world.zone.name or "",
+                                           opening_text(self.world.zone.readme_body or "", OPENING_CHARS)]
+                                          + [m["content"] for m in told if isinstance(m.get("content"), str)])
+                        known = [c for c in offered if not unseen_entities(c, entities, seen)]
                     unseen = len(offered) - len(known)
                     offered = known
                     cand = {**cand, "choices": offered}

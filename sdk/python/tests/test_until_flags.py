@@ -90,6 +90,13 @@ class EndTests(UntilCase):
         self.assertEqual(_without_names("Mira Bellows，Ａ！", [("Mira", "Mira Bell")]), "那個人 Bellows，Ａ！")
         self.assertEqual(_without_names("Café、Cafe\u0301！", [("Café",)]), "那個人、那個人！")
 
+    def test_no_names_need_no_history(self):
+        from unittest.mock import patch
+        from theseed.session import engine
+        with patch.object(engine, "fold_name", wraps=engine.fold_name) as fold:
+            self.assertEqual(engine.unseen_entities("回頭", set(), "岸" * 20000), [])
+            self.assertFalse(fold.called)
+
     def test_a_direct_session_rechecks_the_cast_at_commit(self):
         self.guard(until=["lantern_lit"])
         self.reload()
