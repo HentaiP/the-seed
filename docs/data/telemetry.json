@@ -2,16 +2,16 @@
   "schema": "the-seed/pages-telemetry/v1",
   "base_url": "https://waterdolphinkiller.github.io/the-seed/",
   "repository": "https://github.com/waterdolphinkiller/the-seed",
-  "content_hash": "8e9aaa49656f40ef",
-  "last_modified": "2026-12-27T10:14:03Z",
-  "last_modified_date": "2026-12-27",
+  "content_hash": "e334c20093aaf6cc",
+  "last_modified": "2026-12-28T11:24:56Z",
+  "last_modified_date": "2026-12-28",
   "data_source": "github-api",
   "repo": {
-    "head_sha": "538286f",
+    "head_sha": "0ce1940",
     "stars": 1,
     "forks": 4,
     "open_issues": 3,
-    "pushed_at": "2026-12-27T10:14:04Z"
+    "pushed_at": "2026-12-28T11:24:58Z"
   },
   "metrics": {
     "sdk_packages": 11,
@@ -32,7 +32,7 @@
       "title": "feat: 共用世界、玩家 API、網頁客戶端與 GM 後台（0.2.0）",
       "author": "HentaiP",
       "draft": false,
-      "updated_at": "2026-12-28T11:00:29Z",
+      "updated_at": "2026-12-29T09:21:20Z",
       "url": "https://github.com/waterdolphinkiller/the-seed/pull/14"
     },
     {
@@ -53,6 +53,13 @@
     }
   ],
   "commits": [
+    {
+      "sha": "0ce1940",
+      "date": "2026-12-28T11:24:56Z",
+      "author": "github-actions[bot]",
+      "subject": "chore(pages): auto-sync live telemetry, RFCs, llms.txt & sitemap [skip ci]",
+      "url": "https://github.com/waterdolphinkiller/the-seed/commit/0ce1940"
+    },
     {
       "sha": "538286f",
       "date": "2026-12-27T10:14:03Z",
@@ -101,13 +108,6 @@
       "author": "github-actions[bot]",
       "subject": "chore(pages): auto-sync live telemetry, RFCs, llms.txt & sitemap [skip ci]",
       "url": "https://github.com/waterdolphinkiller/the-seed/commit/5a2daa9"
-    },
-    {
-      "sha": "2fef9cd",
-      "date": "2026-12-22T14:37:49+08:00",
-      "author": "HentaiP",
-      "subject": "RFC-0004｜玩家 API（seed-server /play） (#10)",
-      "url": "https://github.com/waterdolphinkiller/the-seed/commit/2fef9cd"
     }
   ],
   "ecosystem": [
@@ -117,9 +117,9 @@
       "name": "Floating 100-Floor Steel Tower (World-Pack #001)",
       "genre": "100-Floor Action RPG Tower",
       "demo": "https://waterdolphinkiller.github.io/sao-100-floors/",
-      "stars": 243,
-      "forks": 81,
-      "pushed_at": "2026-12-28T11:02:54Z"
+      "stars": 249,
+      "forks": 82,
+      "pushed_at": "2026-12-29T10:32:29Z"
     },
     {
       "id": "world-pack-002",
@@ -129,7 +129,7 @@
       "demo": "https://kttcat.github.io/ProjectGO/townplace/",
       "stars": 1,
       "forks": 0,
-      "pushed_at": "2026-12-26T03:33:00Z"
+      "pushed_at": "2026-12-28T16:12:54Z"
     }
   ],
   "architects": [
