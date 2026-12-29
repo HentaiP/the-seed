@@ -472,6 +472,11 @@ class BodyTests(Running):
         self.assertTrue(answer.startswith(b"HTTP/1.1 413 "), answer[:80])       # answered without the body ever coming
         self.assertEqual(self.rpc(b"[" + b"1," * 2100 + b"1]")[0], 413)
 
+    def test_json_may_be_refused_even_by_a_client_accepting_anything_else(self):
+        for accept in ("application/json; q=0", "*/*;q=0", "*/*, application/json;q=0"):
+            self.assertEqual(self.request("POST", "/mcp", b"{}", {"Accept": accept})[0], 406, accept)
+        self.assertNotEqual(self.request("POST", "/mcp", b"{}", {"Accept": "*/*;q=0, application/json;q=1"})[0], 406)
+
     def test_the_body_must_be_json_with_a_length(self):
         self.assertEqual(self.request("POST", "/mcp", b"{}", {"Content-Type": "text/plain"})[0], 415)
         self.assertEqual(self.request("POST", "/mcp", b"{}", {"Accept": "text/html"})[0], 406)

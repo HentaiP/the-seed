@@ -292,13 +292,8 @@ class App:
 
 def accepts_json(value: str | None) -> bool:
     """Whether an Accept header allows an application/json answer (no header allows anything)."""
-    if value is None:
-        return True
-    for item in value.split(","):
-        kind = item.split(";", 1)[0].strip().lower()
-        if kind in ("application/json", "application/*", "*/*"):
-            return True
-    return False
+    from .play_http import accepts
+    return accepts(value, "application/json")
 
 
 class DeadlineReader:
