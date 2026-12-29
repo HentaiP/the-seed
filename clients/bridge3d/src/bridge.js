@@ -698,12 +698,11 @@ export function createBridge({
     }
     stillMeant(c, zone);
     // The same words after a send that was not accepted are the same submission: the same id, so never a second turn.
-    const e = m.unsettled.get(v.action) ?? submission({ clientTurnId: newId() });
+    const e = m.unsettled.get(v.action) ?? submission({ clientTurnId: newId(), sentAt: now() });
     m.unsettled.delete(v.action);
     Object.assign(e, what, { action: v.action, zone, placed: false, resumed: false, conn: c });
-    e.sentAt ??= now();
     e.sender ??= createTurnSubmitter({
-      now, sentAt: e.sentAt, recent: () => ours(e.conn, (api) => api.listTurns({ limit: RECENT_TURNS })),
+      now, sentAt: e.sentAt ?? null, recent: () => ours(e.conn, (api) => api.listTurns({ limit: RECENT_TURNS })),
       postTurn: (id, action, { beforeResend, checkAge }) => within(sendMs, (signal) => write(e.conn, (api) => {
         signal.throwIfAborted();                               // (given up before it was its turn: another try is under way)
         stillMeant(e.conn, e.zone);

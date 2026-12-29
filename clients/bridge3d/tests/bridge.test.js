@@ -1836,3 +1836,22 @@ test('a proxy 404 is no proof a voided turn is gone', async () => {
   await assert.rejects(w.bridge.act('走'), { status: 404, network: true });
   assert.equal(api.posts().length, 1);
 });
+
+test('an unsettled send kept without its time is looked up but never posted again', async () => {
+  const w = page();
+  await w.bridge.connect();
+  LOST(w.api);
+  await assert.rejects(w.bridge.act('買一個'));
+  const recall = w.bridge.remember();
+  delete recall.unsettled[0].sentAt;
+  w.bridge.close();
+  w.api.commit('t_1');
+  for (let i = 0; i < 20; i += 1) w.api.commit(w.api.otherTab('p_a', '走').id);
+  const v = page({ api: w.api, who: null, recall });
+  await v.bridge.connect(); await settle(100);
+  const posts = w.api.posts().length, reads = w.api.count('GET /turns');
+  for (let i = 0; i < 2; i += 1) await assert.rejects(v.bridge.act('買一個'), { code: 'retry_expired' });
+  assert.equal(w.api.posts().length, posts);
+  assert.ok(w.api.count('GET /turns') > reads);
+  assert.ok(v.of('turn-failed').at(-1).uncertain);
+});

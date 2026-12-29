@@ -66,7 +66,7 @@ const saysItIsNotThere = (err) => err instanceof ApiError && !err.network && err
  * is waited for before every repeat. It can return a corrected commit instead of a second send.
  */
 export function createTurnSubmitter({ postTurn, newId, sleep, maxAttempts = 5, onRetry = null,
-  now = Date.now, sentAt = null, recent = null,
+  now = Date.now, sentAt = undefined, recent = null,
   pick = (res) => res?.data?.turn, inProgress = { code: 'turn_in_progress', key: 'turn_id' } }) {
   let pending = null, first = sentAt;
   return {
@@ -74,15 +74,15 @@ export function createTurnSubmitter({ postTurn, newId, sleep, maxAttempts = 5, o
     discard() { pending = null; },
     async submit(action, { beforeResend = null, ...how } = {}) {
       if (!pending || pending.action !== action) {
-        pending = { clientTurnId: newId(), action, uncertain: false };
-        first = sentAt ?? now();
+        first = sentAt === undefined ? now() : sentAt;          // null: an older page kept the id without its age
+        pending = { clientTurnId: newId(), action, uncertain: !Number.isFinite(first) };
       }
       const mine = pending;
       const { clientTurnId } = mine;
       let unasked = null;                                       // what the look before a repeat threw: nothing was sent with the id
       // The same id becomes a new turn after a day (§2.5). A tab may sleep even during a session check.
       const expired = new ApiError({ code: 'retry_expired' });
-      const checkAge = () => { if (!(Math.abs(now() - first) < 86400000)) throw expired; };
+      const checkAge = () => { if (!Number.isFinite(first) || Math.abs(now() - first) >= 86400000) throw expired; };
       const corrected = new Error('already committed');
       const look = beforeResend && (async () => {
         try {
