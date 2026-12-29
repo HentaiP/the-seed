@@ -505,6 +505,11 @@ class QuotedSimplifiedTests(unittest.TestCase):
 class MagicSpellingTests(unittest.TestCase):
     """In a zone without magic the word is found as a reader sees it, whatever its letters are made of."""
 
+    def test_long_clauses_and_runs_of_punctuation(self):
+        self.assertEqual(len(magic_violations("magic " * 20000)), 20000)
+        self.assertFalse(Q._placeholder("風" + "!" * 20000 + "雨"))
+        self.assertTrue(Q._placeholder("!" * 20000 + "choice" + "!" * 20000))
+
     def test_no_spelling_of_it_gets_by(self):
         for text in ("施放ＭＡＧＩＣ", "施放magic打開門", "施放魔\ufe0f法打開門", "施放魔\u200b法打開門", "用Magic打開門", "唸出spell。", "丟出ｆｉｒｅｂａｌｌ吧",
                      "施放 magic™ 攻擊", "施放 magic℠ 攻擊", "施放™magic", "施放 magic\u24c7 攻擊", "施放ⓂⒶⒼⒾⒸ", "施放\u24dcagic", "施放ⓜⓐⓖⓘⓒ™",
