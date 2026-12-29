@@ -1020,6 +1020,8 @@ class PlayService:
         self._next_generation()
         from .play_admin import Inbox
         self.inbox = Inbox(self.root)
+        if self.settings.restore_only:
+            return                                # not even a repeat of a completed restore takes commands
         self.inbox.run(self, waiting_apart=False)   # commands left while no server ran are carried out now
         if background:
             self._ticker = threading.Thread(target=self._tick_loop, name="seed-play-tick", daemon=True)

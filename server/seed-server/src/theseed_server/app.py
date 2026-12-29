@@ -68,7 +68,7 @@ import socket
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from theseed.core.text import safe_line
 from theseed.fs import SaveRoot
@@ -881,7 +881,7 @@ def restore_only(settings: Settings, log=None, *, play: dict | None = None) -> N
         app = App(settings, tools, token, log)
         given = dict(play or {})
         given["background"] = False               # no periodic work: nothing is asked of anybody, no command is taken
-        open_play(settings, app, given)
+        open_play(replace(settings, restore_only=True), app, given)
     except BaseException:
         if app is not None and app.play is not None:
             app.play.close()

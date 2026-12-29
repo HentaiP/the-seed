@@ -268,6 +268,24 @@ class RollbackOrderTests(ReleaseCase):
         self.start()
         self.assertIsNone(self.character(a.player_id))
 
+    def test_restore_only_never_takes_commands_or_announces_a_server(self):
+        from theseed_server.play_admin import Inbox
+        self.start()
+        self.stopper()
+        self.after, self.extra = self.now(), {"restore_only": True}
+        given = {"discord": self.discord, "models": self.model, "support": None, "now": self.now}
+        command = self.data / "play/admin/inbox/1800000000000-12345678.json"
+        with mock.patch.object(Inbox, "_say_name") as announce:
+            server_app.restore_only(self.settings(), log=io.StringIO(), play=given)
+            command.parent.mkdir(exist_ok=True)
+            command.write_text('{"command":"pause"}', "utf-8")
+            server_app.restore_only(self.settings(), log=io.StringIO(), play=given)
+            self.assertTrue(command.is_file())
+            announce.assert_not_called()
+        self.after, self.extra = None, {}
+        self.start()
+        self.assertTrue(self.service.paused)
+
     def test_the_restore_can_be_done_without_serving_anybody(self):
         a, old, _ = self.two_backups(lambda a: self.service.reset_character(a.player_id))
         self.stopper()
