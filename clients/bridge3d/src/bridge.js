@@ -580,13 +580,13 @@ export function createBridge({
     const e = conn?.current;
     const asked = e?.started && !e.turnId && e.clientTurnId && !memory.unsettled.has(e.action) ? [e] : [];
     const plain = (list) => [...list].map((e) => Object.fromEntries([['id', e.submissionId], ...KEPT.map((k) => [k, e[k]])]));
-    return { player: memory.session.player_id, unsettled: plain([...memory.unsettled.values(), ...asked]), open: plain(memory.open.values()) };
+    return { player: memory.session.player_id, character: memory.character, unsettled: plain([...memory.unsettled.values(), ...asked]), open: plain(memory.open.values()) };
   }
   /** Whether the same words again would be one of these submissions, not another turn: its id is still there, or it is asked about first. */
   const holds = (ids) => Boolean(memory) && [...memory.unsettled.values(), ...[...memory.open.values()].filter((e) => e.voided)].some((e) => ids.includes(e.submissionId));
-  function recalled({ player, unsettled, open, until }) {
+  function recalled({ player, character = true, unsettled, open, until }) {
     const again = ({ id, ...what }) => submission({ ...Object.fromEntries(KEPT.map((k) => [k, what[k]])), submissionId: `k${id}` });     // (an id of its own on this page)
-    return { session: { player_id: player }, character: true, told: new Map(), until,
+    return { session: { player_id: player }, character, told: new Map(), until,
       unsettled: new Map(unsettled.map(again).map((e) => [e.action, e])), open: new Map(open.map(again).map((e) => [e.turnId, e])) };
   }
 

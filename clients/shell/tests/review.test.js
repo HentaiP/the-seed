@@ -406,3 +406,27 @@ for (const result of [[401, 'unauthenticated'], [503, 'logged_out_unsaved']]) {
     if (result[0] === 503) assert.match(p.told.at(-1), /已登出.*重試/);
   });
 }
+
+test('a draft kept before a first character survives a reload and the player can still make one', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a').character = false;
+  const p = await talking({ scenes: HERE, api, who: null });
+  input(p).write('還沒送出的話');
+  const q = await again(p);
+  assert.equal(q.shell.book.draft('守門人').text, '還沒送出的話');
+  await q.shell.bridge.createCharacter('旅人甲', '紅髮');
+  assert.equal(api.player('p_a').name, '旅人甲');
+});
+
+test('an answered send is not a draft after reload even when the bridge made it one line', async () => {
+  for (const words of ['早　安', 'cafe\u0301']) {
+    const p = await talking({ scenes: HERE });
+    const pending = p.api.rule('POST /turns', { hold: true });
+    await say(p, words);
+    assert.equal(pending.held.length, 1);
+    p.api.commit('t_1', '早安');
+    const q = await again(p);
+    pending.release(); await pass(160);
+    assert.equal(q.shell.book.draft('守門人').text, '');
+    assert.equal(p.api.posts().length, 1);
+  }
+});

@@ -22,7 +22,8 @@ const unsent = (w) => all(w?.drafts, draft) && all(w.failed, failed);
 
 function sound(x) {
   return x?.v === 1 && Number.isFinite(x.at) && (x.guest === undefined || x.guest === null || (Number.isFinite(x.guest.at) && unsent(x.guest.words)))
-    && (x.turns === null ? x.words !== null : some(x.turns?.player) && all(x.turns.unsettled, (e) => turn(e) && some(e.clientTurnId)) && all(x.turns.open, (e) => turn(e) && some(e.turnId)))
+    && (x.turns === null ? x.words !== null : some(x.turns?.player) && (x.turns.character === undefined || typeof x.turns.character === 'boolean')
+      && all(x.turns.unsettled, (e) => turn(e) && some(e.clientTurnId)) && all(x.turns.open, (e) => turn(e) && some(e.turnId)))
     && (x.words === null || unsent(x.words));
 }
 

@@ -2,6 +2,7 @@
 // sent, and what is kept when the page has to be left to sign in. No elements.
 
 import { createBridge } from '../../bridge3d/src/bridge.js';
+import { oneLine } from '../../bridge3d/src/turn-text.js';
 import { TURN_EVENTS, createConversations } from '../../bridge3d/src/conversations.js';
 import { describeEnded } from './delivery.js';
 import { KEPT_MS, createKept } from './kept.js';
@@ -62,7 +63,8 @@ export function createPlayer({ zone, names, returnTo = null, store = null, store
     if (out && turns) for (const { name, mode, text } of sending) {
       words ??= { drafts: [], failed: [] };
       if (words.drafts.some(([n]) => n === name)) continue;
-      const e = turns.unsettled.find((x) => (x.npc ?? x.near) === name && x.words === text.trim());
+      const sent = mode === 'talk' ? oneLine(text) : text.trim();
+      const e = turns.unsettled.find((x) => x.kind === mode && (x.npc ?? x.near) === name && x.words === sent);
       words.drafts.push([name, { mode, text, from: e ? { ids: [e.id], mode, text } : null }]);
     }
     const guest = book.owned ? null : book.unsent();
