@@ -390,3 +390,19 @@ test('where the face has to be is one number for each layout: nothing about what
   assert.ok(at.length >= 2);
   assert.equal(new Set(at).size, 1);
 });
+
+for (const result of [[401, 'unauthenticated'], [503, 'logged_out_unsaved']]) {
+  test(`a draft is not kept after explicit logout replies ${result[0]}`, async () => {
+    const p = await talking();
+    input(p).write('甲的秘密'); await p.press('talk', '離開');
+    p.api.rule('POST /auth/logout', { after: result });
+    await menu(p);
+    const out = p.$('menu').querySelectorAll('button').at(-1);
+    out.click(); await pass();
+    out.click(); await pass(160);
+    assert.equal(p.api.count('POST /auth/logout'), 1);
+    p.window.dispatchEvent(event('pagehide'));
+    assert.doesNotMatch(p.window.sessionStorage.getItem(KEY) ?? '', /甲的秘密/);
+    if (result[0] === 503) assert.match(p.told.at(-1), /已登出.*重試/);
+  });
+}

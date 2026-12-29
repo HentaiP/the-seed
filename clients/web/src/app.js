@@ -15,7 +15,7 @@ import { narrationBody, readOpening, readPassages, readTravel, currentSuggestion
 import { createSessionCheck, isSamePlayer, isSameView, provenRead, readSession } from './session.js';
 import { readConsent, mustAsk, noticeParagraphs, consentStateKey } from './consent.js';
 
-const LOGIN_ERRORS = new Set(['denied', 'state_invalid', 'not_member', 'unavailable', 'expired']);   // expired: ours (startOver)
+const LOGIN_ERRORS = new Set(['denied', 'state_invalid', 'not_member', 'unavailable', 'expired', 'logged_out_unsaved']);
 const SETTLE_MS = 700;              // another notice in the dialog: what is pressed this soon was meant for the last one
 const CORRECTABLE_VOID = new Set(['internal', 'server_restarted']);   // the server may later say it committed
 const LOOK_MS = 10000;          // the look before the same words are sent again
@@ -1509,6 +1509,7 @@ async function logout() {
     await api.logout();
   } catch (err) {
     if (err?.name === 'AbortError' || err?.code === 'view_changed') return;    // another view by then: not signed out
+    if (err.code === 'logged_out_unsaved') { startOver(err.code); return; }
     if (!(err instanceof ApiError && err.status === 401)) {
       if (ui.consentDialog.open) {                  // the notice is behind the dialog: say it in the dialog
         ui.consentError.textContent = errorText(err);

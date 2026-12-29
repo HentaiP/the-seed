@@ -134,6 +134,9 @@ export function createApi({ fetchImpl = (...a) => globalThis.fetch(...a), base =
   const viewHeader = (path) => (view !== null && !guard.lost && path !== '/session' ? { 'X-Seed-View': view } : {});
   async function refusal(response, method, path, signal, busy = null) {
     let err = await still(signal, () => errorFromResponse(response));
+    // Older servers used server_busy for this one refusal after the session had already ended.
+    if (path === '/auth/logout' && err.status === 503 && err.code === 'server_busy'
+      && err.message === '你已登出，但伺服器暫時無法記錄，會自動重試。') err.code = 'logged_out_unsaved';
     if (view !== null && path !== '/session' && !err.network && !isChecked(response)) {
       const { status, code } = err;
       err = new ApiError({ status, code });

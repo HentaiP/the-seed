@@ -2569,7 +2569,7 @@ class PlayService:
 
     def logout(self, session_hash: str, still=None) -> None:
         """End one session (RFC-0004 §2.3). It is over at once, whatever the disk says. When that cannot be written the
-        answer is `503 server_busy`, never a success: a restart before the write is made after all (every second:
+        answer is `503 logged_out_unsaved`, never a success: a restart before the write is made after all (every second:
         `tick`; and at the stop) would find the session again. `still` as `submit_turn` takes it: a page of another
         character ends nothing."""
         with self.lock:
@@ -2583,7 +2583,7 @@ class PlayService:
                 self._save_sessions()
             except Exception as failure:          # noqa: BLE001 - tried again
                 self.log(f"a logout could not be recorded: {type(failure).__name__}")
-                raise PlayError(503, "server_busy", "你已登出，但伺服器暫時無法記錄，會自動重試。", retry_after=5) from None
+                raise PlayError(503, "logged_out_unsaved", "你已登出，但伺服器暫時無法記錄，會自動重試。", retry_after=5) from None
 
     def session_view(self, pid: str, session_hash: str) -> dict:
         now = self.now()

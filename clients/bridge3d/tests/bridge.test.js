@@ -1750,3 +1750,19 @@ test('a missing voided turn is forgotten and the words are sent as a new turn', 
   assert.equal(w.bridge.holds([submissionId]), false);
   w.bridge.close();
 });
+
+for (const failure of [[401, 'unauthenticated'], [503, 'logged_out_unsaved'], [503, 'server_busy', { message: '你已登出，但伺服器暫時無法記錄，會自動重試。' }]]) {
+  test(`explicit logout clears bridge memory even on ${failure[1]}`, async () => {
+    const w = page();
+    await w.bridge.connect();
+    w.api.rule('POST /auth/logout', { before: [503, 'server_busy'] });
+    await assert.rejects(w.bridge.logout(), { code: 'server_busy' });
+    assert.ok(w.bridge.remember());
+    w.api.rule('POST /auth/logout', { after: failure });
+    if (failure[0] === 401) await assert.rejects(w.bridge.logout(), { name: 'BridgeError', code: 'signed_out' });
+    else await assert.rejects(w.bridge.logout(), { code: 'logged_out_unsaved' });
+    assert.equal(w.bridge.state.status, Status.LOGIN);
+    assert.equal(w.bridge.remember(), null);
+    assert.deepEqual(w.of('identity').map((e) => e.reason), ['player_changed']);
+  });
+}

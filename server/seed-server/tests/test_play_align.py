@@ -1483,7 +1483,7 @@ class LogoutNotRecorded(SessionsRefused):
 
     def logged_out(self, client, **kw) -> None:
         answer = client.call("POST", self.LOGOUT, **kw)
-        self.assert_error(answer, 503, "server_busy")
+        self.assert_error(answer, 503, "logged_out_unsaved")
         [cleared] = [c for c in all_headers(answer[1], "set-cookie") if c.startswith("__Host-seed_play=")]
         self.assertTrue(cleared.startswith("__Host-seed_play=; Max-Age=0;"), cleared)      # the browser forgets it
         self.assert_error(client.call("GET", "/play/v1/session"), 401, "unauthenticated")

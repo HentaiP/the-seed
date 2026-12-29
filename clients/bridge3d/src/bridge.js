@@ -967,8 +967,17 @@ export function createBridge({
   async function logout() {
     const c = conn;
     if (!c) return;
-    await write(c, (api) => api.logout());
+    let warning;
+    await write(c, async (api) => {
+      try { await api.logout(); } catch (err) {
+        // A 401 here ends an explicit logout, not an unexpected expiry with drafts to keep.
+        if (err.code === 'logged_out_unsaved') warning = err;
+        else if (err.status === 401) warning = new BridgeError('signed_out');
+        else throw err;
+      }
+    });
     if (conn === c) stopFor('player_changed', Status.LOGIN);
+    if (warning) throw warning;
   }
 
   /**

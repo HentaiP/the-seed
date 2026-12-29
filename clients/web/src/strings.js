@@ -4,6 +4,8 @@
 
 export const LOCALE = 'zh-Hant';
 
+const LOGOUT_WARNING = '你已登出，但伺服器暫時無法記錄，會自動重試。';
+
 export const STRINGS = {
   // Page and common
   'app.title': 'The Seed',
@@ -118,6 +120,7 @@ export const STRINGS = {
   'login.lead': '用 Discord 帳號登入。只有指定 Discord 伺服器的成員可以遊玩。',
   'login.button': '以 Discord 登入',
   'login.privacy': '登入只取得你的 Discord 使用者 ID 與伺服器暱稱；不保存電子郵件、頭像或 Discord 權杖。',
+  'login.error.logged_out_unsaved': LOGOUT_WARNING,
   'login.error.denied': '你在 Discord 取消了授權，所以沒有登入。想遊玩時再按一次登入即可。',
   'login.error.state_invalid': '登入流程逾時或已失效（例如在別的分頁完成了登入，或停留太久）。請重新登入。',
   'login.error.not_member': '這個 Discord 帳號不是指定伺服器的成員，無法遊玩。請先加入伺服器，或換一個帳號登入。',
@@ -334,6 +337,7 @@ export const STRINGS = {
   'error.too_many_streams': '同時開啟的連線太多（可能開了太多分頁）。',
   'error.internal': '伺服器異常。',
   'error.zone_busy': '本區忙碌，{seconds} 秒後再試。',
+  'error.logged_out_unsaved': LOGOUT_WARNING,
   'error.server_busy': '伺服器忙碌，請稍後再試。',
   'error.server_busy.retry': '伺服器忙碌，{seconds} 秒後再試。',
   'error.last_turn': '上一句還在收尾，請稍後重送。',

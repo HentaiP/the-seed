@@ -1155,3 +1155,22 @@ test('withdrawal with an explicit null character starts over instead of renderin
   p.$('btn-consent-decline').click(); await settle(80);
   assert.ok(p.over());
 });
+
+test('an unsaved logout clears drafts and warns on the login page, unlike an ordinary busy response', async () => {
+  for (const failure of [[503, 'logged_out_unsaved'], [503, 'server_busy', { message: '你已登出，但伺服器暫時無法記錄，會自動重試。' }]]) {
+    const api = playApi({ ids: true });
+    api.signIn('p_a');
+    const p = await open(api);
+    p.$('action-input').write('草稿');
+    api.rule('POST /auth/logout', { before: [503, 'server_busy'] });
+    p.$('btn-logout').click(); await settle(80);
+    assert.ok(!p.over());
+    assert.equal(p.$('action-input').value, '草稿');
+    api.rule('POST /auth/logout', { after: failure });
+    p.$('btn-logout').click(); await settle(80);
+    assert.ok(p.over());
+    assert.equal(p.$('action-input').value, '');
+    const next = await open(api, p.window.went.at(-1));
+    assert.match(next.$('login-error').textContent, /已登出.*重試/);
+  }
+});
