@@ -146,7 +146,10 @@ def _server_holds(root: SaveRoot) -> bool:
 def server_running(root: SaveRoot) -> bool:
     """`_server_holds`, what cannot be told taken for no."""
     try:
-        return _server_holds(root)
+        if isinstance(root, SaveRoot):
+            return _server_holds(root)
+        with SaveRoot.open(root.path) as directory:
+            return _server_holds(directory)
     except OSError:
         return False
 
