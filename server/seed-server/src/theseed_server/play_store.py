@@ -412,4 +412,7 @@ def parse_rfc3339(text) -> float:
     import calendar
     if not isinstance(text, str):
         raise ValueError("not a time")
-    return float(calendar.timegm(time.strptime(text, "%Y-%m-%dT%H:%M:%SZ")))
+    stamp = float(calendar.timegm(time.strptime(text, "%Y-%m-%dT%H:%M:%SZ")))
+    if rfc3339(stamp) != text:
+        raise ValueError("not a server time")
+    return stamp

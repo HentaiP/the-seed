@@ -576,6 +576,8 @@ def _backup_time(text: str) -> float:
     """An RFC 3339 time with its offset (`Z` or `+08:00`), as seconds since the epoch."""
     import datetime
     try:
+        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:[Zz]|[+-][0-9]{2}:[0-5][0-9])?", text):
+            raise ValueError("not RFC 3339")
         when = datetime.datetime.fromisoformat(text.replace("Z", "+00:00").replace("z", "+00:00"))
     except ValueError:
         raise argparse.ArgumentTypeError("TIME is an RFC 3339 time with its offset, e.g. 2026-12-20T03:00:00Z") from None

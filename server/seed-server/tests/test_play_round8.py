@@ -70,6 +70,15 @@ class PlayChecks(PlayCase):
                 root.release_lock(str(i))
             self.assertFalse(root._taking)
 
+    def test_bad_restore_times(self):
+        import argparse
+        from theseed_server.settings import _backup_time
+        from theseed_server.play_store import parse_rfc3339
+        with self.assertRaises(argparse.ArgumentTypeError):
+            _backup_time("2026-01-01T00:00:00+08:60")
+        with self.assertRaises(ValueError):
+            parse_rfc3339("2026-01-01T00:00:61Z")
+
     def test_consent_window_expires(self):
         service = self.start()
         service.consent_changes.take("player", self.now() - 61)
