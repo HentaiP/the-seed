@@ -1478,6 +1478,7 @@ class PlayService:
         fields = {"discord_id": lambda v: isinstance(v, str),
                   "character": lambda v: v is None or isinstance(v, dict) and isinstance(v.get("name"), str),
                   "visited": lambda v: v is None or isinstance(v, list) and all(isinstance(z, str) for z in v),
+                  "actions_deleted_at": lambda v: v is None or _moment(v),
                   "consent": _consent_ok, "unfinished": _unfinished_ok}
         for n, (_, rec) in enumerate(sorted(players.items()), 1):
             wrong = next((name for name, good in fields.items() if not good(rec.get(name))), None) if isinstance(rec, dict) else ""

@@ -104,6 +104,18 @@ class PlayChecks(PlayCase):
                 with self.subTest(day=day), self.assertRaises(StoreError):
                     Daily(files, "UTC")
 
+    def test_bad_deletion_time_is_caught_before_a_sweep(self):
+        self.start()
+        pid = self.player("1001", "阿石").player_id
+        self.stopper()
+        with SaveRoot.open(self.base / "data" / "play") as root:
+            files = Files(root)
+            data = files.read_there("players.json")
+            data["players"][pid]["actions_deleted_at"] = "yesterday"
+            files.write("players.json", data)
+        with self.assertRaisesRegex(StoreError, "actions_deleted_at"):
+            self.start()
+
     def test_bad_restore_times(self):
         import argparse
         from theseed_server.settings import _backup_time
