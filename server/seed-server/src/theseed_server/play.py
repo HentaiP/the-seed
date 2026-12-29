@@ -4098,11 +4098,11 @@ class PlayService:
         if text is None:
             raise PlayError(422, "invalid_action", f"行動內容必須是 1～{ACTION_MAX} 字元、最多 {ACTION_LINES} 行，"
                                                    "且不能含控制字元。")
-        now = self.now()
         known = self.world.settle_player(pid)     # (not under the service lock) their file, after a write that failed
         with self.lock:
             if still is not None:
                 still()
+            now = self.now()
             same = next((turn for turn in reversed(self.turns.get(pid, [])) if turn.rec.get("client_turn_id") == client_id
                          and now - turn.rec["created_at"] < IDEMPOTENCY_SECONDS), None)
             if same is None and not plainly:
@@ -4939,10 +4939,10 @@ class PlayService:
         clean = plain_text(text, max_chars=MESSAGE_MAX)
         if clean is None:
             raise PlayError(422, "invalid_message", f"客服訊息必須是 1～{MESSAGE_MAX} 字元，且不能含控制字元。")
-        now = self.now()
         with self.lock:
             if still is not None:
                 still()
+            now = self.now()
             box = self._messages_of(pid)
             for message in reversed(box["messages"]):
                 if message["client_message_id"] == client_id and now - message["created_at"] < IDEMPOTENCY_SECONDS:

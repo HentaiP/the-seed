@@ -81,6 +81,20 @@ class PlayChecks(PlayCase):
         self.restart(rate_limits=limits)
         self.assertEqual(self.service.daily.count(a.player_id, "turns", self.now()), 1)
 
+    def test_daily_counts_use_the_time_under_the_lock(self):
+        import uuid
+        from test_play import EchoSupport
+        from theseed_server.settings import RateLimits
+        self.support = EchoSupport()
+        s = self.start(rate_limits=RateLimits(enabled=True))
+        pid = self.player("1001", "阿石").player_id
+
+        def midnight():
+            self.clock[0] += 86400
+        s.submit_turn(pid, {"client_turn_id": str(uuid.uuid4()), "action": "#look 看看"}, "r", still=midnight)
+        s.submit_message(pid, {"client_message_id": str(uuid.uuid4()), "text": "問題"}, "r", None, still=midnight)
+        self.assertEqual(s.daily.count(pid, "support", self.now()), 1)
+
     def test_bad_restore_times(self):
         import argparse
         from theseed_server.settings import _backup_time
