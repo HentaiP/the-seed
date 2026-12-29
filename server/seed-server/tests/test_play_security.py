@@ -891,6 +891,18 @@ class LeftoverTests(SecurityCase):
                 do()
                 self.assert_swept(play)
 
+    def test_interrupted_quarantine_writes_do_not_keep_a_players_words(self):
+        self.start()
+        a = self.player("1001", "阿石")
+        folder = self.base / "data" / "play" / "quarantine"
+        folder.mkdir(exist_ok=True)
+        left = folder / ".seed-save-0123456789ab.tmp"
+        for step in (self.restart, lambda: self.service.delete_actions(a.player_id), lambda: self.service.sweep_retention()):
+            with self.subTest(step=step):
+                left.write_text("玩家說過的話", "utf-8")
+                step()
+                self.assertFalse(left.exists())
+
     def test_one_that_cannot_be_removed_leaves_the_deletion_undone(self):
         self.start()
         a = self.player("1001", "阿石")

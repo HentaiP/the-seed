@@ -57,7 +57,7 @@ CONFLICTS = "conflicts.json"                # the support files a start is setti
 GENERATION = "generation.json"
 #: what an atomic write that stopped leaves (`SaveRoot.write_atomic`), and where the play API writes
 TEMP_NAME_RE = re.compile(r"\A" + re.escape(TEMP_PREFIX) + r"[0-9a-f]{12}\.tmp\Z")
-TEMP_PLACES = ("", "turns", "support")
+TEMP_PLACES = ("", "turns", "support", QUARANTINE)
 READ_TRIES = 3                              # how often a start looks at a file the system cannot read, and
 READ_PAUSE = 0.2                            # the seconds between two tries
 #: a copy set aside below `quarantine/`: `<player>.json.<stamp>.<hex>[.<kind>].bad` (a copy set aside before the kind
