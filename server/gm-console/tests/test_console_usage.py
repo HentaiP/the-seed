@@ -135,6 +135,8 @@ class ClockTests(unittest.TestCase):
     def test_what_does_not_go_by_the_clock_is_kept_and_not_applied(self):
         odd = [{"min_prompt_tokens": 272000, **HIGH}, {"min_prompt_tokens": 1, "utc_start": 0, "utc_end": 0, **HIGH},
                {"utc_days": ["someday"], **HIGH}, {"utc_start": 175, **HIGH}, "x", {"utc_start": 0, "prompt": "-1"}]
+        odd.extend({"utc_start": 0, **HIGH, **extra} for extra in
+                   ({"min_prompt_tokens": "200000"}, {"service_tier": "fast"}, {"region": []}, {"rule": {}}))
         one = PriceList({"prices": [entry(overrides=odd)]}).entry("text-model", utc("2026-12-23 00:00"))
         self.assertEqual((one.timed, one.unread, one.at(utc("2026-12-23 02:00"))), (False, len(odd), one.base))
 

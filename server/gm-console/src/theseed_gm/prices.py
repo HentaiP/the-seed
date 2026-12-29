@@ -224,7 +224,7 @@ def _window(given, base: Rate) -> Window | None:
     """An override that goes by the clock alone; None for any other."""
     if not isinstance(given, dict) or not CLOCK_KEYS & set(given):
         return None
-    if any(isinstance(v, (int, float)) for k, v in given.items() if k not in CLOCK_KEYS | set(FIELDS.values())):
+    if any(v is not None for k, v in given.items() if k not in CLOCK_KEYS | set(FIELDS.values())):
         return None                               # it asks for something else too (min_prompt_tokens)
     days = given.get("utc_days", list(DAYS))
     start, end = _minutes(given.get("utc_start"), 0), _minutes(given.get("utc_end"), 1440)
