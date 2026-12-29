@@ -140,3 +140,14 @@ test('readSse stops with AbortError when the signal aborts', async () => {
   controller.abort();
   await assert.rejects(done, (e) => e.name === 'AbortError');
 });
+
+test('a partial line and the data of one event are bounded; an overflowing retry is ignored', () => {
+  const p = new SseParser();
+  p.feed('retry: 2000\nretry: ' + '9'.repeat(400) + '\n');
+  assert.equal(p.retry, 2000);
+  const chunk = 'x'.repeat(65536);
+  for (const text of [chunk, 'data:' + chunk + '\n']) {
+    const parser = new SseParser();
+    assert.throws(() => { for (let i = 0; i < 65; i++) parser.feed(text); }, RangeError);
+  }
+});

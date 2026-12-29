@@ -2,6 +2,8 @@
 // so the client controls Accept and Last-Event-ID, sees HTTP error bodies (§2.9), and does not auto-reconnect
 // after a terminal event. Pure and incremental: feed it decoded text in chunks of any size.
 
+const MAX_TEXT = 4 * 1024 * 1024;       // UTF-16 units per line and per event data block
+
 export class SseParser {
   /**
    * @param {{ onComment?: (text: string) => void }} [options]
@@ -12,6 +14,7 @@ export class SseParser {
     this.skipLeadingLF = false;   // the previous chunk ended in CR; a following LF belongs to the same line break
     this.sawFirstChunk = false;
     this.data = [];
+    this.dataSize = 0;
     this.eventType = '';
     this.lastEventId = '';
     this.retry = null;
@@ -28,12 +31,16 @@ export class SseParser {
       this.skipLeadingLF = false;
       if (chunk.startsWith('\n')) chunk = chunk.slice(1);
     }
+    const scanned = this.buffer.length;
     this.buffer += chunk;
     const events = [];
     let start = 0;
-    for (let i = 0; i < this.buffer.length; i += 1) {
+    for (let i = scanned; i < this.buffer.length; i += 1) {
       const c = this.buffer[i];
-      if (c !== '\n' && c !== '\r') continue;
+      if (c !== '\n' && c !== '\r') {
+        if (i - start >= MAX_TEXT) throw new RangeError('SSE line too long');
+        continue;
+      }
       const line = this.buffer.slice(start, i);
       if (c === '\r') {
         if (i + 1 < this.buffer.length) {
@@ -54,6 +61,7 @@ export class SseParser {
   end() {
     this.buffer = '';
     this.data = [];
+    this.dataSize = 0;
     this.eventType = '';
     return [];
   }
@@ -70,9 +78,13 @@ export class SseParser {
     if (value.startsWith(' ')) value = value.slice(1);
     switch (field) {
       case 'event': this.eventType = value; break;
-      case 'data': this.data.push(value); break;
+      case 'data':
+        this.dataSize += value.length + (this.data.length ? 1 : 0);
+        if (this.dataSize > MAX_TEXT) throw new RangeError('SSE event too long');
+        this.data.push(value);
+        break;
       case 'id': if (!value.includes('\u0000')) this.lastEventId = value; break;
-      case 'retry': if (/^[0-9]+$/.test(value)) this.retry = Number(value); break;
+      case 'retry': if (/^[0-9]+$/.test(value) && Number.isSafeInteger(Number(value))) this.retry = Number(value); break;
       default: break;                                              // unknown fields are ignored
     }
     return null;
@@ -84,6 +96,7 @@ export class SseParser {
       ? { event: this.eventType || 'message', data: this.data.join('\n'), id: this.lastEventId }
       : null;
     this.data = [];
+    this.dataSize = 0;
     this.eventType = '';
     return event;
   }
@@ -122,6 +135,9 @@ export async function readSse(response, { onEvent, onComment, signal } = {}) {
     }
     for (const ev of parser.feed(decoder.decode())) onEvent?.(ev);
     parser.end();
+  } catch (err) {
+    abort();
+    throw err;
   } finally {
     if (signal) signal.removeEventListener('abort', abort);
     try { reader.releaseLock(); } catch { /* already released */ }

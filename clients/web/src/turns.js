@@ -204,7 +204,7 @@ function isAbort(err) {
  *  - poll({ signal }) returns a typed event (or array) describing the current state, terminal or not.
  * Events with an id not above the last one seen are dropped, so a Last-Event-ID replay never doubles anything.
  * A stream that ends in order without a terminal event is not simply taken up again: poll() is asked first, and what it
- * says takes the place of the pieces that came. After `maxReconnects` drops without progress, or at once on 429/503/406 (stream limits) and where nobody says whose stream it is (view_unchecked), it polls instead.
+ * says takes the place of the pieces that came. After `maxReconnects` reconnects, or at once on 429/503/406 (stream limits) and where nobody says whose stream it is (view_unchecked), it polls instead.
  * onConnection says how the server is reached: 'stream' and 'polling' only while it answers, 'reconnecting' from when it
  * does not until it does again, after what it said is told; 'idle' at the end.
  * A poll that fails is repeated later and later, and never before its Retry-After. 401/403/404 are final and rethrown. Resolves with the terminal typed event.
@@ -214,7 +214,6 @@ export async function followStream({ stream, poll, onEvent, onConnection = () =>
   let lastId = null;
   let end = null;
   let failures = 0;
-  let progressed = false;
   let mode = null;
   const reach = (next) => { if (next !== mode) { mode = next; onConnection(next); } };
 
@@ -223,7 +222,6 @@ export async function followStream({ stream, poll, onEvent, onConnection = () =>
     if (ev.id !== null && lastId !== null && ev.id <= lastId) return;
     if (ev.id !== null) lastId = ev.id;
     if (!known.has(ev.type)) return;
-    progressed = true;
     onEvent(ev);
     if (terminal.has(ev.type)) end = ev;
   };
@@ -247,7 +245,6 @@ export async function followStream({ stream, poll, onEvent, onConnection = () =>
   while (!end && failures <= maxReconnects) {
     checkAbort();
     reach(failures === 0 ? 'stream' : 'reconnecting');
-    progressed = false;
     const again = failures > 0;
     let ended = false;
     try {
@@ -262,7 +259,7 @@ export async function followStream({ stream, poll, onEvent, onConnection = () =>
     }
     if (end) break;
     if (ended && await look()) break;
-    failures = progressed ? 1 : failures + 1;
+    failures += 1;
     if (failures <= maxReconnects) await sleep(backoffDelay(failures, null, { base: 500, cap: 8000 }));
   }
 

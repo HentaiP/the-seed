@@ -497,3 +497,11 @@ test('refused because another turn is under way: the words are no more settled t
   assert.equal((await sends.submit('A')).kind, 'in_progress'); assert.deepEqual([sends.has('A'), sends.uncertain('A')], [true, false]);
   await sends.submit('A'); assert.equal(sends.has('A'), false);
 });
+
+test('one event before each dropped stream does not postpone polling forever', async () => {
+  const opened = [];
+  const stream = scripted([1, 2, 3, 4].map((id) => ({ events: [ev('queued', id, { position: 1 })], throws: net() })), opened);
+  await followStream({ stream, maxReconnects: 2, sleep: noSleep, onEvent: () => {},
+    poll: async () => ({ type: 'snapshot', terminal: true, turn: { status: 'committed' } }) });
+  assert.deepEqual(opened, [null, 1, 2]);
+});
