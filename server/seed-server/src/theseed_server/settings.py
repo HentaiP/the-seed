@@ -296,7 +296,7 @@ class PlaySettings:
                                  "only on the loopback), without a fragment")
             path = auth.post_login_path
             if not isinstance(path, str) or not path.startswith("/") or path.startswith("//") or "?" in path \
-                    or "#" in path or "\\" in path or not path.isascii() or any(ord(c) < 33 for c in path):
+                    or "#" in path or "\\" in path or any(not 33 <= ord(c) <= 126 for c in path):
                 raise ValueError("play.auth.post_login_path is required when play is enabled: a path of this site "
                                  "(/...), without a query or a fragment")
         return self
@@ -576,7 +576,7 @@ def _backup_time(text: str) -> float:
     """An RFC 3339 time with its offset (`Z` or `+08:00`), as seconds since the epoch."""
     import datetime
     try:
-        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:[Zz]|[+-][0-9]{2}:[0-5][0-9])?", text):
+        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt](?:[01][0-9]|2[0-3]):[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:[Zz]|[+-][0-9]{2}:[0-5][0-9])?", text):
             raise ValueError("not RFC 3339")
         when = datetime.datetime.fromisoformat(text.replace("Z", "+00:00").replace("z", "+00:00"))
     except ValueError:

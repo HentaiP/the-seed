@@ -116,6 +116,18 @@ class PlayChecks(PlayCase):
         with self.assertRaisesRegex(StoreError, "actions_deleted_at"):
             self.start()
 
+    def test_bad_login_path(self):
+        from dataclasses import replace
+        with self.assertRaisesRegex(ValueError, "post_login_path"):
+            self.settings(auth=replace(self.settings().play.auth, post_login_path="/a\u007f"))
+
+    def test_bad_midnight_is_rejected_even_if_python_normalizes_it(self):
+        import argparse
+        from theseed_server.settings import _backup_time
+        with mock.patch("datetime.datetime") as dt, self.assertRaises(argparse.ArgumentTypeError):
+            dt.fromisoformat.return_value.timestamp.return_value = 0
+            _backup_time("2026-01-31T24:00:00Z")
+
     def test_bad_restore_times(self):
         import argparse
         from theseed_server.settings import _backup_time
