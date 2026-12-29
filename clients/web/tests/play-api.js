@@ -166,6 +166,11 @@ export function playApi({ zones = { 'z-1': '廣場', 'z-2': '小徑' }, ids = fa
       return [201, { character: { name: body.name, appearance: body.appearance ?? '', created_at: '2026-01-01T00:00:00Z' }, ...(ids && !api.quietCreation ? { view: api.view() } : {}) }];
     }
     if (path === '/support/messages' && method === 'GET') return [200, { items: p.support, next: null }];
+    if (path === '/support/messages' && method === 'POST') {
+      const message = { id: 'm_1', text: body.text, status: 'pending' };
+      p.support.push(message);
+      return [202, { message }];
+    }
     if (path === '/announcements') return [200, { items: api.announcements, next: 'c_1' }];
     if (!p.character) return fail(method === 'GET' ? 404 : 409, 'no_character');
     if (path === '/me') return [200, { me: meOf(p) }];
@@ -237,6 +242,7 @@ export function playApi({ zones = { 'z-1': '廣場', 'z-2': '小徑' }, ids = fa
     }
     let out;
     if (ids && p && !p.banned && request.view !== null && request.view !== api.view()) out = reply(409, { error: { code: 'view_changed', message: '' } });
+    else if (path === '/support/messages/m_1/events') out = openStream('m_1', signal, request.lastEventId, checked);
     else if (path.endsWith('/events')) {
       const t = turns.get(path.split('/')[2]);
       if (!p) out = reply(401, { error: { code: 'unauthenticated', message: '' } });

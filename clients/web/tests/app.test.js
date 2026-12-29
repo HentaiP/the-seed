@@ -1214,3 +1214,34 @@ test('a status read before a consent write cannot put back the old answer', asyn
   p.$('btn-consent').click();
   assert.equal(p.$('consent-current').textContent, t('consent.current.granted'));
 });
+
+test('a change of view hides drafts even when the next session cannot be read', async () => {
+  const api = playApi({ ids: true });
+  api.signIn('p_a');
+  const p = await open(api);
+  p.$('btn-support').click(); await settle();
+  p.$('support-input').write('甲的問題'); p.$('action-input').write('甲的草稿');
+  api.signIn('p_b');
+  api.rule('GET /session', { before: 'network', times: 10 });
+  p.$('btn-refresh-status').click(); await settle(100);
+  assert.ok(api.requests.some((r) => r.status === 409));
+  assert.ok(!p.$('support-dialog').open);
+  assert.doesNotMatch(p.text(), /甲的問題|甲的草稿/);
+});
+
+for (const what of ['draft', 'reply']) test('a late support response leaves the newer ' + what, async () => {
+  const api = playApi({ ids: true });
+  api.signIn('p_a');
+  const p = await open(api);
+  const list = api.rule('GET /support/messages', { hold: what === 'reply' });
+  p.$('btn-support').click(); await settle();
+  const post = api.rule('POST /support/messages', { hold: true });
+  p.$('support-input').write('第一句');
+  p.$('support-form').dispatchEvent({ type: 'submit', preventDefault() {} }); await settle();
+  p.$('support-input').write('第二句');
+  post.release(); await settle(80);
+  api.streams.at(-1).send(1, 'done', { text: '客服回覆' }); await settle();
+  list.release(); await settle(80);
+  if (what === 'draft') assert.equal(p.$('support-input').value, '第二句');
+  else assert.match(p.$('support-log').textContent, /客服回覆/);
+});

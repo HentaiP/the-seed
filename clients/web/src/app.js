@@ -51,6 +51,8 @@ let pollTimer = null;
 let unseenAnnouncements = 0;
 let supportAbort = null;
 let supportBusy = false;
+let supportRead = 0;
+let inputsAside = null;
 let turnSuggestions = [];      // suggestions of the newest committed turn (the opening's take precedence)
 let openingZone = null;        // the zone name of the opening card shown, to reopen it for a new zone
 let draftBeforeFill = null;    // what the player had typed before a suggestion, or words said before, replaced it (for "undo")
@@ -181,8 +183,14 @@ function newLife() {
     guard, viewChanged: (method) => startAgain(method !== 'GET') });   // (an answer to a life that is over is not heard)
 }
 
-/** End this life: stop everything it began, and take what the server said to it off the page. The inputs stay. */
+/** End this life: stop everything it began, and take what the server said to it off the page. Keep the inputs off the page until the same player is back. */
 function endLife() {
+  inputsAside ??= { action: ui.actionInput.value, question: ui.supportInput.value, support: ui.supportDialog.open,
+    name: ui.createName.value, appearance: ui.createAppearance.value };
+  if (ui.supportDialog.open) ui.supportDialog.close();
+  ui.actionInput.value = ui.supportInput.value = '';
+  ui.createForm.reset();
+  supportRead += 1;
   life.abort();
   stopActivity();
   api.setCsrf(null);
@@ -218,9 +226,7 @@ function startOver(reason = null) {
   maybeStands.clear();
   lookedInto = null;
   forgetDraft();
-  if (ui.supportDialog.open) ui.supportDialog.close();
-  for (const input of [ui.actionInput, ui.supportInput]) input.value = '';
-  ui.createForm.reset();
+  inputsAside = null;
   const url = new URL(window.location.href);
   url.hash = '';
   url.searchParams.delete('login_error');
@@ -230,7 +236,7 @@ function startOver(reason = null) {
 
 /**
  * The view is another one, and whose it is not known yet: read everything again from GET /session. What the player typed
- * and did not send stays where it is: start() keeps it for the same player only, and nothing sends it by itself. A send
+ * and did not send stays in memory: start() keeps it for the same player only, and nothing sends it by itself. A send
  * on its way goes back to the input (or stays in the story, when something else is typed there) with its id, so sending
  * it again makes no second turn; one refused before keeps its entry. `refused`: something the player pressed was not done because of this; it is said.
  */
@@ -239,12 +245,12 @@ function startAgain(refused = false) {
   const { phase, action, error } = turn;
   const entry = liveEntry;
   const unsure = phase === Phase.SUBMITTING && (sends.uncertain(action) || !refused);       // what became of the words on their way
-  endLife();
   if (phase === Phase.SUBMITTING && !ui.actionInput.value.trim()) { ui.actionInput.value = action; updateActionCount(); }
   else if ((phase === Phase.SUBMITTING || phase === Phase.FAILED) && entry && ui.actionInput.value.trim() !== action.trim()) {
     showFailed(entry, action, error ?? new ApiError({ code: 'view_changed' }), sends.uncertain(action) || unsure);
     openEntries.set(action, entry);
   }
+  endLife();
   travelBusy = false;
   supportBusy = false;
   olderLoading = false;
@@ -331,7 +337,16 @@ async function start() {
     if (!isSamePlayer(owner, next)) { startOver(); return; }     // the words in the inputs are someone else's
     takeSession(next);
     applySupportAvailability();
-    if (ui.supportDialog.open) loadSupport();
+    if (inputsAside) {
+      const { action, question, support, name, appearance } = inputsAside;
+      inputsAside = null;
+      ui.actionInput.value = action;
+      updateActionCount();
+      ui.supportInput.value = question;
+      ui.createName.value = name;
+      ui.createAppearance.value = appearance;
+      if (support) openSupport();
+    }
   } catch (err) {
     if (owner && handleAuthError(err)) return;                   // (the words in the inputs go with their player)
     if (err?.name === 'AbortError') return;
@@ -1264,8 +1279,10 @@ async function openSupport() {
 
 /** Show the conversation, and follow a message still waiting for its reply (sent from another tab, or before a reload). */
 async function loadSupport() {
+  const read = ++supportRead;
   try {
     const { data } = await ours(() => api.listSupport({ limit: 20 }));
+    if (read !== supportRead) return false;
     const items = Array.isArray(data?.items) ? data.items : [];
     ui.supportLog.replaceChildren();
     let waiting = null;
@@ -1278,7 +1295,7 @@ async function loadSupport() {
     if (waiting && !supportBusy) followSupport(waiting.id, waiting.view);
     return true;
   } catch (err) {
-    if (handleAuthError(err)) return false;
+    if (handleAuthError(err) || read !== supportRead) return false;
     ui.supportError.textContent = err instanceof ApiError && err.code === 'support_unavailable' ? t('support.unavailable') : errorText(err);
     ui.supportError.hidden = false;
     return false;
@@ -1302,13 +1319,15 @@ function renderSupportMessage(m) {
 
 async function sendSupport() {
   if (supportBusy) return;
-  const v = validateSupportText(ui.supportInput.value);
+  const draft = ui.supportInput.value;
+  const v = validateSupportText(draft);
   if (!v.ok) {
     ui.supportError.textContent = t(`support.text.${v.reason}`);
     ui.supportError.hidden = false;
     return;
   }
   ui.supportError.hidden = true;
+  supportRead += 1;
   supportBusy = true;
   ui.supportSend.disabled = true;
   let result;
@@ -1331,7 +1350,7 @@ async function sendSupport() {
     await loadSupport();
     return;
   }
-  ui.supportInput.value = '';
+  if (ui.supportInput.value === draft) ui.supportInput.value = '';
   const view = renderSupportMessage({ text: v.text, status: 'pending' });
   ui.supportLog.scrollTop = ui.supportLog.scrollHeight;
   await followSupport(result.turn.id, view);
