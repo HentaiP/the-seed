@@ -770,10 +770,10 @@ class RetryAndAuditEdgeCasesTests(unittest.TestCase):
                 return real(path)
             real_scan = FS_WINDOWS.scan if WINDOWS else None
 
-            def guarded_scan(start, parts, meter=None):         # the windows backend lists through handles
+            def guarded_scan(start, parts, *more, **named):      # the windows backend lists through handles
                 if tuple(parts)[-1:] == ("other",):
                     raise PermissionError(13, "Permission denied", "other")
-                return real_scan(start, parts, meter)
+                return real_scan(start, parts, *more, **named)
             with mock.patch("os.scandir", guarded), mock.patch.object(FS_WINDOWS, "scan", guarded_scan, create=True):
                 report, code = S.run_audit(root, strict=True)
             self.assertEqual(code, 1)
