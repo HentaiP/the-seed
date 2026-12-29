@@ -1208,6 +1208,16 @@ print("done")
             self.assertEqual(d.check(manifest, "https://scene.example"), ["different  x.js"])
             self.assertEqual(answer.tell(), 2)
 
+    def test_nonstandard_numbers_in_scene_data_and_the_scene_list(self):
+        scenes = self.dir / "scenes.json"
+        for number in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(number=number, where="scene"):
+                self.assertTrue(d.strangers("x.json", f"[{number}]".encode(), {"x.json"}, set()))
+            with self.subTest(number=number, where="list"):
+                scenes.write_text('{"note":' + number + ',"scenes":{"a":{"url":"https://scene.example/' + V1 + '/index.html"}}}')
+                with self.assertRaises(ValueError):
+                    d.shell_files(scenes, "https://play.example.net")
+
     def test_watch_checks_each_copy_and_closes_only_the_wrong_one(self):
         made, manifest, scenes, how = self.watched()
         other = self.serve(made.parent, lambda path: {})       # no CORS

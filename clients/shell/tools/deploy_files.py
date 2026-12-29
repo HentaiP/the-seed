@@ -435,15 +435,23 @@ def style_asks(text: str, path: str):
             yield Asked(at, "loads", value, [path])
 
 
+def bad_constant(value):
+    raise ValueError(f"not a JSON number: {value}")
+
+
+def read_json(text):
+    return json.loads(text, parse_constant=bad_constant)
+
+
 def json_asks(text: str, path: str, deepest: str, files: set[str] | None = None):
     """The paths in JSON; with `files` it is of a model, where a `uri` is a file beside it."""
     try:
-        json.loads(text.removeprefix("\ufeff"))
+        read_json(text.removeprefix("\ufeff"))
     except (ValueError, RecursionError) as failure:
         raise Unread(0, f"not JSON: {str(failure)[:80]}") from None
     key = None
     for m in re.finditer(r'"(?:[^"\\]|\\.)*"(\s*:)?', text):
-        value = json.loads(m[0].removesuffix(m[1] or ""))
+        value = read_json(m[0].removesuffix(m[1] or ""))
         if files is not None and key == "uri" and not m[1]:
             if not OWN.match(clean_url(value)):
                 yield Asked(m.start(), "loads", value, [path], known=files)
@@ -749,7 +757,7 @@ def shell_files(scenes: Path, site: str, extra: Path | None = None) -> tuple[dic
         raise Refused("--site is the address the shell is at, https://…")
     body = scenes.read_bytes()
     origins = set()
-    for name, scene in json.loads(body)["scenes"].items():
+    for name, scene in read_json(body)["scenes"].items():
         url = urlsplit(scene["url"])
         # (this goes into a policy as it is written: a plain name and a port, nothing else)
         if url.scheme != "https" or not re.fullmatch(HOST.pattern + r"(?::[0-9]{1,5})?", url.netloc):
@@ -782,7 +790,7 @@ def shell_files(scenes: Path, site: str, extra: Path | None = None) -> tuple[dic
         if first := FONT_URL.search(more.get("fonts.css", b"").decode("utf-8")):
             page = files["clients/shell/index.html"].decode("utf-8")
             files["clients/shell/index.html"] = page.replace("</head>", f'  <link rel="preload" href="{first.group(1)}" as="font" type="font/woff2" crossorigin>\n</head>', 1).encode("utf-8")
-    for name, scene in json.loads(body)["scenes"].items():
+    for name, scene in read_json(body)["scenes"].items():
         for cover in scene.get("cover", []):
             if f"clients/shell/{cover}" not in files:
                 raise Refused(f"{name}: there is no {cover} (--assets)")
@@ -891,7 +899,7 @@ def allowed(said_all: dict, beside: list[str]) -> list[str]:
 
 def check(manifest: Path, where: str, beside: list[str] = ()) -> list[str]:
     """What is not as the manifest says. `beside`: versions of before that are allowed too, for now."""
-    said_all = json.loads(manifest.read_text(encoding="utf-8"))
+    said_all = read_json(manifest.read_text(encoding="utf-8"))
     files, kind = said_all["files"], said_all.get("kind")
     remote = where.startswith(("https://", "http://"))
     wrong = []
@@ -987,11 +995,11 @@ def close_scene(scenes: Path, name: str, applies=None) -> bool:
 
 
 def _close_locked(scenes: Path, name: str, applies=None) -> bool:
-    before = json.loads(text_of(scenes.read_bytes()))
+    before = read_json(text_of(scenes.read_bytes()))
     scene = before["scenes"].get(name)
     if scene is None or scene.get("closed") is True or (applies and not applies(scene)):
         return False
-    after = json.loads(json.dumps(before))
+    after = read_json(json.dumps(before))
     after["scenes"][name]["closed"] = True
     handle, other = tempfile.mkstemp(prefix=".scenes-", dir=scenes.parent)
     try:
@@ -1001,7 +1009,7 @@ def _close_locked(scenes: Path, name: str, applies=None) -> bool:
             out.flush()
             os.fsync(out.fileno())
         os.chmod(other, scenes.stat().st_mode & 0o777)
-        back = json.loads(Path(other).read_text(encoding="utf-8"))
+        back = read_json(Path(other).read_text(encoding="utf-8"))
         if back["scenes"][name].pop("closed") is not True or back != {**before, "scenes": {**before["scenes"], name: {k: v for k, v in before["scenes"][name].items() if k != "closed"}}}:
             raise Refused("the list would have changed in more than that")
         os.replace(other, scenes)
@@ -1054,7 +1062,7 @@ def watch(manifest: Path, scenes: Path, state: Path, *, beside: str | None = Non
             pass
     except OSError as failure:
         raise Refused(f"{scenes.parent} cannot be written to: the scene could not be closed ({failure})") from None
-    said_all = json.loads(manifest.read_text(encoding="utf-8"))
+    said_all = read_json(manifest.read_text(encoding="utf-8"))
     if said_all.get("kind") != "scene":
         raise Refused("this is not the manifest of a scene")
     version = said_all["version"]
@@ -1071,7 +1079,7 @@ def watch(manifest: Path, scenes: Path, state: Path, *, beside: str | None = Non
             return beside
         return None
 
-    found = {name: base for name, scene in json.loads(text_of(scenes.read_bytes()))["scenes"].items() if (base := address(scene))}
+    found = {name: base for name, scene in read_json(text_of(scenes.read_bytes()))["scenes"].items() if (base := address(scene))}
     if not found:
         raise Refused(f"no scene of the list is version {version}" if beside is None else f"--beside is the address of version {version}, …/{version}/, beside a scene of the list: {beside}")
     copies = {}
@@ -1189,7 +1197,7 @@ def main(argv=None) -> int:
         if args.do == "check":
             wrong = check(args.manifest, args.where, args.beside)
             print("\n".join(wrong) if wrong else "as listed")
-            said_all = json.loads(args.manifest.read_text(encoding="utf-8"))
+            said_all = read_json(args.manifest.read_text(encoding="utf-8"))
             if said_all.get("kind") == "shell" and (args.beside or any(" frame-src " in line for line in wrong)):
                 print("Content-Security-Policy: " + SHELL_CSP.format(scenes=" ".join(allowed(said_all, args.beside))))
             return 1 if wrong else 0
@@ -1215,7 +1223,7 @@ def main(argv=None) -> int:
         else:
             files, origins = shell_files(args.scenes, args.site, args.assets)
             target, manifest = put(args.out, "shell", files, kind="shell", frame_src=origins)
-            for name in (name for name, scene in json.loads(files["clients/shell/scenes.json"])["scenes"].items() if not scene.get("reviewed")):
+            for name in (name for name, scene in read_json(files["clients/shell/scenes.json"])["scenes"].items() if not scene.get("reviewed")):
                 print(f"note: {name} is not reviewed: the page does not open it before \"reviewed\" is its version", file=sys.stderr)
             print("Content-Security-Policy of /clients/shell/:\n  " + SHELL_CSP.format(scenes=" ".join(origins)))
     except (Refused, OSError, ValueError, KeyError, AttributeError, TypeError) as failure:
