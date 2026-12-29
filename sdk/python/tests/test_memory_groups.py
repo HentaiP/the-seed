@@ -202,6 +202,14 @@ class SeparateGroupTests(GroupCase):
                 store.forget_audience(A)
                 self.assertNotIn(place, store._owed.reached)
 
+    def test_memory_must_be_a_directory(self):
+        self.save.mkdir()
+        (self.save / "memory").write_bytes(b"not a directory")
+        for read_only in (True, False):
+            with self.subTest(read_only), self.assertRaises(MemoryRuleError):
+                SqliteStore(self.save, read_only=read_only).close()
+
+
     def test_a_split_keeps_the_earlier_return_of_each_group(self):
         owed = STORES.Owed({"base": (5, 90), "a": (2, 70), "b": (8, 80)})
         self.assertEqual(owed.passed_on("base", ["a", "b", "c"]).behind, {"a": (2, 70), "b": (5, 90), "c": (5, 90)})

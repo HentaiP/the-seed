@@ -1923,8 +1923,10 @@ class SqliteStore(_StoreLogic):
         this store knows is changed by it. MemoryRuleError when it is there and cannot be read: some memory may hold turns that
         never happened, and which cannot be told."""
         try:
+            if root.look("memory") not in (None, "dir"):
+                raise MemoryRuleError("memory must be a directory, not a link or a file")
             data = root.read_bytes(RETURN, limit=MAX_RETURN_BYTES)
-        except (FileNotFoundError, NotADirectoryError):
+        except FileNotFoundError:
             return Owed(), b""
         except OSError as failure:
             raise MemoryRuleError(f"{RETURN} cannot be read ({failure.strerror or type(failure).__name__}): which memories "
