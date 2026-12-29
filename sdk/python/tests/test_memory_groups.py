@@ -105,6 +105,20 @@ class GroupCase(unittest.TestCase):
 
 
 class SeparateGroupTests(GroupCase):
+    def test_erasure_after_reading_a_missing_npc(self):
+        for kind, store in self.stores():
+            with self.subTest(kind):
+                store._owe(lambda owed: owed.unlisted_too((2, 1440)))
+                for audience in (A, B):
+                    self.assertEqual(store.events(NPC, audience=audience), [])
+                place = NPC + "/players/alice"
+                self.assertIn(place, store._owed.reached)
+                self.assertEqual(store.forget_audience(A), 0)
+                self.assertNotIn(place, store._owed.reached)
+                self.assertIn(NPC + "/players/bob", store._owed.reached)
+                if kind == "sqlite":
+                    self.assertNotIn(place, (self.memory_dir / ".return").read_text(encoding="utf-8"))
+
     def test_erasure_forgets_the_name_even_on_an_incomplete_return(self):
         store = self.sqlite()
         store.record(ev(SECRET, A))

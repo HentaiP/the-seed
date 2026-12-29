@@ -449,6 +449,11 @@ class Owed:
         return Owed({p: due for p, due in self.behind.items() if p != place}, self.unlisted,
                     {p: n for p, n in self.reached.items() if p != place})
 
+    def without_group(self, group: str) -> "Owed":
+        """A return can name a group a read reached before its NPC ever had a directory."""
+        return Owed({p: due for p, due in self.behind.items() if place_parts(p)[1] != group}, self.unlisted,
+                    {p: n for p, n in self.reached.items() if place_parts(p)[1] != group})
+
     def waits(self, place: str, due: tuple) -> "Owed":
         """The place could not be brought back to `due`, which is all it owes."""
         return Owed({**self.behind, place: due}, self.unlisted, self._up_to_date(place))
@@ -1198,6 +1203,8 @@ class _StoreLogic:
                         removed += self._erase(f"{base}/{group}")
                     except Exception:
                         unreached += 1
+                if complete and not unreached:
+                    self._owe(lambda owed: owed.without_group(group))
             finally:
                 with self._gate:                     # both at once: a write begun before now finds one or the other
                     self._deletions[group] = self._deletions.get(group, 0) + 1
@@ -1206,7 +1213,6 @@ class _StoreLogic:
             raise MemoryRuleError(f"forget_audience removed {removed} event(s), but the memory could not all be reached "
                                   f"({unreached} place(s) unusable{'' if complete else ', the listing incomplete'}): "
                                   "make it usable and forget again")
-        self._owe(lambda owed: owed)                     # what could not be written down when a group went
         return removed
 
     def _place_batches(self):
