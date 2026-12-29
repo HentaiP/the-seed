@@ -1324,6 +1324,34 @@ class PreparedConsolidationTests(GroupCase):
 class BackupPeriodTests(GroupCase):
     NOW = 1_800_000_000
 
+    def test_return_checks_the_player_listing_once_and_batches_progress(self):
+        store = self.sqlite()
+        for i in range(16):
+            store.record(ev(SECRET, f"player:p{i}"))
+        store.close()
+        store = self.sqlite()
+        with mock.patch.object(store, "_groups_listing", wraps=store._groups_listing) as listed:
+            store.discard_after(1)
+            self.assertLessEqual(listed.call_count, 3)
+        bases, _ = store._bases()
+        with mock.patch.object(store, "_bases", return_value=(bases, False)), \
+                mock.patch.object(STORES.Owed, "_up_to_date", autospec=True, side_effect=STORES.Owed._up_to_date) as copies:
+            with self.assertRaises(MemoryRuleError):
+                store.discard_after(1)
+            self.assertEqual(len(store._owed.reached), 16)
+            self.assertLessEqual(copies.call_count, 1)
+
+    def test_expiry_visits_every_npc(self):
+        store = self.sqlite()
+        for npc in (NPC, TRADER):
+            for audience in (A, B):
+                store.record(ev(SECRET, audience, npc=npc))
+                store.record(ev(SECRET, audience, npc=npc))
+            store.consolidate(npc, now_minute=10)
+        with mock.patch.object(STORES, "MAX_GROUP_ENTRIES", 2):
+            self.assertEqual(store.expire_log(store.clock() + DAY), 4)
+            self.assertEqual(store.expire_log(store.clock() + DAY), 0)
+
     def test_backups_past_their_period_go_and_the_ledger_stays(self):
         for kind, store in self.stores():
             with self.subTest(kind):

@@ -1209,6 +1209,9 @@ class _StoreLogic:
         self._owe(lambda owed: owed)                     # what could not be written down when a group went
         return removed
 
+    def _place_batches(self):
+        yield self._places()
+
     def expire_log(self, before: float) -> int:
         """Remove every entry of every group's consolidation log written before `before` (a time in seconds, as
         `time.time` gives it): the log is a backup of what consolidations and forgets removed, a player's words among
@@ -1221,17 +1224,19 @@ class _StoreLogic:
             raise MemoryRuleError("what is kept of the consolidation logs is said by a time in seconds")
         if not self.grouped:
             return 0
-        places, complete = self._places()
         gone = unreached = 0
-        for place, usable in places:
-            if place_parts(place)[1] is None:
-                continue
-            try:
-                if not usable:
-                    raise MemoryRuleError("an unusable directory")
-                gone += self._expire_place(place, before)
-            except Exception:
-                unreached += 1
+        complete = True
+        for places, listed in self._place_batches():
+            complete &= listed
+            for place, usable in places:
+                if place_parts(place)[1] is None:
+                    continue
+                try:
+                    if not usable:
+                        raise MemoryRuleError("an unusable directory")
+                    gone += self._expire_place(place, before)
+                except Exception:
+                    unreached += 1
         if unreached or not complete:
             raise MemoryRuleError(f"{gone} entries of the consolidation logs were removed, but the memory could not all be "
                                   f"reached ({unreached} place(s) unusable{'' if complete else ', the listing incomplete'})")
@@ -1341,10 +1346,16 @@ class _StoreLogic:
                 outcome.append((place, None))
 
         def settled(owed: Owed) -> Owed:
+            if complete:                         # nothing is owed for a place that is not there any more
+                return Owed({place: due for place, due in outcome if due is not None})
+            behind, reached = owed.behind.copy(), owed.reached.copy()
             for place, due in outcome:
-                owed = owed.done(place) if due is None else owed.waits(place, due)
-            # when every place was listed nothing is owed for an unlisted one, nor for one that is not there any more
-            return owed.of_these({place for place, _ in places}) if complete else owed
+                if due is None:
+                    behind.pop(place, None)
+                else:
+                    behind[place] = due
+                reached[place] = len(owed.unlisted)
+            return Owed(behind, owed.unlisted, reached)
         self._owe(settled)
         if failed or not complete:
             raise MemoryRuleError((f"the memory kept in {failed} place(s) could not be brought back to the save of turn "
@@ -2056,7 +2067,7 @@ class SqliteStore(_StoreLogic):
         with self.root.lock(f"memory/{base}/{IDS_LOCK}"):      # the next id follows the ledger, whatever was here before
             self.root.remove(f"memory/{base}/{COUNTER}")
 
-    def _groups(self, base: str, *, usable: bool = True) -> list[str]:
+    def _groups(self, base: str, *, usable: bool = True, checked: bool = False) -> list[str]:
         """The groups the NPC kept at `base` has on disk: the world's, then the players', without what is left of one that
         was deleted (`_left`). Without `usable`, also what has the name of one and is no directory (every operation on it
         refuses it)."""
@@ -2064,9 +2075,21 @@ class SqliteStore(_StoreLogic):
         world = self.root.kind(f"{rel}/{WORLD_GROUP}")
         out = [f"{base}/{WORLD_GROUP}"] if world == "dir" or (world is not None and not usable) else []
         if self.root.kind(f"{rel}/{PLAYERS_DIR}") == "dir":
-            out += [f"{base}/{PLAYERS_DIR}/{entry.name}" for entry in self._groups_listing(f"{rel}/{PLAYERS_DIR}")
-                    if (entry.kind == "dir" or not usable) and PLAYER_DIR_RE.match(entry.name)
-                    and not (entry.kind == "dir" and self._left(f"{rel}/{PLAYERS_DIR}/{entry.name}"))]
+            entries = self._groups_listing(f"{rel}/{PLAYERS_DIR}")
+            # _bases checked the path to this NPC. Check the last two steps as _walk would.
+            if checked:
+                parents = [e.name for e in self._listing(rel) if e.name.casefold() == PLAYERS_DIR]
+                checked = parents == [PLAYERS_DIR]
+            folded = Counter(e.name.casefold() for e in entries) if checked else None
+            for entry in entries:
+                if not PLAYER_DIR_RE.match(entry.name) or not (entry.kind == "dir" or not usable):
+                    continue
+                place = f"{base}/{PLAYERS_DIR}/{entry.name}"
+                if entry.kind == "dir" and self._left(f"memory/{place}"):
+                    continue
+                if folded is not None and folded[entry.name.casefold()] == 1:
+                    self._dirs.setdefault(place, f"memory/{place}")
+                out.append(place)
         return out
 
     def _groups_listing(self, rel: str):
@@ -2102,24 +2125,32 @@ class SqliteStore(_StoreLogic):
         """The places of the memory (`_bases`): in a shared world the groups of every NPC, each NPC's one ledger of an
         earlier version split first. An NPC that could not be split, or whose groups could not be listed (or past
         MAX_GROUP_ENTRIES of them in all), makes the listing incomplete."""
-        bases, complete = self._bases()
         if not self.grouped:
-            return bases, complete
-        out: list[tuple[str, bool]] = []
+            return self._bases()
+        out, complete = [], True
+        for places, listed in self._place_batches():
+            if not listed or len(out) + len(places) > MAX_GROUP_ENTRIES:
+                complete = False
+            else:
+                out.extend(places)
+        return out, complete
+
+    def _place_batches(self):
+        """One NPC at a time: expiring logs needs no list of the whole world's groups."""
+        bases, complete = self._bases()
         for base, usable in bases:
             try:
                 if not usable:
                     raise MemoryRuleError("an unusable directory")
                 self._split(base)
                 self._sweep_left(base)
-                groups = ([base] if self._holds_ledger(base) else []) + self._groups(base)
-                if len(out) + len(groups) > MAX_GROUP_ENTRIES:
-                    raise MemoryRuleError("more groups than a listing holds")
-            except Exception:                            # brought back, or refused, when it is used
+                groups = ([base] if self._holds_ledger(base) else []) + self._groups(base, checked=True)
+            except Exception:
                 complete = False
                 continue
-            out += [(place, True) for place in groups]
-        return out, complete
+            yield [(place, True) for place in groups], True
+        if not complete:
+            yield [], False
 
     def _own_files(self, rel: str) -> list[str]:
         """The names in an NPC's own directory that hold, or may hold, memory of every audience: the files of its one
