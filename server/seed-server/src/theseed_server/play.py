@@ -890,8 +890,8 @@ class PlayService:
             self.players_unsaved = False                # the last write of players.json failed, or it is behind what a start read
             self._steps: dict[str, str] = {}            # player -> the step the taking out of their character is at
             self._said_cut = False                      # that the erasure log ended in a line that was cut
+            self.sessions_unsaved = False               # a write failed, or a start dropped sessions that ended
             self.sessions: dict[str, dict] = self._read_sessions()
-            self.sessions_unsaved = False               # the last write of them failed
             self.sessions_written = 0.0                 # when the use of a session was last written (or tried)
             self.sessions_used = False                  # one was used since they were written last
             self.turns: dict[str, list[Turn]] = {}      # player -> turns by seq
@@ -1547,6 +1547,11 @@ class PlayService:
                 and s["player_id"] in self.players and _moment(s.get("created")) and _moment(s.get("used"))}
         if len(kept) != len(sessions):
             self.log(f"{len(sessions) - len(kept)} session(s) were not the play API's and were dropped")
+        # At the failure limit the sessions ended, even when only players.json could say so.
+        for key, session in list(kept.items()):
+            if not session.get("revoked") and self.players[session["player_id"]].get("recheck_failures", 0) >= MAX_RECHECK_FAILURES:
+                del kept[key]
+                self.sessions_unsaved = True
         # a stop between the two files of a membership's end: players.json says so, and the sessions are to say it before the
         # player may be a member again (`finish_login`)
         for session in kept.values():
@@ -2402,7 +2407,8 @@ class PlayService:
                         self.log(f"that a player is no member any more could not be written: {type(failure).__name__}")
                         return "unavailable", None, back
                 return "not_member", None, back
-            if pid is not None and not self.players[pid].get("member"):
+            if pid is not None and (not self.players[pid].get("member")
+                                    or self.players[pid].get("recheck_failures", 0) >= MAX_RECHECK_FAILURES):
                 try:                              # what ended with the membership is on the disk before they are one again
                     self._save_sessions()
                 except Exception as failure:      # noqa: BLE001 - sent again, it goes through
@@ -2523,7 +2529,7 @@ class PlayService:
         with self.lock:
             stale = member and not leaving and self._recheck_due(pid, self.now(), RECHECK_GRACE_SECONDS)
         if stale:
-            self._need_a_fresh_membership(pid)
+            self._need_a_fresh_membership(pid, key)
             return self._credentials(values, address)
         return pid, key, member
 
@@ -2733,9 +2739,9 @@ class PlayService:
     def _recheck_due(self, pid: str, now: float, late: float = 0.0) -> bool:
         """(holding the lock) Whether the player's membership is to be asked for again: `late` seconds ago already."""
         rec = self.players.get(pid)
-        return rec is not None and bool(rec.get("member")) and now >= rec.get("next_check", 0) + late
+        return rec is not None and bool(rec.get("member")) and now >= min(rec.get("next_check", 0) + late, self._member_until(rec))
 
-    def _need_a_fresh_membership(self, pid: str) -> None:
+    def _need_a_fresh_membership(self, pid: str, key: str) -> None:
         """(before a request of the player goes on; never holding the lock) What is known of their membership is never older
         than its interval and the time one question may take (RECHECK_GRACE_SECONDS), however far behind the periodic work
         is: that is the longest a player who left keeps their sessions (RFC-0004 §2.3), whoever else is due. Past it the
@@ -2744,7 +2750,7 @@ class PlayService:
         until = time.monotonic() + RECHECK_WAIT_SECONDS
         with self.lock:
             self._start_rechecks()
-            while self._recheck_due(pid, self.now(), RECHECK_GRACE_SECONDS):
+            while key in self.sessions and self._recheck_due(pid, self.now(), RECHECK_GRACE_SECONDS):
                 left = until - time.monotonic()
                 if left <= 0 or self.closing:
                     raise PlayError(503, "server_busy", "正在確認你的成員資格，請稍後再試。", retry_after=2)
@@ -2773,9 +2779,9 @@ class PlayService:
                 # from when it was due, so four of these are four intervals; when that is long ago (a server was off), from
                 # now, but never past the end of what was last known
                 following = (due if now < due + interval else now) + interval
-                self._member_answer_due(rec, following if now >= until else min(following, until))
+                self._member_answer_due(rec, min(following, until))
                 if rec["recheck_failures"] >= MAX_RECHECK_FAILURES or now >= until:
-                    rec["recheck_failures"] = 0
+                    rec["recheck_failures"] = MAX_RECHECK_FAILURES
                     for k in [k for k, s in self.sessions.items() if s.get("player_id") == pid and not s.get("revoked")]:
                         del self.sessions[k]
                     self.lock.notify_all()
@@ -2783,6 +2789,7 @@ class PlayService:
                              f"{MAX_RECHECK_FAILURES} intervals")
                     try:                          # (each file is written though the other cannot be)
                         self._save_sessions()
+                        rec["recheck_failures"] = 0
                     finally:
                         self._save_players()
                 else:

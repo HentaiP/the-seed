@@ -1564,6 +1564,45 @@ class SessionTests(ReleaseCase):
                 self.assert_error(old.call("GET", "/play/v1/me"), 403, "not_member")
                 self.assertEqual(new.call("GET", "/play/v1/me")[0], 200)
 
+    def test_unchecked_sessions_stay_ended_when_only_players_was_written(self):
+        self.play_overrides = {}                 # replay the data as at a crash, without an external generation
+        long = dict(session_idle_seconds=10 * DAY, session_max_seconds=20 * DAY)
+        self.start(**long)
+        a = self.player("1001", "阿石")
+        interval = self.service.cfg.member_recheck_seconds
+        self.discord.unavailable = True
+        for _ in range(play_module.MAX_RECHECK_FAILURES - 1):
+            self.later(interval)
+            self.service.recheck_members()
+        self.later(interval)
+        with mock.patch.object(self.service, "_save_sessions", side_effect=OSError(28, "full")):
+            self.service.recheck_members()
+            self.backup("stopped")
+        self.stopper()
+        self.put_back("stopped")
+        self.assertTrue(self.play_file("sessions.json")["sessions"])
+        self.start(**long)
+        self.assert_error(a.call("GET", "/play/v1/me"), 401, "unauthenticated")
+        self.stopper()
+        self.assertFalse(self.play_file("sessions.json")["sessions"])
+        self.put_back("stopped")
+        self.discord.unavailable = False
+        self.start(**long)
+        self.assert_error(a.call("GET", "/play/v1/me"), 401, "unauthenticated")
+        self.assertEqual(self.login("1001").call("GET", "/play/v1/me")[0], 200)
+
+    def test_a_future_check_cannot_extend_the_last_membership_answer(self):
+        long = dict(session_idle_seconds=10 * DAY, session_max_seconds=20 * DAY)
+        self.start(**long)
+        a = self.player("1001", "阿石")
+        interval = self.service.cfg.member_recheck_seconds
+        self.stopper()
+        self.later(play_module.MAX_RECHECK_FAILURES * interval)
+        self.as_the_version_before(a.player_id, next_check=self.now() + interval, member_due=self.now() + interval)
+        self.discord.unavailable = True
+        self.start(**long)
+        self.assert_error(a.call("GET", "/play/v1/me"), 401, "unauthenticated")
+
     def test_sessions_that_end_unchecked_tell_their_streams_whatever_the_disk_says(self):
         self.start()
         a = self.player("1001", "阿石")
