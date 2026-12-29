@@ -238,6 +238,28 @@ class ScopeTests(SharedCase):
         self.assertFalse(w._player_locks)
         self.assertFalse(w._removed_locks)
 
+    def test_a_long_list_of_dropped_flags_stays_sorted(self):
+        from types import SimpleNamespace
+        flags = {f"f{i}" for i in range(20000)}
+        worlds = {"z": SimpleNamespace(allowed_flags={"keep"})}
+        kept, gone = shared_mod._still_declared(worlds, {"z": flags | {"keep"}})
+        self.assertEqual(kept, {"z": {"keep"}})
+        self.assertEqual(gone, sorted("z/" + f for f in flags))
+
+    def test_direct_access_is_checked_against_the_visited_set(self):
+        class Visits(list):
+            probes = 0
+
+            def __contains__(self, zid):
+                self.probes += 1
+                return super().__contains__(zid)
+
+        data = self.make_world().players["alice"].to_json()
+        seen = Visits(["zone-a", *(f"z{i}" for i in range(100))])
+        data.update(visited=seen, direct=list(seen))
+        shared_mod._validate_player(data, "player", allow_previous=True)
+        self.assertLessEqual(seen.probes, 2)
+
     def test_a_reply_kept_without_history_must_belong_to_the_original_history(self):
         w = self.make_world()
         state = w.players["alice"].copy()

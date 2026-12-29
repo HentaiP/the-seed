@@ -832,6 +832,7 @@ def _validate_player(data, where: str, *, allow_previous: bool) -> None:
             raise SaveError(f"{where}: visited must be a list of distinct zone ids, the player's zone among them")
         if data["opening"] is not None and data["opening"] not in visited:
             raise SaveError(f"{where}: opening must be one of the zones visited, or null")
+        visited = set(visited)
         direct = data.get(DIRECT_KEY, [])
         if not isinstance(direct, list) or not all(isinstance(z, str) and z in visited for z in direct) \
                 or len(set(direct)) != len(direct):
@@ -3577,7 +3578,8 @@ def _still_declared(worlds: dict, flags: dict) -> tuple[dict[str, set[str]], lis
     not hold keeps what it had: it is refused, never emptied."""
     gone = [f"{zid}/{flag}" for zid, held in sorted(flags.items()) if zid in worlds
             for flag in sorted(held) if flag not in worlds[zid].allowed_flags]
-    kept = {zid: {flag for flag in held if f"{zid}/{flag}" not in gone} for zid, held in flags.items()}
+    dropped = set(gone)
+    kept = {zid: {flag for flag in held if f"{zid}/{flag}" not in dropped} for zid, held in flags.items()}
     return kept, gone
 
 
@@ -3820,7 +3822,7 @@ def _import_v2(zones: dict, data: dict, seed: int | None):
         if isinstance(held, list):                  # RFC-0002 §2.6: a flag the zone no longer declares is dropped
             gone = [f for f in held if isinstance(f, str) and f not in world.allowed_flags]
             if gone:
-                snapshot = {**snapshot, "flags": [f for f in held if f not in gone]}
+                snapshot = {**snapshot, "flags": [f for f in held if not isinstance(f, str) or f in world.allowed_flags]}
                 notes += [f"zone {zid!r}: flag {name} is no longer declared: it is dropped" for name in gone]
         try:
             world.restore(snapshot)
