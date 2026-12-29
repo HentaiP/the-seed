@@ -763,6 +763,30 @@ class ActionTests(ConsoleCase):
 
     # -- the audit log
 
+    def test_a_lost_outcome_is_written_again_without_sending_again(self):
+        from theseed_gm.audit import AuditError
+        actions, audit = self.gm.actions, self.gm.audit
+        write = audit.write
+
+        def fail(**entry):
+            if entry["event"] == "outcome":
+                raise AuditError("full")
+            write(**entry)
+
+        with unittest.mock.patch.object(audit, "write", fail):
+            answer = actions.ask(self.op(), GM, "pause", None, None)
+            with unittest.mock.patch.object(actions, "_leave", return_value=False):
+                other = actions.ask(self.op(), GM, "resume", None, None)
+            self.assertEqual([answer["state"], other["state"]], ["done", "not_sent"])
+            self.assertFalse(answer["recorded"] or other["recorded"])
+            path = self.base / "data" / "play" / "admin" / "done" / actions.ops[answer["id"]]["file"]
+            self.assertTrue(path.exists())
+        with actions.cond:
+            actions.cond.notify_all()
+            self.assertTrue(actions.cond.wait_for(lambda: all(op["recorded"] for op in actions.ops.values()), 5))
+        self.assertFalse(path.exists())
+        self.assertCountEqual([e.get("result") for e in self.audit_lines()], [None, None, "done", "not_sent"])
+
     def test_without_a_record_nothing_is_done_and_nothing_is_shown(self):
         self.play_turn(self.stone, "#secret 鑰匙藏在石板下")
         with unittest.mock.patch.object(self.gm.audit.root, "append", side_effect=OSError("disk full")):

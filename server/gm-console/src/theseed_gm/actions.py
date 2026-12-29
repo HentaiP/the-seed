@@ -229,7 +229,7 @@ class Actions:
             op = self.ops.get(op_id)
             if op is None or op.get("login") != login:
                 raise ActionError(404, "not_found")
-            if op["open"]:                             # asked for: looked at now, not when the thread comes round to it
+            if op["open"] or not op["recorded"]:       # asked for: looked at now, not when the thread comes round to it
                 try:
                     self._collect(op)
                 except OSError:
@@ -326,14 +326,14 @@ class Actions:
     def _loop(self) -> None:
         with self.cond:
             while not self.closing:
-                waiting = [op for op in self.ops.values() if op["open"]]
+                waiting = [op for op in self.ops.values() if op["open"] or not op["recorded"]]
                 for op in waiting:
                     try:
                         self._collect(op)
                     except Exception as failure:      # noqa: BLE001 - looked for again
                         self._trouble(failure)
                 fresh = any(op["state"] == "waiting" for op in waiting)
-                self.cond.wait(self.poll if fresh else 2.0 if any(op["open"] for op in waiting) else None)
+                self.cond.wait(self.poll if fresh else 2.0 if any(op["open"] or not op["recorded"] for op in waiting) else None)
 
     def _patience(self, op: dict) -> float:
         """How long an answer may take. The server carries out one player's commands in their order, so one that comes
@@ -356,6 +356,12 @@ class Actions:
     def _collect(self, op: dict) -> None:
         """(holding the lock) Take the answer when it is there; say `unknown` once when it is long in coming, or when the time
         of a removal is over and it can be neither seen nor taken back."""
+        if not op["recorded"]:
+            if self._outcome(op, op["state"], op["code"]) and op.get("answered"):
+                with SaveRoot.open(self.data) as data, data.sub(PLAY_DIR) as root:
+                    root.remove(f"{DONE}/{op['file']}")
+        if not op["open"]:
+            return
         try:
             if self._answered(op):
                 return
@@ -383,6 +389,7 @@ class Actions:
                 raw = root.read_bytes(f"{DONE}/{name}", limit=MAX_FILE_BYTES)
                 state, code = self._judge(op["action"], raw, op["bound"])
                 op["open"] = False
+                op["answered"] = True
                 if self._outcome(op, state, code):
                     try:                               # recorded first: an answer is never lost between the two
                         root.remove(f"{DONE}/{name}")
@@ -423,12 +430,14 @@ class Actions:
         """(holding the lock) What became of an action: told, and recorded. False when it could not be recorded (the page
         is told that too)."""
         op["state"], op["code"] = state, code
-        self.cond.notify_all()
         try:
             self.audit.write(event="outcome", op=op["id"], login=op["login"], action=op["action"], target=op["target"],
                              result=state, code=code)
             op["recorded"] = True
         except AuditError as failure:
+            if not op["recorded"]:
+                return False
             op["recorded"] = False
             self.log(f"what became of an action could not be recorded: {failure}")
+        self.cond.notify_all()
         return op["recorded"]
