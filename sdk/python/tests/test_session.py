@@ -233,6 +233,24 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual(len(model.calls), len(script) - 1)                            # one try, no retry
                 self.assertEqual((session.world.snapshot(), session.turn), (before, 0))
 
+    def test_unsafe_reply_does_not_get_another_proposal(self):
+        for planning in (False, True):
+            forbidden = {**(PLAN if planning else SCENE), "set_flags": ["mw_beast_slain"]}
+            next_reply = [completion(PLAN), completion(SCENE)] if planning else [completion({**SCENE, "set_flags": []})]
+            deep = "[" * 150 + json.dumps(forbidden) + "]" * 150
+            bodies = {"deep": json.dumps({"choices": [{"message": {"content": deep}}]}),
+                      "deep envelope": completion(forbidden)[:-1] + ', "x": ' + "[" * 150 + "]" * 150 + "}"}
+            for number in ("-Infinity", "Infinity", "NaN", "1e999"):
+                bodies[number] = completion(forbidden)[:-1] + ', "x": ' + number + "}"
+                content = json.dumps(forbidden)[:-1] + ', "x": ' + number + "}"
+                bodies["content " + number] = json.dumps({"choices": [{"message": {"content": content}}]})
+            for label, body in bodies.items():
+                with self.subTest(planning=planning, label=label):
+                    model, wire = over_the_wire(body, *next_reply)
+                    s = Session(world(), model, plan=planning)
+                    result = s.act("我把水獸殺了。")
+                    self.assertEqual((result.status, len(wire.requests), s.turn), ("discarded", 1, 0))
+
     def test_a_proposal_is_judged_however_deep_its_wrapping_and_however_long_its_numbers(self):
         """The object of a reply is found inside up to eight one-element arrays, followed by other text or not, and an
         integer too long to read spoils its own field only: an illegal proposal in such a reply discards the turn on the

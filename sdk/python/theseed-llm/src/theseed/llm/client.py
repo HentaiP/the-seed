@@ -45,7 +45,7 @@ from theseed.core.numeric import finite_number
 from theseed.core.text import _short, decoded_nodes, json_nesting_exceeds
 
 from .contracts import Capability
-from .replies import MAX_RESPONSE_DEPTH, REPEATED_KEY, _pairs_hook, check_decoded_json, decode_strict, parse_model_json
+from .replies import MAX_RESPONSE_DEPTH, REPEATED_KEY, _UnsafeReply, _pairs_hook, check_decoded_json, decode_strict, parse_model_json
 from .usage import watched
 
 #: The SDK's version: every package of it has this one (a test holds it to their pyproject.toml files).
@@ -524,9 +524,9 @@ def decode_json_response(data: bytes, *, check: bool = True):
     except DuplicateKeyError:
         failed = DuplicateKeyError(REPEATED_KEY)
     except UnusableResponse as error:
-        failed = UnusableResponse(str(error))
+        failed = type(error)(str(error))
     except RecursionError:
-        failed = UnusableResponse("nesting is too deep")
+        failed = _UnsafeReply("nesting is too deep")
     except ValueError:
         failed = ValueError("the response is not JSON")
     if failed is not None:      # raised here, outside the handler: the decoder's error (which holds the body) is gone

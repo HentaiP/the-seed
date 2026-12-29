@@ -33,7 +33,7 @@ from theseed.fs import LeaseEnded, SaveRoot
 from theseed.llm.client import (DECODE_ERRORS, TRANSPORT_ERRORS, bind_session, error_category, new_session_id,
                                 reply_fault)
 from theseed.llm.contracts import is_configured
-from theseed.llm.replies import unwrap
+from theseed.llm.replies import _UnsafeReply, unwrap
 from theseed.memory import (LeasedMemory, MemoryRuleError, RecallBudget, RecallQuery, ReturnNotKept, SqliteStore, TierPolicy, belongs, cited, is_anothers,
                             core_for_request, renumbered)
 from theseed.memory.leased import _bare
@@ -827,6 +827,9 @@ class Session:
             except WrappedTooDeep:                       # what it holds cannot be judged: refused as it is
                 notes.append("（規劃輸出損壞：JSON 物件包在太多層陣列裡，無法判讀）")
                 return spare if spare is not None else failed
+            except _UnsafeReply:
+                notes.append("（規劃輸出損壞：JSON 巢狀過深或含非有限數值，無法判讀）")
+                return spare if spare is not None else failed
             except (MalformedResponse, UnusableResponse) as e:  # judge the object that was found, then reject the response
                 plan, malformed = normalize_names(self.world, e.candidate, ("on_stage",)), True
                 fault = reply_fault(e, "wrapped")
@@ -1399,6 +1402,9 @@ class Session:
                 break
             except WrappedTooDeep:          # what it holds cannot be judged: refused as it is, never retried
                 notes.append("（敘事輸出損壞：JSON 物件包在太多層陣列裡，無法判讀）")
+                break
+            except _UnsafeReply:
+                notes.append("（敘事輸出損壞：JSON 巢狀過深或含非有限數值，無法判讀）")
                 break
             except (MalformedResponse, UnusableResponse) as e:  # judge the object that was found, then reject the response
                 raw, malformed = normalize_names(self.world, e.candidate, ("present", "dialogue")), True
