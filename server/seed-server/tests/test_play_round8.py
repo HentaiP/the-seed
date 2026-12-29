@@ -95,6 +95,15 @@ class PlayChecks(PlayCase):
         s.submit_message(pid, {"client_message_id": str(uuid.uuid4()), "text": "問題"}, "r", None, still=midnight)
         self.assertEqual(s.daily.count(pid, "support", self.now()), 1)
 
+    def test_daily_record_rejects_bad_dates_and_counts(self):
+        from theseed_server.play_store import Daily
+        with SaveRoot.open(self.base) as root:
+            files = Files(root)
+            for day, turns in (("2026-02-29", 0), ("2026-02-28", -1)):
+                files.write("quota.json", {"counts": {"p": {"day": day, "turns": turns}}})
+                with self.subTest(day=day), self.assertRaises(StoreError):
+                    Daily(files, "UTC")
+
     def test_bad_restore_times(self):
         import argparse
         from theseed_server.settings import _backup_time

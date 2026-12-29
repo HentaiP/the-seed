@@ -319,13 +319,20 @@ class Daily:
         if timezone != "UTC":
             from zoneinfo import ZoneInfo
             self.tz = ZoneInfo(timezone)
+        def day(value):
+            import datetime
+            try:
+                return datetime.date.fromisoformat(value).isoformat() == value
+            except (TypeError, ValueError):
+                return False
+
         data = files.read("quota.json", {"counts": {}})
         counts, held = data.get("counts"), data.get("open", {})
         if not isinstance(counts, dict) or not all(
-                isinstance(player, str) and isinstance(entry, dict) and isinstance(entry.get("day"), str)
-                and all(k == "day" or isinstance(v, int) and not isinstance(v, bool) for k, v in entry.items())
+                isinstance(player, str) and isinstance(entry, dict) and day(entry.get("day"))
+                and all(k == "day" or type(v) is int and v >= 0 for k, v in entry.items())
                 for player, entry in counts.items()) or not isinstance(held, dict) or not all(
-                isinstance(one, list) and len(one) == 3 and all(isinstance(v, str) for v in one) and one[1] in self.KINDS
+                isinstance(one, list) and len(one) == 3 and all(isinstance(v, str) for v in one) and one[1] in self.KINDS and day(one[2])
                 for one in held.values()):
             # edited by hand or damaged: one line and no start (`StoreError`), never a traceback at a turn
             raise StoreError(f"<data>/{PLAY_DIR}/quota.json is not the play API's record")
