@@ -426,3 +426,21 @@ test('a failed consent write after the dialog closes is still reported', async (
   late.release(); await pass(100);
   assert.ok(p.told.length);
 });
+
+test('a failed withdrawal follows the same notice when reopened unless answered again', async () => {
+  for (const again of [false, true]) {
+    const p = await OPEN.資料使用();
+    p.api.player('p_a').consent.state = 'granted'; await look(p);
+    const late = p.api.rule('PUT /me/consent', { hold: true, before: [503, 'server_busy'] });
+    p.$('btn-consent-decline').click(); await pass();
+    p.$('btn-consent-close').click(); await pass(); await menu(p);
+    p.$('menu').querySelectorAll('.item').find((b) => b.textContent === '資料使用').click(); await pass();
+    const second = p.api.rule('PUT /me/consent', { hold: true });
+    if (again) { p.$('btn-consent-decline').click(); await pass(); }
+    late.release(); await pass(100);
+    assert.ok(p.$('consent-dialog').open);
+    assert.equal(p.$('consent-error').hidden, again);
+    if (!again) assert.ok(text(p, 'consent-error'));
+    second.release(); await pass(150);
+  }
+});

@@ -15,6 +15,7 @@ const CHOICES = [['btn-consent-agree', true], ['btn-consent-decline', false]];
 export function createConsent({ $, bridge, opened, closed, toast, signal }) {
   const dialog = $('consent-dialog');
   let question = null;                                        // the one the dialog shows: { key, version, sending }
+  let latest = null;                                        // last choice, even across a close and reopen
   let required = false;
   let freshT = null;
   const keyOf = (c) => JSON.stringify([c.currentVersion, c.question, c.notice]);
@@ -62,7 +63,9 @@ export function createConsent({ $, bridge, opened, closed, toast, signal }) {
   }
   async function answer(mine, collect) {
     if (question !== mine || mine.sending) return;
+    latest = mine;
     mine.sending = true;
+    $('consent-error').hidden = true;
     choices(false);
     try {
       const { asked, status } = await bridge.answerConsent(collect, { version: mine.version });
@@ -71,8 +74,10 @@ export function createConsent({ $, bridge, opened, closed, toast, signal }) {
       if (dialog.open) dialog.close();
       toast(t(!asked ? 'consent.gone' : collect ? 'consent.saved.granted' : 'consent.saved.declined'));
     } catch (err) {
-      if (!signal.aborted && !dialog.open && bridge.state.consent) toast(t('consent.saveFailed') + describeError(err));
-      if (question !== mine) return;
+      const current = bridge.state.consent;
+      if (signal.aborted || latest !== mine || !current || keyOf(current) !== mine.key) return;
+      if (!dialog.open) { toast(t('consent.saveFailed') + describeError(err)); return; }
+      if (question?.key !== mine.key) return;
       $('consent-error').textContent = describeError(err);
       $('consent-error').hidden = false;
     } finally {
