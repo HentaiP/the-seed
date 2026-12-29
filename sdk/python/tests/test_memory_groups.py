@@ -105,6 +105,41 @@ class GroupCase(unittest.TestCase):
 
 
 class SeparateGroupTests(GroupCase):
+    def test_erasure_forgets_the_name_even_on_an_incomplete_return(self):
+        store = self.sqlite()
+        store.record(ev(SECRET, A))
+        store._owe(lambda owed: owed.unlisted_too((2, 1440)))
+        store.forget_audience(A)
+        self.assertNotIn("alice", (self.memory_dir / ".return").read_text(encoding="utf-8"))
+
+    def test_erasure_also_clears_an_old_return_after_the_group_is_gone(self):
+        for kind, store in self.stores():
+            with self.subTest(kind):
+                store.record(ev("旁人", B))
+                place = NPC + "/players/alice"
+                store._owe(lambda owed: owed.unlisted_too((2, 1440)).done(place))
+                store.forget_audience(A)
+                self.assertNotIn(place, store._owed.reached)
+
+    def test_a_split_keeps_the_earlier_return_of_each_group(self):
+        owed = STORES.Owed({"base": (5, 90), "a": (2, 70), "b": (8, 80)})
+        self.assertEqual(owed.passed_on("base", ["a", "b", "c"]).behind, {"a": (2, 70), "b": (5, 90), "c": (5, 90)})
+
+    def test_an_unsplit_index_forgets_erased_words(self):
+        store = self.sqlite(grouped=False)
+        store.record(ev(SECRET, A))
+        self.texts(store, A, SECRET)
+        self.assertIn(NPC, store._indexes)
+        store.forget_audience(A)
+        self.assertNotIn(NPC, store._indexes)
+
+    def test_an_unsplit_search_scores_only_readable_words(self):
+        store = self.sqlite(grouped=False)
+        event = store.record(ev(SECRET, A))
+        store.record(ev("另一個人的鑰匙", B))
+        terms = STORES.query_tokens("鑰匙")
+        self.assertEqual(store._keyword(NPC, terms, {event.id: event}), STORES.keyword_scores(terms, {event.id: SECRET}))
+
     def test_each_audience_has_its_own_directory_and_the_ids_are_shared(self):
         store = self.sqlite()
         ids = [store.record(ev(f"第{n}句話。", audience)).id for n, audience in enumerate((WORLD, A, B, A, WORLD))]

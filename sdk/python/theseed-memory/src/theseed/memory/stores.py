@@ -441,8 +441,13 @@ class Owed:
         return min(waiting, key=lambda due: due[0]) if waiting else None
 
     def done(self, place: str) -> "Owed":
-        """The place was brought back, or holds nothing any more."""
+        """The place was brought back."""
         return Owed({p: due for p, due in self.behind.items() if p != place}, self.unlisted, self._up_to_date(place))
+
+    def removed(self, place: str) -> "Owed":
+        """The group is gone, its name too."""
+        return Owed({p: due for p, due in self.behind.items() if p != place}, self.unlisted,
+                    {p: n for p, n in self.reached.items() if p != place})
 
     def waits(self, place: str, due: tuple) -> "Owed":
         """The place could not be brought back to `due`, which is all it owes."""
@@ -453,8 +458,12 @@ class Owed:
 
     def passed_on(self, base: str, groups: list[str]) -> "Owed":
         """What was owed for all of an NPC's memory is owed for each of its groups."""
-        return Owed({**{p: due for p, due in self.behind.items() if p != base}, **{p: self.behind[base] for p in groups}},
-                    self.unlisted, self.reached)
+        behind = self.behind.copy()
+        due = behind.pop(base)
+        for place in groups:
+            if place not in behind or behind[place][0] > due[0]:
+                behind[place] = due
+        return Owed(behind, self.unlisted, self.reached)
 
     def unlisted_too(self, due: tuple) -> "Owed":
         """One more return that could not list every place. Of those since which no place at all was brought back between one and the
@@ -1673,7 +1682,7 @@ class InMemoryStore(_StoreLogic):
             self._next[base] = max(self._next.get(base, 1), _top(self._events.get(place, [])) + 1)
             for held in (self._events, self._cores, self._logs, self._through, self._versions, self._vector_store):
                 held.pop(place, None)
-            self._owed = self._owed.done(place)
+            self._owed = self._owed.removed(place)
             return count
 
     def _version(self, place: str) -> str | None:
@@ -2153,6 +2162,8 @@ class SqliteStore(_StoreLogic):
         player (`_take_away`); how many events its ledger held."""
         with self._changing(place, going=True) as rel:
             if rel is None:
+                if place in self._owed.reached or place in self._owed.behind:
+                    self._owe(lambda owed: owed.removed(place))
                 return 0
             try:
                 events = parse_ledger(_npc(place), self._read(rel, LEDGER, MAX_LEDGER_BYTES))[0]
@@ -2166,7 +2177,7 @@ class SqliteStore(_StoreLogic):
                 self._discard(place)
                 for held in (self._through, self._views):
                     held.pop(place, None)
-            self._owe(lambda owed: owed.done(place))     # a group made again is none of that return
+            self._owe(lambda owed: owed.removed(place))
             self._take_away(place, rel)
             return len(events)
 
@@ -2711,6 +2722,8 @@ class SqliteStore(_StoreLogic):
         many rows read as they are."""
         with self._mutex:
             index = self._held(place, events)
+            if len(events) != len(index.events):
+                return keyword_scores(wanted, {key: e.text for key, e in events.items()})
             words, singles = split_query(wanted)
             fts5 = self._backend() == "fts5"
             bound = len(index.events) + 1
@@ -2840,6 +2853,9 @@ class SqliteStore(_StoreLogic):
         head = json.dumps([[name, len(data), hashlib.sha256(self._read_file(rel, name, MAX_LEDGER_BYTES)).hexdigest()]
                            for name, data in files], separators=(",", ":"))
         self.root.write_atomic(f"{rel}/{CHANGE}", b"\n".join([head.encode("ascii"), b"".join(data for _, data in files)]))
+        if replace_log:
+            with self._mutex:
+                self._discard(place)
         # the change is made: what is not written now is written later. But where it takes words away for good (`replace_log`) it is
         # not done before no file holds them
         with contextlib.suppress(() if replace_log else OSError):
