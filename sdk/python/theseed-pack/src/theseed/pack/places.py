@@ -64,8 +64,14 @@ _MARKDOWN = MarkdownIt("commonmark")
 
 
 def _marks(state) -> None:
-    for token in state.tokens:
+    for i, token in enumerate(state.tokens):
         if token.type == "inline":
+            if i and state.tokens[i - 1].type == "heading_open":
+                # Before text_join, an escaped or entity '<' is still distinct from a comment left open.
+                for j, child in enumerate(token.children or ()):
+                    if child.type == "text" and "<!--" in child.content:
+                        token.meta["before_comment"] = _visible(token.children[:j]) + child.content.partition("<!--")[0]
+                        break
             token.meta["marks"] = [(c.type == "html_inline", c.content) for c in token.children or () if c.type in ("html_inline", "text")]
 
 
@@ -406,7 +412,8 @@ def _places(tokens: list[Token], shown: list[bool], inside: list[tuple[str, int]
         if token.type == "heading_open" and token.level == 0:
             veil = None
             if token.tag in ("h1", "h2"):
-                title = _visible(tokens[i + 1].children).split("<!--")[0]
+                inline = tokens[i + 1]
+                title = inline.meta.get("before_comment", _visible(inline.children))
                 underlined = token.markup in ("=", "-") and (in_map or bool(MAP_SECTION_RE.search(title)))
                 _said_of(ended, reading)
                 ended = (token.map[0] + 1, []) if underlined and shown[i] else None

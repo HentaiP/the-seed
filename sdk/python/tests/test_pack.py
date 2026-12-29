@@ -41,6 +41,18 @@ class PackTreeCase(unittest.TestCase):
                       "隱藏區域地圖", "隱藏的地圖", "地圖（隱藏內容）", "地圖（GM、隱藏）", "地圖／隱藏"):
             self.assertFalse(extract_places(f"## {title}\n- **鹽窖**：暗號。"), title)
 
+    def test_a_literal_comment_cannot_cut_the_map_title(self):
+        from theseed.pack.places import extract_places
+        for mark in (r"\<!-- -->", "&lt;!-- --&gt;", "<!-- note -->"):
+            with self.subTest(mark):
+                body = f"## 地圖（{mark}隱藏）\n- **密室**：秘密。\n## 公開地圖（不含隱藏地點）\n- **碼頭**：船。"
+                self.assertEqual(list(extract_places(body)), ["碼頭"])
+
+        body = "## 地圖（\\<!-- -->隱藏）<!-- 說明\n舊稿 -->\n\n- **密室**：秘密。"
+        self.assertFalse(extract_places(body))
+        body = "## 地圖 <!-- 隱藏\n舊稿 -->\n\n- **碼頭**：船。"
+        self.assertEqual(list(extract_places(body)), ["碼頭"])
+
     def test_heading_hides_its_children(self):
         from theseed.pack.places import extract_places, hidden_places
         for comment in ("", "<!-- GM -->\n  "):
