@@ -102,6 +102,17 @@ class PlayChecks(PlayCase):
                 UsageLog(root, "UTC", 1, mock.Mock()).sweep(self.now())
             self.assertEqual([root.exists(n) for n in names], [True, False, True])
 
+    def test_failed_support_thread_leaves_no_call(self):
+        import uuid
+        from test_play import EchoSupport
+        self.support = EchoSupport()
+        service = self.start()
+        a = self.player("1001", "阿石")
+        with mock.patch.object(service, "_thread", side_effect=RuntimeError):
+            result = a.call("POST", "/play/v1/support/messages", {"client_message_id": str(uuid.uuid4()), "text": "你好"})
+            self.assert_error(result, 503, "server_busy")
+        self.assertFalse(service.support_began)
+
     def test_consent_window_expires(self):
         service = self.start()
         service.consent_changes.take("player", self.now() - 61)

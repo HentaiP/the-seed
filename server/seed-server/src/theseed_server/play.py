@@ -4981,6 +4981,7 @@ class PlayService:
             self.usage.forget(usage)
             with self.lock:                        # no thread: the message ends now, its place is free again
                 self.support_running = max(0, self.support_running - 1)
+                self.support_began.pop(message["id"], None)
                 self._end_message(pid, message, self._failed(message), give_back=bool(message["quota"]))
                 self.lock.notify_all()
             raise PlayError(503, "server_busy", "客服現在很忙，請稍後再送。", retry_after=5) from None
