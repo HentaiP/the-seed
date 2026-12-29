@@ -1088,14 +1088,27 @@ def watch(manifest: Path, scenes: Path, state: Path, *, beside: str | None = Non
     result, messages = 0, []
     for base, names in copies.items():
         single = len(copies) == 1
-        record = state if single else state.with_name(state.name + "." + hashlib.sha256(base.encode()).hexdigest()[:16])
-        code, lines = watch_copy(base, names, address, said_all["files"], scenes, record, everything, pause, now)
-        if code and result != 1:
+        try:
+            code, lines = watch_copy(base, names, address, said_all["files"], scenes, state, single, everything, pause, now)
+        except OSError as failure:
+            code, lines = 2, [f"cannot check {base}: {failure}"]
+        if code == 1 or result == 0 or (result == 3 and code == 2):
             result = code
         if not single:
             messages.append(base)
         messages.extend(lines)
     return result, messages
+
+
+def copy_record(state, base, single):
+    """Reserve the plain path for one address only. Never inherit an old count of unknown origin."""
+    owner = state.with_name(state.name + ".base")
+    hashed = state.with_name(state.name + "." + hashlib.sha256(base.encode()).hexdigest()[:16])
+    with scene_lock(state):
+        if not owner.exists():
+            plain = single and not state.exists() and not hashed.exists()
+            owner.write_text(base if plain else "-", encoding="utf-8")
+        return state if owner.read_text(encoding="utf-8") == base else hashed
 
 
 def read_state(state):
@@ -1123,11 +1136,16 @@ def record_visit(state, whole, silent, now):
         return unread
 
 
-def watch_copy(base, names, address, listed, scenes, state, everything, pause, now):
+def watch_copy(base, names, address, listed, scenes, state, single, everything, pause, now):
     """One address has its own count of missed checks, even when the files are identical elsewhere."""
-    state = state.resolve()
-    last, _ = read_state(state)
-    whole = everything or not 0 <= now() - last < DAY
+    trouble = None
+    try:
+        state = copy_record(state, base, single).resolve()
+        last, _ = read_state(state)
+        whole = everything or not 0 <= now() - last < DAY
+    except OSError as failure:
+        trouble = f"cannot read watch state: {failure}"
+        whole = True
     files = {safe(path): said for path, said in listed.items() if whole or path.endswith(RUNS)}
 
     def round_of(paths):
@@ -1149,6 +1167,10 @@ def watch_copy(base, names, address, listed, scenes, state, everything, pause, n
         again, more = round_of(wrong)
         wrong = {path: again.get(path) or f"{why} (and not to be read a second time)" for path, why in wrong.items() if path in again or path in more}
     said = [*wrong.values(), *silent.values()]
+    if trouble:
+        said.append(trouble)
+        if not wrong:
+            return 2, said
     if not wrong:
         unread = record_visit(state, whole, silent, now)
         if not silent:

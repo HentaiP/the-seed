@@ -1144,6 +1144,52 @@ print("done")
             with self.assertRaisesRegex(d.Refused, why):
                 d.checked_assets(wrong)
 
+    def test_copy_counts_survive_changes_to_the_list(self):
+        from unittest.mock import patch
+        _, manifest, scenes, _ = self.watched()
+        version = json.loads(manifest.read_bytes())["version"]
+        for runs, expected in ((["a", "a", "AB", "a"], []), (["a", "a", "ab"], ["a"]),
+                               (["ab", "ab", "a"], ["a"]), (["a", "a", "b"], [])):
+            with self.subTest(runs=runs):
+                state = self.dir / "-".join(runs)
+                for run in runs:
+                    entries = {c.lower(): {"url": f"https://{c.lower()}.example/{version}/index.html"} for c in run}
+                    scenes.write_text(json.dumps({"scenes": entries}))
+
+                    def look(base, path, said, run=run):
+                        if base.split("//")[1][0] in run:
+                            raise d.Unreachable(path)
+
+                    with patch.object(d, "look", look):
+                        d.watch(manifest, scenes, state)
+                after = json.loads(scenes.read_bytes())["scenes"]
+                self.assertEqual([k for k, scene in after.items() if scene.get("closed")], expected)
+
+    def test_failed_record_does_not_skip_the_next_copy(self):
+        from unittest.mock import patch
+        _, manifest, scenes, _ = self.watched()
+        version = json.loads(manifest.read_bytes())["version"]
+        entries = {c: {"url": f"https://{c}.example/{version}/index.html"} for c in "ab"}
+        scenes.write_text(json.dumps({"scenes": entries}))
+
+        def look(base, path, said):
+            return "different" if "b.example" in base else None
+
+        with patch.object(d, "look", look), patch.object(d, "record_visit", side_effect=OSError("disk full")):
+            code, said, err = self.watch(manifest, scenes)
+        self.assertTrue(json.loads(scenes.read_bytes())["scenes"]["b"].get("closed"))
+        self.assertIn("disk full", said + err)
+        self.assertEqual(code, 1)
+
+    def test_unreadable_state_does_not_hide_wrong_files(self):
+        from unittest.mock import patch
+        _, manifest, scenes, how = self.watched()
+        how["headers"] = {}
+        with patch.object(d, "read_state", side_effect=PermissionError("no state")):
+            code, _, _ = self.watch(manifest, scenes)
+        self.assertEqual(code, 1)
+        self.assertTrue(json.loads(scenes.read_bytes())["scenes"]["a"]["closed"])
+
     def test_overlapping_checks_count_each_missed_visit(self):
         from concurrent.futures import ThreadPoolExecutor
         from unittest.mock import patch
