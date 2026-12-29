@@ -676,6 +676,31 @@ class ActionTests(ConsoleCase):
         self.assertEqual(self.ask("POST", f"/api/actions/{other}/cancel", {}), (409, {"error": "too_late"}))
         self.assertEqual(self.ask("POST", f"/api/actions/{self.op()}/cancel", {}), (404, {"error": "not_found"}))
 
+    def test_a_command_cannot_move_while_being_taken_back(self):
+        """Model deletion by handle: the remover has selected the file, then the server tries to take it.
+        Even if the name changes, deletion of that same file can still succeed."""
+        self._stop_ticking()
+        actions, op = self.gm.actions, self.op()
+        actions.ask(op, GM, "notice", None, None, wait=0, text="撤回")
+        name = actions.ops[op]["file"]
+        queued, taken = f"admin/inbox/{name}", f"admin/taken/{name}"
+        remove = SaveRoot.remove
+
+        def by_handle(root, rel, *args, **kw):
+            if rel == taken:
+                raise PermissionError("still open")      # keep the selected file until the remover finishes
+            if rel == queued:
+                selected = (root.path / rel).stat()
+                self.service.inbox.run(self.service)
+                if (root.path / taken).exists() and os.path.samestat(selected, (root.path / taken).stat()):
+                    rel = taken
+            return remove(root, rel, *args, **kw)
+
+        with unittest.mock.patch.object(SaveRoot, "remove", by_handle):
+            self.assertEqual(actions.cancel(op, GM)["state"], "cancelled")
+        self.service.inbox.run(self.service)
+        self.assertNotIn("撤回", self.notices())
+
     def test_a_cancellation_and_the_server_never_both_have_a_command(self):
         """The server takes commands as fast as it can while they are taken back: each is done or cancelled, and what was
         said of it is what happened. The first is taken back before the server looks and the second after, so there is one of

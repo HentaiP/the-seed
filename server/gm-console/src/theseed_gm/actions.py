@@ -2,7 +2,7 @@
 
 The way in is the server's own (`theseed_server.play_admin`): one JSON file in `<data>/play/admin/inbox/`, named as the
 command line names it; the running server carries it out and leaves the answer in `admin/done/`, which is read and then
-removed, as the command line does. Nothing else below `<data>` is written, and a player is always named by their id.
+removed, as the command line does. Withdrawal uses the shared inbox lock. A player is always named by their id.
 
 Every action has an id the page made when it opened the dialog. The audit log is what remembers it: the line that says
 what is about to be asked is on the disk before the command file is, so an id sent again (a second click, a request the
@@ -38,7 +38,7 @@ import threading
 import time
 
 from theseed.fs import SaveRoot, kind_beneath
-from theseed_server.play_admin import COMMANDS, DONE, DONE_SECONDS, INBOX, TAKEN
+from theseed_server.play_admin import COMMANDS, DONE, DONE_SECONDS, INBOX, TAKEN, take_back
 from theseed_server.play_store import MAX_FILE_BYTES, PLAY_DIR, encode
 
 from .audit import Audit, AuditError
@@ -315,7 +315,7 @@ class Actions:
             return out
 
     def cancel(self, op_id: str, login: str) -> dict:
-        """Take a command out of the inbox again. The server takes one by renaming it, so of the two exactly one gets
+        """Take a command out of the inbox again. Withdrawal and the server's rename share a lock, so exactly one gets
         it: a file removed here was not and will not be carried out. Anyone let in may do it, and is recorded first."""
         with self.cond:
             op = self.ops.get(op_id)
@@ -352,7 +352,7 @@ class Actions:
         it."""
         try:
             with SaveRoot.open(self.data) as data, data.sub(PLAY_DIR) as root:
-                return root.remove(f"{INBOX}/{op['file']}")
+                return take_back(root, op["file"])
         except FileNotFoundError:
             return False
 

@@ -60,6 +60,7 @@ ago is done to that character, by the server they saw, soon, or not at all.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import heapq
 import itertools
@@ -75,6 +76,7 @@ import time
 from theseed.core.errors import BudgetSpent
 from theseed.fs import PackRoot, SaveRoot
 from theseed.fs.access import _scan_beneath
+from theseed.fs.saves import LOCK_TIMEOUT, _try_lock
 
 from .play_store import PLAY_DIR, MAX_FILE_BYTES, Files, StoreError, encode, patiently
 
@@ -172,6 +174,29 @@ def drop_commands(root: SaveRoot) -> int:
                 root.remove(f"{rel}/{entry.name}")
                 gone += 1
     return gone
+
+
+@contextlib.contextmanager
+def _inbox_lock(root: SaveRoot, *, timeout: float = LOCK_TIMEOUT):
+    """Serialize only the rename and the removal. On POSIX the console cannot write outside inbox/ and done/:
+    lock the inbox directory itself, released on close. Windows locks a byte of a separate file."""
+    if root.fd is None:
+        with root.lock("admin/inbox.lock", timeout=timeout):
+            yield
+        return
+    with root.sub(INBOX) as inbox:
+        deadline = time.monotonic() + timeout
+        while not _try_lock(inbox.fd):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("the inbox is busy")
+            time.sleep(0.01)
+        yield
+
+
+def take_back(root: SaveRoot, name: str) -> bool:
+    """Withdraw a command before it is claimed. A removal by handle could otherwise follow a rename into taken/."""
+    with _inbox_lock(root):
+        return root.remove(f"{INBOX}/{name}")
 
 
 class Inbox:
@@ -373,7 +398,10 @@ class Inbox:
         for name in names[:MAX_COMMANDS]:
             try:
                 self.root.makedirs(TAKEN)
-                os.replace(self.root.path / INBOX / name, self.root.path / TAKEN / name)
+                with _inbox_lock(self.root, timeout=0):
+                    os.replace(self.root.path / INBOX / name, self.root.path / TAKEN / name)
+            except TimeoutError:
+                return                              # a withdrawal: try again in order next tick
             except FileNotFoundError:               # whoever left it took it back (the GM console's "cancel")
                 continue
             except OSError as failure:
@@ -573,7 +601,7 @@ def _unfinished(root: SaveRoot, wait: float, out, err) -> int:
                     return 3 if said.startswith("not_known:") else 1
                 time.sleep(0.1)
                 runs = _server_holds(root)
-            root.remove(f"{INBOX}/{name}")        # (an answer to it that comes yet is nobody's: it goes in a day)
+            take_back(root, name)                 # (an answer to it that comes yet is nobody's: it goes in a day)
             if runs:
                 return not_known("the server did not answer in that time")
         found = {"unfinished": unfinished_on_disk(Files(root))}
@@ -638,7 +666,7 @@ def main(argv: list[str] | None = None, out=None, err=None) -> int:
 
             def taken_back() -> bool:
                 try:
-                    return bool(root.remove(f"{INBOX}/{name}"))
+                    return take_back(root, name)
                 except OSError:                     # gone: a server took it; or nobody can say
                     return False
             if removal and not running and taken_back():
