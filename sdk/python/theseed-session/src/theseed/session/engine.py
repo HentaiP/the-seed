@@ -1185,10 +1185,14 @@ class Session:
                 elapsed_minutes: int | None, zone_minutes: dict[str, int] | None) -> list[str]:
         if isinstance(turn, bool) or not isinstance(turn, int) or turn < 0:
             raise ValueError("turn must be an integer that is not negative")
+        lease = self.lease
+        base = lease.back - lease.played if lease is not None and lease.turn is not None else None
         if memory_turn is None:
-            memory_turn = turn
+            memory_turn = turn + (base or 0)
         if isinstance(memory_turn, bool) or not isinstance(memory_turn, int) or memory_turn < turn:
             raise ValueError("memory_turn must be an integer that is not less than turn")
+        if base is not None and memory_turn != base + turn:
+            raise ValueError(NOT_BACK)
         if consolidated_day is not None and (isinstance(consolidated_day, bool) or not isinstance(consolidated_day, int)
                                              or consolidated_day < 0):
             raise ValueError("consolidated_day must be an integer that is not negative")
@@ -1213,6 +1217,10 @@ class Session:
         except BaseException:                   # a snapshot that does not fit changes nothing, the shared list included
             self.world.shared_flags = held
             raise
+        if shared_flags is None:
+            zid = self.world.zone_id
+            self.world.shared_flags = {ref for ref in held if ref.partition("/")[0] != zid}
+            self.world.shared_flags.update(f"{zid}/{f}" for f in self.world.flags if self.world.shared_owner.get(f) == zid and zid)
         self.turn = turn
         self.memory_turn_base = memory_turn - turn
         self.elapsed_minutes = self.world.minute if elapsed_minutes is None else elapsed_minutes
@@ -1227,7 +1235,12 @@ class Session:
         self._day = day if consolidated_day is None else min(consolidated_day, day)
         zone_id = self.world.zone_identity()[1]
         here = {zone_id: self.world.minute} if zone_id else {}
-        return self.rewind_memory(memory_turn, now_minute=self.elapsed_minutes, zone_minutes=zone_minutes or here)
+        try:
+            return self.rewind_memory(memory_turn, now_minute=self.elapsed_minutes, zone_minutes=zone_minutes or here)
+        except BaseException:
+            if self.lease is not None:
+                self.lease.stopped = "memory return interrupted: resume the save from disk before playing"
+            raise
 
     def _violation(self, text: str, prev: str) -> tuple[str, str] | None:
         """(reason, what the retry asks for) of a prose problem, or None. What it asks for quotes nothing of the text

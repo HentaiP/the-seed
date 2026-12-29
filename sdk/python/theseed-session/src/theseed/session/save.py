@@ -1240,6 +1240,9 @@ class SaveGame:
         if _there(self.root, INDEX_FILE) not in (None, "file"):
             raise SaveError(f"{INDEX_FILE} is not a regular file: the save was not written")
         current, mark, legacy, files = self._found(session.world)
+        if legacy is not None and any(_there(self.root, f"{ZONES_DIR}/{name}") is not None
+                                      for name in (WORLD_FILE, INDEX_FILE, SAVE_LOCK)):
+            raise SaveError(f"{ZONES_DIR} may hold another save: the save was not written")
         if mark != expected:
             raise SaveError(NOT_THE_SAME)
         zid = zone_id_of(session.world)
@@ -1335,7 +1338,7 @@ class SaveGame:
                     WORLD_FILE, type(failure).__name__)
             for entry in root.listdir(ZONES_DIR):
                 rel = f"{ZONES_DIR}/{entry.name}"
-                if rel not in kept and entry.kind in ("file", "link"):
+                if ZONE_FILE_RE.match(rel) and rel not in kept and entry.kind in ("file", "link"):
                     root.remove(rel)
         except Exception:                         # noqa: BLE001 - SaveError among them: what is there could not be told
             pass

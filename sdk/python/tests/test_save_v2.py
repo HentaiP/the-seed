@@ -515,6 +515,63 @@ class SharedFlagEngineTests(TwoZoneCase):
 # --------------------------------------------------------------------------- save v2
 
 class SaveV2Tests(TwoZoneCase):
+    def test_a_direct_resume_counts_the_other_zones_turns(self):
+        root = self.open_save()
+        self.play_relic(root)
+        zone, lock = self.load("zone-b")
+        s = self.session(zone, [])
+        SaveGame(root).resume(s, lock)
+        s.resume(s.world.snapshot(), 1)
+        self.assertEqual(s.memory_turn_base, 1)
+        with self.assertRaises(ValueError):
+            s.resume(s.world.snapshot(), 1, memory_turn=1)
+
+    def test_a_failed_direct_return_stops_the_session(self):
+        from theseed.memory import ReturnNotKept
+        root = self.open_save()
+        s, lock = self.play_relic(root)
+        for error in (ReturnNotKept("full"), KeyboardInterrupt()):
+            with self.subTest(error), mock.patch.object(s, "rewind_memory", side_effect=error):
+                with self.assertRaises(type(error)):
+                    s.resume(s.world.snapshot(), s.turn)
+                self.assertEqual(s.standing(), "over")
+            SaveGame(root).resume(s, lock)
+
+    def test_a_direct_return_rebuilds_the_owners_shared_flags(self):
+        root = self.open_save()
+        zone, lock = self.load("zone-a")
+        s = self.session(zone, FIND_RELIC)
+        game = SaveGame(root)
+        game.start(s)
+        before = s.world.snapshot()
+        self.assertTrue(s.act("翻找木箱。").committed)
+        self.assertTrue(s.world.shared_flags)
+        s.resume(before, 0)
+        self.assertFalse(s.world.shared_flags)
+        game.write(s, lock)
+
+    def test_migration_leaves_unrelated_zone_files_alone(self):
+        root = self.open_save()
+        raw, zone, lock = self.v1_save()
+        put_save(self.base / "save", None, raw=raw)
+        folder = self.base / "save" / "zones"
+        folder.mkdir(exist_ok=True)
+        note = folder / "notes.md"
+        note.write_bytes(b"mine")
+        self.migrate(root, zone, lock)
+        self.assertEqual(note.read_bytes(), b"mine")
+
+    def test_migration_refuses_a_save_in_the_zone_directory(self):
+        root = self.open_save()
+        raw, zone, lock = self.v1_save()
+        put_save(self.base / "save", None, raw=raw)
+        folder = self.base / "save" / "zones"
+        folder.mkdir(exist_ok=True)
+        (folder / "world.json").write_bytes(raw)
+        with self.assertRaises(SaveError):
+            self.migrate(root, zone, lock)
+        self.assertEqual((folder / "world.json").read_bytes(), raw)
+
     def test_a_v2_save_has_the_documented_shape(self):
         root = self.open_save()
         session, lock = self.play_relic(root)
