@@ -312,6 +312,13 @@ class UsageLog:
             for entry in PackRoot.listdir(self.root, USAGE_DIR, limit=65536):
                 found = FILE_RE.match(entry.name)
                 if entry.kind == "file" and found and found.group(1) < oldest:
-                    self.root.remove(f"{USAGE_DIR}/{entry.name}")
+                    try:
+                        datetime.date.fromisoformat(found.group(1))
+                    except ValueError:
+                        continue
+                    try:
+                        self.root.remove(f"{USAGE_DIR}/{entry.name}")
+                    except OSError as failure:
+                        self.log(f"old model usage could not be removed: {type(failure).__name__}")
         except Exception as failure:              # noqa: BLE001 - tried again in an hour
             self.log(f"old model usage could not be removed: {type(failure).__name__}")

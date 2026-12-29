@@ -85,6 +85,23 @@ class PlayChecks(PlayCase):
             with self.assertRaises(StoreError):
                 Files(root).read_there("old.json")
 
+    def test_usage_sweep_continues_after_a_failed_removal(self):
+        from theseed_server.play_usage import UsageLog, USAGE_DIR
+        with SaveRoot.open(self.base) as root:
+            names = [f"{USAGE_DIR}/2026-02-{day}.jsonl" for day in (10, 11, 30)]
+            for name in names:
+                root.write_atomic(name, b"")
+            remove = root.remove
+
+            def fail(name):
+                if name == names[0]:
+                    raise PermissionError
+                return remove(name)
+
+            with mock.patch.object(root, "remove", fail):
+                UsageLog(root, "UTC", 1, mock.Mock()).sweep(self.now())
+            self.assertEqual([root.exists(n) for n in names], [True, False, True])
+
     def test_consent_window_expires(self):
         service = self.start()
         service.consent_changes.take("player", self.now() - 61)
