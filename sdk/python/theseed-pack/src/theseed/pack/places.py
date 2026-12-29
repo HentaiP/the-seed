@@ -360,6 +360,8 @@ def _lines_of(tokens: list[Token], i: int) -> list[Token]:
             at += 1
         if at + 1 >= len(tokens) or tokens[at].type not in ("paragraph_open", "heading_open") or tokens[at + 1].type != "inline":
             break
+        if lines and tokens[at].type == "paragraph_open" and not _label(lines[0]):
+            break  # prose after an unlabelled item is not a second heading
         lines.append(tokens[at + 1])
         at += 3
     return lines
@@ -370,12 +372,13 @@ def _hides(text: list[Token]) -> bool:
     paragraph too, where the name stands alone), or without a name at the beginning or in brackets."""
     if not text:
         return False
+    next_hidden = len(text) > 1 and _HIDDEN_AT_ONCE_RE.match(_squeezed(_visible(text[1].children)))
     if (label := _label(text[0])) is None:
         said = _squeezed(_visible(text[0].children))
-        return bool(_HIDDEN_AT_ONCE_RE.match(said) or _HIDDEN_IN_BRACKETS_RE.match(said))
+        return bool(_HIDDEN_AT_ONCE_RE.match(said) or _HIDDEN_IN_BRACKETS_RE.match(said) or next_hidden)
     name, rest = map(_squeezed, label)
     return bool(_HIDDEN_RE.search(name) or _HIDDEN_AT_ONCE_RE.match(rest) or _HIDDEN_BESIDE_RE.match(rest)
-                or not rest.strip("：:") and len(text) > 1 and _HIDDEN_AT_ONCE_RE.match(_squeezed(_visible(text[1].children))))
+                or not rest.strip("：:") and next_hidden)
 
 
 def _called(text: list[Token]) -> str:

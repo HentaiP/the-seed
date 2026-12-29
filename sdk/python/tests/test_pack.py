@@ -67,6 +67,15 @@ class PackTreeCase(unittest.TestCase):
         self.assertEqual(list(extract_places(body)), ["海港"])
         self.assertEqual(hidden_places(body), ["密室", "石室"])
 
+    def test_a_second_heading_hides_the_branch_with_or_without_bold(self):
+        from theseed.pack.places import extract_places, hidden_places
+        for title in ("北區", "**北區**"):
+            with self.subTest(title):
+                body = (f"## 地圖\n- ### {title}\n  ### （隱藏）\n  - **密室**：暗號山海。\n"
+                        "- ### 南區\n  ### 交通\n  - **碼頭**：坐船。")
+                self.assertEqual(list(extract_places(body)), ["碼頭"])
+                self.assertEqual(hidden_places(body), ["北區", "密室"])
+
     def test_comment_before_hidden_name(self):
         from theseed.pack.places import extract_places, hidden_places
         body = "## 地圖\n- <!-- GM -->\n  **密道（隱藏）**\n  - **石室**：暗號山海。\n- **碼頭**：公開"
