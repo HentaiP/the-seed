@@ -319,7 +319,7 @@ class Store:
         return self.read("world/world.json", _world)
 
     def turns(self, pid: str) -> Read:
-        return self.read(f"turns/{pid}.json", lambda data: _turns(data, pid), limit=PLAYER_FILE_BYTES)
+        return self._look(f"turns/{pid}.json", lambda data: _turns(data, pid), PLAYER_FILE_BYTES)
 
     def layer(self, pid: str) -> Read:
         return self.read(f"world/players/{pid}.json", lambda data: _layer(data, pid))

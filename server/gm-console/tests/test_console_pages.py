@@ -51,6 +51,14 @@ class PageTests(ConsoleCase):
 
     # -- the numbers
 
+    def test_lists_do_not_keep_every_turn(self):
+        self.play_turn(self.stone, "#look 看看")
+        self.console()
+        for page in ("overview", "players", "world"):
+            self.get("/api/" + page)
+            self.assertFalse(any(k.startswith("turns/") and isinstance(value.value, list)
+                                 for k, (_, value) in self.gm.store.kept.items()))
+
     def test_the_overview_counts_what_the_records_hold(self):
         self.clock[0] = T0 - 5 * 86400                       # five days ago
         self.play_turn(self.stone, "#look 看看")

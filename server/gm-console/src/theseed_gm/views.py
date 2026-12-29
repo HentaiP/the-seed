@@ -90,13 +90,17 @@ class Views:
                 pass
         return *day_bounds(now, self.settings.timezone), play, False
 
-    def _all_turns(self, pids) -> tuple[dict[str, list[dict]], int]:
-        """(player -> their turns, how many records could not be read)."""
+    def _all_turns(self, pids, count=None) -> tuple[dict[str, float], int]:
+        """Count one file at a time; retain only the last activity of each player."""
         out, unread = {}, 0
         for pid in pids:
             found = self.store.turns(pid)
             if found.ok:
-                out[pid] = found.value
+                if found.value:
+                    out[pid] = found.value[-1]["created"]
+                if count is not None:
+                    for turn in found.value:
+                        count(turn)
             elif found.state != MISSING:
                 unread += 1
         return out, unread
@@ -105,7 +109,7 @@ class Views:
     def _last(pid: str, sessions: dict, turns: dict) -> float | None:
         """When a player last did something: sent a turn (when it was done is the server's doing, hours later perhaps, at a
         start that voids it), or made a request their session was marked by (once a minute)."""
-        times = [t["created"] for t in turns.get(pid, [])[-1:]]
+        times = [turns[pid]] if pid in turns else []
         if pid in sessions:
             times.append(sessions[pid][1])
         return max(times) if times else None
@@ -123,27 +127,34 @@ class Views:
         today, midnight, _, sure = self._today(now)
         players, sessions, world = self.store.players(), self.store.sessions(), self.store.world()
         names = self.store.names("turns")
-        turns, unread = self._all_turns(names.value if names.ok else [])
-        listed = names.ok or names.state == MISSING            # (else nobody knows how many there are)
-        every = [t for records in turns.values() for t in records]
-        day = [t for t in every if t["created"] >= midnight]
-        late = [t for t in every if now - DAY <= t["created"] <= now]
+        listed = names.ok or names.state == MISSING
         reasons: dict[str, int] = {}
-        for turn in day:
-            if turn["status"] == "voided":
-                reason = safe_line(turn["reason"])[:60]
-                reasons[reason] = reasons.get(reason, 0) + 1
-        # this hour by the clock and the 23 before it: the last one is not over yet
+        counts = dict.fromkeys(("total", "committed", "voided", "queued", "running", "unknown"), 0)
         first = hour_began(now, self.settings.timezone) - 23 * 3600
         hours = [{"at": first + i * 3600, "committed": 0, "voided": 0} for i in range(24)]
-        for turn in every:
-            if turn["status"] in ("committed", "voided"):
-                slot = int(((turn["finished"] or turn["created"]) - first) // 3600)
-                if 0 <= slot < 24:
-                    hours[slot][turn["status"]] += 1
-        took = [t["finished"] - t["started"] for t in late
-                if t["status"] == "committed" and t["started"] is not None and t["finished"] is not None
-                and t["finished"] >= t["started"]]
+        took = []
+
+        def count(turn):
+            status, created = turn["status"], turn["created"]
+            counts["unknown"] += turn["unknown"]
+            if created >= midnight:
+                counts["total"] += 1
+                if status == "voided":
+                    reason = safe_line(turn["reason"])[:60]
+                    reasons[reason] = reasons.get(reason, 0) + 1
+            if status in ("queued", "running"):
+                counts[status] += 1
+                return
+            if created >= midnight:
+                counts[status] += 1
+            slot = int(((turn["finished"] or created) - first) // 3600)
+            if 0 <= slot < 24:
+                hours[slot][status] += 1
+            if status == "committed" and now - DAY <= created <= now and turn["started"] is not None \
+                    and turn["finished"] is not None and turn["finished"] >= turn["started"]:
+                took.append(turn["finished"] - turn["started"])
+
+        turns, unread = self._all_turns(names.value if names.ok else [], count)
         online = None
         if sessions.ok:
             last = {pid: self._last(pid, sessions.value, turns) for pid in {*sessions.value, *turns}}
@@ -166,11 +177,7 @@ class Views:
                 "players": len(players.value) if players.ok else None, "players_state": players.state,
                 "online": online, "sessions_state": sessions.state,
                 "turns": {"state": OK if listed else names.state, "unread": unread, "partial": unread > 0 or not listed,
-                          "total": len(day), "committed": sum(t["status"] == "committed" for t in day),
-                          "voided": sum(t["status"] == "voided" for t in day), "reasons": reasons,
-                          "queued": sum(t["status"] == "queued" for t in every),
-                          "running": sum(t["status"] == "running" for t in every),
-                          "unknown": sum(t["unknown"] for t in every),
+                          **counts, "reasons": reasons,
                           "hours": hours if listed else None, "median": statistics.median(took) if took else None,
                           "slowest": max(took) if took else None},
                 "log": {"state": log["state"], "newest": log.get("newest"), "since": log.get("since"),
@@ -242,7 +249,8 @@ class Views:
         found, messages, world = self.store.turns(pid), self.store.message_count(pid), self.store.world()
         turns = found.value if found.ok else []
         zones = world.value["zones"] if world.ok else {}
-        row = self._row(pid, rec, now, today, play, sure, sessions, quota, {pid: turns}, self.store.layer(pid))
+        row = self._row(pid, rec, now, today, play, sure, sessions, quota, {pid: turns[-1]["created"]} if turns else {},
+                        self.store.layer(pid))
         return {"state": OK, "now": now, "quota_state": quota.state, "player": {
             **row, "character": rec["mark"], "created_at": rec["created_at"], "character_at": rec["character_at"], "deleted_at": rec["deleted_at"],
             "sessions": sessions.value.get(pid, (0, 0))[0] if sessions.ok else None,
