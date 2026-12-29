@@ -1141,3 +1141,17 @@ test('a background view change warns when pending words return to an empty input
   assert.equal(p.$('action-input').value, '甲句');
   assert.match(p.$('notice').textContent, words('error.view_changed.unsure', 'turn.uncertain'));
 });
+
+test('withdrawal with an explicit null character starts over instead of rendering the wrapper', async () => {
+  const api = playApi({ ids: true });
+  const consent = { state: 'granted', version: 1, current_version: 1, question: '可以嗎？', notice: '說明' };
+  api.signIn('p_a').consent = consent;
+  const real = api.fetch;
+  api.fetch = async (url, init) => String(url).endsWith('/me/consent')
+    ? Response.json({ me: null, consent: { ...consent, state: 'declined' } }, { headers: { 'X-Seed-View-Checked': '1' } })
+    : real(url, init);
+  const p = await open(api);
+  p.$('btn-consent').click();
+  p.$('btn-consent-decline').click(); await settle(80);
+  assert.ok(p.over());
+});

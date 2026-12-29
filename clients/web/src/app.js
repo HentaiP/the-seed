@@ -1465,6 +1465,7 @@ async function answerConsent(collect) {
   const answered = consentShown;
   try {
     const { data } = await api.setConsent(collect, consentShown);
+    if (data?.me === null) { startOver(); return; }
     const next = data?.me ?? data;
     if (next && typeof next === 'object' && !takeMe(next)) return;
     endConsent(true);
