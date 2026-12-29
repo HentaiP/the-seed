@@ -79,6 +79,12 @@ class PlayChecks(PlayCase):
         with self.assertRaises(ValueError):
             parse_rfc3339("2026-01-01T00:00:61Z")
 
+    def test_overflow_is_not_a_saved_number(self):
+        with SaveRoot.open(self.base) as root:
+            root.write_atomic("old.json", b'{"created_at":1e999}')
+            with self.assertRaises(StoreError):
+                Files(root).read_there("old.json")
+
     def test_consent_window_expires(self):
         service = self.start()
         service.consent_changes.take("player", self.now() - 61)

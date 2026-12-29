@@ -96,6 +96,13 @@ def _unique(pairs):
     return out
 
 
+def _finite(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("not a finite number")
+    return value
+
+
 def _not_json(name):
     raise ValueError(f"{name} is not JSON")
 
@@ -161,7 +168,7 @@ class Files:
             text = data.decode("utf-8")
             if json_nesting_exceeds(text):
                 raise ValueError("too deep")
-            value = json.loads(text, object_pairs_hook=_unique, parse_constant=_not_json)
+            value = json.loads(text, object_pairs_hook=_unique, parse_constant=_not_json, parse_float=_finite)
         except OSError as failure:
             if failure.errno != errno.EFBIG:          # (EFBIG is `read_bytes`' word for larger than `limit`)
                 raise
