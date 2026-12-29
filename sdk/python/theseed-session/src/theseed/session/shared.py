@@ -2887,7 +2887,7 @@ class SharedWorld:
             try:
                 total += remove(store)
             except Exception as failure:
-                if first is None:
+                if first is None or isinstance(failure, ReturnNotKept) and not isinstance(first, ReturnNotKept):
                     first = failure
         if first is not None:
             raise first

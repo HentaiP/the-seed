@@ -290,6 +290,16 @@ class ScopeTests(SharedCase):
         shared_mod._trimmed(state, lambda z: 0, lambda z: 0, {"zone-a"})
         self.assertEqual(state.last_replies, {})
 
+    def test_return_not_kept_takes_priority(self):
+        from theseed.memory import MemoryRuleError, ReturnNotKept
+        w = self.make_world()
+        first, idle = mock.Mock(), mock.Mock()
+        first.forget_audience.side_effect = MemoryRuleError("busy")
+        idle.forget_audience.side_effect = ReturnNotKept("full")
+        with mock.patch.object(w, "_stores", return_value=[first, idle]), self.assertRaises(ReturnNotKept):
+            w.forget_player_memory("alice")
+
+
     def test_erasure_and_expiry_reach_the_idle_store_even_when_the_first_fails(self):
         from unittest.mock import Mock
         w = self.make_world()
