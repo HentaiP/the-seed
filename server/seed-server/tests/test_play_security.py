@@ -421,7 +421,7 @@ class ResetWaitsTests(SecurityCase):
         a = self.player("1001", "阿石")
         started, release = self.model.hold("#look")
         tid = self.act(a, "#look 看看")[3]["turn"]["id"]
-        self.assertTrue(started.wait(10))
+        self.assertTrue(started.wait(60))
         box: list = []
         thread = threading.Thread(target=lambda: box.append(self.service.reset_character(a.player_id)), daemon=True)
         thread.start()

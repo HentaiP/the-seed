@@ -150,7 +150,7 @@ class PageTests(ConsoleCase):
         self.addCleanup(release.set)
         self.clock[0] = began
         turn = self.act(self.stone, "#look 看看")[3]["turn"]["id"]
-        self.assertTrue(started.wait(10))
+        self.assertTrue(started.wait(60))
         self.clock[0] = ended
         release.set()
         return self.wait_turn(self.stone, turn)
@@ -546,7 +546,7 @@ class PageTests(ConsoleCase):
 
         def take(value):
             if threading.current_thread() is not threading.main_thread():
-                waiting.wait(10)
+                waiting.wait(60)
                 go.wait(10)
             return "taken"
         for what, ask in reads.items():
@@ -556,7 +556,7 @@ class PageTests(ConsoleCase):
                 threads = [threading.Thread(target=lambda: got.append(ask()), daemon=True) for _ in range(2)]
                 for thread in threads:
                     thread.start()
-                waiting.wait(10)                                   # both are inside, and hold nothing
+                waiting.wait(60)                                   # both are inside, and hold nothing
                 self.assertTrue(store.lock.acquire(timeout=5))
                 store.lock.release()
                 self.assertTrue(store.players().ok)

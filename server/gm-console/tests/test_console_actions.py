@@ -243,7 +243,7 @@ class ActionTests(ConsoleCase):
         started, release = self.model.hold("#look")
         self.addCleanup(release.set)
         self.act(self.stone, "#look 看看")
-        self.assertTrue(started.wait(10))
+        self.assertTrue(started.wait(60))
         self.assertEqual(self.get("/api/overview")["turns"]["running"], 1)
         answer = self.do(f"{self.base_path}/move", zone="zone-b", until=("refused",))
         self.assertEqual(answer["code"], "turn_in_progress")

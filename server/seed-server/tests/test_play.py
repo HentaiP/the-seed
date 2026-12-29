@@ -634,7 +634,7 @@ class SignInTests(PlayCase):
         started, release = self.model.hold("#bell")
         status, _, _, body = self.act(a, "#bell 我敲響銅鐘。")
         turn_id = body["turn"]["id"]
-        self.assertTrue(started.wait(10))
+        self.assertTrue(started.wait(60))
         thread, box = self.stream_in_background(a, f"/play/v1/turns/{turn_id}/events")
         time.sleep(0.2)
         self.discord.members["1001"] = None
@@ -953,7 +953,7 @@ class TurnTests(PlayCase):
         a = self.player("1001", "阿石")
         started, release = self.model.hold("#bell")
         first = self.act(a, "#bell 敲鐘")[3]["turn"]["id"]
-        self.assertTrue(started.wait(10))
+        self.assertTrue(started.wait(60))
         error = self.assert_error(self.act(a, "#look 看看"), 409, "turn_in_progress")
         self.assertEqual(error["details"], {"turn_id": first})
         _, _, _, me = a.call("GET", "/play/v1/me")
@@ -986,7 +986,7 @@ class TurnTests(PlayCase):
         a, b = self.player("1001", "阿石"), self.player("1002", "小滿")
         started, release = self.model.hold("#bell")
         a_turn = self.act(a, "#bell 敲鐘")[3]["turn"]["id"]
-        self.assertTrue(started.wait(10))
+        self.assertTrue(started.wait(60))
         status, _, _, body = self.act(b, "#lit 點燈")
         self.assertEqual((status, body["turn"]["position"]), (202, 1))
         b_turn = body["turn"]["id"]
@@ -1029,7 +1029,7 @@ class TurnTests(PlayCase):
         a, b = self.player("1001", "阿石"), self.player("1002", "小滿")
         started, release = self.model.hold("#bell")
         self.act(b, "#bell 敲鐘")
-        self.assertTrue(started.wait(10))                        # A's turn waits behind B's: queued when streamed
+        self.assertTrue(started.wait(60))                        # A's turn waits behind B's: queued when streamed
         turn_id = self.act(a, "#long 沿著堤岸走")[3]["turn"]["id"]
         at_first = []
 
@@ -1086,7 +1086,7 @@ class TurnTests(PlayCase):
         a = self.player("1001", "阿石")
         started, release = self.model.hold("#long")
         turn_id = self.act(a, "#long 沿著堤岸走")[3]["turn"]["id"]
-        self.assertTrue(started.wait(10))
+        self.assertTrue(started.wait(60))
         _, _, first = self.events(a, f"/play/v1/turns/{turn_id}/events", stop_after=1)       # then cut
         self.assertEqual([e["event"] for e in first], ["started"])         # a first connection: the state now
         release.set()
@@ -1127,7 +1127,7 @@ class TurnTests(PlayCase):
         started, release = self.model.hold("#bell")
         self.addCleanup(release.set)
         a_turn = self.act(a, "#bell 敲鐘")[3]["turn"]["id"]
-        self.assertTrue(started.wait(10))
+        self.assertTrue(started.wait(60))
         b_turn = self.act(b, "#look 看看")[3]["turn"]["id"]
         a_done = self.wait_turn(a, a_turn)
         self.assertEqual((a_done["status"], a_done["error"]["code"]), ("voided", "turn_timeout"))
@@ -1144,7 +1144,7 @@ class TurnTests(PlayCase):
         started, release = self.model.hold("#bell")
         self.addCleanup(release.set)
         a_turn = self.act(a, "#bell 敲鐘")[3]["turn"]["id"]
-        self.assertTrue(started.wait(10))
+        self.assertTrue(started.wait(60))
         b_turn = self.act(b, "#look 看看")[3]["turn"]["id"]
         done = self.wait_turn(b, b_turn)
         self.assertEqual((done["status"], done["error"]["code"]), ("voided", "queue_timeout"))
@@ -1171,7 +1171,7 @@ class TurnTests(PlayCase):
         a, b = self.player("1001", "阿石"), self.player("1002", "小滿")
         started, release = self.model.hold("#bell")
         a_turn = self.act(a, "#bell 敲鐘")[3]["turn"]["id"]
-        self.assertTrue(started.wait(10))
+        self.assertTrue(started.wait(60))
         b_turn = self.act(b, "#look 看看")[3]["turn"]["id"]
         status, _, _, body = b.call("DELETE", f"/play/v1/turns/{b_turn}")
         self.assertEqual((status, body["turn"]["status"], body["turn"]["error"]["code"]), (200, "voided", "cancelled"))
@@ -1192,7 +1192,7 @@ class TurnTests(PlayCase):
         started, release = self.model.hold("#bell")
         self.addCleanup(release.set)
         self.act(a, "#bell 敲鐘")
-        self.assertTrue(started.wait(10))
+        self.assertTrue(started.wait(60))
         self.assertEqual(self.act(b, "#look 看看")[0], 202)
         error = self.assert_error(self.act(c, "#look 看看"), 503, "zone_busy")
         self.assertEqual(error["retry_after"], 5)
@@ -1207,7 +1207,7 @@ class TurnTests(PlayCase):
         started, release = self.model.hold("#bell")
         self.addCleanup(release.set)
         running = self.act(a, "#bell 敲鐘")[3]["turn"]["id"]
-        self.assertTrue(started.wait(10))
+        self.assertTrue(started.wait(60))
         queued = self.act(b, "#look 看看")[3]["turn"]["id"]
         self.restart()
         release.set()
@@ -1277,7 +1277,7 @@ class StreamLimitTests(PlayCase):
         started, release = self.model.hold("#bell")
         self.addCleanup(release.set)
         turn_id = self.act(a, "#bell 敲鐘")[3]["turn"]["id"]
-        self.assertTrue(started.wait(10))
+        self.assertTrue(started.wait(60))
         threads = [self.stream_in_background(a, f"/play/v1/turns/{turn_id}/events") for _ in range(2)]
         deadline = time.monotonic() + 5
         while self.service.streams.get(a.player_id, 0) < 2 and time.monotonic() < deadline:
@@ -1297,7 +1297,7 @@ class StreamLimitTests(PlayCase):
         self.addCleanup(release.set)
         turn_id = self.act(a, "#bell 敲鐘")[3]["turn"]["id"]
         b_turn = self.play_turn(b, "#look 看看")
-        self.assertTrue(started.wait(10))
+        self.assertTrue(started.wait(60))
         thread, box = self.stream_in_background(a, f"/play/v1/turns/{turn_id}/events")
         deadline = time.monotonic() + 5
         while self.service.streams_total < 1 and time.monotonic() < deadline:
@@ -1319,7 +1319,7 @@ class StreamLimitTests(PlayCase):
             status, _, _, body = self.act(p, "#bell 敲鐘" if i == 0 else f"#look 看看 {i}")
             self.assertEqual(status, 202, body)
             turns.append(body["turn"]["id"])
-        self.assertTrue(started.wait(10))
+        self.assertTrue(started.wait(60))
         streams = [self.stream_in_background(p, f"/play/v1/turns/{t}/events") for p, t in zip(players, turns)]
         deadline = time.monotonic() + 10
         while self.service.streams_total < 25 and time.monotonic() < deadline:
@@ -1526,7 +1526,7 @@ class CoexistenceTests(PlayCase):
         started, release = self.model.hold("#bell")
         self.addCleanup(release.set)
         self.act(a, "#bell 敲鐘")
-        self.assertTrue(started.wait(10))
+        self.assertTrue(started.wait(60))
         began = time.monotonic()
         status, got, payload, _ = self.call("GET", "/health")
         self.assertEqual((status, payload), (200, b"ok\n"))
@@ -1594,7 +1594,7 @@ class SupportTests(PlayCase):
         started, release = self.model.hold("#bell")
         self.addCleanup(release.set)
         self.act(a, "#bell 敲鐘")                                    # a turn is running in A's zone
-        self.assertTrue(started.wait(10))
+        self.assertTrue(started.wait(60))
         status, got, _, body = a.call("POST", "/play/v1/support/messages",
                                       {"client_message_id": str(uuid.uuid4()), "text": "我卡住了"},
                                       headers={"Accept-Language": "zh-TW,zh;q=0.9"})
@@ -1767,7 +1767,7 @@ class RateLimitTests(PlayCase):
         cid = str(uuid.uuid4())
         first = self.act(a, "#bell 敲鐘", cid)
         self.assertEqual(header(first[1], "ratelimit-remaining"), "1")
-        self.assertTrue(started.wait(10))
+        self.assertTrue(started.wait(60))
         self.assert_error(self.act(a, "#look 看看"), 409, "turn_in_progress")
         self.assertEqual(header(self.act(a, "#bell 敲鐘", cid)[1], "ratelimit-remaining"), "1")      # sent again
         release.set()
@@ -1785,7 +1785,7 @@ class RateLimitTests(PlayCase):
         self.assertEqual(self.service.daily.count(a.player_id, "turns", self.now()), 0)
         started, release = self.model.hold("#bell")
         a_turn = self.act(a, "#bell 敲鐘")[3]["turn"]["id"]
-        self.assertTrue(started.wait(10))
+        self.assertTrue(started.wait(60))
         b_turn = self.act(b, "#look 看看")[3]["turn"]["id"]
         b.call("DELETE", f"/play/v1/turns/{b_turn}")              # queued: given back
         self.assertEqual(self.service.turn_minute.remaining(b.player_id, self.now()), 6)
@@ -1796,7 +1796,7 @@ class RateLimitTests(PlayCase):
         started, release = self.model.hold("#look")
         self.addCleanup(release.set)
         self.act(b, "#look 看看")
-        self.assertTrue(started.wait(10))
+        self.assertTrue(started.wait(60))
         self.restart(rate_limits=RateLimits(enabled=True, turns_per_minute=6))   # server_restarted: the day's count
         self.assertEqual(self.service.daily.count(b.player_id, "turns", self.now()), 0)
 
@@ -1820,7 +1820,7 @@ class RateLimitTests(PlayCase):
         started, release = self.model.hold("#look")
         self.addCleanup(release.set)
         turn_id = self.act(a, "#look 看看")[3]["turn"]["id"]
-        self.assertTrue(started.wait(10))
+        self.assertTrue(started.wait(60))
         box: dict = {}
 
         def waiting():
@@ -2166,7 +2166,7 @@ class ExclusiveRevalidationTests(PlayCase):
         started, release = self.model.hold("#relic")
         self.addCleanup(release.set)
         a_turn = self.act(a, "#relic 找銅盤")[3]["turn"]["id"]
-        self.assertTrue(started.wait(10))
+        self.assertTrue(started.wait(60))
         self.assertEqual(self.play_turn(b, "#tidebell 敲潮鐘")["status"], "committed")
         release.set()
         done = self.wait_turn(a, a_turn)

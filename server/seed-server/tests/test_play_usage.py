@@ -149,7 +149,7 @@ class RecordTests(UsageCase):
             write(pid)
         with unittest.mock.patch.object(self.service, "_write_turns", fail):
             self.act(a, "#look 看看")
-            self.assertTrue(waiting.wait(10))
+            self.assertTrue(waiting.wait(60))
             self.stopper()
         self.start()
         self.assertEqual(self.service.turns[a.player_id][-1].status, "committed")

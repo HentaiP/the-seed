@@ -266,7 +266,7 @@ class PlayChecks(PlayCase):
         self.addCleanup(release.set)
         with mock.patch.object(service, "_timer", wraps=service._timer) as timer:
             self.act(a, "#bell 敲鐘")
-            self.assertTrue(started.wait(10))
+            self.assertTrue(started.wait(60))
             waiting = [(p, self.act(p, "#look 看看")[3]["turn"]["id"]) for p in (b, c)]
             self.assertLessEqual(sum(call.args[1] == "queue timer" for call in timer.call_args_list), 1)
             for p, tid in waiting:

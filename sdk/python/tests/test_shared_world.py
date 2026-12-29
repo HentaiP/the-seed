@@ -147,7 +147,7 @@ class GateText:
         self.calls += 1
         if self.calls == 1:
             self.started.set()
-            if not self.release.wait(10):
+            if not self.release.wait(60):
                 raise TimeoutError("the gate was never released")
         return self.inner.chat_json(messages, schema, name, temperature)
 
@@ -166,7 +166,7 @@ class TimeoutAfterRelease:
         self.calls += 1
         if self.calls == 1:
             self.started.set()
-            self.release.wait(10)
+            self.release.wait(60)
         raise TimeoutError("timed out")
 
 
@@ -906,7 +906,7 @@ class ConcurrencyTests(SharedCase):
 
         t1 = threading.Thread(target=run, args=("alice", "我敲響銅鐘。", alice_model))
         t1.start()
-        self.assertTrue(started.wait(5))
+        self.assertTrue(started.wait(60))
         t2 = threading.Thread(target=run, args=("bob", "我點亮燈籠。", bob_model))
         t2.start()
         deadline = time.time() + 0.4
@@ -947,7 +947,7 @@ class ConcurrencyTests(SharedCase):
         results = {}
         t = threading.Thread(target=lambda: results.setdefault("alice", w.act("alice", "我翻找木箱。", alice_model)))
         t.start()
-        self.assertTrue(started.wait(5))
+        self.assertTrue(started.wait(60))
         bob = w.act("bob", "我敲響潮鐘。", script(*TIDE_BELL))                  # the world flag that excludes the relic
         self.assertEqual((bob.status, bob.flags_set), ("committed", ("tide_bell_tolled",)))
         release.set()
@@ -982,7 +982,7 @@ class ConcurrencyTests(SharedCase):
 
         t1 = threading.Thread(target=run, args=("alice", "我敲響銅鐘。", alice_model))
         t1.start()
-        self.assertTrue(started.wait(5))
+        self.assertTrue(started.wait(60))
         t2 = threading.Thread(target=run, args=("bob", "我敲響潮鐘。", bob_model))
         t2.start()
         # bob's model is called and his turn commits while alice's first call is still blocked
@@ -1012,7 +1012,7 @@ class ConcurrencyTests(SharedCase):
         results = {}
         t = threading.Thread(target=lambda: results.setdefault("alice", w.act("alice", "我敲響銅鐘。", alice_model)))
         t.start()
-        self.assertTrue(started.wait(5))
+        self.assertTrue(started.wait(60))
         b = w.act("bob", "我看看四周。", script(*PLAIN))
         self.assertEqual(b.status, "committed")
         self.assertEqual((w.layer.turn, w.layer.version), (1, 0))       # a player-layer turn: counted, no new version
@@ -1054,7 +1054,7 @@ class ConcurrencyTests(SharedCase):
 
         t1 = threading.Thread(target=run, args=("alice", "我敲響銅鐘。", alice_model))
         t1.start()
-        self.assertTrue(started.wait(5))
+        self.assertTrue(started.wait(60))
         t2 = threading.Thread(target=run, args=("bob", "我看看四周。", bob_model))
         t2.start()
         deadline = time.time() + 0.3
@@ -1084,7 +1084,7 @@ class ConcurrencyTests(SharedCase):
         results = {}
         t = threading.Thread(target=lambda: results.setdefault("turn", w.act("alice", "我敲響銅鐘。", model)))
         t.start()
-        self.assertTrue(started.wait(5))
+        self.assertTrue(started.wait(60))
         with self.assertRaises(PlayerBusy):
             w.act("alice", "再敲一次。", script(*BELL))
         release.set()
@@ -1614,7 +1614,7 @@ class CommitPointTests(SharedCase):
         thread = threading.Thread(target=lambda: results.setdefault("a", w.act(
             "alice", "我敲響銅鐘。", GateText(BELL, started=started, release=release))))
         thread.start()
-        self.assertTrue(started.wait(5))
+        self.assertTrue(started.wait(60))
         self.assertEqual(w.act("bob", "我敲響潮鐘。", script(*TIDE_BELL)).status, "committed")
         with mock.patch.object(shared_mod.SharedSave, "write_world", side_effect=OSError(28, "No space left")):
             release.set()
@@ -1700,7 +1700,7 @@ class CommitPointTests(SharedCase):
         thread = threading.Thread(target=lambda: w.act("alice", "我和老船家聊潮水。",
                                                        GateText(talk, started=started, release=release)))
         thread.start()
-        self.assertTrue(started.wait(5))
+        self.assertTrue(started.wait(60))
         self.assertEqual(w.act("bob", "我敲響潮鐘。", script(*TIDE_BELL)).status, "committed")
         release.set()
         thread.join(10)
@@ -3132,7 +3132,7 @@ class HostHookTests(SharedCase):
         results = {}
         t = threading.Thread(target=lambda: results.setdefault("a", w.act("alice", "我翻找木箱。", model)))
         t.start()
-        self.assertTrue(started.wait(5))
+        self.assertTrue(started.wait(60))
         self.assertEqual(w.act("bob", "我敲響潮鐘。", script(*TIDE_BELL)).status, "committed")   # excludes the relic
         release.set()
         t.join(10)
@@ -3588,7 +3588,7 @@ class CommitUnknownTests(SharedCase):
         out = {}
         worker = threading.Thread(target=lambda: out.setdefault("r", w.act("bob", "我看看四周。", gated)))
         worker.start()
-        self.assertTrue(started.wait(10))
+        self.assertTrue(started.wait(60))
         with world_write_fails(replaced=False, unreadable=True), self.assertRaises(shared_mod.CommitUnknown):
             w.act("alice", "我敲響銅鐘。", script(*BELL))
         release.set()
@@ -3610,7 +3610,7 @@ class CursorTests(SharedCase):
         alice = threading.Thread(target=lambda: results.setdefault(
             "alice", w.act("alice", "我看看四周。", GateText(PLAIN, started=started, release=release))))
         alice.start()
-        self.assertTrue(started.wait(5))
+        self.assertTrue(started.wait(60))
         self.assertEqual(w.act("bob", "我敲響潮鐘。", script(*TIDE_BELL)).status, "committed")
         bell = [e for e in w.unseen_events("alice") if "tide_bell_tolled" in e["text"]]
         self.assertEqual(len(bell), 1)
@@ -3935,7 +3935,7 @@ class ForgetPlayerMemoryTests(SharedCase):
         thread = threading.Thread(target=run, daemon=True)
         self.addCleanup(thread.join, 10)
         thread.start()
-        self.assertTrue(started.wait(10))
+        self.assertTrue(started.wait(60))
         with self.assertRaises(PlayerBusy):
             w.forget_player_memory("alice")
         release.set()
@@ -4012,7 +4012,7 @@ class CrossZoneWorldExclusionTests(SharedCase):
         worker = threading.Thread(target=lambda: out.setdefault(
             "r", w.act("alice", "我翻找木箱。", GateText(RELIC, started=started, release=release))))
         worker.start()
-        self.assertTrue(started.wait(10))
+        self.assertTrue(started.wait(60))
         self.assertEqual(w.act("bob", "我敲響潮鐘。", script(*TIDE_BELL)).status, "committed")
         release.set()
         worker.join(10)

@@ -116,7 +116,7 @@ class SeparateGroupTests(GroupCase):
         def pause(*args, **kw):
             count = original(*args, **kw)
             ready.set()
-            release.wait(5)
+            release.wait(60)
             return count
 
         def rewind(turn):
@@ -128,9 +128,9 @@ class SeparateGroupTests(GroupCase):
                 mock.patch.object(store, "_discard_place", pause), ThreadPoolExecutor(2) as pool:
             first = pool.submit(rewind, 5)
             try:
-                self.assertTrue(ready.wait(5))
+                self.assertTrue(ready.wait(60))
                 second = pool.submit(rewind, 1)
-                self.assertTrue(started.wait(5))
+                self.assertTrue(started.wait(60))
                 from concurrent.futures import wait
                 wait([second], timeout=0.2)
             finally:

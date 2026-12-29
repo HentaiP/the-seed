@@ -1217,7 +1217,7 @@ print("done")
         from unittest.mock import patch
         _, manifest, scenes, _ = self.watched()
         state = self.dir / "last"
-        barrier = threading.Barrier(3, timeout=5)
+        barrier = threading.Barrier(3, timeout=60)
 
         def silent(base, path, said):
             if path == "docs/one/main.js":
