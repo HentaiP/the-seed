@@ -452,6 +452,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def handle_one_request(self) -> None:
         self.rfile.begin()                      # the whole next request, line to body, within read_timeout_seconds
         self.answered = False
+        self.status_sent = 500                  # no success yet, even on a reused connection
         self.request_id = None                  # a /play request's X-Request-Id (RFC-0004 §2.1), set by `route`
         self.view_checked = False               # a /play request's X-Seed-View was compared: its answer says so
         # the client a /play request names (behind a proxy), read before its framing and its Origin are judged (so a

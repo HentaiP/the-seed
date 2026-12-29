@@ -738,6 +738,15 @@ class HeaderLineTests(Running):
     connection closed) through the real Handler.parse_request; a well-formed block still parses and its body stays in
     the stream for the route."""
 
+    def test_a_new_request_does_not_inherit_a_successful_status(self):
+        import http.server
+        handler = Handler.__new__(Handler)
+        handler.rfile = mock.Mock()
+        handler.status_sent = 200
+        with mock.patch.object(http.server.BaseHTTPRequestHandler, "handle_one_request"):
+            handler.handle_one_request()
+        self.assertGreaterEqual(getattr(handler, "status_sent", 500), 400)
+
     class Connection:
         def settimeout(self, seconds):
             pass
