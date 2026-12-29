@@ -808,6 +808,16 @@ class DayTests(UsageCase):
         self.service.usage.tick(self.clock[0])
         self.assertEqual(sorted(p.name for p in folder.iterdir()), ["2027-01-16.jsonl", "notes.txt"])
 
+    def test_a_retention_period_before_the_first_possible_day(self):
+        self.start()
+        usage = self.service.usage
+        messages = []
+        usage.log = messages.append
+        for days in (1000000, 10 ** 400):
+            usage.days = PlaySettings(usage_retention_days=days).check().usage_retention_days
+            usage.sweep(self.clock[0])
+        self.assertEqual(messages, [])
+
     def test_the_period_is_a_day_at_least(self):
         with self.assertRaises(ValueError):
             PlaySettings(usage_retention_days=0).check()

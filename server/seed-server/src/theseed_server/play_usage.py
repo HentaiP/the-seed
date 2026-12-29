@@ -306,7 +306,13 @@ class UsageLog:
     def sweep(self, now: float) -> None:
         """Remove the files of days past the retention period."""
         try:
-            oldest = self._day(now - self.days * 86400)
+            # Work back in UTC: a date before 1970 need not be a valid platform timestamp.
+            current = datetime.datetime.fromtimestamp(now, datetime.timezone.utc)
+            try:
+                cutoff = current - datetime.timedelta(days=self.days)
+                oldest = cutoff.astimezone(self.zone).date().isoformat()
+            except OverflowError:
+                return                            # earlier than any day a usage file can name
             if self.root.kind(USAGE_DIR) != "dir":
                 return
             for entry in PackRoot.listdir(self.root, USAGE_DIR, limit=65536):
