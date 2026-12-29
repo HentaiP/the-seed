@@ -52,6 +52,12 @@ class PlayChecks(PlayCase):
         service._expire_sessions(self.now())
         self.assertFalse(service.consent_changes.events)
 
+    def test_invisible_text_is_not_an_action(self):
+        for text in ("\u3164", "\u2800", "\ufe0f", "a\U000e0100"):
+            with self.subTest(text=text):
+                self.assertIsNone(plain_text(text, max_chars=10))
+        self.assertEqual(plain_text("☀️", max_chars=10), "☀️")
+
 
 if __name__ == "__main__":
     unittest.main()

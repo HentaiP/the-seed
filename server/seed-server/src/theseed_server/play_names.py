@@ -59,6 +59,8 @@ from __future__ import annotations
 import bisect
 import unicodedata
 
+from theseed.core.text import has_visible_text
+
 NAME_MIN, NAME_MAX = 2, 24
 SEPARATORS = {" ", "·", "・", "-"}
 EXTRA_LETTERS = {"々", "〆", "ー", "ｰ", "ゝ", "ゞ", "ヽ", "ヾ", "ﾞ", "ﾟ"}
@@ -157,12 +159,12 @@ def plain_text(value: str, *, max_chars: int, max_lines: int | None = None, newl
     """`value` NFC-normalised and stripped when it is 1 to `max_chars` characters with no control character (line feeds
     allowed when `newlines`, at most `max_lines` lines; a CR LF is taken as one line feed), else None."""
     text = unicodedata.normalize("NFC", value).replace("\r\n", "\n").strip()
-    if not 1 <= len(text) <= max_chars:
+    if not 1 <= len(text) <= max_chars or not has_visible_text(text):
         return None
     for ch in text:
         if ch == "\n" and newlines:
             continue
-        if _control(ch):
+        if _control(ch) or "\U000e0100" <= ch <= "\U000e01ef":
             return None
     if max_lines is not None and text.count("\n") + 1 > max_lines:
         return None
