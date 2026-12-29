@@ -63,6 +63,8 @@ let lookedInto = null;         // the words that are, now: nothing else is sent 
 let consentRequired = false;   // the consent dialog asks before play: it cannot be closed without an answer
 let consentWaiter = null;      // resolves the wait before the play view (true: answered; false: the session ended)
 let consentBusy = false;
+let consentSaving = false;
+let consentRevision = 0;
 let consentShown = null;       // the version of the notice the dialog shows
 
 const sends = createTurnSends({
@@ -194,6 +196,7 @@ function endLife() {
   openingZone = null;
   travelPending = null;
   renderMe();
+  consentSaving = false;
   endConsent(false);
   clearNotice();
   ui.supportLog.replaceChildren();
@@ -299,13 +302,17 @@ function onReturn() {
 }
 
 /** Take a `/me`. False when it is of another view: then this life is over. */
-function takeMe(next) {
+function takeMe(next, revision) {
   if (!isSameView(session, next)) { leaveFor(next); return false; }
   restarts = 0;
   played = true;
   // An answer that left before a newer turn or move is older: the newer state stays. (Without a view a lower number may be another character's.)
-  if (typeof session?.view === 'string' && next.state_version < me?.state_version) return true;
-  me = next;
+  const older = typeof session?.view === 'string' && next.state_version < me?.state_version;
+  // Consent writes do not advance state_version. A late read may still bring a newer location, but not an older answer.
+  if (older && revision !== null) return true;
+  if (revision === null) consentRevision += 1;
+  if (older) me = { ...me, consent: next.consent };
+  else me = revision === null || revision === consentRevision ? next : { ...next, consent: me?.consent };
   return true;
 }
 
@@ -349,8 +356,9 @@ async function start() {
 
 /** On to the play view with the player's `/me`; a character sent from this page is there now, and the player is told. */
 async function enterWithCharacter() {
+  const revision = consentRevision;
   const { data } = await api.getMe();
-  if (!takeMe(data.me)) return;
+  if (!takeMe(data.me, revision)) return;
   if (creating) {
     creating = false;
     ui.createForm.reset();
@@ -494,8 +502,9 @@ function renderStatus() {
 
 async function refreshMe() {
   try {
+    const revision = consentRevision;
     const { data } = await api.getMe();
-    if (!takeMe(data.me)) return null;
+    if (!takeMe(data.me, revision)) return null;
     renderMe();
     return me;
   } catch (err) {
@@ -517,8 +526,9 @@ async function loadWorld() {
     const w = data?.world || {};
     const { here } = data ?? {};
     if (here && here.zone !== me?.location?.zone) {
+      const revision = consentRevision;
       const { data: fresh } = await api.getMe();
-      if (asked !== worldAsked || !takeMe(fresh.me)) return;
+      if (asked !== worldAsked || !takeMe(fresh.me, revision)) return;
       renderMe();
       if (here.zone !== me.location?.zone) return;             // the next reading says it
     }
@@ -852,7 +862,7 @@ async function submitAction(text) {
     result = await sends.submit(v.action, { zone, beforeResend: () => stillIn(zone) });
   } catch (err) {
     if (handleAuthError(err)) return;
-    if (err?.code === 'zone_changed' && err.status === 409) api.getMe().then(({ data }) => { if (takeMe(data?.me)) renderMe(); }).catch(handleAuthError);
+    if (err?.code === 'zone_changed' && err.status === 409) refreshMe();
     const back = giveBack(v.action);
     if (sends.uncertain(v.action) || !back) openEntries.set(v.action, liveEntry); else openEntries.delete(v.action);       // (else they are nowhere but in this entry: the next send does not write over it)
     dispatch({ type: 'submit_failed', error: err });
@@ -902,8 +912,9 @@ function showRateLimit(rl) {
 
 /** Before a send is repeated: the words were for the zone the player was in. Moved elsewhere (another tab), it ends. */
 async function stillIn(zone) {
+  const revision = consentRevision;
   const { data } = await api.getMe();
-  if (takeMe(data?.me) && me?.location?.zone !== zone) { renderMe(); throw new ApiError({ code: 'zone_changed' }); }
+  if (takeMe(data?.me, revision) && me?.location?.zone !== zone) { renderMe(); throw new ApiError({ code: 'zone_changed' }); }
 }
 
 /**
@@ -1198,10 +1209,11 @@ async function confirmTravel() {
   ui.btnTravelGo.textContent = t('travel.going');
   renderTravelAvailability();
   try {
+    const revision = consentRevision;
     const { data } = await api.travel(dest.zoneId);
     const next = data?.me ?? data;
     hideTravelConfirm();
-    if (next && typeof next === 'object') { if (!takeMe(next)) return; } else await refreshMe();
+    if (next && typeof next === 'object') { if (!takeMe(next, revision)) return; } else await refreshMe();
     if (life !== mine) return;
     renderMe();
     showNotice(t('travel.done', { name: dest.name }));
@@ -1447,6 +1459,7 @@ function newConsentChoices() {
 }
 
 function setConsentBusy(busy) {
+  busy ||= consentSaving;
   consentBusy = busy;
   ui.btnConsentAgree.disabled = busy;
   ui.btnConsentDecline.disabled = busy;
@@ -1465,13 +1478,15 @@ function endConsent(answered) {
 async function answerConsent(collect) {
   if (consentBusy || !ui.consentDialog.open) return;
   ui.consentError.hidden = true;
+  consentSaving = true;
+  const mine = life;
   setConsentBusy(true);
   const answered = consentShown;
   try {
     const { data } = await api.setConsent(collect, consentShown);
     if (data?.me === null) { startOver(); return; }
     const next = data?.me ?? data;
-    if (next && typeof next === 'object' && !takeMe(next)) return;
+    if (next && typeof next === 'object' && !takeMe(next, null)) return;
     endConsent(true);
     if (!ui.viewPlay.hidden) renderMe();
     showNotice(t(collect ? 'consent.saved.granted' : 'consent.saved.declined'));
@@ -1479,6 +1494,7 @@ async function answerConsent(collect) {
     if (handleAuthError(err)) return;
     if (err instanceof ApiError && err.code === 'not_found') {
       // The server does not ask any more (its deployment turned it off): nothing to answer.
+      consentRevision += 1;
       if (me) me = { ...me, consent: undefined };
       endConsent(true);
       if (!ui.viewPlay.hidden) renderMe();
@@ -1486,10 +1502,12 @@ async function answerConsent(collect) {
       return;
     }
     if (err instanceof ApiError && err.code === 'consent_changed') {     // nothing was recorded: they read another notice
+      consentSaving = false;
       try {
+        const revision = consentRevision;
         const { data } = await api.getMe();
         if (!data?.me) throw new ApiError({ network: true });
-        if (!takeMe(data.me)) return;
+        if (!takeMe(data.me, revision)) return;
         const must = mustAsk(readConsent(me?.consent));        // what they read is no answer to this one
         if (consentWaiter && !must) { endConsent(true); showNotice(t('consent.elsewhere')); return; }      // answered elsewhere: on with the game
         if (!openConsent(must)) { endConsent(true); return; }
@@ -1500,8 +1518,11 @@ async function answerConsent(collect) {
     ui.consentError.textContent = errorText(err);
     ui.consentError.hidden = false;
   } finally {
-    if (consentShown === answered) setConsentBusy(false);        // (another one has its own wait)
-    ui.consentCurrent.textContent = me?.consent ? t(consentStateKey(readConsent(me.consent)) ?? 'consent.current.unanswered') : '';
+    if (life === mine) {
+      consentSaving = false;
+      if (consentShown === answered) setConsentBusy(false);        // (another one has its own wait)
+      ui.consentCurrent.textContent = me?.consent ? t(consentStateKey(readConsent(me.consent)) ?? 'consent.current.unanswered') : '';
+    }
   }
 }
 

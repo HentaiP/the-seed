@@ -182,11 +182,15 @@ export function createBridge({
   const zoneOf = (me) => oneLine(me?.location?.zone) || null;
 
   /** Take a `/me`. False when it is of another view: then this connection is over and a new one is being made. */
-  function takeMe(c, me) {
+  function takeMe(c, me, revision) {
     if (!isSameView(c.session, me)) { if (isSamePlayer(c.session, me)) changedView(); else changedPlayer(); return false; }
     // An answer that left before a newer turn or move is older: the newer state stays (state_version, §2.4). Without a
     // view a lower number may be another character's (as in the text client).
-    if (typeof c.session?.view === 'string' && me.state_version < c.me?.state_version) return true;
+    const older = typeof c.session?.view === 'string' && me.state_version < c.me?.state_version;
+    if (older && revision !== null) return true;
+    if (revision === null) c.consentRevision += 1;
+    if (older) me = { ...c.me, consent: me.consent };
+    else if (revision !== null && revision !== c.consentRevision) me = { ...me, consent: c.me?.consent };
     const moved = c.me?.location?.zone !== me.location?.zone;
     c.me = me;
     c.memory.character = true;
@@ -224,7 +228,7 @@ export function createBridge({
     const c = conn = { session, memory, signal: controller.signal, end: (code) => controller.abort(new BridgeError(code)),
       api: client(controller.signal, { guard, sameSession: () => stillTheirs(c),
         viewChanged: (method) => { if (conn === c) changedView(method === 'POST'); } }), me: null, suggestions: [], suggestedAt: -1,
-      current: null, moving: false, npcs: null, here: null, asked: 0, noNpcs: false };
+      current: null, moving: false, consentRevision: 0, answering: Promise.resolve(), npcs: null, here: null, asked: 0, noNpcs: false };
     c.api.setCsrf(session.csrf);
     c.api.setView(session.view);
     c.api.setAccepts(session.accepts);
@@ -437,9 +441,10 @@ export function createBridge({
       let c = null;
       try {
         c = await readSession();
+        const revision = c.consentRevision;
         const { data } = await call(c, (api) => api.getMe());
         if (!data?.me) throw new ApiError({ network: true });
-        if (!takeMe(c, data.me)) continue;
+        if (!takeMe(c, data.me, revision)) continue;
       } catch (err) {
         if (!alive() || [Status.LOGIN, Status.NOT_MEMBER].includes(status)) return;
         if (c?.signal.aborted) { if (status === Status.NO_CHARACTER) return; continue; }
@@ -498,8 +503,9 @@ export function createBridge({
   /** Read `/me` again. Whether it was answered. */
   async function refreshMe(c) {
     try {
+      const revision = c.consentRevision;
       const { data } = await call(c, (api) => api.getMe());
-      return Boolean(data?.me) && takeMe(c, data.me);
+      return Boolean(data?.me) && takeMe(c, data.me, revision);
     } catch (err) { quiet(c, err); return false; }
   }
 
@@ -617,8 +623,9 @@ export function createBridge({
 
   /** Before a submission is sent again: the words were for the zone the player was in. Moved elsewhere, it ends there. */
   async function stillThere(c, e) {
+    const revision = c.consentRevision;
     const { data } = await within(lookMs, (signal) => call(c, (api) => api.getMe({ signal })), c.signal);        // (no answer: as if none came to the send itself)
-    if (data?.me) takeMe(c, data.me);
+    if (data?.me) takeMe(c, data.me, revision);
     if (!c.signal.aborted && zoneOf(c.me) !== e.zone) throw new BridgeError('zone_changed');
   }
 
@@ -927,8 +934,9 @@ export function createBridge({
     if (!canTravel(zoneId)) throw new BridgeError('invalid_destination');
     c.moving = true;
     try {
+      const revision = c.consentRevision;
       const { data } = await write(c, (api) => api.travel(zoneId));
-      if (data?.me) takeMe(c, data.me);
+      if (data?.me) takeMe(c, data.me, revision);
       else await refreshMe(c);
       stillOurs(c);
       lookAround(c);
@@ -992,10 +1000,15 @@ export function createBridge({
   async function answerConsent(collect, { version = null } = {}) {
     const c = conn;
     if (!c?.me) throw new BridgeError('not_ready', { status });
+    const answer = c.answering.then(() => {
+      stillOurs(c);
+      return write(c, (api) => api.setConsent(collect, version));
+    });
+    c.answering = answer.catch(() => {});
     let asked = true;
     try {
-      const { data } = await write(c, (api) => api.setConsent(collect, version));
-      if (data?.me) takeMe(c, data.me);
+      const { data } = await answer;
+      if (data?.me) takeMe(c, data.me, null);
     } catch (err) {
       if (err instanceof ApiError && err.code === 'consent_changed') { await refreshMe(c); stillOurs(c); }
       if (!(err instanceof ApiError) || err.code !== 'not_found') throw err;

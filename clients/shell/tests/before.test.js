@@ -402,3 +402,17 @@ test('the way here without the way there: what it does not do is said', async ()
   const at = async (direct) => { const api = playApi({ ids: true }); api.signIn('p_a').zone = 'z-2'; if (direct) api.direct.add('z-1'); const p = await open({ api, who: null }); main(p).click(); await pass(); return p.$('door').querySelectorAll('.small').length; };
   assert.equal(await at(true), await at(false) + 1);
 });
+
+test('answers from two openings of the notice reach the server in order', async () => {
+  const p = await OPEN.資料使用();
+  const late = p.api.rule('PUT /me/consent', { hold: true });
+  p.$('btn-consent-agree').click(); await pass();
+  p.$('btn-consent-close').click(); await pass(); await menu(p);
+  p.$('menu').querySelectorAll('.item').find((b) => b.textContent === '資料使用').click(); await pass();
+  p.$('btn-consent-decline').click(); await pass();
+  const early = p.api.count('PUT /me/consent');
+  late.release(); await pass(240);
+  assert.equal(early, 1);
+  assert.equal(p.api.count('PUT /me/consent'), 2);
+  assert.equal(p.api.player('p_a').consent.state, 'declined');
+});

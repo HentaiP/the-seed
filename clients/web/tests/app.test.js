@@ -1186,3 +1186,31 @@ test('a 200 without a session does not start a page or prove a read', async () =
     assert.match(p.text(), words('error.network'));
   }
 });
+
+test('closing and reopening the notice cannot start a second write ahead of the first', async () => {
+  const api = playApi({ ids: true });
+  const player = api.signIn('p_a');
+  player.consent = { state: 'declined', version: 1, current_version: 1, question: '可以嗎？', notice: '說明' };
+  const p = await open(api);
+  const late = api.rule('PUT /me/consent', { hold: true });
+  p.$('btn-consent').click(); p.$('btn-consent-agree').click(); await settle();
+  p.$('btn-consent-close').click(); p.$('btn-consent').click();
+  assert.ok(p.$('btn-consent-decline').disabled);
+  late.release(); await settle(80);
+  p.$('btn-consent').click(); p.$('btn-consent-decline').click(); await settle(80);
+  assert.equal(player.consent.state, 'declined');
+});
+
+test('a status read before a consent write cannot put back the old answer', async () => {
+  const api = playApi({ ids: true });
+  const player = api.signIn('p_a');
+  player.consent = { state: 'declined', version: 1, current_version: 1, question: '可以嗎？', notice: '說明' };
+  const p = await open(api);
+  const late = api.rule('GET /me', { hold: true });
+  p.$('btn-refresh-status').click(); await settle();
+  p.$('btn-consent').click(); p.$('btn-consent-agree').click(); await settle(80);
+  assert.equal(player.consent.state, 'granted');
+  late.release(); await settle(80);
+  p.$('btn-consent').click();
+  assert.equal(p.$('consent-current').textContent, t('consent.current.granted'));
+});
