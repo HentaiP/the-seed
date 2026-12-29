@@ -1384,6 +1384,17 @@ class SharedSaveTests(SharedCase):
 
 
 class ImportSaveTests(SharedCase):
+    def test_a_non_directory_is_not_missing_memory(self):
+        legacy = self.build_legacy_save()
+        SharedWorld.import_save(self.zones, legacy, self.save_dir, player_id="alice").close()
+        for path in (self.save_dir, legacy):
+            (path / "memory").rename(path / "kept")
+            (path / "memory").write_bytes(b"not a directory")
+        with self.assertRaises(SaveError):
+            SharedWorld.open(self.zones, self.save_dir, memory=False).close()
+        with self.assertRaises(SaveError):
+            SharedWorld.import_save(self.zones, legacy, self.base / "other", player_id="alice").close()
+
     def test_unclaimed_pack_change_files_are_not_a_new_world(self):
         legacy = self.build_legacy_save()
         for importing in (False, True):

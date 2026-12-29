@@ -92,7 +92,7 @@ from theseed.world.state import (LAST_REPLY_CHARS, World, names_absent, people_o
 
 from .engine import REASON_CLOSED, REASON_COMMIT, MemoryPace, Session, TurnResult, _takes
 from .gate import BODY_CHARS, THERE, THERE_CHARS, THERE_MOST
-from .save import (INDEX_FILE, LOCK_WAIT, SAVE_LOCK, SHARED_REF_RE, PackChanged, SaveError, SaveGame, _there, committed_turns,
+from .save import (INDEX_FILE, LOCK_WAIT, SAVE_LOCK, SHARED_REF_RE, PackChanged, SaveError, SaveGame, _has_memory, _there, committed_turns,
                    lock_changes)
 
 WORLD_SAVE_SCHEMA = "the-seed/world-save/v1"
@@ -2176,7 +2176,7 @@ class SharedWorld:
                                      opening=None if data["zones"][current]["turn"] else current,
                                      last_replies=last_replies)
                 _check_player(packed, layer, player, "the imported player")
-                sources = _memory_places(legacy) if _there(legacy, "memory") == "dir" else []
+                sources = _memory_places(legacy) if _has_memory(legacy) else []
                 target = place.hold()                    # only now: a save that is refused leaves nothing there, not even
                 _check_import_place(target, player_id)   # a lock file; and the place judged again, held
                 stale = sorted(set(_memory_places(target.root)) - set(sources))
@@ -3493,7 +3493,7 @@ def _idle_store(memory, save: SharedSave | None, zones: dict, npc_tiers: dict[st
     None when that is the one it plays with, or the save keeps none. It is for what must reach every memory of a player
     (`SharedWorld._stores`), never for a turn. SaveError when it cannot be told, or opened."""
     root = getattr(memory, "root", None)
-    if save is None or isinstance(root, SaveRoot) and root.same_directory(save.root) or _there(save.root, "memory") != "dir":
+    if save is None or isinstance(root, SaveRoot) and root.same_directory(save.root) or not _has_memory(save.root):
         return None
     try:
         store = SqliteStore(save.root, policy=_policy_for(zones, npc_tiers))

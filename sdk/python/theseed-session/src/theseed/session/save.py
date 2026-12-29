@@ -568,6 +568,13 @@ def _there(root: SaveRoot, rel: str) -> str | None:
                         "is read or written") from None
 
 
+def _has_memory(root: SaveRoot) -> bool:
+    kind = _there(root, "memory")
+    if kind not in (None, "dir"):
+        raise SaveError("memory must be a directory, not a link or a file")
+    return kind == "dir"
+
+
 def _digest(data: bytes) -> str:
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
@@ -780,7 +787,7 @@ class SaveGame:
 
     def _check_kept_memory(self) -> None:
         """SaveError when what is still owed to the memory kept with the save cannot be told: nobody could bring it back."""
-        if _there(self.root, "memory") == "dir":
+        if _has_memory(self.root):
             try:
                 SqliteStore(self.root, read_only=True).close()
             except MemoryRuleError as failure:
@@ -858,7 +865,7 @@ class SaveGame:
             except MemoryRuleError as failure:
                 raise SaveError(f"the session's memory cannot be used: {failure}") from None
         if memory is not None and isinstance(getattr(memory, "place", None), SaveRoot) \
-                or _there(self.root, "memory") != "dir":
+                or not _has_memory(self.root):
             return []
         policy = TierPolicy()
         policy.add_zone(session.world.zone)
