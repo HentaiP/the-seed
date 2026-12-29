@@ -838,7 +838,8 @@ print("done")
 
     def test_the_paths_in_data_and_in_models_stay_in_the_package(self):
         def glb(*parts, version=2, more=0):
-            body = b"".join(len(b).to_bytes(4, "little") + kind + b for kind, b in parts)
+            padded = ((kind, b + b" " * (-len(b) % 4)) for kind, b in parts)
+            body = b"".join(len(b).to_bytes(4, "little") + kind + b for kind, b in padded)
             return b"glTF" + version.to_bytes(4, "little") + (12 + len(body) + more).to_bytes(4, "little") + body
 
         listed = self.list.read_text(encoding="utf-8")
@@ -1077,6 +1078,25 @@ print("done")
             code, _, err = self.run_it("shell", "--site", "https://play.example.net", "--scenes", scenes, "--out", self.dir / "no")
             self.assertEqual(code, 2, reviewed)
             self.assertIn("somebody has to have read this one", err)
+
+    def test_scene_addresses_have_plain_hosts_and_no_dot_directories(self):
+        scenes = self.dir / "scenes.json"
+        for site, host, prefix in (("play.example", "scene.example", "../"), ("play.example", "scene.example", "a/./"),
+                                   ("127.0.0.1", "127.1", ""), ("127.0.0.1", "0x7f000001", ""), ("場景.example", "xn--rls044a.example", "")):
+            scenes.write_text(json.dumps({"scenes": {"a": {"url": f"https://{host}/{prefix}{V1}/index.html"}}}), encoding="utf-8")
+            with self.subTest(host=host, prefix=prefix), self.assertRaises(d.Refused):
+                d.shell_files(scenes, f"https://{site}")
+
+    def test_a_font_must_be_under_the_style_sheet_directory(self):
+        self.assets()
+        sheet = self.dir / "f/x.css"
+        sheet.write_text("src:url(../l/ofl.txt)", encoding="utf-8")
+        with self.assertRaises(d.Refused):
+            d.assets([sheet], self.dir / "l", None, {})
+
+    def test_model_parts_end_on_four_byte_boundaries(self):
+        with self.assertRaises(d.Unread):
+            d.model_json(bytes.fromhex("676c5446 02000000 16000000 02000000 4a534f4e 7b7d"))
 
     def assets(self):
         for path, body in {"f/a.woff2": b"font a", "f/b.woff2": b"font b", "l/ofl.txt": b"the license", "c/gate-wide.jpg": b"a gate"}.items():

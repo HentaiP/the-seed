@@ -48,6 +48,7 @@ import argparse
 import hashlib
 import html
 import http.client
+import ipaddress
 import json
 import posixpath
 import os
@@ -113,7 +114,7 @@ DIFFERENT = [
     (re.compile(r"\bdocument\s*\.\s*cookie\b"), "document.cookie is an error in the shell"),
     (re.compile(r"\bnavigator\s*(?:\?\.|\.)\s*locks\b"), "locks hold for this page only in the shell"),
 ]
-VERSION = re.compile(r"/(?:[\w.~-]+/)*?[0-9a-f]{16}/")
+VERSION = re.compile(r"/(?!(?:.*/)?(?:\.|%2[eE]){1,2}(?:/|$))(?:[\w.~-]+/)*?[0-9a-f]{16}/", re.A)
 VERSION_END = re.compile(r"[0-9a-f]{16}/$")
 #: a browser asks each time whether what it has is still so (any of them)
 FRESH = {"no-cache", "no-store", "max-age=0"}
@@ -460,6 +461,8 @@ def model_json(body: bytes) -> str:
         length = int.from_bytes(body[at:at + 4], "little")
         if at + 8 + length > size:
             raise Unread(0, "a .glb with a part that is longer than the file")
+        if length % 4:
+            raise Unread(0, "a .glb part is not a multiple of four bytes")
         if body[at + 4:at + 8] == b"JSON":
             found.append(body[at + 8:at + 8 + length])
         at += 8 + length
@@ -685,6 +688,14 @@ def kinship(a: str, b: str) -> str | None:
     scenes.example.co.uk look alike though they are one site, and a.co.uk and b.co.uk are two. "separateSite" is the
     operator's word that the names are different sites."""
     x, y = (h.lower().removesuffix(".") for h in (a, b))
+    for host in (x, y):
+        if not host.isascii() or "%" in host:
+            raise Refused("write the ASCII host name as the browser gives it")
+        if re.fullmatch(r"[0-9]+|0x[0-9a-f]*", host.split(".")[-1]):
+            try:
+                ipaddress.IPv4Address(host)
+            except ValueError:
+                raise Refused("write an IPv4 address in dotted decimal") from None
     if x == y or x.endswith("." + y) or y.endswith("." + x):
         return "same"
     if any(re.fullmatch(r"[\d.]+", h) or ":" in h or "." not in h for h in (x, y)):
@@ -699,7 +710,10 @@ def assets(css: list[Path], licenses: Path, covers: Path | None, names: dict[str
     sheet = []
     for file in css:
         def moved(m, base=file.parent):
-            body = (base / m.group(1)).read_bytes()
+            font = (base / m.group(1)).resolve()
+            if not font.is_relative_to(base.resolve()) or not font.is_file():
+                raise Refused(f"{file}: a font must be a file under {base}")
+            body = font.read_bytes()
             path = f"fonts/{hashlib.sha256(body).hexdigest()[:16]}.woff2"
             out[path] = body
             return f"url({path})"

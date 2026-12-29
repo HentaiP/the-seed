@@ -150,6 +150,8 @@ python3 clients/shell/tools/deploy_files.py scene --docs 〈場景的靜態站�
 python3 clients/shell/tools/deploy_files.py check 〈….manifest.json〉 https://〈站〉/〈版本〉     # 部署後，以及之後定期
 ```
 
+`assets` 的字型檔要放在樣式表同一目錄或其下（連結也看實際位置）。`shell` 的站名用瀏覽器顯示的 ASCII 形式（國際化網域用 Punycode，IPv4 用四段十進位），場景網址不要含 `.` 或 `..` 目錄。
+
 `scene` 遇到框裡會壞的東西就拒絕，並指出檔案與行：行內程式、`onclick=`、`srcdoc`、`meta refresh`、Worker、別的網站的檔案（標籤的各種網址屬性、樣式裡任何一個網址或字串、程式的 `import`／`fetch`）、`three` 以外的裸 import，`dns-prefetch`、`preconnect`、`RTCPeerConnection`，以及不在允許清單裡的檔案種類、或副檔名不是小寫（`.svg`、`.htm`、`.xml`、`.pdf` 會自己開成一頁，沒有政策）。政策一定寫在每一頁 `<!DOCTYPE html>` 的正後面；最後要寫出去的內容會整份再檢查一次，之後不再改動。
 
 **寫死的路徑不能離開場景自己的 `〈版本〉/`。** 政策的 `'self'` 是整個站，不是這個目錄：同一站的別的東西沒有人審過，也不在 `watch` 看的清單裡。頁面、樣式（`url()`、`@import`…）、程式（`import`、`new URL('…', import.meta.url)`、`fetch`）、`.json` 與模型（`.gltf`、`.glb` 的 `uri`）裡的路徑，都照瀏覽器的讀法算（`\`、`%2e%2e`、換行都算），`/` 開頭或 `../` 多到跑出去就拒絕。`<script src>`、樣式表、`modulepreload`、`import`（`three` 自己的檔案也算）與模型的 `uri` 指到的檔案還必須在清單裡。
@@ -175,7 +177,7 @@ python3 clients/shell/tools/deploy_files.py check 〈….manifest.json〉 https:
 | `fetch`、`new URL` 這類呼叫的第一個引數裡，字串前面是標記樣板的標記（`` raw`/x` ``）、`yield` 或展開的 `...` | 直接寫網址 |
 | `<base>` | 不收，路徑一律從這一頁算起 |
 | 屬性值裡的 `&#13;`、`&#12;` | 空白 |
-| 不是 JSON 的 `.json`、不是第 2 版或長度不符的 `.glb` | 重新匯出 |
+| 不是 JSON 的 `.json`、不是第 2 版、長度不符或區塊未對齊 4 位元組的 `.glb` | 重新匯出 |
 | 程式裡寫得不平常的外站網址（`HTTPS:`、`//…`、跳脫字元） | 直接寫 `https://…`（只能當連結；`import`、`fetch` 一律不收） |
 
 每一頁會用到的模組都寫成 `<link rel="modulepreload">`，瀏覽器一次就能全部開始下載，不必一層一層才發現。用到 IndexedDB、Cache、cookie、`navigator.locks` 時只提醒，不擋。程式 import 了清單沒有的檔案也拒絕；刻意不帶的寫 `- docs/…  # 原因`，那個 `import()` 會改成一定失敗。**只認得寫死的檔名和直接寫出來的呼叫**：`import(變數)`、`img.src = 變數`、拼出來的路徑（含樣板插值裡的任意運算式）看不出指到哪裡，`const f = fetch`、`globalThis["fetch"]` 這樣換個名字的呼叫也認不出來，要靠審的人看；程式的字串裡再包一段 HTML 或 CSS（`innerHTML = '<script src=…>'`、`style.textContent = '@import …'`）也不會拆開來查，一樣要靠人看。`check` 對網址核對時，除了每個檔案的 sha256，還看少了也不會有人發現的標頭：場景檔案的 `Access-Control-Allow-Origin: *`；外殼頁的 `default-src 'none'`、`script-src 'self'`、`style-src 'self'`、`font-src 'self'`、`img-src 'self'`、`connect-src 'self'`、`worker-src 'none'`、`form-action 'none'`、`base-uri 'none'`、`frame-ancestors 'none'`、`frame-src`（`signed-in.html` 沒有 iframe，不強制），以及 `Referrer-Policy: no-referrer`、`X-Content-Type-Options: nosniff`；文字版的 `/` 核對兩份 README 共有的指令（不強制 `font-src` 或 `frame-src`）；本站每一頁與檔案核對 `Cache-Control`，字型更要有 `immutable` 且 `max-age` 夠長。同名的標頭送了兩次、同一份政策裡同一個指令寫了兩次，都會報出來（只讀第一個會漏掉後面那個）。政策裡多出來的指令，除了 `'none'` 和 `upgrade-insecure-requests` 都算不符：`script-src-elem`、`object-src` 這類會蓋過上面那些。玩家實際打開的 `/` 與 `/clients/shell/`，以及兩個 `index.html`，也各取一次，內容要和它們的 `index.html` 相同，並且有 `nosniff` 與上面各自的標頭。
