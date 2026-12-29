@@ -1056,6 +1056,16 @@ class GenerationTests(SecurityCase):
         self.outside.mkdir()
         self.play_overrides = {"erasure_log": str(self.outside / "erasures.jsonl")}
 
+    def test_windows_erasure_log_has_one_name_for_the_log_and_its_sidecars(self):
+        import ntpath
+        with mock.patch.object(play_outside, "os", StandIn(name="nt", path=ntpath)):
+            name = r"C:\erasure\erasure.log"
+            self.assertTrue(play_outside.has_file_name(name))
+            self.assertFalse(play_outside.has_file_name(r"C:\erasure\NUL.log"))
+            for end in (".", " ", ":stream"):
+                with self.subTest(end=end):
+                    self.assertFalse(play_outside.has_file_name(name + end))
+
     def test_the_erasure_log_needs_a_file_name(self):
         PlaySettings(erasure_log=str(self.outside / "erasure.log")).check()
         for log in (self.outside.anchor, *(str(self.outside) + end for end in ("/", "\\", "/.", "/..", "\\.", "\\.."))):

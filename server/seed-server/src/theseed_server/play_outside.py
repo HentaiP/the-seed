@@ -84,7 +84,15 @@ def way_in(place: str, *, judged: bool = True, whole: bool = False) -> tuple[int
 
 def has_file_name(log: str) -> bool:
     """Check the raw path before pathlib drops a trailing separator or dot, accepting either separator."""
-    return os.path.basename(log.replace("\\", "/")) not in ("", ".", "..")
+    name = os.path.basename(log.replace("\\", "/"))
+    if os.name == "nt":                          # the log and log + suffix must agree on the same base name
+        if not name or name.endswith((".", " ")) or ":" in name:
+            return False
+        if hasattr(os.path, "isreserved"):
+            return not os.path.isreserved(name)
+        from pathlib import PureWindowsPath
+        return not PureWindowsPath(name).is_reserved()
+    return name not in ("", ".", "..")
 
 
 def looked_at(log: str, said: str) -> bool:
