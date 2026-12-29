@@ -1245,3 +1245,57 @@ for (const what of ['draft', 'reply']) test('a late support response leaves the 
   if (what === 'draft') assert.equal(p.$('support-input').value, '第二句');
   else assert.match(p.$('support-log').textContent, /客服回覆/);
 });
+
+test('late history does not replace the newer turn with the one active at startup', async () => {
+  const api = playApi({ ids: true });
+  api.signIn('p_a'); api.otherTab('p_a', '前一句');
+  const list = api.rule(/^GET \/turns$/, { hold: true });
+  const p = await open(api);
+  api.commit('t_1', '第一則回應');
+  await p.say('下一句');
+  assert.equal(api.posts().length, 1);
+  list.release(); await settle(80);
+  api.commit('t_2', '第二則回應'); api.streams.find((s) => s.turnId === 't_2').now(); await settle(80);
+  assert.match(p.$('story-log').textContent, /第二則回應/);
+  assert.match(p.$('story-log').textContent, /第一則回應/);
+});
+
+test('a late turn leaves the newer opening and suggestions even when refresh fails', async () => {
+  const api = playApi({ ids: true });
+  const player = api.signIn('p_a');
+  const p = await open(api);
+  await p.say('看看');
+  api.commit('t_1', '山上', { suggestions: ['追問舊區'] });
+  player.version += 1; player.zone = player.opening = 'z-2';
+  p.$('btn-refresh-status').click(); await settle(80);
+  assert.ok(!p.$('opening-card').hidden);
+  api.rule('GET /me', { before: 'network', times: 10 });
+  api.streams.at(-1).now(); await settle(100);
+  assert.ok(!p.$('opening-card').hidden);
+  assert.doesNotMatch(p.$('suggestions-list').textContent, /追問舊區/);
+});
+
+test('the same words are checked again if a void is corrected during backoff', async () => {
+  const api = playApi({ ids: true });
+  api.signIn('p_a');
+  const p = await open(api);
+  await p.say('走');
+  api.void('t_1', 'server_restarted'); api.streams.at(-1).now(); await settle(80);
+  const post = api.rule('POST /turns', { before: [503, 'zone_busy'], hold: true });
+  await p.say('走');
+  assert.equal(post.held.length, 1);
+  api.commit('t_1', '已經走了', { corrected: { code: 'corrected' } });
+  post.release(); await settle(160);
+  assert.equal(api.turnsOf('p_a').length, 1);
+  assert.match(p.$('story-log').textContent, /已經走了/);
+  assert.ok(!p.$('btn-send').disabled);
+});
+
+test('the action input clears when the send composed its characters', async () => {
+  const api = playApi({ ids: true });
+  api.signIn('p_a');
+  const p = await open(api);
+  await p.say('か\u3099');
+  assert.equal(api.posts()[0].body.action, 'が');
+  assert.equal(p.$('action-input').value, '');
+});

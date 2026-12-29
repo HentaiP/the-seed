@@ -63,7 +63,7 @@ const saysItIsNotThere = (err) => err instanceof ApiError && !err.network && err
  * instead of queueing a second one. A different action gets a new id. The pair is forgotten once a turn is
  * accepted, or on idempotency_conflict (the id is taken by different content). `pending.uncertain` is true while the
  * server may have taken it: only an answer to a send with the id settles that, so not what `beforeResend` throws. That
- * is waited for before every repeat of one submit, and what it throws ends it.
+ * is waited for before every repeat. It can return a corrected commit instead of a second send.
  */
 export function createTurnSubmitter({ postTurn, newId, sleep, maxAttempts = 5, onRetry = null,
   pick = (res) => res?.data?.turn, inProgress = { code: 'turn_in_progress', key: 'turn_id' } }) {
@@ -76,7 +76,13 @@ export function createTurnSubmitter({ postTurn, newId, sleep, maxAttempts = 5, o
       const mine = pending;
       const { clientTurnId } = mine;
       let unasked = null;                                       // what the look before a repeat threw: nothing was sent with the id
-      const look = beforeResend && (async () => { try { await beforeResend(); } catch (err) { unasked = err; throw err; } });
+      const corrected = new Error('already committed');
+      const look = beforeResend && (async () => {
+        try {
+          const turn = await beforeResend();
+          if (turn?.status === 'committed') { corrected.turn = turn; throw corrected; }
+        } catch (err) { unasked = err; throw err; }
+      });
       for (let attempt = 1; ; attempt += 1) {
         try {
           if (attempt > 1) await look?.();
@@ -86,6 +92,10 @@ export function createTurnSubmitter({ postTurn, newId, sleep, maxAttempts = 5, o
           pending = null;
           return { kind: 'accepted', turn, reused: res.status === 200, clientTurnId, headers: res.headers ?? null };
         } catch (err) {
+          if (err === corrected) {
+            pending = null;
+            return { kind: 'accepted', turn: corrected.turn, reused: true, clientTurnId, headers: null };
+          }
           if (err instanceof ApiError && err.code === inProgress.code && typeof err.details?.[inProgress.key] === 'string') {
             pending = null;
             return { kind: 'in_progress', turnId: err.details[inProgress.key], clientTurnId };

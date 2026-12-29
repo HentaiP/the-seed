@@ -692,7 +692,8 @@ export function createBridge({
     if (!v.ok) throw new BridgeError('invalid_action', { reason: v.reason });
     const m = c.memory;
     const zone = zoneOf(c.me);                                 // where the player saw themselves when they said it: it goes there or nowhere
-    for (const x of [...m.open.values()].filter((o) => o.voided && o.action === v.action).reverse()) {       // (each may have been said again)
+    const doubtful = [...m.open.values()].filter((o) => o.voided && o.action === v.action).reverse();
+    for (const x of doubtful) {       // (each may have been said again)
       if (await stands(c, x)) return { turnId: x.turnId, reused: true };
     }
     stillMeant(c, zone);
@@ -718,7 +719,13 @@ export function createBridge({
     step(c, e, { type: 'connection', mode: 'idle' });
     let result;
     try {
-      result = await e.sender.submit(v.action, { beforeResend: () => stillThere(c, e) });
+      result = await e.sender.submit(v.action, { beforeResend: async () => {
+        await stillThere(c, e);
+        for (const x of doubtful) {
+          if (x.voided) await stands(c, x, e);
+          if (x.machine?.phase === Phase.COMMITTED) return { id: x.turnId, status: 'committed' };
+        }
+      } });
       if (result.kind === 'accepted') e.turnId = result.turn.id;
       if (e.turnId && !m.told.has(e.turnId)) m.open.set(e.turnId, e);
       stillOurs(c);
@@ -756,7 +763,7 @@ export function createBridge({
    * The words of a turn that was voided for no reason of theirs are sent again: the server may have found meanwhile that
    * it stands. Then it is delivered, and there is no second one.
    */
-  async function stands(c, e) {
+  async function stands(c, e, sending = null) {
     c.moving = true;                                           // nothing else is sent while this is asked
     try {
       const { data } = await within(lookMs, (signal) => call(c, (api) => api.getTurn(e.turnId, { signal })), c.signal);
@@ -769,7 +776,7 @@ export function createBridge({
         return false;                                        // gone, not corrected: allow a new submission
       }
     } finally { c.moving = false; }
-    if (e.voided && c.current) throw new BridgeError('turn_in_progress', { turnId: c.current.turnId });
+    if (e.voided && c.current && c.current !== sending) throw new BridgeError('turn_in_progress', { turnId: c.current.turnId });
     return !e.voided;
   }
 

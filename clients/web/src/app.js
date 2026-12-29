@@ -246,7 +246,7 @@ function startAgain(refused = false) {
   const entry = liveEntry;
   const unsure = phase === Phase.SUBMITTING && (sends.uncertain(action) || !refused);       // what became of the words on their way
   if (phase === Phase.SUBMITTING && !ui.actionInput.value.trim()) { ui.actionInput.value = action; updateActionCount(); }
-  else if ((phase === Phase.SUBMITTING || phase === Phase.FAILED) && entry && ui.actionInput.value.trim() !== action.trim()) {
+  else if ((phase === Phase.SUBMITTING || phase === Phase.FAILED) && entry && validateAction(ui.actionInput.value).action !== action) {
     showFailed(entry, action, error ?? new ApiError({ code: 'view_changed' }), sends.uncertain(action) || unsure);
     openEntries.set(action, entry);
   }
@@ -316,6 +316,7 @@ function takeMe(next, revision) {
   const older = typeof session?.view === 'string' && next.state_version < me?.state_version;
   // Consent writes do not advance state_version. A late read may still bring a newer location, but not an older answer.
   if (older && revision !== null) return true;
+  if (!older && next.location?.zone !== me?.location?.zone) turnSuggestions = [];
   if (revision === null) consentRevision += 1;
   if (older) me = { ...me, consent: next.consent };
   else me = revision === null || revision === consentRevision ? next : { ...next, consent: me?.consent };
@@ -493,7 +494,7 @@ async function enterPlay() {
   for (const e of openEntries.values()) ui.storyLog.append(e.article);
   updateEmptyLog();
   scrollToBottom(true);
-  if (me?.active_turn) attachTurn(me.active_turn, true);
+  if (me?.active_turn && turn.phase === Phase.IDLE) attachTurn(me.active_turn, true);
   else renderTurnControls();
   if (!showTravel()) ui.actionInput.focus();
 }
@@ -722,9 +723,16 @@ async function loadOlder(newestPage = false) {
     for (const tr of items.slice().reverse()) {          // the API is new → old; show old → new
       if (!tr?.id || entries.has(tr.id)) continue;
       settleSend(tr);
-      renderPastTurn(entryFor(tr.id, { before: first }), tr);
+      const entry = entryFor(tr.id, { before: first });
+      renderPastTurn(entry, tr);
+      if (newestPage && turn.phase !== Phase.IDLE && ['queued', 'running'].includes(tr.status)) {
+        // The player sent again before history arrived. Finish the old entry without taking over the new stream.
+        api.getTurn(tr.id).then(({ data }) => {
+          if (entries.get(tr.id) === entry && liveEntry !== entry && data?.turn) renderPastTurn(entry, data.turn);
+        }).catch(handleAuthError);
+      }
     }
-    if (newestPage) { turnSuggestions = currentSuggestions(null, items); renderGuidance(); }
+    if (newestPage && turn.phase === Phase.IDLE) { turnSuggestions = currentSuggestions(null, items); renderGuidance(); }
     scroller.scrollTop = scroller.scrollHeight - fromBottom;  // keep the view where it was
     const page = nextTurnsPage(data, items, oldestSeq);
     oldestSeq = page.before;
@@ -822,14 +830,14 @@ function settleSend(tr) {
   if (sent === null) return;
   openEntries.get(sent)?.article.remove();
   openEntries.delete(sent);
-  if (ui.actionInput.value.trim() === sent) { ui.actionInput.value = ''; updateActionCount(); }
+  if (validateAction(ui.actionInput.value).action === sent) { ui.actionInput.value = ''; updateActionCount(); }
 }
 
 /** Words that were not taken go back to the input. False: something else is written there by now. */
 function giveBack(action) {
-  const now = ui.actionInput.value.trim();
+  const now = validateAction(ui.actionInput.value).action;
   if (now === '') { ui.actionInput.value = action; updateActionCount(); }
-  return now === '' || now === action.trim();
+  return now === '' || now === action;
 }
 
 async function submitAction(text) {
@@ -855,7 +863,7 @@ async function submitAction(text) {
     if (life !== mine.life || isActive(turn.phase)) return;
     if (stood) {
       applyCorrection(stood);
-      if (ui.actionInput.value.trim() === v.action.trim()) { ui.actionInput.value = ''; updateActionCount(); }
+      if (validateAction(ui.actionInput.value).action === v.action) { ui.actionInput.value = ''; updateActionCount(); }
       showNotice(t('turn.corrected'));
       return;
     }
@@ -870,11 +878,15 @@ async function submitAction(text) {
   liveEntry.article.classList.remove('turn-voided');
   if (!sends.uncertain(v.action)) ui.storyLog.append(liveEntry.article);          // the server has no turn of it: it will be the last (of one that it may have, its number says where)
   dispatch({ type: 'submit', action: v.action });
-  if (ui.actionInput.value.trim() === v.action.trim()) { ui.actionInput.value = ''; updateActionCount(); }
+  if (validateAction(ui.actionInput.value).action === v.action) { ui.actionInput.value = ''; updateActionCount(); }
   scrollToBottom(true);
   let result;
   try {
-    result = await sends.submit(v.action, { zone, beforeResend: () => stillIn(zone) });
+    const mine = { life };
+    result = await sends.submit(v.action, { zone, beforeResend: async () => {
+      await stillIn(zone);
+      if (doubtful) return standing(doubtful, mine);
+    } });
   } catch (err) {
     if (handleAuthError(err)) return;
     if (err?.code === 'zone_changed' && err.status === 409) refreshMe();
@@ -895,6 +907,7 @@ async function submitAction(text) {
     return;
   }
   showRateLimit(rateLimitFrom(result.headers));
+  noMoreDoubt(result.turn.id);
   const shown = entries.get(result.turn.id);         // the turn was taken up before it was known to be this send's
   if (shown && shown !== liveEntry) shown.article.remove();
   entries.set(result.turn.id, liveEntry);
@@ -913,7 +926,7 @@ async function standing(ids, mine) {
       if (!(err instanceof ApiError) || err.status !== 404) throw err;
       noMoreDoubt(id);
     }
-    if (lookedInto !== mine) return null;
+    if (life !== mine.life) throw new DOMException('Aborted', 'AbortError');
     if (tr?.status === 'committed') return tr;
   }
   return null;
@@ -989,10 +1002,11 @@ async function followCurrentTurn() {
 
 async function afterTurn() {
   if (turn.phase === Phase.COMMITTED) {
-    turnSuggestions = turn.suggestions;
-    // The zone's first turn is in: the opening is over (the server's /me says null from now on).
-    // A result older than /me (a travel came in between: state_version is smaller) leaves the newer state as it is.
-    if (me) me = { ...withTurnState(me, turn.state), active_turn: null, opening: null };
+    const next = withTurnState(me, turn.state);
+    if (next && (next !== me || !turn.state)) {
+      turnSuggestions = turn.suggestions;
+      me = { ...next, active_turn: null, opening: null };
+    }
     renderMe();
   } else if (turn.phase === Phase.VOIDED && turn.turnId && CORRECTABLE_VOID.has(turn.error?.code)) {
     mayStand(turn.turnId, turn.action, turn.error);

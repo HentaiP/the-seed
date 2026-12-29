@@ -1784,3 +1784,20 @@ test('only a turn that moves the player clears the other zone’s opening', asyn
     assert.deepEqual(w.of('turn-done')[0].suggestions, newer ? [] : ['往前走']);
   }
 });
+
+test('a void corrected during backoff is delivered instead of sending again', async () => {
+  const w = page({ recheckDelays: [] });
+  await w.bridge.connect();
+  await w.bridge.act('走'); await settle();
+  w.api.void('t_1'); w.api.streams.at(-1).now(); await settle();
+  const post = w.api.rule('POST /turns', { before: [503, 'zone_busy'], hold: true });
+  const sending = w.bridge.act('走'); await settle(80);
+  assert.equal(post.held.length, 1);
+  w.api.commit('t_1', REPLY, { corrected: { code: 'corrected' } });
+  post.release();
+  assert.deepEqual(await sending, { turnId: 't_1', reused: true });
+  assert.equal(w.api.turnsOf('p_a').length, 1);
+  assert.equal(w.of('turn-done').length, 1);
+  assert.equal(w.bridge.state.turnActive, false);
+  w.bridge.close();
+});
