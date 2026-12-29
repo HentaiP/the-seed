@@ -9,7 +9,16 @@ export function visible(text) {
 }
 
 let zone = 'UTC';
-export function setZone(name) { zone = name; }
+export function setZone(name) {
+  try {
+    zone = new Intl.DateTimeFormat('zh-Hant-TW', { timeZone: name }).resolvedOptions().timeZone;
+    return true;
+  } catch (failure) {
+    if (!(failure instanceof RangeError)) throw failure;
+    zone = 'UTC';
+    return false;
+  }
+}
 
 const parts = (seconds, options) => new Intl.DateTimeFormat('zh-Hant-TW', { timeZone: zone, hourCycle: 'h23', ...options })
   .format(new Date(seconds * 1000));

@@ -141,6 +141,11 @@ test('characters that hide or turn text around are written out; ordinary text is
   assert.equal(f.visible(5), '5');
 });
 
+test('an unsupported zone falls back to UTC', () => {
+  assert.equal(f.setZone('posix/Asia/Taipei'), false);
+  assert.equal(f.hour(1_800_000_000), '08');
+});
+
 test('times, durations and sizes', () => {
   f.setZone('Asia/Taipei');
   assert.match(f.clock(1_800_000_000), /1\/15.*16:00/);

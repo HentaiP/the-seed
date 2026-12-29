@@ -75,11 +75,11 @@ async function begin() {
   try {
     const me = await session();
     titles = me;
-    setZone(me.timezone);
+    const local = setZone(me.timezone);
     document.title = me.title;
     $('#title').textContent = me.title;
     $('#records-tab').textContent = me.records_title;
-    $('#who').textContent = me.login;
+    $('#who').textContent = local ? me.login : `${me.login}（瀏覽器不支援設定的時區，時間以 UTC 顯示）`;
     await draw();
   } catch (failure) {
     if (!(failure instanceof ApiError)) throw failure;
