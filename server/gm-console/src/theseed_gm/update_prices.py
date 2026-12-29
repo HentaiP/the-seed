@@ -91,9 +91,11 @@ def look_up(ids, get=fetch) -> tuple[dict[str, dict], dict[str, str]]:
     for route in LISTS:
         try:
             data = get(route)
-            for one in data if isinstance(data, list) else []:
-                if isinstance(one, dict) and isinstance(one.get("id"), str) and isinstance(one.get("pricing"), dict):
-                    listed.setdefault(one["id"], one["pricing"])
+            if not isinstance(data, list):
+                raise PriceError(f"{route}: not a list of models")
+            for one in data:
+                if isinstance(one, dict) and isinstance(one.get("id"), str):
+                    listed.setdefault(one["id"], one.get("pricing"))
         except PriceError as failure:
             trouble[route] = str(failure)
     found, missing = {}, {}
@@ -101,6 +103,8 @@ def look_up(ids, get=fetch) -> tuple[dict[str, dict], dict[str, str]]:
         try:
             if ident in listed:
                 pricing = listed[ident]
+                if not isinstance(pricing, dict):
+                    raise PriceError(f"{ident}: not a price")
                 given = {key: pricing.get(name) for key, name in FIELDS.items()}
                 if pricing.get("overrides"):
                     given["overrides"] = pricing["overrides"]

@@ -210,6 +210,18 @@ class UpdateTests(unittest.TestCase):
 
     MAPS = ("t=vendor/text", "e=vendor/embed", "d=vendor/decide")
 
+    def test_malformed_lists_do_not_replace_the_price(self):
+        self.assertEqual(self.run_it(self.MAPS[0])[0], 0)
+        before = self.file.read_bytes()
+        self.answers["models/vendor/text/endpoints"] = self.answers["models/vendor/decide/endpoints"]
+        for bad in ({}, [{"id": "vendor/text", "pricing": None}]):
+            with self.subTest(bad=bad):
+                self.answers["models"] = bad
+                self.assertEqual(self.run_it(day="2026-12-23")[0], 1)
+                self.assertEqual(self.file.read_bytes(), before)
+        self.answers["models"] = []
+        self.assertEqual(self.run_it(day="2026-12-23")[0], 0)
+
     def test_the_price_list_is_given_once(self):
         """`--file` names the console's price list and is the unit's own argument: a second one (a way to point the run
         at another file from the arguments) is refused before anything is read or written."""
