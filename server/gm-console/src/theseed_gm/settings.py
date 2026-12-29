@@ -10,12 +10,12 @@ from __future__ import annotations
 import ipaddress
 import json
 import re
-import urllib.parse
 import zoneinfo
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from theseed.core.text import json_nesting_exceeds, safe_line
+from theseed_server.settings import http_url
 
 MAX_CONFIG_BYTES = 64 * 1024
 MAX_TITLE = 40
@@ -100,11 +100,10 @@ def _strings(where: str, value) -> list[str]:
 
 def _health_url(value) -> str:
     """Only this host is ever asked, and never by a name something else could answer for."""
-    parts = urllib.parse.urlsplit(value) if isinstance(value, str) else None
+    parts = http_url(value)
     try:
         good = parts is not None and parts.scheme == "http" and ipaddress.ip_address(parts.hostname or "").is_loopback \
-            and parts.path == "/health" and not (parts.query or parts.fragment or parts.username) \
-            and 1 <= (parts.port or 80) <= 65535
+            and parts.path == "/health" and "?" not in value and "#" not in value
     except ValueError:
         good = False
     if not good:

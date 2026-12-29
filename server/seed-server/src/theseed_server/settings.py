@@ -20,6 +20,7 @@ import json
 import math
 import re
 import unicodedata
+import urllib.parse
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
@@ -290,8 +291,9 @@ class PlaySettings:
                 if not isinstance(value, str) or not value.isascii() or not value.isdigit():
                     raise ValueError(f"play.auth.{name} is required when play is enabled (a Discord id: digits)")
             uri = auth.redirect_uri
-            if not isinstance(uri, str) or not (uri.startswith("https://") or _loopback_http(uri)) \
-                    or any(c in uri for c in "#\x00 \t\r\n") or not _has_host(uri):
+            parts = http_url(uri)
+            if parts is None or "#" in uri or not (uri.startswith("https://") or
+                    parts.scheme == "http" and parts.hostname in ("127.0.0.1", "localhost", "::1")):
                 raise ValueError("play.auth.redirect_uri is required when play is enabled: an https:// URL (http:// "
                                  "only on the loopback), without a fragment")
             path = auth.post_login_path
@@ -329,33 +331,18 @@ def return_path_ok(path) -> bool:
     return len(names) == len(pairs) == len(set(names)) and not RETURN_NAMES_TAKEN & set(names)
 
 
-def _has_host(uri: str) -> bool:
-    import urllib.parse
+def http_url(uri: str) -> urllib.parse.SplitResult | None:
+    """An HTTP(S) URL with a host, no credentials and, if given, a usable port. Check before urlsplit strips controls."""
+    if not isinstance(uri, str) or "\\" in uri or any(c.isspace() or ord(c) < 32 or 127 <= ord(c) <= 159 for c in uri):
+        return None
     try:
         parts = urllib.parse.urlsplit(uri)
-        parts.port                                  # a port that is not a number is refused here
-        return bool(parts.hostname)
+        if parts.scheme not in ("http", "https") or not parts.hostname or "@" in parts.netloc \
+                or parts.netloc.endswith(":") or parts.port == 0:
+            return None
+        return parts
     except ValueError:
-        return False
-
-
-def _loopback_http(uri: str) -> bool:
-    """Whether `uri` is http:// on the loopback alone: its host is 127.0.0.1, localhost or [::1] (any case, a port or a
-    path after it), and nobody stands before the host (`http://localhost:pass@evil.example` is evil.example: `urlsplit`
-    says whose it is, not the start of the string). A trailing dot, a backslash, another address of the range and a
-    host merely starting with the loopback name are no."""
-    import urllib.parse
-    if "\\" in uri:
-        return False
-    try:
-        parts = urllib.parse.urlsplit(uri)
-        hostname = parts.hostname
-    except ValueError:
-        return False
-    if parts.scheme != "http" or not hostname or parts.username is not None or parts.password is not None \
-            or "@" in parts.netloc:
-        return False
-    return hostname.lower() in ("127.0.0.1", "localhost", "::1")
+        return None
 
 
 #: What `play` may hold, and the type of each value (a number of seconds may be an integer or a fraction).
@@ -475,7 +462,8 @@ class Settings:
         if self.max_connections < self.max_concurrency:
             raise ValueError("max_connections must be at least max_concurrency")
         for origin in self.allowed_origins:
-            if not isinstance(origin, str) or not origin.startswith(("http://", "https://")) or origin.endswith("/"):
+            parts = http_url(origin)
+            if parts is None or origin != f"{parts.scheme}://{parts.netloc}":
                 raise ValueError("an allowed origin is scheme://host[:port], with no path")
         if not isinstance(self.play, PlaySettings):
             raise ValueError("play must be the play settings")

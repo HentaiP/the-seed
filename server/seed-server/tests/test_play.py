@@ -2042,6 +2042,18 @@ class SettingsAndSecretTests(unittest.TestCase):
                     replace(good, **change).check()
                 self.assertIn(why, str(caught.exception))
 
+    def test_redirects_and_origins_need_a_plain_authority(self):
+        for authority in ("@site", ":pw@site", "site:0", "site:65536", "site\\name", "si\u0001te", "site:"):
+            with self.subTest(authority), self.assertRaises(ValueError):
+                PlaySettings(enabled=True, auth=PlayAuth("1", "2", f"https://{authority}/cb", "/")).check()
+            with self.subTest(origin=authority), self.assertRaises(ValueError):
+                Settings(root=Path("."), data=Path("data"), allowed_origins=(f"https://{authority}",)).check()
+        for extra in ("/cb", "?q", "#", "?"):
+            with self.subTest(extra), self.assertRaises(ValueError):
+                Settings(root=Path("."), data=Path("data"), allowed_origins=("https://site" + extra,)).check()
+        Settings(root=Path("."), data=Path("data"), allowed_origins=("https://[::1]:443", "http://localhost")).check()
+        PlaySettings(enabled=True, auth=PlayAuth("1", "2", "https://site:443/cb?from=web", "/")).check()
+
     def test_a_loopback_http_redirect_uri_is_on_the_loopback_alone(self):
         """http:// is allowed for a redirect_uri on the loopback alone: 127.0.0.1, localhost or [::1], whatever the
         case, with a port and a path. Who is before the host is not it: http://localhost:pass@evil.example is

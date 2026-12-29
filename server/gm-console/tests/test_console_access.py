@@ -695,6 +695,12 @@ class ConfigTests(unittest.TestCase):
         out.update(changed)
         return {k: v for k, v in out.items() if v is not ...}
 
+    def test_health_url_has_no_credentials_or_zero_port(self):
+        for host in (":pw@127.0.0.1", "@127.0.0.1", "127.0.0.1:0", "127.\t0.0.1", "[::1", "127.0.0.1:"):
+            with self.subTest(host), self.assertRaises(gm_settings.ConfigError):
+                gm_settings.from_dict(self.good(server={"health_url": f"http://{host}/health"}))
+        gm_settings.from_dict(self.good(server={"health_url": "http://[::1]:8080/health"}))
+
     def test_nobody_let_in_is_no_start(self):
         for key in ("allowed_logins", "allowed_hosts"):
             for value in ([], [""], ["  "], "gm@example.com", None, ...):
