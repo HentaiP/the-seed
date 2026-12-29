@@ -172,18 +172,19 @@ export function playApi({ zones = { 'z-1': '廣場', 'z-2': '小徑' }, ids = fa
       return [202, { message }];
     }
     if (path === '/announcements') return [200, { items: api.announcements, next: 'c_1' }];
+    if (path === '/me/consent') {
+      if (!p.character && body.collect) return fail(404, 'no_character');
+      if (!p.consent) return fail(404, 'not_found');
+      if ('version' in body && !api.accepts) return fail(400, 'bad_request');
+      if ('version' in body && body.version !== p.consent.current_version) return fail(409, 'consent_changed');
+      p.consent = { ...p.consent, state: body.collect ? 'granted' : 'declined', version: p.consent.current_version };
+      return [200, p.character ? { me: meOf(p) } : { me: null, consent: p.consent }];
+    }
     if (!p.character) return fail(method === 'GET' ? 404 : 409, 'no_character');
     if (path === '/me') return [200, { me: meOf(p) }];
     if (path === '/npcs' && ids) {
       const names = [...new Set([...p.met[p.zone] ?? [], ...api.known[p.zone] ?? []])].sort();
       return [200, { zone: p.zone, npcs: names.map((name) => ({ name })) }];
-    }
-    if (path === '/me/consent') {
-      if (!p.consent) return fail(404, 'not_found');
-      if ('version' in body && !api.accepts) return fail(400, 'bad_request');
-      if ('version' in body && body.version !== p.consent.current_version) return fail(409, 'consent_changed');
-      p.consent = { ...p.consent, state: body.collect ? 'granted' : 'declined', version: p.consent.current_version };
-      return [200, { me: meOf(p) }];
     }
     if (path === '/travel') {
       if (activeOf(p)) return fail(409, 'turn_in_progress', { details: { turn_id: activeOf(p).id } });

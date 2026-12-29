@@ -71,6 +71,7 @@ export function createConsent({ $, bridge, opened, closed, toast, signal }) {
       if (dialog.open) dialog.close();
       toast(t(!asked ? 'consent.gone' : collect ? 'consent.saved.granted' : 'consent.saved.declined'));
     } catch (err) {
+      if (!signal.aborted && !dialog.open && bridge.state.consent) toast(t('consent.saveFailed') + describeError(err));
       if (question !== mine) return;
       $('consent-error').textContent = describeError(err);
       $('consent-error').hidden = false;

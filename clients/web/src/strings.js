@@ -259,6 +259,8 @@ export const STRINGS = {
   // Consent to data collection (RFC-0004 §2.18): the question and the notice are the server's words
   'consent.heading': '資料使用',
   'consent.leadRequired': '開始遊玩前，請先回答下面的問題。同意或不同意都可以照常遊玩，之後也能隨時在上方的「資料使用」改變選擇。',
+  'consent.withdraw': '即使還沒有角色，也可以撤回這個帳號先前的同意。要停止蒐集遊戲資料，請選「不同意」。',
+  'consent.saveFailed': '資料使用選擇未確認儲存，請重新查看。',
   'consent.leadReview': '這裡可以再看一次說明，並改變你的選擇。',
   'consent.noticeLabel': '隱私說明',
   'consent.noNotice': '（伺服器沒有提供隱私說明。）',
@@ -277,7 +279,7 @@ export const STRINGS = {
   'consent.waiting': '請先回答遊戲資料的使用問題。',
   'consent.gone': '目前不蒐集遊戲資料。',
   'support.heading': '客服',
-  'support.lead': '遊戲操作、帳號或遇到問題都可以問。客服只看得到你自己的資料與公開的世界資訊。對話保留 30 天。',
+  'support.lead': '遊戲操作、帳號或遇到問題都可以問。客服只看得到你自己的資料與公開的世界資訊。',
   'support.askMe': '不知道要做什麼時，可以問我。',
   'support.inputLabel': '要對客服說的話',
   'support.placeholder': '輸入訊息。Enter 送出，Shift＋Enter 換行。',

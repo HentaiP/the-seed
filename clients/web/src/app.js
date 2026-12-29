@@ -1422,10 +1422,11 @@ async function followSupport(messageId, view) {
 
 // ───────────────────────────────── consent to data collection (RFC-0004 §2.18)
 
-/** The header entry 資料使用: shown in the play view while the server asks (`/me.consent`). */
+/** Before a character exists there is no /me, but the player can still withdraw. */
 function renderConsentEntry(view = null) {
   const playing = view ? view === 'play' : !ui.viewPlay.hidden;
-  ui.btnConsent.hidden = !playing || !readConsent(me?.consent);
+  const creating = view ? view === 'create' : !ui.view_create.hidden;
+  ui.btnConsent.hidden = !(creating && session?.accepts.includes('consent_version')) && !(playing && readConsent(me?.consent));
 }
 
 /**
@@ -1452,24 +1453,27 @@ async function enterPlayAfterConsent() {
  */
 function openConsent(required) {
   const consent = readConsent(me?.consent);
-  if (!consent) return false;
-  const another = ui.consentDialog.open && consentShown !== consent.currentVersion;
+  const withdraw = !ui.view_create.hidden && !consent;
+  if (!consent && !withdraw) return false;
+  const version = consent?.currentVersion ?? null;
+  const another = ui.consentDialog.open && consentShown !== version;
   consentRequired = required;
-  consentShown = consent.currentVersion;
-  ui.consentLead.textContent = t(required ? 'consent.leadRequired' : 'consent.leadReview');
-  ui.consentQuestion.textContent = consent.question;
-  const paragraphs = noticeParagraphs(consent.notice);
+  consentShown = version;
+  ui.consentLead.textContent = withdraw ? '' : t(required ? 'consent.leadRequired' : 'consent.leadReview');
+  ui.consentQuestion.textContent = withdraw ? t('consent.withdraw') : consent.question;
+  const paragraphs = noticeParagraphs(consent?.notice);
   setChildren(ui.consentNotice, paragraphs.length
     ? paragraphs.map((text) => h('p', { text }))
     : h('p', { class: 'hint', text: t('consent.noNotice') }));
   ui.consentNotice.scrollTop = 0;
-  ui.consentCurrent.textContent = t(consentStateKey(consent));
+  ui.consentCurrent.textContent = withdraw ? '' : t(consentStateKey(consent));
   ui.consentError.hidden = true;
   ui.btnConsentClose.hidden = required;
   ui.btnConsentLogout.hidden = !required;
   setConsentBusy(false);
   // Another notice in the place of the last: a press that was meant for that one, or began on it, answers nothing
-  if (consentChoices !== consent.currentVersion) newConsentChoices();
+  if (consentChoices !== version) newConsentChoices();
+  ui.btnConsentAgree.hidden = withdraw;
   if (another) { setConsentBusy(true); ui.consentCurrent.textContent = t(consentStateKey(consent)); const shown = consentShown; setTimeout(() => { if (consentShown === shown) setConsentBusy(false); }, SETTLE_MS); }
   if (!ui.consentDialog.open) ui.consentDialog.showModal();
   ui.consentNotice.focus();
@@ -1509,7 +1513,7 @@ function endConsent(answered) {
 }
 
 async function answerConsent(collect) {
-  if (consentBusy || !ui.consentDialog.open) return;
+  if (consentBusy || !ui.consentDialog.open || (collect && ui.btnConsentAgree.hidden)) return;
   ui.consentError.hidden = true;
   consentSaving = true;
   const mine = life;
@@ -1517,7 +1521,12 @@ async function answerConsent(collect) {
   const answered = consentShown;
   try {
     const { data } = await api.setConsent(collect, consentShown);
-    if (data?.me === null) { startOver(); return; }
+    if (data?.me === null) {
+      if (ui.view_create.hidden || collect) { startOver(); return; }
+      endConsent(true);
+      showNotice(t('consent.saved.declined'));
+      return;
+    }
     const next = data?.me ?? data;
     if (next && typeof next === 'object' && !takeMe(next, null)) return;
     endConsent(true);
@@ -1546,6 +1555,7 @@ async function answerConsent(collect) {
         if (!openConsent(must)) { endConsent(true); return; }
       } catch (failure) { if (handleAuthError(failure)) return; }
     }
+    if (!ui.consentDialog.open) { showNotice(t('consent.saveFailed') + errorText(err), 'error'); return; }
     const consent = readConsent(me?.consent);
     ui.consentCurrent.textContent = consent ? t(consentStateKey(consent)) : '';
     ui.consentError.textContent = errorText(err);

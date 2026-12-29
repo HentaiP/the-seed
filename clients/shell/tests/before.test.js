@@ -416,3 +416,13 @@ test('answers from two openings of the notice reach the server in order', async 
   assert.equal(p.api.count('PUT /me/consent'), 2);
   assert.equal(p.api.player('p_a').consent.state, 'declined');
 });
+
+test('a failed consent write after the dialog closes is still reported', async () => {
+  const p = await OPEN.資料使用();
+  const late = p.api.rule('PUT /me/consent', { hold: true, before: [503, 'server_busy'] });
+  p.told.length = 0;
+  p.$('btn-consent-decline').click(); await pass();
+  p.$('btn-consent-close').click(); await pass();
+  late.release(); await pass(100);
+  assert.ok(p.told.length);
+});

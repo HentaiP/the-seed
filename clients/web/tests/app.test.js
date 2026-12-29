@@ -1299,3 +1299,39 @@ test('the action input clears when the send composed its characters', async () =
   assert.equal(api.posts()[0].body.action, 'が');
   assert.equal(p.$('action-input').value, '');
 });
+
+test('support does not promise a fixed retention period', async () => {
+  const api = playApi({ ids: true }); api.signIn('p_a');
+  const p = await open(api);
+  p.$('btn-support').click(); await settle();
+  assert.doesNotMatch(p.$('support-dialog').textContent, /保留\s*\d+\s*天/);
+});
+
+test('failure to withdraw after closing the dialog is visible on the page', async () => {
+  const api = playApi({ ids: true });
+  const player = api.signIn('p_a');
+  player.consent = { state: 'granted', version: 1, current_version: 1, question: '可以嗎？', notice: '說明' };
+  const p = await open(api);
+  const late = api.rule('PUT /me/consent', { hold: true, before: [503, 'server_busy'] });
+  p.$('btn-consent').click(); p.$('btn-consent-decline').click(); await settle();
+  p.$('btn-consent-close').click(); late.release(); await settle(80);
+  assert.equal(player.consent.state, 'granted');
+  assert.ok(p.$('notice').visible && p.$('notice').textContent);
+});
+
+test('withdrawal from character creation needs no new character or invented notice version', async () => {
+  const api = playApi({ ids: true });
+  const player = api.signIn('p_a');
+  player.consent = { state: 'granted', version: 1, current_version: 1, question: '可以嗎？', notice: '說明' };
+  api.reset('p_a', { again: false });
+  const p = await open(api);
+  assert.ok(p.$('view-create').visible);
+  assert.ok(p.$('btn-consent').visible);
+  p.$('btn-consent').click();
+  assert.ok(p.$('consent-dialog').open && !p.$('btn-consent-agree').visible);
+  p.$('btn-consent-decline').click(); await settle(80);
+  assert.deepEqual(api.requests.find((r) => r.line === 'PUT /me/consent').body, { collect: false });
+  assert.equal(player.consent.state, 'declined');
+  assert.ok(!p.over() && p.$('view-create').visible && !p.$('consent-dialog').open);
+  assert.match(p.$('notice').textContent, words('consent.saved.declined'));
+});
