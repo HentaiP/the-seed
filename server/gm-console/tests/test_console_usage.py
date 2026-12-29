@@ -893,6 +893,10 @@ class PageTests(ConsoleCase):
         with self.assertRaises(PriceError):
             PriceList({"prices": [entry(since=bad)]})
 
+    def test_a_number_beyond_float_range_is_no_timestamp(self):
+        from theseed_gm.store import number
+        self.assertIsNone(number(10 ** 400))
+
     def test_an_impossible_day_cannot_be_today(self):
         self.clock[0] = utc("2026-02-28 18:00")
         self.line("2026-02-28 11:00", self.group())
