@@ -1174,3 +1174,15 @@ test('an unsaved logout clears drafts and warns on the login page, unlike an ord
     assert.match(next.$('login-error').textContent, /已登出.*重試/);
   }
 });
+
+test('a 200 without a session does not start a page or prove a read', async () => {
+  for (const initial of [true, false]) {
+    const api = playApi();
+    api.signIn('p_a');
+    if (!initial) api.rule('GET /session', {});
+    api.rule('GET /session', { before: [200, 'missing'] });
+    const p = await open(api);
+    assert.equal(api.count('GET /me'), initial ? 0 : 1);
+    assert.match(p.text(), words('error.network'));
+  }
+});

@@ -260,6 +260,13 @@ function leaveFor(next) {
   if (isSamePlayer(owner, next)) startAgain(); else startOver();
 }
 
+async function getSession() {
+  const { data } = await api.getSession();
+  const next = readSession(data);
+  if (!next) throw new ApiError({ network: true });
+  return next;
+}
+
 function takeSession(next) {
   session = owner = next;
   api.setCsrf(next.csrf);
@@ -273,8 +280,7 @@ function takeSession(next) {
 const checkSession = createSessionCheck({
   read: async () => {
     try {
-      const { data } = await api.getSession();
-      return readSession(data) ?? {};
+      return await getSession();
     } catch (err) {
       handleAuthError(err);
       throw err;
@@ -314,8 +320,7 @@ async function start() {
   const loginError = takeLoginError();
   if (loginError === undefined) return;                       // this window goes on elsewhere
   try {
-    const { data } = await api.getSession();
-    const next = readSession(data) ?? {};
+    const next = await getSession();
     if (!isSamePlayer(owner, next)) { startOver(); return; }     // the words in the inputs are someone else's
     takeSession(next);
     applySupportAvailability();
@@ -419,8 +424,7 @@ async function onCreateSubmit(event) {
     const { data: made } = await api.createCharacter(name.name, appearance.value);
     if (typeof made?.view === 'string') takeSession({ ...session, view: made.view });
     else {
-      const { data } = await api.getSession();
-      const next = readSession(data) ?? {};
+      const next = await getSession();
       if (!isSamePlayer(owner, next)) { startOver(); return; }
       takeSession(next);
     }
