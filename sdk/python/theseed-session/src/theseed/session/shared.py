@@ -76,7 +76,7 @@ from typing import NamedTuple
 
 from theseed.core.errors import BudgetSpent
 from theseed.core.ids import NAME_RE
-from theseed.core.text import fold_name, has_unpaired_surrogate, has_visible_text, json_nesting_exceeds, legacy_name_key, safe_line
+from theseed.core.text import decoded_strings, fold_name, has_unpaired_surrogate, has_visible_text, json_nesting_exceeds, legacy_name_key, safe_line
 from theseed.fs import Lease, LeaseEnded, LeaseHeld
 from theseed.fs.saves import TEMP_PREFIX, SaveRoot
 from theseed.memory import AUDIENCE_RE, LeasedMemory, ReturnNotKept, SqliteStore, TierPolicy, audience_visible, belongs, is_anothers
@@ -564,9 +564,12 @@ def _json_of(data: bytes, where: str):
         text = data.decode("utf-8")
         if json_nesting_exceeds(text):
             raise ValueError("nesting is too deep")
-        return json.loads(text, object_pairs_hook=_unique, parse_constant=_not_json)
+        value = json.loads(text, object_pairs_hook=_unique, parse_constant=_not_json)
     except (UnicodeDecodeError, ValueError, RecursionError):
         raise SaveError(f"{where} is not JSON") from None
+    if r"\u" in text and any(map(has_unpaired_surrogate, decoded_strings(value))):
+        raise SaveError(f"{where} is not valid Unicode text")
+    return value
 
 
 def _sha256(data: bytes) -> str:
@@ -687,7 +690,7 @@ def _check_player_name(name, *, key=fold_name) -> str:
     """`name` when it may be a display name: 1 to 64 characters of visible text on one line, no space around it and
     single spaces inside it (an event's text keeps one space wherever a name had more), and at least MIN_NAME_CHARS
     characters once folded (`fold_name`). What else a name may be is the host's policy."""
-    if (not isinstance(name, str) or not 1 <= len(name) <= 64 or not has_visible_text(name)
+    if (not isinstance(name, str) or not 1 <= len(name) <= 64 or has_unpaired_surrogate(name) or not has_visible_text(name)
             or not LINE_BREAKS.isdisjoint(name) or name != " ".join(name.split())
             or len(key(name)) < MIN_NAME_CHARS):
         raise SharedWorldError(f"a player name is up to 64 characters of visible text on one line, single spaces "

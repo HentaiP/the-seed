@@ -246,6 +246,25 @@ class ScopeTests(SharedCase):
         self.assertEqual(kept, {"z": {"keep"}})
         self.assertEqual(gone, sorted("z/" + f for f in flags))
 
+    def test_unencodable_player_data_is_not_loaded(self):
+        w = self.make_world(memory=False)
+        self.assertTrue(w.act("alice", "點燈。", script(*LIT)).committed)
+        w.close()
+        player = self.ledger("players/alice.json")
+        path = self.save_dir / "players/alice.json"
+        talk = player["zones"]["zone-a"]
+        for obj, key in ((player, "name"), (talk, "planner_recent"), (talk["history"][0], "content")):
+            with self.subTest(key):
+                old = obj[key]
+                obj[key] = "A\ud800B"
+                path.write_text(json.dumps(player), "utf-8")
+                obj[key] = old
+                with self.assertRaises(SaveError):
+                    SharedWorld.open(self.zones, self.save_dir, memory=False).close()
+        path.write_text(json.dumps(player), "utf-8")
+        SharedWorld.open(self.zones, self.save_dir, memory=False).close()
+
+
     def test_direct_access_is_checked_against_the_visited_set(self):
         class Visits(list):
             probes = 0
