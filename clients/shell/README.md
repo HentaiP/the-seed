@@ -267,7 +267,7 @@ python3 clients/shell/tools/deploy_files.py watch 〈場景的 manifest.json〉 
 python3 clients/shell/tools/deploy_files.py watch 〈舊版的 manifest.json〉 --scenes 〈站上的 scenes.json〉 --state 〈另一個記錄檔〉 --beside https://〈場景站〉/〈舊版本〉/
 ```
 
-每次核對會執行的檔案，一天一次核對全部（`--all`：現在就全部）。
+每次核對會執行的檔案，一天一次核對全部（`--all`：現在就全部）。同一版本放在不同站或不同路徑時，每個版本目錄各查一次，分別在 `--state` 的檔名後加上該目錄網址的雜湊記次數；只關閉指向出問題目錄的場景。
 
 | 結束代碼 | 意思 |
 | ---: | :--- |
