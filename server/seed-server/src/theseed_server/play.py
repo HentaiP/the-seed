@@ -1637,6 +1637,9 @@ class PlayService:
                 held = False
             code = "unchecked" if held else "set_aside"
             try:
+                if rel in self.copy_owners:
+                    data = self.files.read_there(rel, limit=PLAYER_FILE_BYTES)
+                    self.files.write(rel, {**data, "player_id": self.copy_owners[rel]})
                 patiently(lambda rel=rel: self.files.set_aside(rel, self.now()))
             except OSError as failure:
                 raise StoreError(f"a player's {kind} record is damaged and could not be moved to <data>/{PLAY_DIR}/"
@@ -1842,6 +1845,15 @@ class PlayService:
             if pid in places and f"support/{pid}.json" not in noted:
                 self.unreadable.append((f"support/{pid}.json", places[pid]))
                 read[pid] = {"seq": 0, "messages": []}
+        # A legacy copy may outlive the message identifying its owner.
+        self.copy_owners = {}
+        if self.conflicts:
+            owners = {mid: pid for pid, box in read.items() for mid in _message_ids(box)}
+            for pid in self.conflicts:
+                data = held.get(pid, {})
+                known = {owners[mid] for mid in _message_ids(data) if mid in owners}
+                if data.get("player_id") is None and len(known) == 1:
+                    self.copy_owners[f"support/{pid}.json"] = known.pop()
         return read
 
     def _conflicts_begun(self) -> set[str]:

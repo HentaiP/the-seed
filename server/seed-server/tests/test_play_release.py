@@ -562,6 +562,20 @@ class WhoseRecordTests(ReleaseCase):
             deleting.join(20)
         self.assertEqual(done[0]["messages"], 1)
 
+    def test_delete_after_the_original_message_expired_also_takes_a_legacy_copy(self):
+        a, b, place = self.with_a_conversation()
+        old = self.play_file(f"support/{a.player_id}.json")
+        del old["player_id"]
+        self.write_play_file(f"support/{b.player_id}.json", old)
+        self.clock[0] += 86400
+        self.start()
+        self.clock[0] += self.service.cfg.support_retention_days * 86400 - 1
+        self.service.sweep_retention()
+        self.assertFalse(self.service.messages[a.player_id]["messages"])
+        self.restart()
+        self.service.delete_actions(a.player_id)
+        self.assertFalse(any("鑰匙" in f.read_text("utf-8") for f in (self.data / "play" / "quarantine").iterdir()))
+
     def test_a_deletion_takes_the_players_words_set_aside_under_anothers_name(self):
         """Whether the copy says whose it is, or holds messages of theirs; what is another's own stays."""
         a, b, place = self.with_a_conversation()
