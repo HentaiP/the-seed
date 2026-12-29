@@ -193,14 +193,16 @@ def _shown(tokens: list[Token], notes: list[str]) -> tuple[list[bool], list[tupl
         inside.append(elements.outermost())
         whole = token.type == "html_block"
         for html, text in [(True, token.content)] if whole else token.meta["marks"] if token.type == "inline" else ():
-            while text:
-                at = text.find("<!--" if since is None else "-->")
+            start = 0
+            while start < len(text):
+                at = text.find("<!--" if since is None else "-->", start)
                 if html and not (dead and since is not None):
-                    elements.read(text if at < 0 else text[:at], token.map[0] + 1 if token.map else 1, token.level, n, whole)
+                    elements.read(text[start:] if at < 0 else text[start:at], token.map[0] + 1 if token.map else 1, token.level, n, whole)
                 if at < 0:
                     break
                 dead = html
-                text, since = text[at + (_BEGUN if since is None else 3):], token.map[0] + 1 if since is None and token.map else None if since is not None else 1
+                start = at + (_BEGUN if since is None else 3)
+                since = None if since is not None else token.map[0] + 1 if token.map else 1
     if since is not None:
         notes.append(f"the comment that begins at line {since} is closed by nothing: what stands after it is told to nobody")
     return out, inside
@@ -250,7 +252,8 @@ def _written(node: Token) -> str:
     return "\n" if node.type in ("softbreak", "hardbreak") else node.markup + node.content + (node.markup if node.type == "code_inline" else "")
 
 
-def _opening(tokens: list[Token], shown: list[bool], lines: list[str], notes: list[str]) -> tuple[str, str, str]:
+def _opening(tokens: list[Token], shown: list[bool], elements: list[tuple[str, int] | None],
+             lines: list[str], notes: list[str]) -> tuple[str, str, str]:
     """(the opening of a zone, the same without its marks, why it has none though it seems to). The first quotation before the first `##`, when it is
     nothing but paragraphs of text; one with a link in it (a demo banner) is passed over whole. When it is something else there
     is no opening, not the next quotation, which may be a note: an author can keep things from the players in more ways than
@@ -264,6 +267,7 @@ def _opening(tokens: list[Token], shown: list[bool], lines: list[str], notes: li
             tagged = tagged or token.type in ("html_block", "inline") and shown[i] and _tags(token)
             i += 1
             continue
+        tagged = tagged or elements[i] is not None
         close = _end_of(tokens, i)
         inside = tokens[i + 1:close]
         raw = "\n".join(lines[token.map[0]:token.map[1]])
@@ -330,7 +334,12 @@ def _squeezed(text: str) -> str:
 
 
 def _name(label: str) -> str:
-    label = re.sub(r"(?<=[^\x00-\x7f])\s*\n\s*|\s*\n\s*(?=[^\x00-\x7f])", "", label).replace("\n", " ")       # (a line broken in Chinese has no space there)
+    def space(match) -> str:
+        run = match[0]
+        if "\n" in run and not (label[match.start() - 1:match.start()] + label[match.end():match.end() + 1]).isascii():
+            return ""          # a line broken in Chinese has no space there
+        return run.replace("\n", " ")
+    label = re.sub(r"\s+", space, label)
     return re.split(r"[（(／/]", label.split("：")[-1].strip())[0].strip(" ）)")
 
 
@@ -392,6 +401,9 @@ def _places(tokens: list[Token], shown: list[bool], inside: list[tuple[str, int]
                 _said_of(ended, reading)
                 ended = (token.map[0] + 1, []) if underlined and shown[i] else None
                 in_map = token.markup == "##" and shown[i] and bool(MAP_SECTION_RE.search(title))
+                if in_map and _HIDDEN_RE.search(_squeezed(title)):
+                    reading.notes.append(f"line {token.map[0] + 1}: a map marked hidden is not told")
+                    in_map = False
         if token.type in ("bullet_list_open", "ordered_list_open"):
             lists.append(token.type == "bullet_list_open")
         elif token.type in ("bullet_list_close", "ordered_list_close"):
@@ -514,7 +526,7 @@ def _reading(body: str) -> _Reading:
     lines = [re.sub(r"^[^\S\n]+", lambda m: " " * len(m[0].expandtabs(4)), line) for line in body.split("\n")]
     tokens = _MARKDOWN.parse("\n".join(lines))
     shown, inside = _shown(tokens, reading.notes)
-    reading.opening, reading.read, reading.why = _opening(tokens, shown, lines, reading.notes)
+    reading.opening, reading.read, reading.why = _opening(tokens, shown, inside, lines, reading.notes)
     _places(tokens, shown, inside, lines, reading)
     reading.notes += _swallowed(tokens, lines)
     return reading

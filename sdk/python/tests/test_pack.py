@@ -33,6 +33,31 @@ ZONE = "zones/zone-001"
 
 
 class PackTreeCase(unittest.TestCase):
+    def test_the_opening_and_map_must_be_public(self):
+        from theseed.pack.places import extract_places, notes_on_places, opening
+        for tag in ("textarea", "details"):
+            with self.subTest(tag):
+                self.assertFalse(opening(f"> <{tag}> https://example.org/\n\n> 白狼\n\n</{tag}>")[0])
+        for word in ("隱藏", "隐\u200b藏"):
+            body = f"## 地圖（{word}）\n- **白狼**：河\n\n## Map\n- **碼頭**：海\n"
+            with self.subTest(word):
+                self.assertEqual(list(extract_places(body)), ["碼頭"])
+                self.assertTrue(notes_on_places(body))
+
+    def test_place_name_line_breaks(self):
+        from theseed.pack.places import _name
+        for left, right in (("海", "港"), ("a", "港"), ("a", "b")):
+            space = "\t" * 10000
+            self.assertEqual(_name(left + space + "\n" + space + right),
+                             left + (space + " " + space if right == "b" else "") + right)
+
+    def test_underlined_anchor_headings_are_near_misses(self):
+        from theseed.pack.loader import split_anchor_section
+        for rule in ("---", "===", "  -  "):
+            errors = []
+            split_anchor_section(f"故事\n\n測試錨點\n{rule}\n|秘密|", "test", errors)
+            self.assertTrue(errors)
+
     def setUp(self):
         self.base = Path(os.path.realpath(tempfile.mkdtemp(prefix="theseed-pack-")))
         self.addCleanup(shutil.rmtree, self.base, True)
