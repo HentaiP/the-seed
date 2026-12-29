@@ -345,13 +345,15 @@ def _name(label: str) -> str:
 
 def _lines_of(tokens: list[Token], i: int) -> list[Token]:
     """The first paragraph of the list item that token `i` opens, and the second if it follows at once: their text."""
-    if i + 2 >= len(tokens) or tokens[i + 2].type != "inline":
-        return []
-    at = i + 4
-    while at < len(tokens) and tokens[at].type == "html_block" and not _uncommented(tokens[at].content).strip():
-        at += 1
-    more = tokens[at:at + 2]
-    return [tokens[i + 2], *(more[1:] if len(more) == 2 and more[0].type == "paragraph_open" else ())]
+    at, lines = i + 1, []
+    for _ in range(2):
+        while at < len(tokens) and tokens[at].type == "html_block" and not _uncommented(tokens[at].content).strip():
+            at += 1
+        if at + 1 >= len(tokens) or tokens[at].type != "paragraph_open" or tokens[at + 1].type != "inline":
+            break
+        lines.append(tokens[at + 1])
+        at += 3
+    return lines
 
 
 def _hides(text: list[Token]) -> bool:
