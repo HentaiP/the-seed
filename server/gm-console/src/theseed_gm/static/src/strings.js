@@ -50,6 +50,7 @@ export const usageName = (x) => (x.again && AGAIN[x.use]) || USE[x.use] || x.use
 
 // Why something was not done: the console's own codes, then those of the server's answers.
 export const ERROR = {
+  refresh_failed: '無法更新權杖，請重新載入頁面後再試。',
   bad_request: '請求的格式不對。', not_found: '找不到。', csrf: '頁面放太久了，已重新取得權杖，請再按一次。',
   method_not_allowed: '不支援這個操作。', too_large: '內容太長。', internal: '後台發生錯誤，請看後台的日誌。', stopping: '後台正在停止。',
   audit_unavailable: '稽核紀錄寫不進去，所以沒有執行。請先檢查後台目錄的磁碟空間與權限。',

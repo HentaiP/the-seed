@@ -186,3 +186,20 @@ test('negative segments do not change the scale or baseline', async () => {
   assert.equal(rects[0].y + rects[0].height, 144);
   assert.ok(rects[0].y >= 0);
 });
+
+test('a failed session refresh never claims a new token or repeats the command', async (t) => {
+  const api = await load('api.js');
+  for (const ok of [false, true]) {
+    const calls = [];
+    const fetch = t.mock.method(globalThis, 'fetch', async (_, { method }) => {
+      calls.push(method);
+      if (method === 'POST') return { ok: false, status: 403, json: async () => ({ error: 'csrf' }) };
+      if (!ok) throw new Error('offline');
+      return { ok: true, json: async () => ({ csrf: 'new' }) };
+    });
+    await assert.rejects(api.post('/api/world/pause', {}), e =>
+      ok ? e.code === 'csrf' : /重新載入/.test(s.errorText(e.code)));
+    assert.deepEqual(calls, ['POST', 'GET']);
+    fetch.mock.restore();
+  }
+});

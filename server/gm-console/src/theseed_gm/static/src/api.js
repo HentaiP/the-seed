@@ -24,7 +24,9 @@ async function call(method, path, body) {
   let value = null;
   try { value = await answer.json(); } catch { /* a refusal says nothing; an answer cut short is no answer */ }
   if (!answer.ok) {
-    if (value?.error === 'csrf') await session().catch(() => {});
+    if (method === 'POST' && value?.error === 'csrf') {
+      try { await session(); } catch { throw new ApiError(answer.status, 'refresh_failed'); }
+    }
     throw new ApiError(answer.status, value?.error || (answer.status === 403 ? 'refused' : 'network'));
   }
   if (value === null) throw new ApiError(answer.status, 'network');
@@ -36,6 +38,7 @@ export const post = (path, body) => call('POST', path, body);
 
 export async function session() {
   const value = await get('/api/session');
+  if (typeof value.csrf !== 'string' || !value.csrf) throw new ApiError(0, 'refresh_failed');
   csrf = value.csrf;
   return value;
 }
