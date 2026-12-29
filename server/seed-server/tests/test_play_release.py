@@ -562,6 +562,15 @@ class WhoseRecordTests(ReleaseCase):
             deleting.join(20)
         self.assertEqual(done[0]["messages"], 1)
 
+    def test_erasures_can_be_read_past_the_old_size_limit(self):
+        self.start()
+        entry = {"player_id": "p_test", "kind": "delete", "at": "2026-12-20T03:00:00Z"}
+        with mock.patch.object(play_module, "MAX_ERASURE_LOG", 100, create=True):
+            self.service._append_erasure(entry)
+            self.service._append_erasure(dict(entry, operation="last"))
+            self.assertTrue(self.service._is_noted("last"))
+            self.assertEqual(len(self.service._erasures_since(0)), 2)
+
     def test_delete_after_the_original_message_expired_also_takes_a_legacy_copy(self):
         a, b, place = self.with_a_conversation()
         old = self.play_file(f"support/{a.player_id}.json")

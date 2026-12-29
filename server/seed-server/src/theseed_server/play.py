@@ -134,7 +134,7 @@ END_ID = UNKNOWN_ID + 1                 # `voided`, or the first narration segme
 CORRECTED_ID = END_ID + 1               # `corrected`: a turn recorded voided that the world had committed
 END_RETRY_SECONDS = 1.0                 # how often a turn's end that could not be written is written again
 REOPEN_RETRY_SECONDS = 5                # how often a world that could not be opened again is tried again
-MAX_ERASURE_LOG = 64 * 1024 * 1024      # what is read of `play.erasure_log`
+MAX_ERASURE_LINE = 64 * 1024            # far more than one record
 UNFINISHED_RETRY_SECONDS = 5            # how often what is begun of a player and could not be finished is tried again
 SAVE_WAIT_AT_CLOSE = 120.0              # how long a stop waits for a save under way (the world is never closed under one)
 COMMIT_UNKNOWN = ("commit_unknown", "提交狀態未知：伺服器正在重新讀取世界存檔，確認後會更新這個回合。")
@@ -3114,17 +3114,24 @@ class PlayService:
                 self._append_erasure({"player_id": pid, "kind": kind, "at": rfc3339(self.now()),
                                       **({} if operation is None else {"operation": operation})})
 
-    def _erasure_lines(self) -> bytes:
-        """What `play.erasure_log` holds, as far as one is read; nothing when there is none yet."""
+    def _erasure_lines(self):
+        """Read one bounded record at a time, ignoring only a torn last write."""
         try:
-            with os.fdopen(self.outside.open("", os.O_RDONLY), "rb") as handle:
-                return handle.read(MAX_ERASURE_LOG + 1)
+            fd = self.outside.open("", os.O_RDONLY)
         except FileNotFoundError:
-            return b""
+            return
+        with os.fdopen(fd, "rb") as handle:
+            while raw := handle.readline(MAX_ERASURE_LINE + 1):
+                if len(raw) > MAX_ERASURE_LINE:
+                    raise StoreError("play.erasure_log holds a line larger than 64 KiB")
+                if not raw.endswith(b"\n") and _end_of_erasures(raw)[1] == "cut":
+                    self._say_cut()
+                    return
+                yield raw
 
     def _is_noted(self, operation: str) -> bool:
         """(holding `erasure_lock`, the log mended) Whether a whole line of `play.erasure_log` is this operation's."""
-        for line in self._erasure_lines().splitlines():
+        for line in self._erasure_lines():
             if operation.encode("ascii") in line:
                 with contextlib.suppress(ValueError):
                     if _erasure(line)[3] == operation:
@@ -3191,25 +3198,18 @@ class PlayService:
         of its own (and a consent given anew before the backup is asked for again, never taken for given). The last line, when a stop
         cut it, is none, and is passed over. StoreError when the log cannot be read or holds a
         line that is not one."""
+        out = []
         try:
-            lines = self._erasure_lines()
+            for number, raw in enumerate(self._erasure_lines(), 1):
+                try:
+                    pid, kind, at, _ = _erasure(raw)
+                except ValueError:
+                    raise StoreError(f"play.erasure_log line {number} is not a deletion, a reset or a consent withdrawn "
+                                     "this server noted") from None
+                if at >= since or kind == "withdraw" and rfc3339(at)[:10] == rfc3339(since)[:10]:
+                    out.append((number, pid, kind, at))
         except OSError as failure:
             raise StoreError(f"play.erasure_log cannot be read ({failure.strerror or type(failure).__name__})") from None
-        if len(lines) > MAX_ERASURE_LOG:
-            raise StoreError("play.erasure_log is larger than 64 MiB: start a new one once every backup is newer")
-        out = []
-        end, what = _end_of_erasures(lines)
-        if what == "cut":
-            lines = lines[:-len(end)]
-            self._say_cut()
-        for number, raw in enumerate(lines.splitlines(), 1):
-            try:
-                pid, kind, at, _ = _erasure(raw)
-            except ValueError:
-                raise StoreError(f"play.erasure_log line {number} is not a deletion, a reset or a consent withdrawn "
-                                 "this server noted") from None
-            if at >= since or kind == "withdraw" and rfc3339(at)[:10] == rfc3339(since)[:10]:
-                out.append((number, pid, kind, at))
         return out
 
     @staticmethod
