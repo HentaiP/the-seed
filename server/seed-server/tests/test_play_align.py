@@ -2431,6 +2431,24 @@ class NpcMemoryTier(AlignCase):
                 self.assertEqual("npc_memory_tier" in str(caught.exception), tier is not None)
                 self.assertNotIn("None", str(caught.exception))
 
+    def test_default_tiers_need_distinct_memory_directories(self):
+        from types import SimpleNamespace
+        from theseed_server.play import PlayService
+        from theseed_server.play_store import StoreError
+
+        for tier, names in (("VENDOR", (("CON", "one"),)), ("VENDOR", ((None, "one"),)),
+                            ("VENDOR", (("zone-a", "one"), ("Zone-A", "two"))),
+                            ("COMPANION", (("a", "Keeper"), ("b", "keeper"))),
+                            ("WORLD_UNIQUE", (("a", "keeper"), ("b", "Keeper")))):
+            zones = {zid or "fallback": SimpleNamespace(env={"zone_id": zid}, personas=[], npcs=[SimpleNamespace(id=npc)])
+                     for zid, npc in names}
+            service = SimpleNamespace(cfg=SimpleNamespace(npc_memory_tier=None), zones=zones, zone_order=sorted(zones))
+            with self.subTest(tier=tier, names=names):
+                self.assertEqual(PlayService._npc_tiers(service), {})
+                service.cfg.npc_memory_tier = tier
+                with self.assertRaisesRegex(StoreError, "play.npc_memory_tier"):
+                    PlayService._npc_tiers(service)
+
     def test_a_vendor_in_two_zones_refuses_the_start_and_says_which(self):
         from theseed_server.play_store import StoreError
         self.also_in_zone_b()

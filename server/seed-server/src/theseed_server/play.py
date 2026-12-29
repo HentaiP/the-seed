@@ -64,6 +64,7 @@ from theseed.core.text import fold_name, safe_line, tells_of
 from theseed.fs import PackRoot
 from theseed.llm import ModelSet, bind_session, is_configured
 from theseed.memory import TierPolicy
+from theseed.memory.stores import check_npc_id, check_zone_id
 from theseed.pack.analysis import shared_flags_of
 from theseed.session.engine import REASON_BAD_OUTPUT
 from theseed.session.save import PackChanged, SaveError
@@ -1278,6 +1279,19 @@ class PlayService:
         try:
             for zid in self.zone_order:
                 policy.add_zone(self.zones[zid])
+            # A default can create memory directories the pack's personas never needed.
+            if default in ("VENDOR", "COMPANION", "WORLD_UNIQUE") and given.keys() - stated.keys():
+                names = {}
+                for npc_id in sorted(given):
+                    if not policy.records(npc_id):
+                        continue
+                    name = check_npc_id(npc_id)
+                    vendor = policy.rule(npc_id).zone_scoped
+                    if vendor:
+                        name = check_zone_id(policy.zone_of(npc_id))
+                    other = names.setdefault((vendor, name.casefold()), name)
+                    if name != other:
+                        raise ValueError(f"{name} and {other} may share a memory directory")
         except ValueError as failure:             # (NPC and zone ids of the pack)
             setting = f" (play.npc_memory_tier is {default})" if default is not None else ""
             raise StoreError(f"the memory tiers of the world pack's NPCs do not fit{setting}: "
