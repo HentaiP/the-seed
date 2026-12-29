@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ApiError } from '../src/api.js';
+import { ApiError, createApi, within } from '../src/api.js';
 import { initialTurnState, turnReducer, visibleNarration } from '../src/turn-state.js';
 import { sleep } from '../src/util.js';
 import { LAST_TURN } from './play-api.js';
@@ -585,8 +585,30 @@ test('a snapshot of a different turn cannot end polling for this one', async () 
 test('renewal after a day depends on what is known about the id, not the interruption name', async () => {
   const refused = apiErr(503, 'world_paused');
   const local = (code) => Object.assign(new Error(code), { code });
+  const afterWrite = [];
+  for (const failure of [401, 403, 'network', 'timeout', 'deadline']) {
+    const api = createApi({ logWarning: () => {}, sameSession: () => api.getSession(),
+      fetchImpl: async (url, { method }) => {
+        if (method === 'POST') return Response.json({}, { status: 202 });
+        assert.ok(url.endsWith('/session'));
+        if (failure === 'network') throw new TypeError('offline');
+        if (failure === 'timeout') throw new DOMException('slow', 'TimeoutError');
+        if (failure === 'deadline') return new Promise(() => {});
+        return Response.json({ error: { code: failure === 401 ? 'unauthenticated' : 'not_member' } }, { status: failure });
+      } });
+    api.setView('v1');
+    const post = (signal) => api.postTurn('id-1', '走', { signal });
+    const err = await (failure === 'deadline' ? within(20, post) : post()).catch((e) => e);
+    if (failure === 'timeout') assert.equal(err.name, 'TimeoutError');
+    else if (failure === 'deadline') assert.equal(err.network, true);
+    else if (failure === 'network') assert.equal(err.code, 'view_unchecked');
+    else assert.deepEqual([err.status, err.code], [failure, failure === 401 ? 'unauthenticated' : 'not_member']);
+    afterWrite.push(err);
+  }
   // First outcome, then what interrupted the retry, then whether a new press can use a new id.
   for (const [first, interrupted, renew] of [
+    ...afterWrite.map((err) => [refused, err, false]),
+    [refused, apiErr(401, 'unauthenticated'), true], [refused, apiErr(403, 'not_member'), true],
     [refused, apiErr(409, 'view_changed'), true], [net(), apiErr(409, 'view_changed'), false],
     [refused, local('view_changed'), false], [refused, local('signed_out'), false],
     [refused, local('not_member'), false], [refused, new DOMException('gone', 'AbortError'), false],
@@ -612,6 +634,10 @@ test('renewal after a day depends on what is known about the id, not the interru
     now = 86400001;
     const why = [first.code, interrupted.code ?? interrupted, interrupted.name].join('/');
     assert.equal(sender.refused, renew, why);
+    if (afterWrite.includes(interrupted)) {
+      assert.equal(interrupted.writeReceived, true, why);
+      assert.equal(sender.pending.uncertain, true, why);
+    }
     if (renew) await sender.submit('走');
     else await assert.rejects(sender.submit('走'), { code: 'retry_expired' });
     assert.deepEqual(posts, renew ? ['id-1', 'id-1', 'id-2'] : ['id-1', 'id-1'], why);

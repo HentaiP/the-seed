@@ -1966,3 +1966,28 @@ test('a real view refusal of a retry keeps a previous explicit refusal', async (
   await w.bridge.act('走');
   assert.deepEqual(w.api.posts().map((r) => r.body.client_turn_id), ['id1', 'id1', 'id2']);
 });
+
+test('an accepted retry is not a refusal when reading it back ends the login', async () => {
+  for (const [status, code, reason] of [[401, 'unauthenticated', 'signed_out'], [403, 'not_member', 'not_member']]) {
+    let now = 1000;
+    const w = page({ now: () => now });
+    await w.bridge.connect(); await settle();
+    w.api.rule('POST /turns', { before: [503, 'world_paused'] });
+    await assert.rejects(w.bridge.act('買一個'), { code: 'world_paused' });
+    w.api.unchecked = true;
+    w.api.rule(/^GET \/turns$/, { before: [status, code] });
+    await assert.rejects(w.bridge.act('買一個'), { code: reason });
+    assert.equal(w.api.posts().at(-1).status, 202);
+    w.api.commit('t_1');
+    const kept = w.bridge.remember().unsettled[0];
+    w.api.signIn('p_a');
+    w.holdNaps = true;
+    const offline = w.api.rule(/^GET \/turns$/, { before: 'network', times: 10 });
+    await w.bridge.connect(); await settle(80);
+    offline.stop(); now += 86400001;
+    const result = await w.bridge.act('買一個');
+    assert.deepEqual([kept.refused, result.turnId, result.reused, w.api.posts().map((r) => r.body.client_turn_id),
+      w.api.turnsOf('p_a').length], [false, 't_1', true, ['id1', 'id1'], 1]);
+    w.bridge.close();
+  }
+});

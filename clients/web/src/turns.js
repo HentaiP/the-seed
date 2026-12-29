@@ -53,10 +53,11 @@ export function backoffDelay(attempt, retryAfterSeconds = null, { base = 1000, c
 }
 
 /** A failure that does not say whether the server took the request, or (view_unchecked) what became of it. */
-export const leavesItOpen = (err) => err instanceof ApiError && (err.network || err.status === 500 || err.code === 'view_unchecked');
+export const leavesItOpen = (err) => err instanceof ApiError && (err.writeReceived === true || err.network || err.status === 500 || err.code === 'view_unchecked');
 /** Only a refusal after comparing the id proves that it has no turn. A stopped attempt or a refusal
  * before that comparison leaves the earlier outcome alone. A local interruption after dispatch proves nothing. */
 function afterFailure(err, previous, notSent) {
+  if (err?.writeReceived) return 'unknown';                   // the failure was from reading the result, not sending
   if (notSent || err?.notAccepted === true) return previous;
   if (err instanceof ApiError && !err.network) {
     if (err.status === 401 || err.status === 403 || (err.status === 409 && err.code === 'view_changed')) return previous;
@@ -122,6 +123,7 @@ export function createTurnSubmitter({ postTurn, newId, sleep, maxAttempts = 5, o
           const outcome = afterFailure(err, previous, err === expired || err === unasked);
           refused = outcome === 'refused';
           mine.uncertain = outcome === 'unknown';
+          if (err?.writeReceived) throw err;
           if (err === expired) {
             const items = (await recent?.())?.data?.items;
             const turn = Array.isArray(items) && items.find((t) => t?.client_turn_id === clientTurnId);

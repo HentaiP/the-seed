@@ -110,7 +110,8 @@ export function rateLimitFrom(headers) {
  * `renewSession`, reads it and compares). A refusal without the header is known by its status and code alone: its details
  * and its limits may be somebody else's. A write that was
  * answered 2xx has been done, for this sign-in (its CSRF value): it is not sent again, what it did is read. When that
- * cannot be read either, it fails with `view_unchecked`: done, but its outcome is not known.
+ * cannot be read either, the error carries `writeReceived`: the write succeeded. Authentication errors keep their
+ * status and code; an unavailable read gives `view_unchecked`.
  */
 export function createApi({ fetchImpl = (...a) => globalThis.fetch(...a), base = API_BASE, signal: life = undefined,
   renewSession = null, beforeWrite = null, sameSession = renewSession, viewChanged = null,
@@ -170,13 +171,25 @@ export function createApi({ fetchImpl = (...a) => globalThis.fetch(...a), base =
 
   /** What a write did, whose answer is not used: `read()` as its answer. It is never sent again for this. */
   async function outcome(status, read, signal) {
-    const data = await still(signal, async () => {
-      try { return await read?.() ?? null; } catch (err) {
-        if (!(err instanceof ApiError) || !err.network && err.status !== 429 && err.status < 500) throw err;
-        throw new ApiError({ status, code: 'view_unchecked', retryAfter: err.retryAfter });
-      }
-    });
-    return { status, data, headers: new Headers() };
+    // A request's own deadline can win the race in within() while the read is still pending.
+    const deadline = () => {
+      if (signal.reason instanceof ApiError && signal.reason.network) signal.reason.writeReceived = true;
+    };
+    if (signal !== life) signal?.addEventListener('abort', deadline, { once: true });
+    try {
+      const data = await still(signal, async () => {
+        try { return await read?.() ?? null; } catch (err) {
+          if (err instanceof ApiError && (err.network || err.status === 429 || err.status >= 500)) {
+            err = new ApiError({ status, code: 'view_unchecked', retryAfter: err.retryAfter });
+          }
+          if (err instanceof ApiError || isAbort(err)) err.writeReceived = true;
+          throw err;
+        }
+      });
+      return { status, data, headers: new Headers() };
+    } finally {
+      signal?.removeEventListener('abort', deadline);
+    }
   }
 
   async function request(method, path, { beforeResend = null, ...options } = {}) {
@@ -186,7 +199,7 @@ export function createApi({ fetchImpl = (...a) => globalThis.fetch(...a), base =
     try {
       return await send(method, path, options);
     } catch (err) {
-      if (!renewSession || method === 'GET' || !(err instanceof ApiError) || err.code !== 'csrf_failed') throw err;
+      if (!renewSession || method === 'GET' || !(err instanceof ApiError) || err.writeReceived || err.code !== 'csrf_failed') throw err;
       const same = await still(signal, () => renewSession().catch((failure) => {
         if (!(failure instanceof ApiError) || failure.status === 401 || failure.code === 'not_member') throw failure;
         throw new ApiError({ network: true, retryAfter: failure.retryAfter });
