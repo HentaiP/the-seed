@@ -2,11 +2,9 @@
 import { LINE } from '../../bridge3d/src/turn-text.js';
 import { el } from './view.js';
 
-const STOP = /[。！？…，、!?]+/gu;
+const STOP = /[。！？…，、!?.,]/u;
 const LONG = /[。！？…!?]/u;
 const SHORT = /[，、]/u;
-
-const cutAt = (text, at) => { const c = [...text]; return [c.slice(0, at).join(''), c.slice(at).join('')]; };
 
 /**
  * The parts on pages: as many whole ones as `fits(parts)` takes. One that does not fit goes to the next page whole; one
@@ -19,22 +17,29 @@ export function paginate(parts, fits) {
   for (const part of parts) {
     if (fits([...page, part])) { page.push(part); continue; }
     push();
-    let rest = part;
-    while (!fits([rest])) {
-      const long = [...rest.text].length;
-      if (long < 2) break;
-      let at = 0;
-      for (const m of rest.text.matchAll(STOP)) {
-        const end = [...rest.text.slice(0, m.index + m[0].length)].length;
-        if (end < long && fits([{ ...rest, text: cutAt(rest.text, end)[0] }])) at = end;
+    const chars = [...part.text];
+    let start = 0;
+    const piece = (end) => ({ ...part, text: chars.slice(start, end).join('') });
+    while (start < chars.length) {
+      // Try only a page's worth, even when the answer goes on for many pages. Always take at least one character.
+      let end = start + 1, limit = chars.length + 1;
+      while (end + 1 < limit) {
+        const next = Math.min(limit - 1, end + (end - start));
+        if (!fits([piece(next)])) { limit = next; break; }
+        end = next;
       }
-      if (!at) { at = long - 1; while (at > 1 && !fits([{ ...rest, text: cutAt(rest.text, at)[0] }])) at -= 1; }
-      const [head, tail] = cutAt(rest.text, at);
-      pages.push([{ ...rest, text: head }]);
-      if (!tail.trim()) { rest = null; break; }
-      rest = { ...rest, text: tail };
+      while (end + 1 < limit) {
+        const mid = Math.floor((end + limit) / 2);
+        if (fits([piece(mid)])) end = mid;
+        else limit = mid;
+      }
+      if (end === chars.length) { page.push(piece(end)); break; }
+      let mark = end;
+      while (mark > start && (!STOP.test(chars[mark - 1]) || STOP.test(chars[mark]))) mark -= 1;
+      if (mark > start) end = mark;
+      pages.push([piece(end)]);
+      start = end;
     }
-    if (rest) page.push(rest);
   }
   push();
   return pages;

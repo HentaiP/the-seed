@@ -55,3 +55,13 @@ test('letters come one after another, longer behind a mark; at once when asked f
   assert.ok(l.every((x) => x.classList.on));
   assert.ok(letters('一二').every((x, i, a) => { if (!i) typeOut(a, { still: true }); return x.classList.on; }));
 });
+
+test('a long answer takes only a few measurements per page even without stops', () => {
+  for (const text of ['abc'.repeat(800), 'a,b. '.repeat(480), '甲，乙。'.repeat(600)]) {
+    let calls = 0;
+    const pages = paginate([n(text)], (p) => { calls += 1; return room(1, 120)(p); });
+    assert.equal(all(pages), text);
+    assert.ok(calls <= 20 * pages.length, String(calls));
+  }
+  assert.equal(paginate([n('abc,def.ghi')], room(1, 6))[0][0].text, 'abc,');
+});
