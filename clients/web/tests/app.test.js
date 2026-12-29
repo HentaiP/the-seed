@@ -1415,3 +1415,16 @@ test('a late withdrawal rechecks the choice after another tab moved', async () =
     assert.equal(api.count('PUT /me/consent'), 1);
   }
 });
+
+test('withdrawal without a character still succeeds when the proxy strips the view check', async () => {
+  const api = playApi({ ids: true });
+  const player = api.signIn('p_a', { character: false });
+  player.consent = { state: 'granted', version: 1, current_version: 1, question: '可以嗎？', notice: '說明' };
+  const p = await open(api);
+  api.unchecked = true;
+  p.$('btn-consent').click(); p.$('btn-consent-decline').click(); await settle(120);
+  assert.equal(player.consent.state, 'declined');
+  assert.equal(api.count('PUT /me/consent'), 1);
+  assert.ok(!p.over() && p.$('view-create').visible && !p.$('consent-dialog').open);
+  assert.match(p.$('notice').textContent, words('consent.saved.declined'));
+});

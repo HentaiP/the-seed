@@ -235,6 +235,13 @@ export function createApi({ fetchImpl = (...a) => globalThis.fetch(...a), base =
   }
 
   const meNow = async () => (await request('GET', '/me')).data;
+  async function afterWithdrawal() {
+    try { return await meNow(); } catch (err) {
+      // A successful withdrawal needs no character. Confirm the session after the failed read, too.
+      if (err instanceof ApiError && err.status === 404 && err.code === 'no_character' && await sameSession?.()) return { me: null };
+      throw err;
+    }
+  }
   const turnNow = { code: 'turn_in_progress', key: 'turn_id', read: async () => (await meNow())?.me?.active_turn };
   const messageNow = { code: 'message_in_progress', key: 'message_id',
     read: async () => (await request('GET', '/support/messages?limit=20')).data?.items?.findLast((m) => m?.status === 'pending')?.id };
@@ -270,7 +277,7 @@ export function createApi({ fetchImpl = (...a) => globalThis.fetch(...a), base =
     getMe: (o) => request('GET', '/me', o),
     /** `version`: of the notice the player read. */
     setConsent: async (collect, version = null) => request('PUT', '/me/consent',
-      { body: consentBody(collect, accepts.has('consent_version') ? version : null), after: meNow }),
+      { body: consentBody(collect, accepts.has('consent_version') ? version : null), after: collect ? meNow : afterWithdrawal }),
     travel: (zoneId) => request('POST', '/travel', { body: { zone_id: zoneId }, after: meNow, busy: turnNow }),
     /** `zone`: where the page shows the player. Another device moved them: refused (409 zone_changed), and there is no turn. */
     postTurn: (clientTurnId, action, { zone = null, ...o } = {}) => request('POST', '/turns', { ...o, busy: turnNow,
