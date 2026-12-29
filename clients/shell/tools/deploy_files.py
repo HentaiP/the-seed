@@ -954,15 +954,16 @@ def scene_lock(scenes: Path):
         yield
 
 
-def close_scene(scenes: Path, name: str) -> bool:
+def close_scene(scenes: Path, name: str, applies=None) -> bool:
     """Say `"closed": true` for one scene, and change nothing else. Written beside it, then put in its place."""
     with scene_lock(scenes):
-        return _close_locked(scenes, name)
+        return _close_locked(scenes, name, applies)
 
 
-def _close_locked(scenes: Path, name: str) -> bool:
+def _close_locked(scenes: Path, name: str, applies=None) -> bool:
     before = json.loads(text_of(scenes.read_bytes()))
-    if before["scenes"][name].get("closed") is True:
+    scene = before["scenes"].get(name)
+    if scene is None or scene.get("closed") is True or (applies and not applies(scene)):
         return False
     after = json.loads(json.dumps(before))
     after["scenes"][name]["closed"] = True
@@ -1036,17 +1037,20 @@ def watch(manifest: Path, scenes: Path, state: Path, *, beside: str | None = Non
     if said_all.get("kind") != "scene":
         raise Refused("this is not the manifest of a scene")
     version = said_all["version"]
-    found = {}
-    for name, scene in json.loads(text_of(scenes.read_bytes()))["scenes"].items():
-        at = VERSION.match(urlsplit(scene["url"]).path)
-        if not at:
-            continue
+
+    def address(scene):
         url = urlsplit(scene["url"])
+        at = VERSION.match(url.path)
+        if not at:
+            return None
         here = f"{url.scheme}://{url.netloc}{at.group()}"
-        if beside is None and here.endswith(f"/{version}/"):
-            found[name] = here
-        elif beside is not None and beside.endswith(f"/{version}/") and VERSION_END.sub("", beside) == VERSION_END.sub("", here):
-            found[name] = beside
+        if beside is None:
+            return here if here.endswith(f"/{version}/") else None
+        if beside.endswith(f"/{version}/") and VERSION_END.sub("", beside) == VERSION_END.sub("", here):
+            return beside
+        return None
+
+    found = {name: base for name, scene in json.loads(text_of(scenes.read_bytes()))["scenes"].items() if (base := address(scene))}
     if not found:
         raise Refused(f"no scene of the list is version {version}" if beside is None else f"--beside is the address of version {version}, …/{version}/, beside a scene of the list: {beside}")
     copies = {}
@@ -1056,7 +1060,7 @@ def watch(manifest: Path, scenes: Path, state: Path, *, beside: str | None = Non
     for base, names in copies.items():
         single = len(copies) == 1
         record = state if single else state.with_name(state.name + "." + hashlib.sha256(base.encode()).hexdigest()[:16])
-        code, lines = watch_copy(base, names, said_all["files"], scenes, record, everything, pause, now)
+        code, lines = watch_copy(base, names, address, said_all["files"], scenes, record, everything, pause, now)
         if code and result != 1:
             result = code
         if not single:
@@ -1065,13 +1069,35 @@ def watch(manifest: Path, scenes: Path, state: Path, *, beside: str | None = Non
     return result, messages
 
 
-def watch_copy(base, names, listed, scenes, state, everything, pause, now):
-    """One address has its own count of missed checks, even when the files are identical elsewhere."""
+def read_state(state):
     try:
         last, _, unread = state.read_text().strip().partition(" ")
-        last, unread = float(last), int(unread or 0)
-    except (OSError, ValueError):
-        last = unread = 0
+        return float(last), int(unread or 0)
+    except (FileNotFoundError, ValueError):
+        return 0.0, 0
+
+
+def record_visit(state, whole, silent, now):
+    # The network may take longer than the interval between visits. Count them in completion order.
+    with scene_lock(state):
+        last, unread = read_state(state)
+        if not silent and not whole and not unread:
+            return 0
+        unread = unread + 1 if silent else 0
+        handle, other = tempfile.mkstemp(prefix=".watch-", dir=state.parent)
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8") as out:
+                out.write(f"{last} {unread}" if silent else str(now() if whole else last))
+            os.replace(other, state)
+        finally:
+            Path(other).unlink(missing_ok=True)
+        return unread
+
+
+def watch_copy(base, names, address, listed, scenes, state, everything, pause, now):
+    """One address has its own count of missed checks, even when the files are identical elsewhere."""
+    state = state.resolve()
+    last, _ = read_state(state)
     whole = everything or not 0 <= now() - last < DAY
     files = {safe(path): said for path, said in listed.items() if whole or path.endswith(RUNS)}
 
@@ -1094,18 +1120,15 @@ def watch_copy(base, names, listed, scenes, state, everything, pause, now):
         again, more = round_of(wrong)
         wrong = {path: again.get(path) or f"{why} (and not to be read a second time)" for path, why in wrong.items() if path in again or path in more}
     said = [*wrong.values(), *silent.values()]
-    if not wrong and silent:
-        unread += 1
-        state.write_text(f"{last} {unread}")
+    if not wrong:
+        unread = record_visit(state, whole, silent, now)
+        if not silent:
+            return 0, [f"as listed: {len(files)} of {len(listed)} files"]
         if unread < UNREAD:
             return 3, [*said, f"nothing was changed ({unread} times after one another)"]
         said.append(f"not to be read {unread} times after one another")
-    elif not wrong:
-        if whole or unread:
-            state.write_text(str(now() if whole else last))
-        return 0, [f"as listed: {len(files)} of {len(listed)} files"]
     try:
-        closed = [name for name in names if close_scene(scenes, name)]
+        closed = [name for name in names if close_scene(scenes, name, lambda scene: address(scene) == base)]
     except (OSError, Refused) as failure:
         return 1, [*said, f"NOT CLOSED, do it by hand: {failure}"]
     return 1, [*said, f"closed: {', '.join(closed) or '(it was already)'}"]

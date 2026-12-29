@@ -1144,6 +1144,46 @@ print("done")
             with self.assertRaisesRegex(d.Refused, why):
                 d.checked_assets(wrong)
 
+    def test_overlapping_checks_count_each_missed_visit(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+        _, manifest, scenes, _ = self.watched()
+        state = self.dir / "last"
+        barrier = threading.Barrier(3, timeout=5)
+
+        def silent(base, path, said):
+            if path == "docs/one/main.js":
+                barrier.wait()
+                raise d.Unreachable(path)
+
+        with patch.object(d, "look", silent), ThreadPoolExecutor(3) as pool:
+            results = list(pool.map(lambda _: d.watch(manifest, scenes, state)[0], range(3)))
+        self.assertEqual(sorted(results), [1, 3, 3])
+        self.assertEqual(state.read_text().split()[-1], "3")
+        self.assertTrue(json.loads(scenes.read_bytes())["scenes"]["a"]["closed"])
+
+    def test_list_changes_while_a_wrong_file_is_checked_again(self):
+        from unittest.mock import patch
+        _, manifest, scenes, how = self.watched()
+        data = json.loads(scenes.read_bytes())
+        entries = data["scenes"]
+        entries["c"] = entries["b"]
+        entries["b"] = entries["d"] = entries["a"]
+        scenes.write_text(json.dumps(data))
+        how["headers"] = {}
+
+        def replace(_):
+            entries.pop("a", None)
+            entries["d"] = entries["c"]
+            scenes.write_text(json.dumps(data))
+
+        with patch.object(d.time, "sleep", replace):
+            code, lines = d.watch(manifest, scenes, self.dir / "state")
+        self.assertEqual(code, 1, lines)
+        after = json.loads(scenes.read_bytes())["scenes"]
+        self.assertTrue(after["b"]["closed"])
+        self.assertNotIn("closed", after["d"])
+
     def test_watch_checks_each_copy_and_closes_only_the_wrong_one(self):
         made, manifest, scenes, how = self.watched()
         other = self.serve(made.parent, lambda path: {})       # no CORS
