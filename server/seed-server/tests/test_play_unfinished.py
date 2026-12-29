@@ -748,6 +748,21 @@ class ToldTests(StepCase):
                 self.service.tick()
         return caught.exception
 
+    def test_offline_unfinished_refuses_restore_and_conflict_markers(self):
+        self.start()
+        self.login("1001")
+        self.stopper()
+        for name in ("restore.json", "conflicts.json"):
+            path = self.data / "play" / name
+            for content in ("{}", "{"):
+                with self.subTest(name=name, content=content):
+                    path.write_text(content, "utf-8")
+                    code, out, err = self.admin("unfinished")
+                    self.assertEqual((code, out), (1, ""))
+                    self.assertIn(name, err)
+            path.unlink()
+        self.assertEqual(self.admin("unfinished")[0], 0)
+
     def test_two_of_one_player_in_one_second_are_two(self):
         self.start()
         self.talked()

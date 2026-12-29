@@ -601,6 +601,12 @@ def unfinished_on_disk(files: Files) -> list[dict]:
     when there is neither a players record nor a world, which
     is no play API's directory: that nothing is unfinished is never said of what was not looked at."""
     where = f"<data>/{PLAY_DIR}"
+    for marker in (RESTORE, CONFLICTS):
+        try:
+            if patiently(lambda: files.there(marker)) is not None:
+                raise StoreError(f"{where}/{marker} is still there: recovery is unfinished")
+        except OSError as failure:
+            raise StoreError(f"{where}/{marker} could not be checked ({_word_of(failure)})") from None
     try:
         world = files.there("world/world.json") is not None
         if files.there("players.json") is None and not world:
