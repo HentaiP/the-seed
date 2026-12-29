@@ -114,44 +114,23 @@ class ServerLock:
     """An exclusive lock on `<data>/play/server.lock`, held for the server's life (released by the OS when the process
     ends): a second server on the same data directory is refused at its start."""
 
-    def __init__(self, handle):
-        self.handle = handle
+    def __init__(self, root: SaveRoot):
+        self.handle = root.lock(LOCK_NAME, timeout=0)
+        self.handle.__enter__()
 
     def release(self) -> None:
-        if self.handle is None:
-            return
-        try:
-            if os.name == "nt":
-                import msvcrt
-                self.handle.seek(0)
-                msvcrt.locking(self.handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(self.handle.fileno(), fcntl.LOCK_UN)
-        except OSError:
-            pass
-        finally:
-            self.handle.close()
+        if self.handle is not None:
+            self.handle.__exit__(None, None, None)
             self.handle = None
 
 
 def hold_server_lock(root: SaveRoot) -> ServerLock:
     """Take the one-server lock of a play directory (`root`: `<data>/play`); StoreError when another process holds it."""
-    path = root.path / LOCK_NAME
-    handle = open(path, "a+b")                    # noqa: SIM115 - held open for the server's life
     try:
-        if os.name == "nt":
-            import msvcrt
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        handle.close()
+        return ServerLock(root)
+    except TimeoutError:
         raise StoreError(f"another server already serves this data directory (<data>/{PLAY_DIR}/{LOCK_NAME} is "
                          "held): stop it first") from None
-    return ServerLock(handle)
 
 
 def _server_holds(root: SaveRoot) -> bool:

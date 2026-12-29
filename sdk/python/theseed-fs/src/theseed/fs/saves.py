@@ -466,7 +466,7 @@ class SaveRoot(PackRoot):
         `timeout` seconds (then TimeoutError: nothing waits forever). The file is reached and checked as `append`
         reaches and checks one (no link, no special file, no other names) and is never written. A file that was removed
         before its lock was given (its holder took it away with its directory) keeps nobody out any more: that is
-        FileNotFoundError, never a lock held (posix backend). Not reentrant: the same root locking the file again inside
+        FileNotFoundError, never a lock held (POSIX and Windows backends). Not reentrant: the same root locking the file again inside
         the block waits for itself."""
         self._live()
         parts = _plain_parts(rel)
@@ -505,7 +505,8 @@ class SaveRoot(PackRoot):
                     raise TimeoutError(errno.ETIMEDOUT, f"the lock was not given within {timeout:g} seconds", name)
                 time.sleep(_LOCK_POLL)
             try:
-                if self.fd is not None and os.fstat(fd).st_nlink == 0:
+                if (self.fd is not None and os.fstat(fd).st_nlink == 0
+                        or self.handle is not None and _windows.deleted(_windows.fd_handle(fd))):
                     raise FileNotFoundError(errno.ENOENT, "the lock file was removed before its lock was given", name)
                 yield
             finally:
