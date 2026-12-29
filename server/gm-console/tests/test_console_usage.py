@@ -868,6 +868,21 @@ class PageTests(ConsoleCase):
         today = self.get("/api/usage")["today"]
         self.assertEqual((today["length"], today["length_share"]), (2, 0.0))
 
+    def test_an_impossible_day_cannot_be_today(self):
+        self.clock[0] = utc("2026-02-28 18:00")
+        self.line("2026-02-28 11:00", self.group())
+        (self.folder / "2026-02-30.jsonl").touch()
+        got = self.usage(timezone="UTC", server={})
+        self.assertEqual(got["days"][-1]["day"], "2026-02-28")
+
+    def test_reversing_all_costs_leaves_zero(self):
+        from theseed_gm.costs import _add
+        sums = {}
+        for sign in (1, -1):
+            for cost in (0.1, 0.2):
+                _add(sums, {"n": 1, "cost": cost}, sign)
+        self.assertEqual(sums["cost"], 0)
+
     def test_which_day_is_today_is_the_servers_to_say(self):
         """02:00 in Taipei on the 23rd: the server goes by UTC and still writes the 22nd. A console that was not told says no
         cost of today, and holds the newest day for no other than it is."""

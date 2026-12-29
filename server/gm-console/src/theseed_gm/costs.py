@@ -61,6 +61,10 @@ def _add(into: dict, more: dict, sign: int = 1) -> None:
     for key in SUMS:
         if more.get(key) is not None:
             into[key] = (into.get(key) or 0) + sign * more[key]
+    if sign < 0 and into.get("n") == 0:
+        for key in ("cost", "low", "high"):
+            if key in into:
+                into[key] = 0
 
 
 def _known(group: dict, use: str) -> dict:
@@ -290,12 +294,19 @@ class Costs:
         names = self.store.usage_days()
         if not names.ok:
             return names.state, today, {}, set()
+        days = []
+        for day in names.value:
+            try:
+                datetime.date.fromisoformat(day)
+            except ValueError:
+                continue
+            days.append(day)
         if not sure:
             latest = time.strftime("%Y-%m-%d", time.gmtime(now + 14 * 3600))      # (no time zone is further ahead)
-            today = max([today, *(day for day in names.value if day <= latest)])
+            today = max([today, *(day for day in days if day <= latest)])
         first = (datetime.date.fromisoformat(today) - datetime.timedelta(days=DAYS - 1)).isoformat()
         found, unread = {}, set()
-        for day in names.value:
+        for day in days:
             if first <= day <= today:
                 one = self.store.usage(day, self._take(prices), version)
                 if one.ok and one.value["ended"]:
