@@ -2046,9 +2046,10 @@ class SqliteStore(_StoreLogic):
                 self._clear_base(base, [], [])
         self._whole.add(base)
         place = f"{base}/{group_of(audience)}"
-        with self._changing(place, create=True):
+        with self._changing(place, create=True) as rel:
             self._replace(place, events, self._rules_core(place, events, half_life), "", before=events)
             if log.strip():
+                self._finish(rel)             # the log is one of the files of the pending change
                 entries = [part if not part.startswith("## ") or written_at(part) is not None
                            else stamped(part, self.clock()) for part in LOG_ENTRY_RE.split(log)]
                 self._write_log(place, trim_log("".join(entries)))

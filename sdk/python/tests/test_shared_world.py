@@ -1353,6 +1353,32 @@ class SharedSaveTests(SharedCase):
 
 
 class ImportSaveTests(SharedCase):
+    def test_an_interrupted_import_keeps_the_log_and_the_ledger_together(self):
+        legacy = self.build_legacy_save()
+        npc = "npc-harbor-keeper"
+        ledger = next(legacy.rglob("events.jsonl"))
+        (ledger.parent / "consolidation.md").write_text("## earlier\n\nnote\n", encoding="utf-8")
+        original = SaveRoot.write_atomic
+        for filename in ("core.md", "events.jsonl"):
+            target = self.base / filename
+            failed = []
+
+            def once(root, rel, data):
+                if rel.endswith("/" + filename) and not failed:
+                    failed.append(rel)
+                    raise OSError("full")
+                return original(root, rel, data)
+
+            with self.subTest(filename):
+                with mock.patch.object(SaveRoot, "write_atomic", once):
+                    w = SharedWorld.import_save(self.zones, legacy, target, player_id="alice", name="阿石")
+                    w.close()
+                self.assertTrue(failed)
+                again = SharedWorld.open(self.zones, target)
+                self.addCleanup(again.close)
+                self.assertEqual(len(again.memory.events(npc)), len(ledger.read_text(encoding="utf-8").splitlines()))
+                again.close()
+
     def build_legacy_save(self) -> Path:
         """A single-player save/v2 of the pack: two turns in zone-a (relic_found shared and lantern_lit personal) with
         an NPC and a memory store whose events carry no audience (a single-player save, as it always was)."""
