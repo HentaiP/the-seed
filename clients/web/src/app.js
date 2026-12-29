@@ -853,6 +853,7 @@ async function submitAction(text) {
   ui.actionInput.setAttribute('aria-invalid', 'false');
   // Words of a turn that was voided for no reason of theirs: the server may have found meanwhile that it stands. Then there is no second one
   const zone = me?.location?.zone;                       // where the player saw themselves when they pressed: it goes there or nowhere
+  const resume = olderLoading && turn.phase === Phase.IDLE ? me?.active_turn : null;
   const doubtful = maybeStands.get(v.action);
   if (doubtful) {
     const mine = lookedInto = { life };
@@ -894,7 +895,7 @@ async function submitAction(text) {
     const back = giveBack(v.action);
     if (sends.uncertain(v.action) || !back) openEntries.set(v.action, liveEntry); else openEntries.delete(v.action);       // (else they are nowhere but in this entry: the next send does not write over it)
     dispatch({ type: 'submit_failed', error: err });
-    if (me?.active_turn) attachTurn(me.active_turn, true);
+    if (resume && me?.active_turn === resume) attachTurn(resume, true);
     return;
   }
   openEntries.delete(v.action);

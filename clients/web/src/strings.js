@@ -317,6 +317,7 @@ export const STRINGS = {
   'error.view_changed.unsure': '登入狀態已變。',
   'error.view_unchecked': '已送達，暫時查不到結果。',
   'error.zone_changed': '已換區，未送出。',
+  'error.retry_expired.unsure': '已超過重送期限，未再送出。',
   'error.retry_expired': '已超過重送期限，未再送出。請先核對紀錄。',
   'error.zone_changed.unsure': '已換區，未重送。',
   'error.signed_out': '登入已失效。',
