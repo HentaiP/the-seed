@@ -195,6 +195,31 @@ class PlayChecks(PlayCase):
         service._expire_sessions(self.now())
         self.assertFalse(service.consent_changes.events)
 
+    def test_ideographic_variation_in_a_notice_and_a_message_sent_again(self):
+        import uuid
+        from test_play import EchoSupport
+        from theseed_server.settings import PlayConsent
+        text = "辻\U000e0100"
+        self.support = EchoSupport()
+        consent = PlayConsent(notice=text)
+        self.start(consent=consent)
+        a = self.login("1001")
+        body = {"client_message_id": str(uuid.uuid4()), "text": text}
+        path = "/play/v1/support/messages"
+        first = a.call("POST", path, body)
+        self.assertEqual(first[0], 202)
+        mid = first[3]["message"]["id"]
+        self.wait_message(a, mid)
+        self.restart(consent=consent)
+        again = a.call("POST", path, body)
+        self.assertEqual((again[0], again[3]["message"]["id"]), (200, mid))
+
+    def test_ideographic_variation_requires_a_preceding_han_character(self):
+        for text in ("辻\U000e0100", "\U00020000\U000e01ef"):
+            self.assertEqual(plain_text(text, max_chars=10), text)
+        for text in ("\U000e0100辻", "辻\U000e0100\U000e0101", "辻 \U000e0100", "カ\U000e0100", "🌱\U000e0100"):
+            self.assertIsNone(plain_text(text, max_chars=10))
+
     def test_invisible_text_is_not_an_action(self):
         for text in ("\u3164", "\u2800", "\ufe0f", "a\U000e0100"):
             with self.subTest(text=text):

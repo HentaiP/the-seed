@@ -160,7 +160,10 @@ def plain_text(value: str, *, max_chars: int, max_lines: int | None = None, newl
     text = unicodedata.normalize("NFC", value).replace("\r\n", "\n").strip()
     if not 1 <= len(text) <= max_chars or not has_visible_text(text):
         return None
-    for ch in text:
+    for i, ch in enumerate(text):
+        if "\U000e0100" <= ch <= "\U000e01ef" and i and unicodedata.name(text[i - 1], "").startswith(
+                ("CJK UNIFIED IDEOGRAPH-", "CJK COMPATIBILITY IDEOGRAPH-")):
+            continue
         if ch == "\n" and newlines:
             continue
         if _control(ch) or not visible_form(ch) and ch not in ("\ufe0e", "\ufe0f"):
