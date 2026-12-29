@@ -136,6 +136,25 @@ class UsageCase(PlayCase):
 
 
 class RecordTests(UsageCase):
+    def test_stop_with_an_unwritten_end(self):
+        self.start()
+        a = self.player("1001", "阿石")
+        write = self.service._write_turns
+        waiting = threading.Event()
+
+        def fail(pid):
+            if self.service.turns[pid][-1].status == "committed":
+                waiting.set()
+                raise OSError()
+            write(pid)
+        with unittest.mock.patch.object(self.service, "_write_turns", fail):
+            self.act(a, "#look 看看")
+            self.assertTrue(waiting.wait(10))
+            self.stopper()
+        self.start()
+        self.assertEqual(self.service.turns[a.player_id][-1].status, "committed")
+        self.assertEqual([(r["outcome"], len(r["calls"])) for r in self.lines()], [("committed", 2)])
+
     def test_a_turn_is_one_line_of_counts_and_nothing_of_the_player(self):
         self.start()
         a = self.player("1001", "阿石")

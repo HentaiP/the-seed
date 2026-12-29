@@ -210,11 +210,11 @@ class UsageLog:
         with self.lock:
             self.begun.pop(tally, None)
 
-    def turn_ended(self, turn) -> None:
-        """(`play.Turn`) How it ended is on the disk. One of before this start is passed over: its calls went with the
+    def turn_ended(self, turn, ending: dict | None = None) -> None:
+        """(`play.Turn`) How it ended is on disk, or decided at the last flush. One of before this start is passed over: its calls went with the
         process that made them."""
         try:
-            rec = turn.rec
+            rec = turn.rec if ending is None else ending
             if turn.order:
                 self.close(turn.usage, "turn", rec.get("started_at") or rec["created_at"], rec["status"],
                            rec.get("void_reason") if rec["status"] == "voided" else None, rec["zone"])

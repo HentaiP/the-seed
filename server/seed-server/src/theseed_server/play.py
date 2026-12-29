@@ -1976,6 +1976,8 @@ class PlayService:
         finally:
             with self.lock:                       # no write is cut in half; and none comes after the next server may
                 self._next_generation()           # (a backup of this run is older than what it leaves)
+                for turn in self.unwritten:
+                    self.usage.turn_ended(turn, turn.ending)
                 self.usage.flush(last=True)
                 if self.outside is not None:
                     with self.erasure_lock:
