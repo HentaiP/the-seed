@@ -31,6 +31,10 @@ README_CHARS = 131_072
 #: what the label of a list item says, or its text at once or in brackets, of what is not to be known: it is nothing to the
 #: engine. No word of English, which may be in a name (`Hidden Cove Inn`)
 _HIDDEN_RE = re.compile("隱藏|隐藏")
+#: A heading may also explain what its public map leaves out (不含隱藏地點).
+_HIDDEN_MAP_RE = re.compile(rf"(?:^|[（：:，,｜|—–-]|(?:{MAP_SECTION_RE.pattern}))(?:隱藏|隐藏)"
+                            r"(?:中|區域?|区域?|地點|地点)?(?:[）：:，,｜|—–-]|$)"
+                            rf"|^(?:隱藏|隐藏)(?:{MAP_SECTION_RE.pattern})", re.I)
 _HIDDEN_AT_ONCE_RE = re.compile(r"[：:，,—–-]*（?(?:隱藏|隐藏)")
 _HIDDEN_IN_BRACKETS_RE = re.compile(r"[^。；;：:]{0,200}（(?:隱藏|隐藏)")
 #: ... and beside a name in bold, anywhere in the first sentence, when the brackets say no more than that
@@ -408,7 +412,7 @@ def _places(tokens: list[Token], shown: list[bool], inside: list[tuple[str, int]
                 _said_of(ended, reading)
                 ended = (token.map[0] + 1, []) if underlined and shown[i] else None
                 in_map = token.markup == "##" and shown[i] and bool(MAP_SECTION_RE.search(title))
-                hidden_map = in_map and bool(_HIDDEN_RE.search(_squeezed(title)))
+                hidden_map = in_map and bool(_HIDDEN_MAP_RE.search(_squeezed(title)))
                 if hidden_map:
                     reading.notes.append(f"line {token.map[0] + 1}: a map marked hidden is not told")
         if token.type in ("bullet_list_open", "ordered_list_open"):
