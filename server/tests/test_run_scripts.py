@@ -2092,6 +2092,7 @@ class PowerShellScript(ScriptCase):
     def test_the_command_that_makes_something_yours_alone_is_of_that_alone(self):
         erasure = self.erasure_dir()
         private = {self.me, SYSTEM, ADMINISTRATORS}
+        owner = {"S-1-3-4"}                                 # OWNER RIGHTS (a directory of Python's has it): some icacls keep it
         for name in self.AWKWARD:
             with self.subTest(name):
                 log = erasure / name
@@ -2101,7 +2102,7 @@ class PowerShellScript(ScriptCase):
                 self.assertEqual((code, calls), (2, []), out + err)
                 [command] = re.findall(r"^  (icacls .*)$", err.replace("\r\n", "\n"), re.M)
                 self.paste(command)
-                self.assertEqual((readers(log), readers(erasure)), (private, before))
+                self.assertEqual((readers(log) - owner, readers(erasure)), (private, before))
                 log.unlink()
         self.dirs["data"] = self.root / "$old it's"
         self.dirs["data"].mkdir()
@@ -2110,7 +2111,7 @@ class PowerShellScript(ScriptCase):
         self.assertEqual((code, calls), (2, []), out + err)
         [command] = re.findall(r"^  (icacls .*)$", err.replace("\r\n", "\n"), re.M)
         self.paste(command)
-        self.assertEqual(readers(self.dirs["data"]), private)
+        self.assertEqual(readers(self.dirs["data"]) - owner, private)
 
     def test_a_junction_in_the_secrets_or_beside_the_erasure_log_is_refused(self):
         outside = self.root / "outside"
