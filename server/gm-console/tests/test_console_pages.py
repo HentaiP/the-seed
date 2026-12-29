@@ -753,6 +753,26 @@ class PageTests(ConsoleCase):
         self.console(server={"logs": str(logs)})
         self.assertIn("delete-actions (1797874520000-0000abcd.json)", self.get("/api/overview")["log"]["troubles"][0]["text"])
 
+    @unittest.skipUnless(os.name == "posix" and os.geteuid() != 0, "POSIX search permissions")
+    def test_a_known_log_needs_search_but_not_listing_permission(self):
+        from theseed_gm import sources
+        folder = self.base / "logs"
+        folder.mkdir()
+        log = folder / "server.log"
+        log.write_text("seed-server: a write failed\n", "utf-8")
+        link = folder / "link.log"
+        link.symlink_to(log)
+        folder.chmod(0o100)
+        try:
+            self.assertEqual(sources.read_log(log)["state"], "ok")
+            self.assertEqual(sources.read_log(folder)["state"], "unreadable")
+            with self.assertRaises(OSError):
+                sources.tail(link, 100)
+            os.link(log, self.base / "other")
+            self.assertEqual(sources.read_log(log)["state"], "unreadable")
+        finally:
+            folder.chmod(0o700)
+
     def test_a_log_rotated_between_listing_and_open_is_found_again(self):
         from theseed_gm import sources
         folder = self.base / "logs"

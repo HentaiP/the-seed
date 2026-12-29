@@ -53,7 +53,27 @@ def tail(path, limit: int) -> tuple[bytes, bool]:
     """(the last `limit` bytes of a regular file, whether there was more before them). Never waits on a pipe, and never
     follows a link, whichever name it has: one put in the place of a log could show a player's records."""
     path = Path(path)
-    with PackRoot.open(path.parent) as root, root.opened_alone(path.name) as f:
+    try:
+        parent = PackRoot.open(path.parent)
+    except PermissionError:
+        if os.name != "posix":
+            raise
+        # A known name needs search, not permission to list the directory.
+        with contextlib.ExitStack() as stack:
+            search = getattr(os, "O_SEARCH", getattr(os, "O_PATH", None))
+            directory = None
+            if search is not None:
+                directory = os.open(path.parent, search | os.O_DIRECTORY)
+                stack.callback(os.close, directory)
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_NOCTTY", 0)
+            fd = os.open(path.name if directory is not None else path, flags, dir_fd=directory)
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+                raise OSError("not a regular file of one name")
+            with os.fdopen(fd, "rb", closefd=False) as f:
+                return _end_of(f, limit)
+    with parent, parent.opened_alone(path.name) as f:
         return _end_of(f, limit)
 
 
