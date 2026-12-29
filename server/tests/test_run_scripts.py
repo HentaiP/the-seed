@@ -105,6 +105,8 @@ def act(kind, *paths):
 
 
 if argv[:2] == ["image", "inspect"]:
+    if plan.get("open_erasure"):
+        os.chmod(effective["SEED_ERASURE"], 0o777)
     if plan.get("image") == "present":
         answer(0, out=["[{}]"])
     answer(1, out=["[]"], err=["Error response from daemon: No such image: " + argv[-1]])
@@ -923,6 +925,14 @@ class ShellScript(ScriptCase):
         code, out, err, calls = self.start_with_erasure(str(erasure), protect=True)
         self.assertEqual((code, calls), (2, []), err)
         self.assertTrue(self.has_acl(kind, log))
+
+    def test_erasure_root_is_checked_again_after_the_build(self):
+        erasure = self.erasure_dir()
+        code, out, err, calls = self.start_with_erasure(str(erasure), open_erasure=True)
+        self.assertEqual(code, 2, err)
+        self.assertEqual([c["argv"][0] for c in calls], ["image", "build"])
+        self.make_private(erasure)
+        self.assertEqual(self.start_with_erasure(str(erasure), image="present")[0], 0)
 
     def test_private_setgid_erasure_archive(self):
         erasure = self.erasure_dir()

@@ -624,6 +624,9 @@ check_erasure() (
     done
     cd "$SEED_ERASURE" && [ "$(identity .)" = "$erasure_id" ] && [ "$(owner .)" = "$uid" ] ||
         refuse "$SEED_ERASURE" "changed or cannot be listed"
+    if [ "$1" = start ] && { has_acl . || open_to_others "$(mode .)"; }; then
+        refuse "$SEED_ERASURE" "no longer a private directory"
+    fi
     check_entries() (
         ls "$1" >/dev/null || refuse "$1" "cannot be listed"
         for file in "$1"/* "$1"/.[!.]* "$1"/..?*; do
@@ -643,7 +646,7 @@ check_erasure() (
     )
     check_entries .
 )
-check_erasure
+check_erasure before-protection
 make_private "$SEED_DATA" "$data_id" "the token"
 if [ -n "$SEED_ERASURE" ]; then
     make_private "$SEED_ERASURE" "$erasure_id" "the erasure log"
@@ -669,7 +672,7 @@ if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
     docker build -f "$HERE/Dockerfile" -t "$IMAGE" "$REPO"
 fi
 start() {     # start -f FILE...: start the container with these compose files; status is what became of it
-    check_erasure
+    check_erasure start
     docker compose "$@" --env-file "$ENV_FILE" up -d
     container=$(docker compose "$@" --env-file "$ENV_FILE" ps -q seed-server)
     shown=$container
@@ -692,7 +695,7 @@ if [ -n "$once" ]; then
 fi
 if [ "$only" = 1 ]; then
     # a container of its own, removed when it ends: compose run publishes no port, and the server listens on none
-    check_erasure
+    check_erasure start
     if docker compose "$@" -f "$HERE/compose.options.yaml" --env-file "$ENV_FILE" run --rm -T seed-server; then
         echo "seed-server: the restore is done, and nobody was served; look the data over, then start it without --after-restore and --restore-only"
         exit 0
