@@ -286,6 +286,13 @@ class ExclusivePairAcrossZonesTests(PackCase):
             self.assertTrue(apart)
             self.assertEqual(sorted({*warned, *apart}), sorted(told))                   # the same, each said once
 
+    def test_unfinished_checks_name_the_zone_directory(self):
+        self.write({"zone-a": {"flags": {"x": {}, "y": {"requires_flags": ["x"], "excludes_flags": ["z"]}, "z": {}}}})
+        for strict in (False, True):
+            report, code = run_audit(self.pack, strict=strict, limits=ValidationLimits(max_graph_steps=7))
+            self.assertEqual(code, int(strict))
+            self.assertIn("zones/zone-a: ", report.split("checks that were not finished\n", 1)[1], report)
+
     def test_a_zone_whose_own_checks_were_not_finished_is_no_pass_either(self):
         chain = {f"k{i:02d}": {"requires_flags": [f"k{i - 1:02d}"] if i else []} for i in range(20)}
         self.write({"zone-a": {"flags": {**chain, "other": {"excludes_flags": ["k00"]},
