@@ -60,6 +60,18 @@ class DeployFiles(unittest.TestCase):
         manifest = Path(said.splitlines()[-1])
         return self.dir / out / manifest.name.removesuffix(".manifest.json"), manifest
 
+    def test_request_paths_include_literal_sums_template_tails_and_module_resolution(self):
+        files = {"docs/one/index.html", "docs/one/main.js", "docs/one/local.json"}
+        for code in ("fetch(`${'a'}${[]}/../../../other/secret.json`)", "fetch('' + '../../../other/secret.json')",
+                     "fetch('.' + './../../../other/secret.js')", "fetch(import.meta.resolve('./../../../other/secret.js'))",
+                     "import.meta.resolve('/other/secret')"):
+            with self.subTest(code=code):
+                self.assertTrue(d.strangers("docs/one/main.js", code.encode(), files, set()))
+        for code in ("fetch('images' + '/one.jpg')", "fetch(import.meta.resolve('./local.json'))", "fetch(`${base}/local.json`)",
+                     "Promise.resolve('/label')", "fetch('' + './local.json')"):
+            with self.subTest(code=code):
+                self.assertEqual(d.strangers("docs/one/main.js", code.encode(), files, set()), [])
+
     def test_a_request_checks_the_tail_of_an_uncertain_template(self):
         for prefix in ("[]", "'' || ''", "null ?? ''", "false ? 'x' : ''", "([])", "f()"):
             for tail in ("../../../other/secret.json", "/other-scene/secret", "https://other.example/x"):

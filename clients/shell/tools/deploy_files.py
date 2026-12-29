@@ -506,6 +506,8 @@ def code_asks(code: str, path: str, files: set[str], deepest: str):
                 yield Asked(said.at, "imports", said.value, [path], known=modules if said.whole else None)
         elif path.startswith(THREE + "/") or OWN.match(clean_url(said.value)) or is_external(said.value):
             continue                                             # (not ours to judge; not a path)
+        elif said.how == "resolve(":
+            yield Asked(said.at, "resolves", said.value, [path])
         elif said.how == "URL(":
             if said.requested and not said.here:
                 yield Asked(said.at, "asks for", said.value, [path, *pages])

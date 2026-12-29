@@ -95,6 +95,13 @@ def joined_paths(tokens: list[Token], strings: list[Said]):
     """For deployment, read a template made of string literals as one path: in `${'..'}-cache`, '..' is not a directory.
     Keep the original pieces for imports and for any expression we cannot put together. Join only outermost matches."""
     heads, ends, other = [], {}, -1
+    # Join adjacent literal operands before checking a request, not a suffix on its own.
+    sums = {}
+    for i, token in enumerate(tokens):
+        if token.text == "+" and 0 < i < len(tokens) - 1:
+            left, right = tokens[i - 1].said, tokens[i + 1].said
+            if left >= 0 and right >= 0 and strings[left].whole and strings[right].whole:
+                sums[left] = right
     for i, token in enumerate(tokens):
         if token.kind != "string":
             if token.text not in ("(", ")"):
@@ -124,6 +131,11 @@ def joined_paths(tokens: list[Token], strings: list[Said]):
                 strings[first] = strings[first]._replace(how="", first=False)
     i = 0
     while i < len(strings):
+        if i in sums and strings[i].how not in ("", *MODULE):
+            end = i
+            while end in sums:
+                end = sums[end]
+            ends[i] = end
         if i in ends:
             parts = strings[i:ends[i] + 1]
             yield parts[0]._replace(end=parts[-1].end, value="".join(s.value for s in parts), plain=all(s.plain for s in parts))
@@ -280,11 +292,10 @@ def called(tokens: list[Token], get, strings: list[Said]) -> None:
         if token.kind == "string":
             if token.text[0] == "}":             # (a further part of a template)
                 here = open_.pop()
-                # A named dynamic prefix is allowed as in a + '/x'. Otherwise keep checking the tail unless
-                # the entire interpolation is one nonempty literal.
+                # A named dynamic prefix is allowed as in a + '/x'. Literal parts are joined later.
                 if here.template == i - 2 and here.template >= 0:
                     part = tokens[i - 1]
-                    if part.kind == "word" or part.kind == "string" and strings[part.said].whole and strings[part.said].value:
+                    if part.kind == "word":
                         here = Bracket(behind=True)
             else:
                 here = put(within, operator(tokens, i))
@@ -311,7 +322,8 @@ def called(tokens: list[Token], get, strings: list[Said]) -> None:
             while j >= 0 and tokens[j].text == ")":       # (fetch)(…), (0, fetch)(…)
                 j -= 1
             of = tokens[j] if j >= 0 else None
-            if token.text == "(" and of and of.kind == "word" and (of.text in JS_CALLS or (of.text == "import" and of.name)):
+            resolve = of and of.text == "resolve" and j >= 4 and tokens[j - 4].name and [t.text for t in tokens[j - 4:j]] == ["import", ".", "meta", "."]
+            if token.text == "(" and of and of.kind == "word" and (of.text in JS_CALLS or resolve or (of.text == "import" and of.name)):
                 open_.append(Bracket(Call(of, len(open_))))
                 if of.text == "import":
                     imports.append(open_[-1].call)
