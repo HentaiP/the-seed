@@ -116,9 +116,9 @@ class Audit:
         return sorted((e.name for e in PackRoot.listdir(self.root) if e.kind == "file" and FILE_RE.match(e.name)),
                       reverse=True)
 
-    def lines(self, months: int | None = None):
+    def lines(self, months: int | None = None, *, skip: int = 0):
         """Every line, the newest first (None for one that cannot be read), of the newest `months` files."""
-        for name in self._files()[:months]:
+        for name in self._files()[skip:][:months]:
             with self.root.opened_alone(name) as f:
                 for one in _backwards(f):
                     if one is None:

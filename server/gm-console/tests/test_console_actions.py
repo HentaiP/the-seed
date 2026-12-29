@@ -171,6 +171,18 @@ class ActionTests(ConsoleCase):
 
     # -- what is not known, and what was refused
 
+    def test_a_command_waiting_across_three_months_can_still_be_cancelled(self):
+        self._stop_ticking()
+        ident = self.op()
+        self.gm.actions.ask(ident, GM, "pause", None, None, wait=0)
+        for _ in range(2):
+            self.clock[0] += 32 * 86400
+            self.gm.audit.write(event="view", login=GM)
+        self.close_console()
+        self.console()
+        self.assertEqual([op["id"] for op in self.gm.actions.pending()], [ident])
+        self.assertEqual(self.gm.actions.cancel(ident, GM)["state"], "cancelled")
+
     def test_with_the_server_stopped_the_outcome_is_unknown_and_an_answer_that_comes_later_is_taken(self):
         self.close_console()
         self.stop_server()

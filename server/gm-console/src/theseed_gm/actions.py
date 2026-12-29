@@ -107,9 +107,30 @@ class Actions:
 
     # -- what earlier runs left
 
+    def _history(self):
+        """Older requests still on the server need tracking even when their IDs have expired."""
+        pending = set()
+        try:
+            with SaveRoot.open(self.data) as data, data.sub(PLAY_DIR) as root:
+                for folder in (INBOX, TAKEN, DONE):
+                    pending.update(e.name for e in root.listdir(folder) if e.kind == "file")
+        except FileNotFoundError:
+            pass
+        for entry in self.audit.lines(MONTHS_REMEMBERED):
+            if entry and entry.get("event") == "request" and isinstance(entry.get("file"), str):
+                pending.discard(entry["file"])
+            yield entry
+        if pending:
+            for entry in self.audit.lines(skip=MONTHS_REMEMBERED):
+                if entry and entry.get("event") == "request" and isinstance(entry.get("file"), str) and entry["file"] in pending:
+                    pending.remove(entry["file"])
+                    yield entry
+                    if not pending:
+                        break
+
     def _remember(self) -> None:
         """The actions the audit log knows. One without an outcome is looked for again, as long as an answer may come."""
-        for entry in self.audit.lines(MONTHS_REMEMBERED):          # the newest first: an outcome before its request
+        for entry in self._history():                              # the newest first: an outcome before its request
             if entry is None or not isinstance(entry.get("op"), str):
                 continue
             op = self.ops.setdefault(entry["op"], {"id": entry["op"], "state": None, "code": None})
