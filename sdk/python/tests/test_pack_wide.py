@@ -30,7 +30,7 @@ from theseed.core.limits import ValidationLimits  # noqa: E402
 from theseed.core.types import Npc, Phase, Quest, Zone  # noqa: E402
 from theseed.pack import analysis  # noqa: E402
 from theseed.pack.analysis import cross_validate, cross_zone_prerequisites, cross_zone_validate  # noqa: E402
-from theseed.pack.auditing import run_audit  # noqa: E402
+from theseed.pack.auditing import audit, run_audit  # noqa: E402
 from theseed.fs import SaveRoot  # noqa: E402
 from theseed.session import Session  # noqa: E402
 from theseed.session.save import SaveGame  # noqa: E402
@@ -173,6 +173,21 @@ class MemoryDirectoryTests(PackCase):
             with self.subTest(zid):
                 env.write_text(f'zone_id: "{zid}"\n{ENVIRONMENT}', encoding="utf-8")
                 self.accepted()
+
+    def test_audit_ambiguous_zone_ids_without_refusing_old_packs(self):
+        self.write({"a": {"flags": {"x": {}}}})
+        env = self.pack / "zones" / "a" / "environment.yaml"
+        for zid in ("a/b", "a\0b", "a\nb", "a\u202eb", "港口"):
+            with self.subTest(zid=zid):
+                env.write_text(f"zone_id: {json.dumps(zid)}\n{ENVIRONMENT}", encoding="utf-8")
+                self.assertIn(zid, zones_of_pack(self.pack)[0])
+                self.assertEqual(audit(self.pack, strict=True, serving=True).code, 0)
+                report, code = run_audit(self.pack, strict=True)
+                if zid == "港口":
+                    self.assertEqual(code, 0, report)
+                else:
+                    self.assertEqual(code, 1, report)
+                    self.assertIn("zones/a: zone_id", report)
 
     def test_zone_ids_must_not_alias_vendor_directories(self):
         self.write({"a": {"flags": {"x": {}}}, "b": {"flags": {"y": {}}}})

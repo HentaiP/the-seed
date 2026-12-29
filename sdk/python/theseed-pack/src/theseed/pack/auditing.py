@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -13,7 +14,7 @@ from theseed.core.limits import Meter, ValidationLimits
 from theseed.core.text import safe_line
 from theseed.fs.access import PackRoot, lexists_beneath, scan_beneath
 
-from .analysis import PREREQUISITE_NOTE, cross_pack_validate, rules_that_do_not_wait, titles_too_soon
+from .analysis import PREREQUISITE_NOTE, cross_pack_validate, rules_that_do_not_wait, titles_too_soon, zone_identity_of
 from .loader import ValidationSession, load_zone_at
 from .places import taken_as_hidden
 from .triggers import flags_without_trigger, triggers_not_told
@@ -308,6 +309,11 @@ def _run_audit_report(root: Path, pack: PackRoot, strict: bool, max_zones: int |
         shared_issues = cross_pack_validate(loaded, limits, across, lambda pack_root: _below(root, pack_root), public,
                                             public if serving else None, unfinished, None if serving else together)
         if not serving:                            # (a server plays the pack loaded whole: nothing of this is true there)
+            # Only an author audit: older packs and saves may use these ids. Graphs use "/" for zone/flag.
+            for zone in loaded:
+                zid = zone_identity_of(zone)
+                if zone.valid and zid and ("/" in zid or any(unicodedata.category(c) in ("Cc", "Cf") for c in zid)):
+                    shared_issues.append(f"{_below(root, zone.path)}: zone_id must not contain '/' or control or format characters")
             public += titles_too_soon(loaded, limits)
         if shared_issues:
             failed += 1
