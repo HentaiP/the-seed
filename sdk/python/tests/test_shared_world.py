@@ -229,6 +229,15 @@ class SharedCase(unittest.TestCase):
 
 
 class ScopeTests(SharedCase):
+    def test_removed_ids_leave_no_locks_once_nobody_holds_them(self):
+        w = self.make_world([], save=False, memory=False)
+        for i in range(100):
+            pid = f"user{i}"
+            w.add_player(pid, "阿石", "zone-a")
+            w.remove_player(pid)
+        self.assertFalse(w._player_locks)
+        self.assertFalse(w._removed_locks)
+
     def test_a_reply_kept_without_history_must_belong_to_the_original_history(self):
         w = self.make_world()
         state = w.players["alice"].copy()

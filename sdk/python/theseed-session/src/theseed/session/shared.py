@@ -69,6 +69,7 @@ import os
 import re
 import secrets
 import threading
+import weakref
 import contextlib
 from dataclasses import dataclass, field, replace
 from typing import NamedTuple
@@ -1790,6 +1791,7 @@ class SharedWorld:
         self._gated = tuple(zid for zid, zone in self.zones.items() if any(npc.requires_flags for npc in zone.npcs))
         self._zone_locks = {zid: threading.Lock() for zid in self.zones}
         self._player_locks = {pid: threading.Lock() for pid in self.players}
+        self._removed_locks = weakref.WeakValueDictionary()
         #: who each id is, one who is being removed too: a new object for each `add_player`, so somebody who has the id of one who
         #: is gone is told from them (`remove_player`)
         self._whose: dict[str, object] = {pid: object() for pid in self.players}
@@ -2362,10 +2364,11 @@ class SharedWorld:
     def _hold_id(self, player_id: str) -> threading.Lock:
         """(the world lock held) The lock of a player id, taken without waiting, whether anybody here has the id or not: whoever comes in
         with it finds it held (`_came_in` keeps the one there is)."""
-        lock = self._player_locks.setdefault(player_id, threading.Lock())
+        lock = self._player_locks.get(player_id) or self._removed_locks.get(player_id) or threading.Lock()
         if not lock.acquire(blocking=False):
             self._require_open()                  # (a closed world is not a busy one: whoever has the lock leaves nothing to wait for)
             raise PlayerBusy(f"player {player_id!r} already has a turn in progress, or is being changed")
+        self._player_locks[player_id] = lock
         return lock
 
     def _hold_to_play(self, player_id: str) -> threading.Lock:
@@ -2671,7 +2674,7 @@ class SharedWorld:
         self._unsettled.discard(state.player_id)
         self.players[state.player_id] = state
         self._whose[state.player_id] = object()
-        self._player_locks.setdefault(state.player_id, threading.Lock())     # a removed id keeps the lock it had
+        self._player_locks.setdefault(state.player_id, self._removed_locks.get(state.player_id) or threading.Lock())
         if left:
             with contextlib.suppress(OSError, SaveError):
                 self._sweep_temps()
@@ -2823,6 +2826,8 @@ class SharedWorld:
 
     def _gone(self, player_id: str) -> None:
         """(the world lock held, their file gone) Nothing in this world is of the player any more, but the lock of their id."""
+        if lock := self._player_locks.pop(player_id, None):
+            self._removed_locks[player_id] = lock       # reused only while somebody still holds it
         self._uncommitted.discard(player_id)
         self.players.pop(player_id, None)
         self._whose.pop(player_id, None)
@@ -2859,7 +2864,7 @@ class SharedWorld:
         finally:
             with self._state_lock:
                 if not known and player_id not in self.players:
-                    del self._player_locks[player_id]      # (nobody waits for a player's lock: who did not get it went away)
+                    self._player_locks.pop(player_id, None)
                 lock.release()
 
     def expire_memory_backups(self, before: float) -> int:
