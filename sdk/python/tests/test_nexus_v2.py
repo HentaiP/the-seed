@@ -1258,6 +1258,18 @@ class CommandLineFixTests(unittest.TestCase):
                               "--ledger", str(self.tmp / "ledger"), "--deployment", "mw-main")
         self.assertEqual(code, 0, err)                                       # nothing was recorded by the failures
 
+    def test_no_command_for_an_escaped_path(self):
+        if os.name != "posix":
+            self.skipTest("POSIX permissions")
+        keys = self.tmp / "keys\tdir"
+        keys.mkdir()
+        os.chmod(keys, 0o755)
+        code, _, err = self.keygen(keys)
+        self.assertEqual(code, 2)
+        self.assertNotIn("chmod 700", err)
+        self.assertIn(r"keys\tdir", err)
+
+
     def test_keygen_refuses_an_existing_directory_others_may_use(self):
         if os.name != "posix":
             self.skipTest("POSIX permissions")
