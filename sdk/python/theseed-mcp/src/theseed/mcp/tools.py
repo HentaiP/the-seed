@@ -474,13 +474,10 @@ def private_scratch():
         termination._release()
         yield scratch
     finally:
-        received = None
-        while True:
-            try:
-                termination._hold(received)
-                break
-            except termination.TerminationSignal as exc:
-                received = exc.signum
+        try:
+            termination._hold()
+        except termination.TerminationSignal as exc:
+            termination._hold(exc.signum)       # once received, further signals do not interrupt
         try:
             for problem in scratch.remove():
                 print(f"seed_mcp: {problem}", file=sys.stderr)
