@@ -114,6 +114,25 @@ class SaveGameTests(TempPack):
         self.addCleanup(root.close)
         return root
 
+    def test_a_guard_that_cannot_be_checked_is_reported_too(self):
+        from unittest import mock
+        root = mock.Mock()
+        root.listdir.return_value = []
+        with mock.patch("theseed.session.save._there", side_effect=ValueError("unavailable")), \
+                self.assertLogs("theseed.session.save") as log:
+            SaveGame._sweep(root, set(), False, 1024)
+        self.assertIn("world.json", log.output[0])
+
+    def test_an_unreadable_guard_is_reported_after_commit(self):
+        from unittest import mock
+        root = mock.Mock()
+        root.write_atomic.side_effect = ValueError("unavailable")
+        root.listdir.return_value = []
+        with self.assertLogs("theseed.session.save") as log:
+            SaveGame._sweep(root, set(), True, 1024)
+        self.assertIn("world.json", log.output[0])
+        root.listdir.assert_called_once()
+
     def test_warn_when_the_downgrade_guard_cannot_be_written(self):
         from unittest import mock
         session, lock = self.played()

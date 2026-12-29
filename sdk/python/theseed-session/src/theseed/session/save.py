@@ -1325,14 +1325,14 @@ class SaveGame:
         stays). What cannot be done now is left for the next write: the save is committed whatever this does, so
         nothing it raises goes further (a write that raises brings the memory back to the save before)."""
         try:
-            if legacy or _there(root, WORLD_FILE) is None or _is_kept(root, limit):
-                try:
+            try:
+                if legacy or _there(root, WORLD_FILE) is None or _is_kept(root, limit):
                     root.write_atomic(WORLD_FILE, PLACEHOLDER)
-                except OSError as failure:        # in use: the zone files go all the same
-                    logging.getLogger(__name__).warning(
-                        "Save committed, but the downgrade guard in %s could not be written (%s). "
-                        "Do not open this save with 0.1.0: it may lose NPC memory or resume an earlier turn.",
-                        WORLD_FILE, type(failure).__name__)
+            except Exception as failure:          # the save is committed; the zone files go all the same
+                logging.getLogger(__name__).warning(
+                    "Save committed, but the downgrade guard in %s could not be checked or written (%s). "
+                    "Do not open this save with 0.1.0: it may lose NPC memory or resume an earlier turn.",
+                    WORLD_FILE, type(failure).__name__)
             for entry in root.listdir(ZONES_DIR):
                 rel = f"{ZONES_DIR}/{entry.name}"
                 if rel not in kept and entry.kind in ("file", "link"):
