@@ -770,6 +770,53 @@ class SupportTests(ReleaseCase):
         self.assertEqual(status, 202, body)
         return self.wait_message(client, body["message"]["id"])
 
+    def test_a_deletion_that_never_begins_does_not_fail_an_accepted_question(self):
+        self.support = test_play.EchoSupport()
+        self.start()
+        a = self.player("1001", "阿石")
+        service = self.service
+        with mock.patch.object(service, "_thread") as queued:
+            status, _, _, body = self.ask(a)
+            self.assertEqual(status, 202, body)
+        _, answer, *args = queued.call_args.args
+        delete = service._delete
+
+        def before_begin(pid):
+            self.assertIn(pid, service.deleting)
+            self.assertIsNone(service._begun(pid, "delete"))
+            answer(*args)
+            return delete(pid)
+
+        with mock.patch.object(service, "_delete", side_effect=before_begin), \
+                mock.patch.object(service, "_begin_work", side_effect=StoreError("write failed")), \
+                self.assertRaises(play_module.PlayError) as failure:
+            service.delete_actions(a.player_id)
+        self.assertEqual(failure.exception.code, "delete_incomplete")
+        self.assertEqual(self.wait_message(a, body["message"]["id"])["status"], "answered")
+        self.assertEqual(len(self.support.seen), 1)
+
+    def test_a_deletion_before_or_during_context_keeps_the_question_from_support(self):
+        self.support = test_play.EchoSupport()
+        self.start()
+        a = self.player("1001", "阿石")
+        service = self.service
+
+        def deleting(*args, **kwargs):
+            service.delete_actions(a.player_id)
+
+        for before in (True, False):
+            with self.subTest(before=before):
+                with mock.patch.object(service, "_thread") as queued:
+                    self.assertEqual(self.ask(a)[0], 202)
+                _, answer, *args = queued.call_args.args
+                if before:
+                    deleting()
+                with mock.patch.object(service, "support_context", side_effect=None if before else deleting) as context:
+                    answer(*args)
+                self.assertEqual(context.call_count, 0 if before else 1)
+                self.assertEqual(self.support.seen, [])
+                self.assertEqual(service.support_running, 0)
+
     def test_support_reads_no_turn_and_no_message_the_player_can_not(self):
         self.support = test_play.EchoSupport()
         self.start(support_retention_days=5)

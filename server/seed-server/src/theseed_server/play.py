@@ -4991,13 +4991,21 @@ class PlayService:
         looked through for other players' names: support is given none (its persona, this player's own state, turns and
         conversation, what everybody may read), and to mask one, or to fail for it, would answer whether a player of that
         name is here."""
+        def stopped() -> bool:
+            with self.lock:
+                # A deletion waiting for a turn can still end without ever beginning.
+                return self.closing or not self._waits(message) or self._begun(pid, "delete") is not None
+
+        if stopped():
+            return
         reply, tells = None, hasattr(self.support, "heard")
         if tells:                                 # each answer counts as it comes, and only then: the message may be over
             self.support.heard = self._support_heard       # before the last, and another's begun
         try:
-            parts = [p for p in self.support.answer(identity, message["text"],
-                                                    self.support_context(pid, exclude=message["id"]))
-                     if isinstance(p, str) and p]
+            context = self.support_context(pid, exclude=message["id"])
+            if stopped():                         # the message may have ended while its context was read
+                return
+            parts = [p for p in self.support.answer(identity, message["text"], context) if isinstance(p, str) and p]
             text = "".join(parts).strip()
             if not tells:
                 self._support_heard()
