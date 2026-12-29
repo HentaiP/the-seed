@@ -520,3 +520,21 @@ test('no automatic or manual repeat of an uncertain id past the server window wi
     }
   }
 });
+
+test('an expired explicit refusal gets a new id only on a manual send', async () => {
+  for (const code of ['world_paused', 'zone_busy']) {
+    let now = 0;
+    const posts = [];
+    const sends = createTurnSends({ newId: ids(), now: () => now, sleep: async () => { now += 86400000; },
+      postTurn: async (id) => {
+        posts.push(id);
+        if (posts.length === 1) throw apiErr(503, code);
+        return { status: 202, data: { turn: { id: 't_1' } } };
+      } });
+    await assert.rejects(sends.submit('走'), { code: code === 'world_paused' ? code : 'retry_expired' });
+    assert.deepEqual(posts, ['id-1']);
+    now += 86400001;
+    assert.equal((await sends.submit('走')).kind, 'accepted');
+    assert.deepEqual(posts, ['id-1', 'id-2']);
+  }
+});

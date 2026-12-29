@@ -712,6 +712,7 @@ export function createBridge({
         return api.postTurn(id, action, { zone: e.zone, signal, checkAge }).catch((err) => { if (err instanceof ApiError && !leavesItOpen(err)) e.asking = false; throw err; });
       }, beforeResend), e.conn.signal),
       newId: () => e.clientTurnId,
+      renewId: (at) => { e.sentAt = at; e.clientTurnId = newId(); return e.clientTurnId; },
       sleep: (ms) => sleep(ms, e.conn.signal),
       onRetry: (attempt, err) => step(e.conn, e, { type: 'retry', attempt, code: whyAgain(err), retryAfter: err.retryAfter }),
     });

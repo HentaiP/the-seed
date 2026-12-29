@@ -1855,3 +1855,18 @@ test('an unsettled send kept without its time is looked up but never posted agai
   assert.ok(w.api.count('GET /turns') > reads);
   assert.ok(v.of('turn-failed').at(-1).uncertain);
 });
+
+test('an expired explicit refusal also renews the id kept by the bridge', async () => {
+  let now = 0;
+  const w = page({ now: () => now });
+  await w.bridge.connect();
+  w.api.rule('POST /turns', { before: [503, 'world_paused'] });
+  await assert.rejects(w.bridge.act('走'), { code: 'world_paused' });
+  now += 86400001;
+  const late = w.api.rule('POST /turns', { hold: true });
+  const pending = w.bridge.act('走'); pending.catch(() => {}); await settle();
+  const kept = w.bridge.remember().unsettled[0];
+  late.release(); await pending;
+  assert.deepEqual(w.api.posts().map((r) => r.body.client_turn_id), ['id1', 'id2']);
+  assert.deepEqual([kept.clientTurnId, kept.sentAt], ['id2', now]);
+});

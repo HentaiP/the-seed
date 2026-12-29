@@ -66,23 +66,30 @@ const saysItIsNotThere = (err) => err instanceof ApiError && !err.network && err
  * is waited for before every repeat. It can return a corrected commit instead of a second send.
  */
 export function createTurnSubmitter({ postTurn, newId, sleep, maxAttempts = 5, onRetry = null,
-  now = Date.now, sentAt = undefined, recent = null,
+  now = Date.now, sentAt = undefined, recent = null, renewId = newId,
   pick = (res) => res?.data?.turn, inProgress = { code: 'turn_in_progress', key: 'turn_id' } }) {
-  let pending = null, first = sentAt;
+  let pending = null, first = sentAt, refused = false;
+  const tooOld = () => !Number.isFinite(first) || Math.abs(now() - first) >= 86400000;
   return {
     get pending() { return pending; },
     discard() { pending = null; },
     async submit(action, { beforeResend = null, ...how } = {}) {
       if (!pending || pending.action !== action) {
+        refused = false;
         first = sentAt === undefined ? now() : sentAt;          // null: an older page kept the id without its age
         pending = { clientTurnId: newId(), action, uncertain: !Number.isFinite(first) };
+      } else if (refused && tooOld()) {
+        // Only a new press after an explicit refusal, never an automatic retry or an unanswered send.
+        first = now();
+        pending = { clientTurnId: renewId(first), action, uncertain: false };
+        refused = false;
       }
       const mine = pending;
       const { clientTurnId } = mine;
       let unasked = null;                                       // what the look before a repeat threw: nothing was sent with the id
       // The same id becomes a new turn after a day (§2.5). A tab may sleep even during a session check.
       const expired = new ApiError({ code: 'retry_expired' });
-      const checkAge = () => { if (!Number.isFinite(first) || Math.abs(now() - first) >= 86400000) throw expired; };
+      const checkAge = () => { if (tooOld()) throw expired; };
       const corrected = new Error('already committed');
       const look = beforeResend && (async () => {
         try {
@@ -94,6 +101,7 @@ export function createTurnSubmitter({ postTurn, newId, sleep, maxAttempts = 5, o
         try {
           checkAge();
           if (attempt > 1) { await look?.(); checkAge(); }
+          refused = false;
           const res = await postTurn(clientTurnId, action, { ...how, beforeResend: look, checkAge });
           const turn = pick(res);
           if (!turn || typeof turn.id !== 'string') throw new ApiError({ status: res?.status ?? 0, network: true });
@@ -116,7 +124,7 @@ export function createTurnSubmitter({ postTurn, newId, sleep, maxAttempts = 5, o
             return { kind: 'in_progress', turnId: err.details[inProgress.key], clientTurnId };
           }
           if (err === unasked) { /* it says nothing about the send before it */ } else if (leavesItOpen(err)) mine.uncertain = true;
-          else if (saysItIsNotThere(err)) mine.uncertain = false;
+          else if (saysItIsNotThere(err)) { mine.uncertain = false; refused = true; }
           if (err instanceof ApiError && err.code === 'idempotency_conflict') pending = null;
           if (isRetryable(err) && attempt < maxAttempts) {
             onRetry?.(attempt + 1, err);
