@@ -440,8 +440,14 @@ def split_anchor_section(body: str, where: str, errors: list[str]) -> tuple[str,
     level-one or level-two heading (or at the end of the body); whatever follows stays in the body."""
     lines = body.splitlines()
     shown = [visible_form(ln) for ln in lines]     # a heading is recognised by what a reader sees, not by its raw text
-    hits = [i for i, v in enumerate(shown) if "測試錨點" in v and
-            (v.lstrip().startswith("#") or i + 1 < len(shown) and re.fullmatch(r"=+|-+", shown[i + 1].strip()))]
+    hits = [i for i, v in enumerate(shown) if "測試錨點" in v and v.lstrip().startswith("#")]
+    if any("測試錨點" in v and not v.lstrip().startswith("#") for v in shown):
+        from .places import _MARKDOWN
+        for token in _MARKDOWN.parse("\n".join(shown)):
+            if token.type == "heading_open" and token.markup in ("=", "-"):
+                start, stop = token.map
+                if any("測試錨點" in v for v in shown[start:stop - 1]):
+                    hits.append(start)
     if not hits:
         return body, None
     if len(hits) > 1:

@@ -98,6 +98,14 @@ class PackTreeCase(unittest.TestCase):
             self.assertEqual(_name(left + space + "\n" + space + right),
                              left + (space + " " + space if right == "b" else "") + right)
 
+    def test_an_underlined_heading_can_span_lines(self):
+        from theseed.pack.loader import split_anchor_section
+        errors = []
+        split_anchor_section("測試錨點\n\n說明文字\n---", "card", errors)
+        self.assertFalse(errors)
+        split_anchor_section("測試錨點\n說明文字\n---\n|秘密|", "card", errors)
+        self.assertTrue(errors)
+
     def test_underlined_anchor_headings_are_near_misses(self):
         from theseed.pack.loader import split_anchor_section
         for rule in ("---", "===", "  -  "):
