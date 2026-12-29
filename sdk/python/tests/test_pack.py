@@ -47,6 +47,13 @@ class PackTreeCase(unittest.TestCase):
         self.assertEqual(list(extract_places(body)), ["碼頭"])
         self.assertEqual(hidden_places(body), ["密道", "石室"])
 
+    def test_hidden_map_keeps_its_names_for_audit(self):
+        from theseed.pack.places import extract_places, hidden_places
+        body = "## 地圖（隱藏）\n- **鹽窖（隱藏）**\n  - **石室**：暗號山海。\n- **南港**：船。\n## 地圖\n- **碼頭**：公開"
+        self.assertEqual(list(extract_places(body)), ["碼頭"])
+        self.assertIn("鹽窖", hidden_places(body))
+        self.assertIn("石室", hidden_places(body))
+
     def test_a_comment_before_a_hidden_marker_hides_the_whole_item(self):
         from theseed.pack.places import extract_places, hidden_places
         body = "## 地圖\n\n- **舊場**\n\n  <!-- 待編輯 -->\n\n  隱藏：第二章才開放\n  - **密室**：暗號山海。\n- **碼頭**：公開"

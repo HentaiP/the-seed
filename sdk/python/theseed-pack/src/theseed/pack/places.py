@@ -392,7 +392,8 @@ def _places(tokens: list[Token], shown: list[bool], inside: list[tuple[str, int]
     stands itself; a list in a quotation names nothing. Nor does an item in an element of HTML, which may be one that is folded or
     not shown, nor one that holds HTML, or stands under such text: it goes with all that stands under it, named or not, whatever
     kind of list it is in."""
-    in_map, past, below, lists = False, -1, _Below(), []
+    in_map = hidden_map = False
+    past, below, lists = -1, _Below(), []
     veil = None                                   # how far in the hidden item stands that what follows may be under
     numbered: list[tuple[int, str]] = []          # what reads like a place and is none, for its list counts
     elements: dict[tuple[str, int], int] = {}     # the elements of HTML that items were passed over for, and how many
@@ -407,9 +408,9 @@ def _places(tokens: list[Token], shown: list[bool], inside: list[tuple[str, int]
                 _said_of(ended, reading)
                 ended = (token.map[0] + 1, []) if underlined and shown[i] else None
                 in_map = token.markup == "##" and shown[i] and bool(MAP_SECTION_RE.search(title))
-                if in_map and _HIDDEN_RE.search(_squeezed(title)):
+                hidden_map = in_map and bool(_HIDDEN_RE.search(_squeezed(title)))
+                if hidden_map:
                     reading.notes.append(f"line {token.map[0] + 1}: a map marked hidden is not told")
-                    in_map = False
         if token.type in ("bullet_list_open", "ordered_list_open"):
             lists.append(token.type == "bullet_list_open")
         elif token.type in ("bullet_list_close", "ordered_list_close"):
@@ -428,6 +429,10 @@ def _places(tokens: list[Token], shown: list[bool], inside: list[tuple[str, int]
             continue
         if token.type == "list_item_open":
             text, line = _lines_of(tokens, i), token.map[0]
+            if hidden_map:                       # names for the audit only, never a place or its text
+                if shown[i] and text and (_label(text[0]) or _hides(text)):
+                    reading.hidden.append(_called(text))
+                continue
             inward, hides = len(lines[line]) - len(lines[line].lstrip(" ")), shown[i] and _hides(text)
             under = shown[i] and veil is not None and inward > veil          # (whatever it says of itself, that one reaches on)
             veil = veil if under else inward if hides else None
