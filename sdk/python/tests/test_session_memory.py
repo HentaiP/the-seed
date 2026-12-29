@@ -187,6 +187,24 @@ class RecordingTests(unittest.TestCase):
 
 
 class WhatTheModelsSeeTests(unittest.TestCase):
+    def test_a_shared_core_never_shows_a_partial_original_number(self):
+        from theseed.session.memory import CORE_PROMPT_CHARS
+
+        class Store:
+            durable = False
+            policy = TierPolicy({FERRY: "COMPANION"})
+
+            def core(self, npc_id, audience=None):
+                return "前文\n" + "文" * (CORE_PROMPT_CHARS - 11) + "（e-99999999）"
+
+            def recall(self, npc_id, query):
+                return []
+
+        s, _ = session([], memory=Store(), audience="player:alice")
+        block, _ = s._recall([FERRY], "文", False, [])
+        self.assertIn("前文", block)
+        self.assertNotIn("99999", block)
+
     def played(self, memory):
         s, model = session(RELIGHT + MEET + ASK, memory=memory)
         for line in ("我帶燈油去淺灘把燈點亮。", "小芮，你今天要撐船嗎？", "燈籠線是哪裡被撞熄的？"):

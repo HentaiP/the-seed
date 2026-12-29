@@ -27,7 +27,7 @@ from dataclasses import dataclass
 
 from theseed.core.errors import DuplicateKeyError, MalformedResponse, UnusableResponse, WrappedTooDeep
 from theseed.core.sections import SEC_NOTE, SEC_PLAN
-from theseed.core.text import called_in, dump_json, has_visible_text, json_nesting_exceeds
+from theseed.core.text import called_in, dump_json, fold_name, has_visible_text, json_nesting_exceeds, name_in
 from theseed.fs import LeaseEnded, SaveRoot
 from theseed.llm.client import (DECODE_ERRORS, TRANSPORT_ERRORS, bind_session, error_category, new_session_id,
                                 reply_fault)
@@ -45,7 +45,7 @@ from .gate import (BODY_CHARS, OWN_BEAT, OWN_INTENT, THERE, THERE_CHARS, THERE_M
 from .looking import look_scene, looks_at_nothing, only_looks
 from .memory import CORE_PROMPT_CHARS, core_in_prompt, memory_block, recall_text, speaker_of, turn_events
 from .prompts import (MAGIC_RULES, MEMORY_RULE, PERSONA_RULE, PLANNER_PROMPT, SHARED_MEMORY_RULE, WRITER_FLAG_RULE,
-                      build_turn_message, flags_withheld, persona_prompt_block, player_words, quests_planned, quests_told, system_rules)
+                      build_turn_message, flags_withheld, history_words, persona_prompt_block, player_words, quests_planned, quests_told, system_rules)
 from .prompts import OUTPUT_LANGUAGE
 from .quality import CHOICES_ASK, LINES_ASK, MIN_CHOICES, Context, body_problem, mend_line, usable_choices
 
@@ -157,14 +157,13 @@ def world_entity_names(world) -> set[str]:
     """The names of the zone's people a player could not know before the story names them: each NPC's name and the
     parts of a name written with a middle dot (`瑟倫・灰坡` gives `瑟倫` and `灰坡`). Not the aliases, which are often
     what anyone would call such a person (`擺渡人`, `燈守`), and not the places of the map, which a player finds by
-    walking about (an action that goes to look at the shallows gives nothing away). Two characters at least, and no
-    ASCII names."""
+    walking about (an action that goes to look at the shallows gives nothing away). A single Latin initial does not name anyone."""
     names: set[str] = set()
     for npc in getattr(world, "npcs", ()):
         name = npc.name if isinstance(npc.name, str) else ""
         for part in [name, *NAME_PART_RE.split(name)]:
             part = part.strip()
-            if len(part) >= 2 and not part.isascii():
+            if part and (len(part) >= 2 or not part.isascii()):
                 names.add(part)
     return names
 
@@ -173,7 +172,12 @@ def unseen_entities(choice: str, names: set[str], seen: str) -> list[str]:
     """The names in an offered action that nothing the player has been shown says: the turn's own text, the player's
     line, the zone's name and opening, and the turns kept in the history. An action that sends the player to a person
     the story has not named yet gives away who the zone holds (the writer is shown the whole cast, the player is not)."""
-    return sorted(n for n in names if n in choice and n not in seen)
+    choice, seen = fold_name(choice), fold_name(seen)
+
+    def new(name: str) -> bool:
+        mentions = called_in if len(name) == 1 else name_in
+        return mentions(name, choice) and not mentions(name, seen)
+    return sorted(n for n in names if new(fold_name(n)))
 
 
 @dataclass(frozen=True)
@@ -590,7 +594,7 @@ class Session:
         the player ever read them."""
         told = self._recorded(self.told_history())
         met = told if self.met is None else self.met
-        unsure = self._recorded([self.history[i] for i in sorted(self.withheld)]).keys() - told.keys()
+        unsure = self._recorded([m for i, m in enumerate(self.history) if i in self.withheld]).keys() - told.keys()
         return {npc_id: name for npc_id, name in met.items() if npc_id not in unsure} if unsure else met
 
     @staticmethod
@@ -959,7 +963,7 @@ class Session:
                 shown = core_in_prompt(core)              # what the request carries of the core, and no more
                 in_core = cited(shown)
                 if self.audience is not None:             # the ids say how much others told the NPC: none is sent
-                    core = shown = renumbered(shown)
+                    core = shown = core_in_prompt(renumbered(core))
                 kept = [item for item in found if item.event.id not in in_core      # the request's core says it
                         and not in_core.intersection(stand_ins.get(item.event.id, ()))]
                 block = memory_block(self.world, npc, core, kept) if shown or kept else ""
@@ -1214,6 +1218,11 @@ class Session:
         self.elapsed_minutes = self.world.minute if elapsed_minutes is None else elapsed_minutes
         self.history, self.planner_history, self.planner_recent = [], [], ""
         self.last_outcome = self.last_plan = None
+        self.withheld = self.withheld_plans = frozenset()
+        self.withheld_last = False
+        self.met = None
+        self._pending_memory = None
+        self._consolidations = []
         day = self.world.phase()[2]
         self._day = day if consolidated_day is None else min(consolidated_day, day)
         zone_id = self.world.zone_identity()[1]
@@ -1422,7 +1431,7 @@ class Session:
                         reason = REASON_LEFT_OUT if problem else reason
                     short = len(shown_choices) < MIN_CHOICES
                     left_out = [f"（守門拿掉了 {n} 個{what}的選項）" for n, what in (
-                        (broken, "不能用"), (magical, "含魔法描寫"), (unseen, "提到玩家還沒見過的人物")) if n]
+                        (broken + unseen, "不能用"), (magical, "含魔法描寫")) if n]
                     if problem is None and (not sound or short) and attempt + 1 < self.attempts:
                         spare = cand, text, cast, accepted_preview, short, left_out
                         listed = len(raw["choices"]) >= MIN_CHOICES      # else the reply itself breaks the schema
@@ -1527,9 +1536,9 @@ def _turns(history: list[dict]) -> list[tuple[str, str]]:
 
 
 def _as_sent(message: dict) -> dict:
-    """A history message as a model reads it: its text alone, a player's with no line that passes for the engine's."""
+    """A history message as a model reads it: its text alone, with no line that passes for the engine's."""
     text = message["content"]
-    return {"role": message["role"], "content": player_words(text) if message["role"] == "user" else text}
+    return {"role": message["role"], "content": player_words(text) if message["role"] == "user" else history_words(text, "敘事者寫：")}
 
 
 def _takes(method, name: str) -> bool:

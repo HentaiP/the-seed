@@ -26,6 +26,20 @@ def world():
 
 
 class UnseenEntityTests(unittest.TestCase):
+    def test_name_comparisons_ignore_marks_but_respect_words(self):
+        from theseed.core.text import legacy_name_key, tells_of
+        for a, b in (("İvan", "Ivan"), ("Ivan", "I\u0307van")):
+            self.assertTrue(tells_of([legacy_name_key(a)], b))
+        self.assertNotEqual(legacy_name_key("İvan"), legacy_name_key("Ivan"))
+
+    def test_names_in_choices_and_in_the_story_are_read_the_same_way(self):
+        names = world_entity_names(SimpleNamespace(npcs=[SimpleNamespace(name=n) for n in ("Ivan", "霜", "瑟倫")]))
+        for choice, name in (("找Ｉvan", "Ivan"), ("找霜", "霜"), ("找瑟\u200b倫", "瑟倫")):
+            with self.subTest(choice):
+                self.assertEqual(unseen_entities(choice, names, ""), [name])
+                self.assertFalse(unseen_entities(name, names, choice))
+        self.assertFalse(unseen_entities("霜降 Ivana", names, ""))
+
     def test_the_names_are_the_cast_and_their_name_parts(self):
         names = world_entity_names(world())
         self.assertTrue({"瑟倫・灰坡", "瑟倫", "灰坡", "貝南"} <= names)

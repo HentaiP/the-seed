@@ -175,10 +175,15 @@ def json_nesting_exceeds(text: str, limit: int = MAX_JSON_DEPTH) -> bool:
     nothing), so `"[["` is not nesting. Iterative over the text, so the check cannot overflow; invalid JSON is scanned
     like any text and the parser still judges it. The explicit depth guard of every JSON reader here, the same on
     every Python version."""
+    return _nesting_exceeds(text, limit)
+
+
+def _nesting_exceeds(text: str, limit: int, start: int | None = None) -> bool:
+    """With a start, count only the first container there, not any trailing prose."""
     depth = 0
     in_string = False
     escaped = False
-    for ch in text:
+    for ch in text if start is None else text[start:]:
         if in_string:
             if escaped:
                 escaped = False
@@ -195,6 +200,8 @@ def json_nesting_exceeds(text: str, limit: int = MAX_JSON_DEPTH) -> bool:
         elif ch == "]" or ch == "}":
             if depth:
                 depth -= 1
+                if not depth and start is not None:
+                    break
     return False
 
 
@@ -230,6 +237,7 @@ def visible_form(text: str) -> str:
 #: what no line of somebody else's text in a request may begin with, as `line_head` reads it: a section of the engine's
 #: (`theseed.core.sections`), and the edge of a persona's or a memory's block
 SECTION_HEADS = ("【", "=====")
+_SECTION_FORMS = str.maketrans("〖⟦═⹀🟰", "【【===")
 
 
 def line_head(line: str) -> str:
@@ -240,7 +248,7 @@ def line_head(line: str) -> str:
     if line.isascii() and line.isprintable():
         return line.lstrip()
     plain = visible_form(unicodedata.normalize("NFKD", visible_form(line)))
-    return "".join(ch for ch in plain if unicodedata.category(ch) not in ("Mn", "Me")).lstrip()
+    return "".join(ch for ch in plain if unicodedata.category(ch) not in ("Mn", "Me")).lstrip().translate(_SECTION_FORMS)
 
 
 def has_visible_text(text: str) -> bool:
@@ -329,8 +337,8 @@ def names_of(npc) -> list[str]:
 
 def tells_of(names, text: str) -> bool:
     """Whether a text says one of these folded names (`name_in`)."""
-    said = legacy_name_key(text)
-    return any(name_in(name, said) for name in names)
+    said = fold_name(text)
+    return any(name_in(fold_name(name), said) for name in names)
 
 
 def called_in(name: str, text: str) -> bool:

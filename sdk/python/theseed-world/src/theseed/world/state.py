@@ -181,7 +181,7 @@ class World:
         would fail only when the world is saved again)."""
         if not isinstance(snapshot, dict) or set(snapshot) != set(SNAPSHOT_KEYS):
             raise ValueError(f"a world snapshot has exactly the keys {list(SNAPSHOT_KEYS)}")
-        if snapshot["version"] != SNAPSHOT_VERSION:
+        if type(snapshot["version"]) is not int or snapshot["version"] != SNAPSHOT_VERSION:
             raise ValueError(f"this engine restores world snapshots of version {SNAPSHOT_VERSION}")
         if (snapshot["world_id"], snapshot["zone_id"]) != self.zone_identity():
             raise ValueError("the snapshot is of another world or zone")
@@ -702,7 +702,7 @@ _WHERE = re.compile(r"(?P<there>[^\W_]{2,12}?)(?:在哪|怎麼走|怎麼去)")
 #: an amount or a price in words: `一百元`, `三十萬`, `五百枚銀幣`
 _AMOUNT = re.compile("[零〇一二兩三四五六七八九十百千萬億半幾數]+[多餘]?[枚元塊文兩錢個張瓶份次天夜人名位隻條把步里尺斤]?(?:[金銀銅]?[幣錢]|[金銀銅])?")
 #: ... with what is counted out: `十枚銅板`, `十個麵包` (not `七夜橋`, `百步石階`; and `五文宮廣場` has too much after it for one)
-_COUNTED = re.compile("[零〇一二兩三四五六七八九十百千萬億半幾數]+[多餘]?(?:[枚元塊文個張瓶份隻條把]|[金銀銅]?[幣錢])")
+_COUNTED = re.compile("(?<![零〇一二兩三四五六七八九十百千萬億半幾數])[零〇一二兩三四五六七八九十百千萬億半幾數]+[多餘]?(?:[枚元塊文個張瓶份隻條把]|[金銀銅]?[幣錢])")
 
 
 def _mean_something(words: str) -> bool:

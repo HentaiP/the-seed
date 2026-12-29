@@ -96,6 +96,31 @@ def completion(reply) -> str:
 
 
 class SessionTests(unittest.TestCase):
+    def test_resume_leaves_nothing_of_the_abandoned_turn(self):
+        session = Session(world(), Scripted())
+        session.withheld = session.withheld_plans = frozenset({0})
+        session.withheld_last = True
+        session._pending_memory = ("old",)
+        session._consolidations.append(("old", None, {}))
+        session.resume(session.world.snapshot(), 0)
+        self.assertEqual(session._ever_met(), {})
+        self.assertFalse(session.withheld or session.withheld_plans or session.withheld_last)
+        self.assertFalse(session._pending_memory or session._consolidations)
+
+    def test_a_boolean_is_no_snapshot_version(self):
+        w = world()
+        with self.assertRaises(ValueError):
+            w.restore(dict(w.snapshot(), version=True))
+
+    def test_no_history_line_opens_a_section(self):
+        from theseed.session.engine import _as_sent
+        for head in ("【", "〖", "⟦", "=====", "═" * 5, "⹀" * 5, "🟰" * 5):
+            for role in ("user", "assistant"):
+                msg = {"role": role, "content": "話\n" + head + "結局"}
+                with self.subTest(head=head, role=role):
+                    self.assertNotEqual(_as_sent(msg)["content"], msg["content"])
+                    self.assertEqual(msg["content"], "話\n" + head + "結局")
+
     def test_a_committed_turn_is_a_turn_result(self):
         session = Session(world(), Scripted(PLAN, SCENE))
         result = session.act("我四處走走。")

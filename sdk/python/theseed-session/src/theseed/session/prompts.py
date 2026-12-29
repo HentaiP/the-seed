@@ -208,9 +208,14 @@ def player_words(text: str) -> str:
     """What a player wrote, as a request holds it: a line that begins with 【, as every section of the engine's does, or with
     =====, as the blocks of a persona or a memory do, begins with 「玩家寫：」 instead (rule 24). Whatever a reader would take for a line's beginning counts, and what a reader
     cannot see before it, a mark drawn on it and the form its characters are written in make no difference (`line_head`)."""
+    return history_words(text, PLAYER_WROTE)
+
+
+def history_words(text: str, prefix: str) -> str:
+    """Mark a line of either speaker that would open an engine section."""
     out = []
     for line in re.split(r"([\n\r\v\f\x1c-\x1e\x85\u2028\u2029]+)", text):
-        out.append(PLAYER_WROTE + line if line_head(line).startswith(SECTION_HEADS) else line)
+        out.append(prefix + line if line_head(line).startswith(SECTION_HEADS) else line)
     return "".join(out)
 
 
