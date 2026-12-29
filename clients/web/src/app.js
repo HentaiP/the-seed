@@ -70,6 +70,7 @@ let consentRevision = 0;
 let consentShown = null;       // the version of the notice the dialog shows
 
 const sends = createTurnSends({
+  recent: () => ours(() => api.listTurns({ limit: 20 })),
   postTurn: (id, action, how) => api.postTurn(id, action, how),
   newId: () => uuid4(),
   sleep: (ms) => sleep(ms, life.signal),
@@ -77,7 +78,7 @@ const sends = createTurnSends({
     retryAfter: err?.retryAfter ?? null }),
 });
 const supportSender = createSupportSender({
-  postSupport: (id, text) => api.postSupport(id, text),
+  postSupport: (id, text, how) => api.postSupport(id, text, how),
   newId: () => uuid4(),
   sleep: (ms) => sleep(ms, life.signal),
 });

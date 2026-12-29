@@ -66,16 +66,23 @@ const saysItIsNotThere = (err) => err instanceof ApiError && !err.network && err
  * is waited for before every repeat. It can return a corrected commit instead of a second send.
  */
 export function createTurnSubmitter({ postTurn, newId, sleep, maxAttempts = 5, onRetry = null,
+  now = Date.now, sentAt = null, recent = null,
   pick = (res) => res?.data?.turn, inProgress = { code: 'turn_in_progress', key: 'turn_id' } }) {
-  let pending = null;
+  let pending = null, first = sentAt;
   return {
     get pending() { return pending; },
     discard() { pending = null; },
     async submit(action, { beforeResend = null, ...how } = {}) {
-      if (!pending || pending.action !== action) pending = { clientTurnId: newId(), action, uncertain: false };
+      if (!pending || pending.action !== action) {
+        pending = { clientTurnId: newId(), action, uncertain: false };
+        first = sentAt ?? now();
+      }
       const mine = pending;
       const { clientTurnId } = mine;
       let unasked = null;                                       // what the look before a repeat threw: nothing was sent with the id
+      // The same id becomes a new turn after a day (§2.5). A tab may sleep even during a session check.
+      const expired = new ApiError({ code: 'retry_expired' });
+      const checkAge = () => { if (!(Math.abs(now() - first) < 86400000)) throw expired; };
       const corrected = new Error('already committed');
       const look = beforeResend && (async () => {
         try {
@@ -85,13 +92,21 @@ export function createTurnSubmitter({ postTurn, newId, sleep, maxAttempts = 5, o
       });
       for (let attempt = 1; ; attempt += 1) {
         try {
-          if (attempt > 1) await look?.();
-          const res = await postTurn(clientTurnId, action, { ...how, beforeResend: look });
+          checkAge();
+          if (attempt > 1) { await look?.(); checkAge(); }
+          const res = await postTurn(clientTurnId, action, { ...how, beforeResend: look, checkAge });
           const turn = pick(res);
           if (!turn || typeof turn.id !== 'string') throw new ApiError({ status: res?.status ?? 0, network: true });
           pending = null;
           return { kind: 'accepted', turn, reused: res.status === 200, clientTurnId, headers: res.headers ?? null };
         } catch (err) {
+          if (err === expired) {
+            const items = (await recent?.())?.data?.items;
+            const turn = Array.isArray(items) && items.find((t) => t?.client_turn_id === clientTurnId);
+            if (!turn?.id) throw expired;
+            pending = null;
+            return { kind: 'accepted', turn, reused: true, clientTurnId, headers: null };
+          }
           if (err === corrected) {
             pending = null;
             return { kind: 'accepted', turn: corrected.turn, reused: true, clientTurnId, headers: null };

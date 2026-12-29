@@ -198,7 +198,8 @@ export function createApi({ fetchImpl = (...a) => globalThis.fetch(...a), base =
   }
 
   /** `after`: reads what a write did, in the shape of its answer. `busy`: reads what a refusal was about, { code, key, read }. */
-  async function send(method, path, { body, signal = life, after = null, busy = null } = {}) {
+  async function send(method, path, { body, signal = life, after = null, busy = null, checkAge = null } = {}) {
+    checkAge?.();
     const headers = { Accept: 'application/json', ...viewHeader(path) };
     const init = { method, headers, credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal };
     if (body !== undefined) {
@@ -282,8 +283,8 @@ export function createApi({ fetchImpl = (...a) => globalThis.fetch(...a), base =
     getWorld: () => request('GET', '/world'),
     getNpcs: () => request('GET', '/npcs'),
     getAnnouncements: ({ after = null, limit = 20 } = {}) => request('GET', `/announcements${query({ after, limit })}`),
-    postSupport: (clientMessageId, text) =>
-      request('POST', '/support/messages', { body: { client_message_id: clientMessageId, text }, busy: messageNow,
+    postSupport: (clientMessageId, text, { checkAge } = {}) =>
+      request('POST', '/support/messages', { checkAge, body: { client_message_id: clientMessageId, text }, busy: messageNow,
         after: sent('/support/messages?limit=20', 'message',      // (oldest first; one waits for its reply at a time)
           (items) => items.findLast((m) => m?.text === text.trim().normalize('NFC'))) }),
     listSupport: ({ after = null, limit = 20 } = {}) => request('GET', `/support/messages${query({ after, limit })}`),

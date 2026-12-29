@@ -65,7 +65,7 @@ export const EVENTS = Object.freeze(['state', 'auth', 'identity', 'connection', 
 export const CORRECTABLE_VOID = new Set(['internal', 'server_restarted']);
 const RECENT_TURNS = 20;
 /** What another page of the same player needs to know of a submission that is not settled. */
-const KEPT = ['clientTurnId', 'turnId', 'kind', 'npc', 'near', 'words', 'action', 'zone', 'voided', 'began'];
+const KEPT = ['clientTurnId', 'sentAt', 'turnId', 'kind', 'npc', 'near', 'words', 'action', 'zone', 'voided', 'began'];
 
 /** A request the bridge refused or gave up by itself (`code`): nothing more is sent for it. */
 export class BridgeError extends Error {
@@ -701,12 +701,14 @@ export function createBridge({
     const e = m.unsettled.get(v.action) ?? submission({ clientTurnId: newId() });
     m.unsettled.delete(v.action);
     Object.assign(e, what, { action: v.action, zone, placed: false, resumed: false, conn: c });
+    e.sentAt ??= now();
     e.sender ??= createTurnSubmitter({
-      postTurn: (id, action, { beforeResend }) => within(sendMs, (signal) => write(e.conn, (api) => {
+      now, sentAt: e.sentAt, recent: () => ours(e.conn, (api) => api.listTurns({ limit: RECENT_TURNS })),
+      postTurn: (id, action, { beforeResend, checkAge }) => within(sendMs, (signal) => write(e.conn, (api) => {
         signal.throwIfAborted();                               // (given up before it was its turn: another try is under way)
         stillMeant(e.conn, e.zone);
         e.asking = true;                                       // until an answer says that there is no such turn
-        return api.postTurn(id, action, { zone: e.zone, signal }).catch((err) => { if (err instanceof ApiError && !leavesItOpen(err)) e.asking = false; throw err; });
+        return api.postTurn(id, action, { zone: e.zone, signal, checkAge }).catch((err) => { if (err instanceof ApiError && !leavesItOpen(err)) e.asking = false; throw err; });
       }, beforeResend), e.conn.signal),
       newId: () => e.clientTurnId,
       sleep: (ms) => sleep(ms, e.conn.signal),

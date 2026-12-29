@@ -25,7 +25,7 @@ export function describeError(err) {
 
 /** Why a send failed (the `turn-failed` event), and whether the server may have it all the same. `again`: whether the same words again are the same submission (bridge.holds). */
 export function describeFailed({ error, uncertain, again = true }) {
-  if (!uncertain || error?.code === 'view_unchecked') return describeError(error);           // (that one was taken: it says so)
+  if (!uncertain || error?.code === 'view_unchecked' || error?.code === 'retry_expired') return describeError(error);           // (that one was taken: it says so)
   return `${has(`error.${error?.code}.unsure`) ? t(`error.${error.code}.unsure`) : ''}${t(again ? 'turn.uncertain' : 'turn.uncertain.bare')}`;
 }
 

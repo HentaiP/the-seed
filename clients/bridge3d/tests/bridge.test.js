@@ -1812,3 +1812,16 @@ test('a correction from before reload has no elapsed times without its start', a
   await v.bridge.connect(); await settle(100);
   assert.deepEqual(v.of('turn-done')[0].timing, { acceptedMs: null, firstPartMs: null, doneMs: null });
 });
+
+test('a day asleep after a lost response: the bridge finds the turn without another post', async () => {
+  let now = 0;
+  const w = page({ now: () => now });
+  await w.bridge.connect(); await settle();
+  w.holdNaps = true;
+  w.api.rule('POST /turns', { after: 'network' });
+  const send = w.bridge.act('買一個'); await settle(80);
+  w.api.commit('t_1', REPLY);
+  now += 86401000; w.wake();
+  assert.equal((await send).turnId, 't_1');
+  assert.equal(w.api.posts().length, 1);
+});

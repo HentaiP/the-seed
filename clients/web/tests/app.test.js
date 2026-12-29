@@ -1335,3 +1335,18 @@ test('withdrawal from character creation needs no new character or invented noti
   assert.ok(!p.over() && p.$('view-create').visible && !p.$('consent-dialog').open);
   assert.match(p.$('notice').textContent, words('consent.saved.declined'));
 });
+
+test('a day asleep after a lost response: read the accepted id instead of posting again', async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const api = playApi({ ids: true });
+  api.signIn('p_a');
+  const p = await open(api);
+  p.slow = true;
+  api.rule('POST /turns', { after: 'network' });
+  await p.say('買一個');
+  api.commit('t_1', '成交了');
+  now += 86401000; p.held.shift()(); await settle(100);
+  assert.equal(api.posts().length, 1);
+  assert.match(p.$('story-log').textContent, /成交了/);
+});

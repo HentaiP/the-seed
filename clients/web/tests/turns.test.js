@@ -505,3 +505,18 @@ test('one event before each dropped stream does not postpone polling forever', a
     poll: async () => ({ type: 'snapshot', terminal: true, turn: { status: 'committed' } }) });
   assert.deepEqual(opened, [null, 1, 2]);
 });
+
+test('no automatic or manual repeat of an uncertain id past the server window without a matching turn', async () => {
+  for (const elapsed of [86399000, 86400000, 86401000]) {
+    let now = 0, posts = 0;
+    const sender = createTurnSubmitter({ newId: ids(), now: () => now, sleep: async () => { now += elapsed; },
+      postTurn: async () => { if (++posts === 1) throw net(); return { status: 200, data: { turn: { id: 't_1' } } }; } });
+    if (elapsed < 86400000) {
+      assert.equal((await sender.submit('A')).turn.id, 't_1');
+      assert.equal(posts, 2);
+    } else {
+      for (let i = 0; i < 2; i += 1) await assert.rejects(sender.submit('A'), { code: 'retry_expired' });
+      assert.equal(posts, 1);
+    }
+  }
+});
