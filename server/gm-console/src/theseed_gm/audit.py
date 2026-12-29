@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import datetime
 import errno
+import itertools
 import json
 import os
 import re
@@ -23,7 +24,28 @@ from theseed.fs import PackRoot, SaveRoot
 
 FILE_RE = re.compile(r"\Aaudit-[0-9]{4}-[0-9]{2}\.jsonl\Z")
 LOCK = "console.lock"
-MAX_FILE = 64 * 1024 * 1024
+BLOCK = 256 * 1024                  # also more than the longest line the console writes
+
+
+def _backwards(f):
+    """Read from the end, carrying at most one block of a split line. A longer line is one bad record."""
+    end = f.seek(0, 2)
+    rest = b""
+    while end:
+        size = min(end, BLOCK)
+        end -= size
+        f.seek(end)
+        raw = f.read(size)
+        if len(raw) != size:
+            raise OSError("audit file shortened")
+        parts = raw.split(b"\n")
+        last = parts.pop()
+        rest = last + rest if rest is not None and len(last) + len(rest) <= BLOCK else None
+        if parts:
+            yield rest
+            rest = parts[0]
+            yield from reversed(parts[1:])
+    yield rest
 
 
 class AuditError(OSError):
@@ -97,20 +119,18 @@ class Audit:
     def lines(self, months: int | None = None):
         """Every line, the newest first (None for one that cannot be read), of the newest `months` files."""
         for name in self._files()[:months]:
-            raw = self.root.read_bytes(name, limit=MAX_FILE)
-            for one in reversed(raw.split(b"\n")):
-                if not one.strip():
-                    continue
-                try:
-                    entry = json.loads(one.decode("utf-8"))
-                    yield entry if isinstance(entry, dict) else None
-                except (UnicodeDecodeError, ValueError, RecursionError):
-                    yield None
+            with self.root.opened_alone(name) as f:
+                for one in _backwards(f):
+                    if one is None:
+                        yield None
+                        continue
+                    if not one.strip():
+                        continue
+                    try:
+                        entry = json.loads(one.decode("utf-8"))
+                        yield entry if isinstance(entry, dict) else None
+                    except (UnicodeDecodeError, ValueError, RecursionError):
+                        yield None
 
     def newest(self, count: int) -> list[dict | None]:
-        out = []
-        for entry in self.lines():
-            if len(out) >= count:
-                break
-            out.append(entry)
-        return out
+        return list(itertools.islice(self.lines(), count))

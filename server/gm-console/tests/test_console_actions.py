@@ -787,6 +787,20 @@ class ActionTests(ConsoleCase):
         self.assertFalse(path.exists())
         self.assertCountEqual([e.get("result") for e in self.audit_lines()], [None, None, "done", "not_sent"])
 
+    def test_a_large_month_is_read_from_the_end(self):
+        from theseed_gm.actions import Actions
+        self.do("/api/world/pause")
+        op = self.audit_lines()[0]["op"]
+        path = next((self.base / "gm").glob("audit-*.jsonl"))
+        with path.open("r+b") as f:
+            f.seek(0, 2)
+            f.seek(65 * 1024 * 1024)
+            f.write(b'\n{"event":"view"}\n')
+        self.assertEqual(self.get("/api/audit")["entries"][0]["event"], "view")
+        again = Actions(self.base / "data", self.gm.audit, self.now)
+        self.addCleanup(again.close)
+        self.assertEqual(again.get(op, GM)["state"], "done")
+
     def test_without_a_record_nothing_is_done_and_nothing_is_shown(self):
         self.play_turn(self.stone, "#secret 鑰匙藏在石板下")
         with unittest.mock.patch.object(self.gm.audit.root, "append", side_effect=OSError("disk full")):
