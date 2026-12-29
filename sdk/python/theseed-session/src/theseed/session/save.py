@@ -87,7 +87,7 @@ from typing import NamedTuple
 
 from theseed.core.text import json_nesting_exceeds
 from theseed.fs import Lease, LeaseEnded, LeaseHeld
-from theseed.fs.saves import LOCK_TIMEOUT, SaveRoot
+from theseed.fs.saves import LOCK_TIMEOUT, TEMP_PREFIX, SaveRoot
 from theseed.memory import MemoryRuleError, ReturnNotKept, SqliteStore, TierPolicy
 from theseed.memory.events import MAX_NUMBER
 from theseed.world.pack import pack_of_zone
@@ -130,6 +130,7 @@ V2_KEYS = {"schema", "pack", "current_zone", "elapsed_minutes", "shared_flags", 
 V1_KEYS = {"schema", "pack", "world", "turn"}
 INDEX_ZONE_KEYS = {"file", "sha256", "turn"}
 ZONE_FILE_KEYS = {"schema", "zone_id", "pack", "world", "turn"}
+ZONE_TEMP_RE = re.compile(re.escape(TEMP_PREFIX) + r"[0-9a-f]{12}\.tmp\Z")
 ZONE_FILE_RE = re.compile(r"\Azones/[0-9a-f]{32}\.json\Z")
 
 
@@ -249,15 +250,8 @@ def shared_now(declared: dict, data: dict) -> list[str]:
     """The shared flags a save holds under the current pack (RFC-0002 §2.6): `declared` maps each `<owner>/<flag>`
     the manifest shares to its owner zone; a save's snapshots (each zone's `flags`) say whether the owner zone
     established it. Sorted. Recomputed on every resume and on an import, never taken from the index as written."""
-    out = []
-    for ref in sorted(declared):
-        owner = declared[ref]
-        entry = data["zones"].get(owner)
-        flags = entry["world"].get("flags") if entry is not None else None
-        _, _, flag = ref.partition("/")
-        if isinstance(flags, list) and flag in flags:
-            out.append(ref)
-    return out
+    flags = _zone_flags(data["zones"])
+    return [ref for ref in sorted(declared) if ref.partition("/")[2] in flags.get(declared[ref], ())]
 
 
 def _pair_key_name(key: tuple) -> str:
@@ -305,13 +299,19 @@ def _key_held_in_save(key: tuple, flags_by_zone: dict, shared: set) -> bool:
 def _exclusion_conflict(world, zones: dict, shared) -> tuple[str, str] | None:
     """(the two flags) of an exclusive pair (`_exclusive_pairs`) whose two ends the save holds (RFC-0002 §2.6: an existing
     conflict), or None. `zones` is the save's zones (zone key -> its entry), `shared` its shared flag list."""
+    flags_by_zone = _zone_flags(zones)
+    shared = set(shared)
+    held = sorted(sorted(_pair_key_name(key) for key in pair) for pair in _exclusive_pairs(world)
+                  if all(_key_held_in_save(key, flags_by_zone, shared) for key in pair))
+    return (held[0][0], held[0][1]) if held else None
+
+
+def _zone_flags(zones: dict) -> dict[str, set[str]]:
     flags_by_zone = {}
     for key, entry in zones.items():
         flags = entry["world"].get("flags")
         flags_by_zone[key] = {f for f in flags if isinstance(f, str)} if isinstance(flags, list) else set()
-    held = sorted(sorted(_pair_key_name(key) for key in pair) for pair in _exclusive_pairs(world)
-                  if all(_key_held_in_save(key, flags_by_zone, set(shared)) for key in pair))
-    return (held[0][0], held[0][1]) if held else None
+    return flags_by_zone
 
 
 def _zone_dir_of_lock(lock: dict, manifest_lock: dict | None = None) -> str | None:
@@ -527,11 +527,10 @@ def _validate_v2(save: dict, where: str = WORLD_FILE, unread=()) -> None:
         _validate_zone_entry(entry, where)
     if committed_turns(save) > MAX_SAVE_TURN:
         raise SaveError(f"{where}: the turns of all the zones must add up to at most {MAX_SAVE_TURN}")
+    flags = _zone_flags(zones)
     for ref in save["shared_flags"]:
         zid, _, flag = ref.partition("/")
-        entry = zones.get(zid)
-        flags = entry["world"].get("flags") if entry is not None else None
-        if not isinstance(flags, list) or flag not in flags:
+        if flag not in flags.get(zid, ()):
             raise SaveError(f"{where}: a shared flag is not established in its zone's snapshot")
 
 
@@ -1271,11 +1270,10 @@ class SaveGame:
         data["shared_flags"] = shared
         data["zones"][zid] = {"pack": pack_lock(lock.get("files", {})), "world": session.world.snapshot(),
                               "turn": session.turn, DAY_KEY: session.consolidated_day}
+        flags = _zone_flags(data["zones"])
         for ref in shared:                       # the list and the zone snapshots are written as one consistent whole
             z, _, flag = ref.partition("/")
-            entry = data["zones"].get(z)
-            flags = entry["world"].get("flags") if entry is not None else None
-            if not isinstance(flags, list) or flag not in flags:
+            if flag not in flags.get(z, ()):
                 raise SaveError("the shared flag list and the zone snapshots disagree: it was not written (the last "
                                 "one stays)")
         # a session may have begun this save with what was played before: judged with the shared flags a resume would find in
@@ -1338,8 +1336,9 @@ class SaveGame:
                     WORLD_FILE, type(failure).__name__)
             for entry in root.listdir(ZONES_DIR):
                 rel = f"{ZONES_DIR}/{entry.name}"
-                if ZONE_FILE_RE.match(rel) and rel not in kept and entry.kind in ("file", "link"):
-                    root.remove(rel)
+                if rel not in kept and entry.kind in ("file", "link") and (ZONE_FILE_RE.match(rel) or ZONE_TEMP_RE.match(entry.name)):
+                    with contextlib.suppress(OSError):
+                        root.remove(rel)
         except Exception:                         # noqa: BLE001 - SaveError among them: what is there could not be told
             pass
 
@@ -1425,7 +1424,7 @@ class SaveGame:
             if isinstance(flags, list):
                 gone = [f for f in flags if isinstance(f, str) and f not in session.world.allowed_flags]
                 if gone:
-                    snapshot = {**snapshot, "flags": [f for f in flags if f not in gone]}
+                    snapshot = {**snapshot, "flags": [f for f in flags if not isinstance(f, str) or f in session.world.allowed_flags]}
                     warnings += [f"flag {name} is no longer declared: it is dropped" for name in gone]
         # RFC-0002 §2.6: the list is recomputed on every resume, whether or not a pack change was accepted: what the
         # manifest shares now and the owner zone's snapshot holds (the current zone as this resume sees it)
@@ -1433,9 +1432,10 @@ class SaveGame:
         if entry is not None:
             views["zones"] = {**data["zones"], zid: {**entry, "world": snapshot}}
         computed = shared_now(session.world.shared_declared, views)
-        recorded = list(data["shared_flags"])
-        warnings += [f"shared flag {ref} is no longer shared: it is dropped" for ref in recorded
-                     if ref not in computed]
+        recorded = set(data["shared_flags"])
+        current = set(computed)
+        warnings += [f"shared flag {ref} is no longer shared: it is dropped" for ref in data["shared_flags"]
+                     if ref not in current]
         warnings += [f"shared flag {ref} is now shared: it is added" for ref in computed if ref not in recorded]
         shared = computed
         warnings += _join_the_pack(session.world)

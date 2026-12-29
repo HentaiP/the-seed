@@ -968,6 +968,39 @@ NPC = "npc-harbor-keeper"
 class IndexLayoutTests(TwoZoneCase):
     """RFC-0002 §2.6, §5: `index.json` is the one commit point, each zone in a file of its own."""
 
+    def test_one_busy_zone_file_does_not_stop_the_sweep(self):
+        root = self.open_save()
+        for digit in "123":
+            root.write_atomic("zones/" + digit * 32 + ".json", b"old")
+        removed = []
+
+        def remove(rel):
+            removed.append(rel)
+            if len(removed) == 1:
+                raise PermissionError("busy")
+
+        with mock.patch.object(root, "remove", remove):
+            SaveGame._sweep(root, set(), True, 1000)
+        self.assertEqual(len(removed), 3)
+
+    def test_the_shared_list_is_checked_against_each_snapshot_once(self):
+        from theseed.session import save
+
+        class Flags(list):
+            probes = 0
+
+            def __contains__(self, flag):
+                self.probes += 1
+                return super().__contains__(flag)
+
+        data = self.play_both(self.open_save())
+        flags = Flags(f"f{i}" for i in range(100))
+        data["zones"]["zone-a"]["world"]["flags"] = flags
+        data["shared_flags"] = ["zone-a/" + f for f in flags]
+        save._validate_v2(data)
+        self.assertEqual(save.shared_now(dict.fromkeys(data["shared_flags"], "zone-a"), data), sorted(data["shared_flags"]))
+        self.assertLessEqual(flags.probes, 2)
+
     def index(self) -> dict:
         return json.loads((self.base / "save" / "index.json").read_text(encoding="utf-8"))
 
