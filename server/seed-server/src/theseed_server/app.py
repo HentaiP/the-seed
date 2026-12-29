@@ -697,7 +697,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != JSON:
             self.reply(415, b"415 the body must be application/json\n")
             return None
-        if not accepts_json(self.headers.get("Accept")):
+        if not accepts_json(", ".join(self.headers.get_all("Accept", ["*/*"]))):
             self.reply(406, b"406 the answer is application/json, which the Accept header does not allow\n")
             return None
         if self.headers.get("Content-Length") is None:

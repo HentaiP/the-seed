@@ -244,7 +244,8 @@ class PlayRoutes:
             arg = found.group(1) if found.groups() else None
             params = self.params(query)
             stream = kind in ("turn_events", "message_events")
-            if not accepts(h.headers.get("Accept"), "text/event-stream" if stream else "application/json"):
+            accept = ", ".join(h.headers.get_all("Accept", ["*/*"]))
+            if not accepts(accept, "text/event-stream" if stream else "application/json"):
                 raise PlayError(406, "not_acceptable", "Accept 標頭不接受這個回應的格式。")
             body = None
             if (kind, method) in WITH_BODY:

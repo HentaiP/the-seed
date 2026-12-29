@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline recovery checks, lock lifetime and limits on live play."""
 
+import http.client
 import os
 import sys
 import unittest
@@ -17,6 +18,23 @@ from theseed_server.play_store import Files, StoreError  # noqa: E402
 
 
 class PlayChecks(PlayCase):
+    def test_split_accept_for_a_player(self):
+        self.start()
+        client = self.login("123")
+        for first, last, expected in (("*/*;q=0", "application/json", 200), ("*/*", "application/json;q=0", 406)):
+            with self.subTest(first=first):
+                conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+                try:
+                    conn.putrequest("GET", "/play/v1/session")
+                    conn.putheader("Cookie", f"__Host-seed_play={client.cookie}")
+                    conn.putheader("Accept", first)
+                    conn.putheader("Accept", last)
+                    conn.endheaders()
+                    with conn.getresponse() as answer:
+                        self.assertEqual(answer.status, expected)
+                finally:
+                    conn.close()
+
     @unittest.skipUnless(os.name == "nt", "Windows lock handle")
     def test_deleted_lock_is_not_a_lock(self):
         with SaveRoot.open(self.base) as root:

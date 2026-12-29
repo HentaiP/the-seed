@@ -477,6 +477,15 @@ class BodyTests(Running):
             self.assertEqual(self.request("POST", "/mcp", b"{}", {"Accept": accept})[0], 406, accept)
         self.assertNotEqual(self.request("POST", "/mcp", b"{}", {"Accept": "*/*;q=0, application/json;q=1"})[0], 406)
 
+    def test_split_accept_matches_one_line(self):
+        for first, last in (("*/*;q=0", "application/json"), ("*/*", "application/json;q=0")):
+            with self.subTest(first=first):
+                single = self.request("POST", "/mcp", b"{}", {"Accept": first + ", " + last})[0]
+                head = (f"POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {self.app.token}\r\n"
+                        f"Accept: {first}\r\nAccept: {last}\r\nContent-Type: application/json\r\n"
+                        "Content-Length: 2\r\nConnection: close\r\n\r\n{}")
+                self.assertEqual(int(self.raw(head.encode()).split()[1]), single)
+
     def test_the_body_must_be_json_with_a_length(self):
         self.assertEqual(self.request("POST", "/mcp", b"{}", {"Content-Type": "text/plain"})[0], 415)
         self.assertEqual(self.request("POST", "/mcp", b"{}", {"Accept": "text/html"})[0], 406)
