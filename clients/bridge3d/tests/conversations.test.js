@@ -464,3 +464,16 @@ test('what was kept has two drafts for one character, as nobody here writes it: 
   assert.equal(book.draft('鐵匠').text, '前一句');
   assert.deepEqual(book.lines('鐵匠').map((l) => [l.type, l.text]), [['said', '後一句'], ['note', undefined]]);
 });
+
+test('older drafts and failed entries follow the scene name after whitespace folding', () => {
+  const name = '林\u3000安';
+  const words = { drafts: [[name, { mode: 'talk', text: '草稿', from: null }]],
+    failed: [{ id: 'n1', name, kind: 'talk', words: '上一句', origins: [], note: { type: 'failed', error: {}, uncertain: false } }] };
+  for (const guests of [true, false]) {
+    const book = createConversations({ names: ['林 安'], guests, ...(guests ? { theirs: words } : { kept: words }) });
+    if (guests) book.confirm();
+    assert.equal(book.draft('林 安').text, '草稿');
+    assert.equal(book.unsent().failed[0].name, '林 安');
+    assert.ok(book.lines('林 安').length);
+  }
+});

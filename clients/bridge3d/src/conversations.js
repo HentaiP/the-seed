@@ -19,7 +19,7 @@
 //     player are out of reach (`aside`) from the moment the server does not say any more that it is them, until it does
 //     (`confirm()`). What is written meanwhile is the guest's: it stays whoever signs in, and it is what is newest.
 
-import { LINE } from './turn-text.js';
+import { LINE, oneLine } from './turn-text.js';
 
 export const GENERAL = '';
 export const TURN_EVENTS = Object.freeze(['turn-start', 'turn-progress', 'turn-part', 'turn-done', 'turn-void', 'turn-failed',
@@ -31,6 +31,7 @@ const EMPTY = Object.freeze({ mode: 'talk', text: '' });
 
 export function createConversations({ names = [], zone, keep = 40, kept = null, guests = false, theirs = null } = {}) {
   const cast = new Set(names);
+  const nameHere = (name) => cast.has(name) ? name : oneLine(name);
   let records, threads, drafts, held, waiting, taking;
   let epoch = 0;               // another one for another player: words taken before are not put back
   let made = 0;
@@ -50,8 +51,8 @@ export function createConversations({ names = [], zone, keep = 40, kept = null, 
   function recalled(words) {
     if (!words) return null;
     return {
-      failed: words.failed.map((r) => ({ ...r, id: again(r.id), origins: r.origins.map(again) })),
-      drafts: words.drafts.map(([name, d]) => [name, d.from ? { ...d, from: { ...d.from, ids: d.from.ids.map(again) } } : d]),
+      failed: words.failed.map((r) => ({ ...r, name: nameHere(r.name), id: again(r.id), origins: r.origins.map(again) })),
+      drafts: words.drafts.map(([name, d]) => [nameHere(name), d.from ? { ...d, from: { ...d.from, ids: d.from.ids.map(again) } } : d]),
     };
   }
   let aside = recalled(theirs);                               // this page may be left before the player signs in
@@ -92,7 +93,7 @@ export function createConversations({ names = [], zone, keep = 40, kept = null, 
   /** Whose record a turn goes to: a character here, GENERAL, or null when it is not in this zone. */
   function whose(e) {
     if (e.zone !== zone) return null;
-    const name = e.npc ?? e.near;
+    const name = nameHere(e.npc ?? e.near);
     return cast.has(name) ? name : GENERAL;
   }
 
