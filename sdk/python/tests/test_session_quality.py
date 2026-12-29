@@ -169,6 +169,15 @@ class ChoiceTests(unittest.TestCase):
 class LineTests(unittest.TestCase):
     """A line of dialogue is what its speaker says: the engine writes the name and the quotation marks around it."""
 
+    def test_many_quoted_speaker_prefixes(self):
+        from unittest.mock import patch
+        from theseed.session import speech
+        for mark in ('"', '『', '“'):
+            line = ("小芮：" + mark * 2) * 200 + "走吧。"
+            with self.subTest(mark), patch.object(speech, "unquoted", wraps=speech.unquoted) as calls:
+                self.assertEqual(speech.spoken(line, ("小芮",)), ("走吧。", True))
+                self.assertLessEqual(sum(len(c.args[0]) for c in calls.call_args_list), 3 * len(line))
+
     def test_long_runs_leave_the_same_words_and_pairs(self):
         from theseed.session.speech import runs_into_json, spoken
         from theseed.core.said import said_form
