@@ -171,6 +171,20 @@ class ActionTests(ConsoleCase):
 
     # -- what is not known, and what was refused
 
+    def test_a_leftover_answer_does_not_reopen_an_old_command(self):
+        ident = self.op()
+        self.do("/api/world/pause", op=ident)
+        name = self.gm.actions.ops[ident]["file"]
+        for _ in range(2):
+            self.clock[0] += 32 * 86400
+            self.gm.audit.write(event="view", login=GM)
+        self.close_console()
+        (self.base / "data" / "play" / "admin" / "done" / name).write_bytes(b'{"ok":true}')
+        self.console()
+        op = self.gm.actions.ops[ident]
+        self.assertEqual((op["state"], op["open"]), ("done", False))
+        self.assertEqual(sum(e.get("op") == ident and e["event"] == "outcome" for e in self.audit_lines()), 1)
+
     def test_a_command_waiting_across_three_months_can_still_be_cancelled(self):
         self._stop_ticking()
         ident = self.op()

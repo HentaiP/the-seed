@@ -121,12 +121,26 @@ class Actions:
                 pending.discard(entry["file"])
             yield entry
         if pending:
+            # Outcomes precede requests in reverse order. Read back only as far again as the last match,
+            # rather than keeping every old outcome in memory.
+            wanted = set()
             for entry in self.audit.lines(skip=MONTHS_REMEMBERED):
                 if entry and entry.get("event") == "request" and isinstance(entry.get("file"), str) and entry["file"] in pending:
                     pending.remove(entry["file"])
+                    if isinstance(entry.get("op"), str):
+                        wanted.add(entry["op"])
                     yield entry
                     if not pending:
                         break
+            if wanted:
+                for entry in self.audit.lines(skip=MONTHS_REMEMBERED):
+                    if entry and isinstance(entry.get("op"), str) and entry["op"] in wanted:
+                        if entry.get("event") == "outcome":
+                            yield entry
+                        elif entry.get("event") == "request":
+                            wanted.remove(entry["op"])
+                            if not wanted:
+                                break
 
     def _remember(self) -> None:
         """The actions the audit log knows. One without an outcome is looked for again, as long as an answer may come."""
