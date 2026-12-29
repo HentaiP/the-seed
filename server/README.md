@@ -604,7 +604,7 @@ Remove-Item -LiteralPath '<data>\secrets' -Recurse -Force
 Remove-Item -LiteralPath '<data>\secrets\token' -Force
 ```
 
-（依情況擇一；別的檔案是同樣的第二行，換成它的檔名。Discord 憑證要先到 Discord 輪替；`play_key` 不必放回去，下次啟動會重做，每位玩家重新登入一次。）下次啟動會重新產生一個只有你能用的 token（`-ProtectData` 也一樣拒絕）；刪掉目錄時裡面其它的檔（`play_key`、Discord 憑證、客服人格檔）一起消失，要放回去，Discord 憑證可能被別人讀過時要到 Discord 輪替。
+（依情況擇一；別的檔案是同樣的第二行，換成它的檔名。Discord 憑證要先到 Discord 輪替；`play_key` 不必放回去，下次啟動會重做，但不會撤銷既有登入；要讓玩家重新登入，另用 `revoke-sessions` 撤銷該玩家的登入。）下次啟動會重新產生一個只有你能用的 token（`-ProtectData` 也一樣拒絕）；刪掉目錄時裡面其它的檔（`play_key`、Discord 憑證、客服人格檔）一起消失，要放回去，Discord 憑證可能被別人讀過時要到 Discord 輪替。
 
 ### 停止
 

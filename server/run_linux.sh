@@ -445,7 +445,7 @@ say_token_removed() {
         "$(quote "$1")"
 }
 say_file_removed() {     # of any other file there
-    printf 'Delete %s with this command, and put what it held back as a new file (copied, never moved: what is moved keeps its access control list). play_key is made anew by the next start, and every player signs in again; a Discord client secret or bot token that others could read is to be rotated at Discord first:\n  rm -rf %s\n' \
+    printf 'Delete %s with this command, and put what it held back as a new file (copied, never moved: what is moved keeps its access control list). play_key is made anew by the next start, without revoking existing sessions; a Discord client secret or bot token that others could read is to be rotated at Discord first:\n  rm -rf %s\n' \
         "$1" "$(quote "$1")"
 }
 say_secrets_removed() {

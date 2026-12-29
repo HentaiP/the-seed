@@ -544,7 +544,7 @@ function Get-Exposure {
 
 function Get-FileAdvice([string]$Path) {
     # What to do about something in the secrets directory other than the token.
-    return "Delete $Path with this command, and put what it held back as a new file (copied, never moved: what is moved keeps its access list). play_key is made anew by the next start, and every player signs in again; a Discord client secret or bot token that others could read is to be rotated at Discord first:"
+    return "Delete $Path with this command, and put what it held back as a new file (copied, never moved: what is moved keeps its access list). play_key is made anew by the next start, without revoking existing sessions; a Discord client secret or bot token that others could read is to be rotated at Discord first:"
 }
 
 function Get-RemovalOf([string]$Path) {

@@ -128,6 +128,14 @@ class PlayChecks(PlayCase):
             dt.fromisoformat.return_value.timestamp.return_value = 0
             _backup_time("2026-01-31T24:00:00Z")
 
+    def test_replacing_the_play_key_does_not_revoke_sessions(self):
+        self.start()
+        a = self.player("1001", "阿石")
+        self.stopper()
+        (self.base / "data" / "secrets" / "play_key").unlink()
+        self.start()
+        self.assertEqual(a.call("GET", "/play/v1/session")[0], 200)
+
     def test_bad_restore_times(self):
         import argparse
         from theseed_server.settings import _backup_time

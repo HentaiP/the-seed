@@ -123,7 +123,7 @@ def load_key(data: SaveRoot) -> bytes:
             where = "the data directory" if isinstance(failure, NotPrivate) and failure.where == "" else \
                 f"<data>/{KEY_FILE}"
             raise StoreError(f"{where} is not private to the server's user: remove <data>/{KEY_FILE} (a new key is "
-                             "made; every player signs in again) after making the data directory the server's "
+                             "made without revoking existing sessions) after making the data directory the server's "
                              "alone") from None
         break
     else:

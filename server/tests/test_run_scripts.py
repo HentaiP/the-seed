@@ -2568,7 +2568,7 @@ class SecretsDeletionAdvice(unittest.TestCase):
              "and stays")
 
     #: ... and of anything else in it
-    FILE = ("play_key is made anew by the next start, and every player signs in again; a Discord client secret or bot token "
+    FILE = ("play_key is made anew by the next start, without revoking existing sessions; a Discord client secret or bot token "
             "that others could read is to be rotated at Discord first")
 
     def test_the_run_scripts_say_what_else_the_secrets_directory_holds(self):
