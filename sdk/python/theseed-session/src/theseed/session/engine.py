@@ -1459,7 +1459,10 @@ class Session:
                     reason, problem = found if found else (reason, None)
                     if problem is None:
                         proposals = plan_flags if plan_flags is not None else list(cand.get("set_flags") or [])
-                        accepted_preview, _ = self.world.check_flags(proposals, cast=cast)
+                        accepted_preview, refused = self.world.check_flags(proposals, cast=cast)
+                        if refused:
+                            return self._discard(notes + [GATE_REFUSED + "（" + "、".join(self._refused(refused)) + "）"],
+                                                 REASON_COMMIT, retries=retries)
                         problem = self._left_out(accepted_preview, shown) if stage is not None else None
                         reason = REASON_LEFT_OUT if problem else reason
                     short = len(shown_choices) < MIN_CHOICES

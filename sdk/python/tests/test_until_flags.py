@@ -71,6 +71,17 @@ class UntilCase(KnownCase):
 
 
 class EndTests(UntilCase):
+    def test_a_refused_preview_cannot_drop_the_proposal(self):
+        s = Session(World(self.zones["zone-a"]), script(*LIT))
+        context = s._output_context
+
+        def meanwhile(line):
+            s.world.rules["lantern_lit"] = {"requires_flags": ["relic_found"]}
+            return context(line)
+        s._output_context = meanwhile
+        self.assertEqual(s.act("我點亮燈籠。").status, "discarded")
+        self.assertEqual(s.turn, 0)
+
     def test_a_direct_session_rechecks_the_cast_at_commit(self):
         self.guard(until=["lantern_lit"])
         self.reload()
