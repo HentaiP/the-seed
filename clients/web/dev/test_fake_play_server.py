@@ -523,6 +523,30 @@ class FakePlayServerTest(unittest.TestCase):
         self.assertEqual((events[-1][0], events[-1][1], events[-1][2]["error"]["code"]), (1003, "voided", "internal"))
         self.assertIn("commit_unknown", [e[1] for e in events])
 
+    def test_terminal_reconnect(self):
+        c = self.player()
+        tid = c.call("POST", "/play/v1/turns", {"client_turn_id": str(uuid.uuid4()), "action": "看"})[1]["turn"]["id"]
+        path = f"/play/v1/turns/{tid}/events"
+        last = c.events(path)[-1][0]
+        conn, res = c.raw("GET", path, headers={"Accept": "text/event-stream", "Last-Event-ID": str(last)})
+        self.addCleanup(conn.close)
+        self.addCleanup(res.close)
+        self.assertEqual(res.status, 200)
+        self.assertEqual(res.read(1), b"")
+
+    def test_pause_before_creation(self):
+        c = Client(self.port)
+        c.start_session()
+        c.call("POST", "/__dev/world", {"paused": True})
+        status, data, _ = c.call("POST", "/play/v1/character", {"name": "艾琳"})
+        self.assertEqual((status, data.get("error", {}).get("code")), (503, "world_paused"))
+        self.assertEqual(c.call("GET", "/play/v1/me")[0], 404)
+
+    def test_nonfinite(self):
+        for x in (float("nan"), float("inf"), -float("inf")):
+            with self.subTest(x=x):
+                self.assertEqual(Client(self.port).call("POST", "/__dev/world", {"test": [x]})[0], 400)
+
     def test_paused_and_reopening_worlds(self):
         c = self.player()
         dev = Client(self.port)
@@ -725,6 +749,21 @@ class FakeConsentTest(unittest.TestCase):
         c.start_session("user-a")
         self.assertEqual(c.call("POST", "/play/v1/character", {"name": "艾琳"})[0], 201)
         return c
+
+    def test_version_type(self):
+        c = self.player(self.serve(consent=True))
+        for version in (True, 1.0, 0, None):
+            with self.subTest(version=version):
+                self.assertEqual(c.call("PUT", "/play/v1/me/consent", {"collect": True, "version": version})[0], 400)
+
+    def test_decline_without_character(self):
+        c = Client(self.serve(consent=True))
+        c.start_session()
+        self.assertEqual(c.call("PUT", "/play/v1/me/consent", {"collect": True})[0], 404)
+        status, data, _ = c.call("PUT", "/play/v1/me/consent", {"collect": False})
+        self.assertEqual(status, 200)
+        self.assertIsNone(data["me"])
+        self.assertEqual(data["consent"]["state"], "declined")
 
     def test_off_there_is_no_consent_and_no_route(self):
         c = self.player(self.serve())

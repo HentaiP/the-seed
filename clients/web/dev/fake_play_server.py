@@ -44,7 +44,7 @@ model answers: a new turn of the player is 503 server_busy meanwhile, in seed-se
 Development controls, only with --dev-controls on the command line (no session, no CSRF; for a developer's local
 run of this fake, which binds to a loopback address by default):
   POST /__dev/world {"paused": true|false, "reopening": true|false, "consent_version": n}
-    paused    → turns and travel answer 503 world_paused (as after `seed-server play admin pause`)
+    paused    → turns, travel and character creation answer 503 world_paused (as after `seed-server play admin pause`)
     reopening → turns, travel and character creation answer 503 server_busy (the world is being opened again)
     consent_version → the version of the consent notice (with --consent): an earlier answer is asked again
 Without the flag the path is a 404 like any other.
@@ -56,6 +56,7 @@ import argparse
 import bisect
 import hashlib
 import json
+import math
 import re
 import secrets
 import threading
@@ -195,6 +196,13 @@ def check_name(raw: str, reserved: list[str]) -> tuple[str | None, str | None]:
     if name_key(name) in {name_key(r) for r in reserved}:
         return None, "reserved"
     return name, None
+
+
+def finite_number(raw):
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError("not a finite number")
+    return value
 
 
 class Stream:
@@ -643,7 +651,7 @@ class Handler(BaseHTTPRequestHandler):
             self.fail(415, "unsupported_media_type", "本文必須是 application/json。")
             return None
         try:
-            body = json.loads(raw)
+            body = json.loads(raw, parse_constant=finite_number, parse_float=finite_number)
         except ValueError:
             self.fail(400, "bad_request", "本文不是合法的 JSON。")
             return None
@@ -905,6 +913,9 @@ class Handler(BaseHTTPRequestHandler):
             if len(appearance) > 200:
                 self.fail(400, "bad_request", "外觀最多 200 字。")
                 return
+            if w.paused:
+                self.fail(503, "world_paused", "世界暫停中（維護），請稍後再試。")
+                return
             if w.reopening:
                 self.fail(503, "server_busy", WORLD_REOPENING, retry_after=5)
                 return
@@ -940,10 +951,11 @@ class Handler(BaseHTTPRequestHandler):
         if body is None:
             return
         collect = body.get("collect")
-        if not isinstance(collect, bool) or set(body) - {"collect", "version"}:
-            self.fail(400, "bad_request", "collect 必填，且是 true 或 false。")
+        version = body.get("version", 1)
+        if not isinstance(collect, bool) or set(body) - {"collect", "version"} or type(version) is not int or version < 1:
+            self.fail(400, "bad_request", "collect 必填，且是 true 或 false；version 選填，是 1 以上的整數。")
             return
-        if player["character"] is None:
+        if collect and player["character"] is None:
             self.fail(404, "no_character", "還沒有角色。")
             return
         with self.world.lock:
@@ -951,6 +963,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.fail(409, "consent_changed", "說明已經更新，請再看一次。")
                 return
             player["consent"] = {"collect": collect, "version": self.world.consent_version, "at": time.time()}
+            if player["character"] is None:
+                self.json(200, {"me": None, "consent": self.consent_of(player)})
+                return
         self.me(player)
 
     def rate_headers(self, player):
@@ -1141,6 +1156,8 @@ class Handler(BaseHTTPRequestHandler):
                 with w.cond:
                     pending = [e for e in item.events if e[0] > last]
                     if not pending:
+                        if item.events and item.events[-1][1] in terminal:
+                            return
                         w.cond.wait(timeout=0.5)
                         pending = [e for e in item.events if e[0] > last]
                 if first and pending:                    # the state now, not the queue positions it had
