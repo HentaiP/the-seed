@@ -409,13 +409,11 @@ def segments(text: str) -> list[str]:
         if current and len(current) + len(line) > SEGMENT_CHARS:
             out.append(current)
             current = ""
-        while len(line) > SEGMENT_CHARS:
-            if current:
-                out.append(current)
-                current = ""
-            out.append(line[:SEGMENT_CHARS])
-            line = line[SEGMENT_CHARS:]
-        current += line
+        start = 0
+        while len(line) - start > SEGMENT_CHARS:
+            out.append(line[start:start + SEGMENT_CHARS])
+            start += SEGMENT_CHARS
+        current += line[start:]
     if current:
         out.append(current)
     return out

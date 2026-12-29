@@ -21,7 +21,7 @@ import stat
 
 from theseed.llm import DECODE_ERRORS, TRANSPORT_ERRORS, judged
 
-from .play import SupportUnavailable, segments
+from .play import SUPPORT_REPLY_MAX, SupportUnavailable, segments
 from .play_outside import OthersMayChange, way_in
 
 PERSONA_MAX_BYTES = 64 * 1024
@@ -146,5 +146,5 @@ class ModelSupport:
             if trouble is not None:
                 raise SupportUnavailable(type(trouble).__name__, answered=answered)
             if not verdict.failed:
-                return segments(reply.strip())
+                return segments(reply.strip()[:SUPPORT_REPLY_MAX])
         raise SupportUnavailable("no reply", answered=answered)

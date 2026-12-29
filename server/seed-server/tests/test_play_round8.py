@@ -113,6 +113,16 @@ class PlayChecks(PlayCase):
             self.assert_error(result, 503, "server_busy")
         self.assertFalse(service.support_began)
 
+    def test_only_the_shown_part_of_a_reply_is_segmented(self):
+        from theseed_server.play_support import ModelSupport
+        model = mock.Mock()
+        model.chat_json.return_value = {"reply": "x" * 100000}
+        support = ModelSupport(model, "")
+        with mock.patch.object(support, "messages", return_value=[]):
+            self.assertEqual(len("".join(support.answer({}, "hello", None))), play.SUPPORT_REPLY_MAX)
+        text = "a\nb\n" + "x" * 100000 + "\nend"
+        self.assertEqual("".join(play.segments(text)), text)
+
     def test_consent_window_expires(self):
         service = self.start()
         service.consent_changes.take("player", self.now() - 61)
