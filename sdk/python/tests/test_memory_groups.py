@@ -181,6 +181,18 @@ class SeparateGroupTests(GroupCase):
         store.forget_audience(A)
         self.assertNotIn("alice", (self.memory_dir / ".return").read_text(encoding="utf-8"))
 
+    def test_an_index_can_disappear_between_read_and_score(self):
+        store = self.sqlite()
+        store.record(ev(SECRET, A))
+        place = NPC + "/players/alice"
+        events = store._recallable(place)
+        store.forget_audience(A)
+        with mock.patch.object(store, "_dir", return_value=None):  # even where an empty directory otherwise stays
+            self.assertIsNone(store._held(place, events))
+            self.assertEqual(store._keyword(place, ["key"], events), {})
+            self.assertEqual(store._vectors([place], ("model", 2), events, list(events), None, None), {})
+
+
     def test_erasure_also_clears_an_old_return_after_the_group_is_gone(self):
         for kind, store in self.stores():
             with self.subTest(kind):

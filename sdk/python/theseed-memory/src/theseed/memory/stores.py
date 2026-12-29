@@ -2680,12 +2680,13 @@ class SqliteStore(_StoreLogic):
             if counter is None or counter <= top:
                 self.root.write_atomic(f"{counted}/{COUNTER}", f"{top + 1}\n".encode("ascii"))
 
-    def _held(self, place: str, events: dict) -> _Index:
+    def _held(self, place: str, events: dict) -> _Index | None:
         """The index whose events `events` are (what `_recallable` just handed out), or the NPC's index as of now."""
         held = self._indexes.get(place)
         if held is not None and held.events is events:
             return held
-        return self._index(place, self._dir(place, create=False))
+        rel = self._dir(place, create=False)
+        return self._index(place, rel) if rel is not None else None
 
     def rebuild_index(self, npc_id: str) -> int:
         """Build the NPC's index again from events.jsonl; how many recallable events it holds."""
@@ -2770,6 +2771,8 @@ class SqliteStore(_StoreLogic):
         many rows read as they are."""
         with self._mutex:
             index = self._held(place, events)
+            if index is None:
+                return {}
             if len(events) != len(index.events):
                 return keyword_scores(wanted, {key: e.text for key, e in events.items()})
             words, singles = split_query(wanted)
@@ -2836,7 +2839,10 @@ class SqliteStore(_StoreLogic):
         the cache afresh, never mixed."""
         with self._mutex:
             if len(places) == 1:
-                indexes = [self._held(places[0], events)]
+                index = self._held(places[0], events)
+                if index is None:
+                    return {}
+                indexes = [index]
             else:
                 indexes = [self._index(place, rel) for place in places
                            for rel in [self._dir(place, create=False)] if rel is not None]
