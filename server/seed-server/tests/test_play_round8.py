@@ -135,7 +135,7 @@ class PlayChecks(PlayCase):
                 self.assertIsNone(plain_text(text, max_chars=10))
         for ch in "\u034f\u115f\u1160\u17b4\u17b5\u2800\u3164\uffa0":
             self.assertIsNone(plain_text("a" + ch, max_chars=10))
-        self.assertEqual(plain_text("☀️", max_chars=10), "☀️")
+        self.assertEqual(plain_text("☀\uFE0F", max_chars=10), "☀\uFE0F")
 
     def test_waiting_turns_share_one_timer(self):
         service = self.start(queue_timeout_seconds=1)
