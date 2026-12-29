@@ -1726,6 +1726,62 @@ class MoveTests(SharedCase):
                 w.enter("alice", "zone-b")
             self.assertEqual(w.unmigrated, {"alice"})
 
+    def rolled_older_player(self, cursor=0):
+        self.played().close()
+        data = self.ledger("players/alice.json")
+        data = {**data, "commit": "e" * 32, "previous": {**data, "cursor": cursor, "previous": None}}
+        path = self.save_dir / "players" / "alice.json"
+        path.write_text(json.dumps(as_before(data)), encoding="utf-8")
+        write = shared_mod.SharedSave.write_player
+        failures = [OSError()]
+
+        def once(save, player):
+            if failures:
+                raise failures.pop()
+            write(save, player)
+
+        with mock.patch.object(shared_mod.SharedSave, "write_player", once):
+            w = SharedWorld.open(self.zones, self.save_dir, memory=False)
+        self.addCleanup(w.close)
+        if not cursor:
+            self.assertEqual(w.unmigrated, {"alice"})
+            self.assertEqual(w._uncommitted, {"alice"})
+        return w
+
+    def check_migrated(self, w):
+        state = w.players["alice"]
+        self.assertEqual(state.to_json(), self.ledger("players/alice.json"))
+        self.assertEqual((state.older, w.unmigrated, w._uncommitted), (False, set(), set()))
+
+    def test_cursor_write_finishes_a_failed_migration(self):
+        w = self.rolled_older_player(cursor=999)
+        self.assertLess(w.players["alice"].cursor, 999)
+        self.check_migrated(w)
+
+    def test_committed_turn_finishes_a_failed_migration(self):
+        w = self.rolled_older_player()
+        self.assertEqual(w.act("alice", "我看海。", script(plan("看海", [], []), scene("海浪拍岸。"))).status, "committed")
+        self.check_migrated(w)
+
+    def test_interrupted_commit_finishes_a_failed_migration(self):
+        w = self.rolled_older_player()
+        write = w.save.write_world
+
+        def interrupt(data):
+            write(data)
+            raise KeyboardInterrupt
+
+        with mock.patch.object(w.save, "write_world", interrupt), self.assertRaises(KeyboardInterrupt):
+            w.act("alice", "我看海。", script(plan("看海", [], []), scene("海浪拍岸。")))
+        self.check_migrated(w)
+
+    def test_turn_rollback_write_finishes_a_failed_migration(self):
+        w = self.rolled_older_player()
+        with mock.patch.object(w.save, "write_world", side_effect=OSError):
+            result = w.act("alice", "我看海。", script(plan("看海", [], []), scene("海浪拍岸。")))
+        self.assertEqual(result.status, "discarded")
+        self.check_migrated(w)
+
     def test_reading_back_a_move_confirms_the_player_file_was_migrated(self):
         from theseed.session.shared import PlayerFileUnknown
         self.played().close()

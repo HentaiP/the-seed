@@ -2072,7 +2072,7 @@ class SharedWorld:
                     if state.older and world._world_older:
                         raise SaveError("world.json comes first")
                     save.write_player(state.to_json())
-                    state.older = False
+                    world._install_written_player(state)
                 except (OSError, SaveError):
                     if state.older:
                         world.unmigrated.add(state.player_id)
@@ -2082,6 +2082,7 @@ class SharedWorld:
                 if state.older and world._world_older:      # nothing would tell that this player never read them
                     raise SaveError(f"{WORLD_FILE} of an earlier version could not be written anew: the world is not opened")
                 save.write_player(state.to_json())
+                world._install_written_player(state)
             world._rewind_memory()
             for pid in sorted(removing):
                 try:
@@ -2518,6 +2519,10 @@ class SharedWorld:
                 if new.player_id in self._uncommitted or self.players[new.player_id].to_json() != new.to_json():
                     raise                                # (what was read may equal `new` and yet not be what the file is)
                 return
+        self._install_written_player(new)
+
+    def _install_written_player(self, new: PlayerState) -> None:
+        """Install a confirmed current-format state, including a rollback or migration that succeeded on retry."""
         new.older = False
         self.players[new.player_id] = new
         self._unsettled.discard(new.player_id)
@@ -3303,6 +3308,7 @@ class SharedWorld:
                 if touched:
                     try:
                         self.save.write_player(txn.base_player.to_json())
+                        self._install_written_player(self.players[txn.player_id])
                     except Exception:                     # the file names a commit the world layer does not: a later open
                         self._uncommitted.add(txn.player_id)      # rolls it back to its previous state
                 txn.release()
@@ -3311,9 +3317,7 @@ class SharedWorld:
                 return TurnResult("discarded", "", (), notes, self._snapshot_after(txn.base_player, txn.prior_layer),
                                   "refused", reason=REASON_COMMIT, retries=result.retries)
             self.layer = txn.new_layer
-            self.players[txn.player_id] = new_player
-            self.unmigrated.discard(txn.player_id)
-            self._uncommitted.discard(txn.player_id)
+            self._install_written_player(new_player)
             installed = True
             txn.release()
             notes = list(result.notes)
@@ -3348,7 +3352,7 @@ class SharedWorld:
                     finally:
                         if verdict:
                             self.layer = txn.new_layer
-                            self.players[txn.player_id] = new_player
+                            self._install_written_player(new_player)
                         else:
                             self.layer = txn.prior_layer
                             if touched:                   # nobody wrote it back
