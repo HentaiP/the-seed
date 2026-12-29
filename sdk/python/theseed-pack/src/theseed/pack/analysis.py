@@ -212,7 +212,7 @@ def cross_pack_validate(zones: list[Zone], limits: ValidationLimits | None = Non
 def cross_zone_validate(zones: list[Zone], limits: ValidationLimits | None = None,
                         warnings: list[str] | None = None, *, charge=None, public: list[str] | None = None,
                         early: list[str] | None = None, unfinished: list[str] | None = None,
-                        together: list[str] | None = None) -> list[str]:
+                        together: list[str] | None = None, check_tiers: bool = True) -> list[str]:
     """Checks over a whole world pack (`seed audit --strict`, RFC-0002 §2.5): a zone id is stated by one valid zone
     only (a zone that fails its own validation is reported there, and not counted again here); a
     pack that uses `shared_flags` or any `<zone_id>/<flag>` reference states a zone id in every zone; every shared
@@ -234,16 +234,27 @@ def cross_zone_validate(zones: list[Zone], limits: ValidationLimits | None = Non
     by_id: dict[str, Zone] = {}
     stated: dict[str, list[str]] = {}
     memories: dict[str, tuple[str, Zone]] = {}
+    # Single-player loads can still play these packs: only a shared policy learns every zone's NPCs.
+    tiers: dict[str, str] = {}
+    homes: dict[str, Zone] = {}
     zone_dirs: dict[str, str] = {}
     for z in zones:
         # Only these personas keep memories directly under memory/<npc_id>, across zones.
         if z.valid:
             for p in z.personas:
+                first = tiers.setdefault(p.npc_id, p.tier)
+                if check_tiers and first != p.tier:
+                    out.append(f"{_zone_label(z)}: NPC {_show(p.npc_id)} has tier {p.tier} here but {first} elsewhere")
                 if p.tier in ("COMPANION", "WORLD_UNIQUE"):
                     other, home = memories.setdefault(p.npc_id.casefold(), (p.npc_id, z))
                     if other != p.npc_id:
                         out.append(f"NPC ids {_show(other)} ({_zone_label(home)}) and {_show(p.npc_id)} ({_zone_label(z)}) "
                                    "differ only in case and may share a memory directory")
+            for npc in (z.npcs if check_tiers else ()):    # even a card without a persona inherits the tier declared in another zone
+                home = homes.setdefault(npc.id, z)
+                if tiers.get(npc.id) == "VENDOR" and zone_identity_of(home) != zone_identity_of(z):
+                    out.append(f"VENDOR {_show(npc.id)} belongs to one zone but appears in "
+                               f"{_zone_label(home)} and {_zone_label(z)}")
         zid = zone_identity_of(z)
         if zid is None:
             continue

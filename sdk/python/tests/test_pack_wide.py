@@ -148,6 +148,24 @@ class MemoryDirectoryTests(PackCase):
                     self.card("b", "npc-guard", "Keeper", tier)  # same NPC, same spelling
                     self.accepted()
 
+    def test_across_zones_one_tier_and_one_home_for_a_vendor(self):
+        for a, b in (("VENDOR", "VENDOR"), ("VENDOR", None), (None, "VENDOR"),
+                     ("COMPANION", "AMBIENT"), ("WORLD_UNIQUE", None), ("AMBIENT", "AMBIENT")):
+            with self.subTest(a=a, b=b):
+                self.write({"a": {"flags": {"x": {}}}, "b": {"flags": {"y": {}}}})
+                self.card("a", "npc-guard", "Guard", a)
+                self.card("b", "npc-guard", "Keeper", b)
+                report, code = run_audit(self.pack, strict=True)
+                if "VENDOR" in (a, b) or a and b and a != b:
+                    self.assertEqual(code, 1, report)
+                    self.assertIn("npc-guard", report)
+                    self.assertIn("VENDOR" if "VENDOR" in (a, b) else "tier", report)
+                    warnings = []
+                    zones_of_pack(self.pack, warnings)
+                    self.assertEqual(warnings, [])  # the single-player session already reports its own warning
+                else:
+                    self.assertEqual(code, 0, report)
+
     def test_a_zone_without_vendors_needs_no_memory_directory(self):
         self.write({"a": {"flags": {"x": {}}}, "b": {"flags": {"y": {}}}})
         env = self.pack / "zones" / "b" / "environment.yaml"

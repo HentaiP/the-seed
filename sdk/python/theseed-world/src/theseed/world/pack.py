@@ -102,7 +102,8 @@ def zones_of_pack(pack_root, warnings: list[str] | None = None,
         found = warnings if warnings is not None else []
         found += [f"zones/{zid}: {warning}" for zid in sorted(zones) for warning in zones[zid].warnings]
         open_still = [f"zones/{zid}: {note}" for zid in sorted(zones) for note in zones[zid].unfinished]
-        issues = cross_zone_validate(list(zones.values()), ValidationLimits(), found, early=found, unfinished=open_still)
+        issues = cross_zone_validate(list(zones.values()), ValidationLimits(), found, early=found,
+                                     unfinished=open_still, check_tiers=False)
         if issues:
             raise PackZonesError(f"the pack fails the checks across its zones ({len(issues)}): {issues[0]}")
         listener = unfinished if unfinished is not None else warnings
