@@ -4828,8 +4828,11 @@ class PlayService:
                 if kind == "turn":
                     turn = self._own_turn(pid, ident)
                     return [e for e in self._turn_events(turn) if e["id"] > sent], turn.status in TERMINAL
+                found = self.message_index.get(ident)
+                if found is not None and found[0] == pid and found[1]["status"] == "pending":
+                    return [], False  # no events until support answers
                 message = self._own_message(pid, ident)
-                return [e for e in self._message_events(message) if e["id"] > sent], message["status"] != "pending"
+                return [e for e in self._message_events(message) if e["id"] > sent], True
             except PlayError:
                 return [], True
         until = time.monotonic() + max(0.0, timeout)
