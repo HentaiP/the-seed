@@ -35,6 +35,12 @@ test('a page in the shell\'s frame has storage of its own while it is open; else
   next.localStorage.clear();
   assert.equal(run(denied(next.name)).localStorage.length, 0);
   assert.equal(run(denied('scene-storage:{broken')).localStorage.length, 0);
+  for (const bad of [null, 1, 'x', [], { localStorage: ['x'], sessionStorage: 'x' }]) {
+    const page = run(denied('scene-storage:' + JSON.stringify(bad)));
+    assert.equal(page.localStorage.length + page.sessionStorage.length, 0);
+    page.localStorage.setItem('a', 'b');
+    assert.equal(run(denied(page.name)).localStorage.getItem('a'), 'b');
+  }
   const own = { getItem: () => 'kept' };
   const alone = run({ name: 'mine', localStorage: own });
   assert.ok(alone.localStorage === own);

@@ -11,11 +11,12 @@
 (() => {
   try { if (window.localStorage) return; } catch { /* no origin */ }
   const MARK = 'scene-storage:';
+  const record = (v) => v && typeof v === 'object' && !Array.isArray(v) ? v : {};
   let all = {};
-  try { if (window.name.startsWith(MARK)) all = JSON.parse(window.name.slice(MARK.length)); } catch { all = {}; }
+  try { if (window.name.startsWith(MARK)) all = record(JSON.parse(window.name.slice(MARK.length))); } catch { all = {}; }
   const keep = () => { window.name = MARK + JSON.stringify(all); };
   for (const which of ['localStorage', 'sessionStorage']) {
-    const items = new Map(Object.entries(all[which] ?? {}));
+    const items = new Map(Object.entries(record(all[which])));
     const write = () => { all[which] = Object.fromEntries(items); keep(); };
     const storage = {
       get length() { return items.size; },
