@@ -1908,3 +1908,24 @@ test('a send already retried when the page goes no longer counts as refused', as
   assert.notEqual(saved.refused, true);
   assert.equal(saved.clientTurnId, 'id1');
 });
+
+test('reloading during takeover settles the original submission once, even outside recent history', async () => {
+  for (const later of [0, 20]) {
+    const w = page();
+    await w.bridge.connect();
+    LOST(w.api);
+    await assert.rejects(w.bridge.act('買一個', { near: '鐵匠' }));
+    const recall = w.bridge.remember();
+    assert.equal(recall.open[0].action, '');
+    assert.equal(recall.unsettled.length, 1);
+    w.bridge.close();
+    w.api.commit('t_1');
+    for (let i = 0; i < later; i += 1) w.api.commit(w.api.otherTab('p_a', '走').id);
+    const v = page({ api: w.api, who: null, recall });
+    await v.bridge.connect(); await settle(100);
+    assert.deepEqual(v.bridge.remember().unsettled, []);
+    assert.deepEqual(v.of('turn-done').map((e) => [e.turnId, e.submissionId, e.near]),
+      [['t_1', 'k' + recall.unsettled[0].id, '鐵匠']]);
+    v.bridge.close();
+  }
+});

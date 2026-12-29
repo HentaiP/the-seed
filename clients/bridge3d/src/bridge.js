@@ -474,14 +474,14 @@ export function createBridge({
       const { data } = await readPatiently(() => ours(c, (api) => api.listTurns({ limit: RECENT_TURNS })), (ms) => sleep(ms, c.signal));
       const items = (Array.isArray(data?.items) ? data.items : []).filter((t) => typeof t?.id === 'string');
       for (const t of items.slice().reverse()) {
-        const e = ended(t) && t.id !== c.current?.turnId ? m.open.get(t.id) ?? claim(m, t) : null;
+        const e = ended(t) && t.id !== c.current?.turnId ? recorded(m, t) : null;
         if (e && !(e.voided && t.status === 'voided')) deliver(c, e, t);
       }
       for (const e of [...m.open.values()]) {
         if (e === c.current || items.some((t) => t.id === e.turnId)) continue;
         if (e.voided) continue;                                  // (kept: the same words again ask about it first)
         await patiently(c, (api) => api.getTurn(e.turnId)).then(
-          ({ data: d }) => { if (ended(d?.turn) && e !== c.current && m.open.has(e.turnId)) deliver(c, e, d.turn); },
+          ({ data: d }) => { if (ended(d?.turn) && e !== c.current && m.open.has(e.turnId) && d.turn.id === e.turnId) deliver(c, recorded(m, d.turn, false), d.turn); },
           (err) => { if (err?.status !== 404 || err.code !== 'turn_not_found') throw err; m.open.delete(e.turnId); });
       }
       if (c.current || readOpening(c.me?.opening)) return;
@@ -610,11 +610,19 @@ export function createBridge({
     Object.assign(e, { action, kind: talk ? 'talk' : 'act', npc: talk?.npc ?? null, words: talk?.words ?? action });
   }
 
+  // A reload during takeUp may leave both a placeholder and the original send. Outside recent history
+  // keep the lookup-only guard on legacy ids with no timestamp.
+  function recorded(m, turn, recent = true) {
+    const entry = m.open.get(turn.id);
+    if (entry?.action) return entry;
+    return claim(m, turn, recent) ?? entry;
+  }
+
   /** The submission without an answer that `t` is, when the server gives its client_turn_id. The same words are a new turn then. */
-  function claim(m, t) {
+  function claim(m, t, recent = true) {
     if (typeof t.client_turn_id !== 'string') return null;
     for (const [action, e] of m.unsettled) {
-      if (e.clientTurnId !== t.client_turn_id) continue;
+      if (e.clientTurnId !== t.client_turn_id || (!recent && !Number.isFinite(e.sentAt))) continue;
       m.unsettled.delete(action);
       e.turnId = t.id;
       m.open.set(t.id, e);
