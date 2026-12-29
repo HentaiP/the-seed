@@ -13,14 +13,18 @@ from theseed.world.state import World, canonical_speaker, speakable
 
 from .speech import clean_line, of_no_pair, unquoted  # noqa: F401
 
+# Expand the terms and their qualifiers alike, without changing the text a violation quotes.
+_MAGIC_FORMS = str.maketrans({a: f"[{a}{b}]" for a, b in zip("術語癒療沒無並會發動喚點絲麼試圖嘗裝", "术语愈疗没无并会发动唤点丝么试图尝装")})
+_MAGIC_TERMS = "魔法|法術|施法|咒語|火球|治癒術|治療術".translate(_MAGIC_FORMS)
+
 #: (an English word ends where its own characters do, and a Han character beside it is none of them, as it is to `\b`)
-MAGIC_RE = re.compile(r"魔法|法[術术]|施法|咒[語语]|火球|治[癒愈療疗][術术]|(?<![a-z0-9_])(?:spells?|magic|fireball)(?![a-z0-9_])", re.I)
+MAGIC_RE = re.compile(_MAGIC_TERMS + r"|(?<![a-z0-9_])(?:spells?|magic|fireball)(?![a-z0-9_])", re.I)
 #: ... and before it is known what the characters beside an English word were (`_whole_word`)
-_MAGIC_TERM_RE = re.compile(r"魔法|法[術术]|施法|咒[語语]|火球|治[癒愈療疗][術术]|(?P<word>spells?|magic|fireball)", re.I)
+_MAGIC_TERM_RE = re.compile(_MAGIC_TERMS + r"|(?P<word>spells?|magic|fireball)", re.I)
 CLAUSE_SPLIT_RE = re.compile(r"[，,；;。！？!?\n]|\.\s")
 NEG_BEFORE_RE = re.compile(r"(沒有|沒|無|不是|並非|不存在|不用|不靠|禁止|不能|無法|不會)(施放|使用|發動|召喚|念出)?(任何|半點|一絲|什麼)?\s*$"
-                           r"|(?<![a-z])(no|not|without|never|cannot)\s+(any\s+|a\s+)?$", re.I)
-ATTEMPT_BEFORE_RE = re.compile(r"(試圖|嘗試|想要|假裝)(要)?\s*$|(?<![a-z])(tries|try|tried|attempts?|attempted)\s+to\s+(cast\s+)?(a\s+)?$", re.I)
+                           r"|(?<![a-z])(no|not|without|never|cannot)\s+(any\s+|a\s+)?$".translate(_MAGIC_FORMS), re.I)
+ATTEMPT_BEFORE_RE = re.compile(r"(試圖|嘗試|想要|假裝)(要)?\s*$|(?<![a-z])(tries|try|tried|attempts?|attempted)\s+to\s+(cast\s+)?(a\s+)?$".translate(_MAGIC_FORMS), re.I)
 #: a field's name where text should be; `line` before another word is an action ("Line the boat up")
 SCHEMA_LEAK_RE = re.compile(r"^\W*(?:(?:narration|dialogue|choices|set_flags|speaker)\b|line\b(?!\s+[a-z]))|:\s*\[", re.I)
 

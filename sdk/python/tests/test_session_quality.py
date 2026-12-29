@@ -525,6 +525,17 @@ class MagicSpellingTests(unittest.TestCase):
         self.assertFalse(Q._placeholder("風" + "!" * 20000 + "雨"))
         self.assertTrue(Q._placeholder("!" * 20000 + "choice" + "!" * 20000))
 
+    def test_simplified_denials_and_attempts(self):
+        for phrase in ("没有法术", "没有任何法術", "没念出咒语", "无魔法", "不会施法", "不能使用治疗术", "无法发动法术",
+                       "并非魔法", "没有召唤火球", "没有半点魔法", "没有一丝魔法",
+                       "没什么法术", "试图施法", "尝试施法", "假装施法", "試图施法"):
+            with self.subTest(phrase):
+                self.assertFalse(magic_violations(phrase))
+        self.assertTrue(magic_violations("我没有法术，他却施放了火球。"))
+        self.assertTrue(magic_violations("你试图施放魔法。"))
+        result, _ = play(flagged(reply("他搖搖頭：「這裡没有法术，靠的是那些徹夜亮著的油燈。」")))
+        self.assertTrue(result.committed)
+
     def test_no_spelling_of_it_gets_by(self):
         for text in ("施放ＭＡＧＩＣ", "施放magic打開門", "施放魔\ufe0f法打開門", "施放魔\u200b法打開門", "用Magic打開門", "唸出spell。", "丟出ｆｉｒｅｂａｌｌ吧",
                      "施放 magic™ 攻擊", "施放 magic℠ 攻擊", "施放™magic", "施放 magic\u24c7 攻擊", "施放ⓂⒶⒼⒾⒸ", "施放\u24dcagic", "施放ⓜⓐⓖⓘⓒ™",
