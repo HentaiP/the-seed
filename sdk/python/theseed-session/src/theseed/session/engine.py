@@ -23,6 +23,7 @@ import itertools
 import json
 import re
 import threading
+import unicodedata
 from dataclasses import dataclass
 
 from theseed.core.errors import DuplicateKeyError, MalformedResponse, UnusableResponse, WrappedTooDeep
@@ -1563,10 +1564,41 @@ class Session:
 def _without_names(text: str, people) -> str:
     """A text in which somebody stands for each of `people` (what each is called). Not for a name of one character, which is in
     many a word; a name in Latin letters is a word of its own."""
-    names = sorted({name for called in people for name in called if len(name) > 1}, key=len, reverse=True)
+    names = {fold_name(name) for called in people for name in called if len(name) > 1}
+    names.discard("")
     if not names:
         return text
-    return re.sub("|".join(rf"(?<![A-Za-z0-9_]){re.escape(n)}(?![A-Za-z0-9_])" if n.isascii() else re.escape(n) for n in names), "那個人", text)
+    folded = fold_name(text)
+    hits = []
+    for name in names:
+        start = folded.find(name)
+        while start >= 0:
+            end = start + len(name)
+            if name_in(name, folded[max(0, start - 1):end + 1]):
+                hits.append((start, end))
+            start = folded.find(name, start + 1)
+    if not hits:
+        return text
+    # Source spans of folded letters. NFKC may compose several letters or expand one.
+    source = [i for i, ch in enumerate(text) for _ in unicodedata.normalize("NFKD", ch)]
+    spans, offset, space = [], 0, None
+    for ch in unicodedata.normalize("NFKC", text):
+        after = offset + len(unicodedata.normalize("NFKD", ch))
+        span = source[offset], source[after - 1] + 1
+        offset = after
+        if ch.isspace():
+            space = span
+        elif part := fold_name(ch):
+            if spans and space is not None:
+                spans.append(space)
+            spans.extend([span] * len(part))
+            space = None
+    kept, at = [], 0
+    for start, end in sorted(hits):
+        if spans[start][0] >= at:
+            kept.extend((text[at:spans[start][0]], "那個人"))
+        at = max(at, spans[end - 1][1])
+    return "".join([*kept, text[at:]])
 
 
 def _turns(history: list[dict]) -> list[tuple[str, str]]:

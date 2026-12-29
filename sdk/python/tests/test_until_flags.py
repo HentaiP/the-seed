@@ -82,6 +82,14 @@ class EndTests(UntilCase):
         self.assertEqual(s.act("我點亮燈籠。").status, "discarded")
         self.assertEqual(s.turn, 0)
 
+    def test_mask_spelling(self):
+        from theseed.session.engine import _without_names
+        text = "Mira、mira、ＭＩＲＡ、Mi\u200bra 與 Miracle"
+        self.assertEqual(_without_names(text, [("Mira",)]), "那個人、那個人、那個人、那個人 與 Miracle")
+
+        self.assertEqual(_without_names("Mira Bellows，Ａ！", [("Mira", "Mira Bell")]), "那個人 Bellows，Ａ！")
+        self.assertEqual(_without_names("Café、Cafe\u0301！", [("Café",)]), "那個人、那個人！")
+
     def test_a_direct_session_rechecks_the_cast_at_commit(self):
         self.guard(until=["lantern_lit"])
         self.reload()
