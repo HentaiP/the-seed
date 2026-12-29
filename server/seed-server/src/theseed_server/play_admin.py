@@ -61,6 +61,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import heapq
+import itertools
 import json
 import math
 import os
@@ -71,6 +73,7 @@ import threading
 import time
 
 from theseed.fs import PackRoot, SaveRoot
+from theseed.fs.access import _scan_beneath
 
 from .play_store import PLAY_DIR, MAX_FILE_BYTES, Files, StoreError, encode, patiently
 
@@ -174,10 +177,26 @@ class Inbox:
     """The server's side of the operator commands."""
 
     def _names(self, rel: str) -> list[str]:
-        if self.root.kind(rel) != "dir":
+        if self.root.look(rel) is None:
             return []
-        return sorted(e.name for e in self.root.listdir(rel, limit=4096) if e.kind == "file"
-                      and COMMAND_RE.match(e.name))
+
+        def collect(entries):
+            names = (name for name, kind in entries if kind == "file" and COMMAND_RE.match(name))
+            if rel == DONE:
+                cutoff = time.time() - DONE_SECONDS
+                expired = (name for name in names if self._expired(name, cutoff))
+                return list(itertools.islice(expired, 8192))
+            if rel == INBOX and self.earlier is not None:
+                return heapq.nsmallest(MAX_COMMANDS, names)
+            return sorted(names)                 # first snapshot: which ones predate this start
+
+        return _scan_beneath(self.root, rel, None, collect)
+
+    def _expired(self, name: str, cutoff: float) -> bool:
+        try:
+            return os.stat(self.root.path / DONE / name, follow_symlinks=False).st_mtime < cutoff
+        except OSError:
+            return False
 
     def __init__(self, root: SaveRoot):
         self.root = root
@@ -370,13 +389,11 @@ class Inbox:
                 continue
             if not (waiting_apart and isinstance(command, dict) and self._after_others(service, name, command)):
                 self._carry_out(service, name, command)
-        try:
-            cutoff = time.time() - DONE_SECONDS    # by when it was answered: a command may have waited for days
-            for name in self._names(DONE):
-                if os.stat(self.root.path / DONE / name, follow_symlinks=False).st_mtime < cutoff:
-                    self.root.remove(f"{DONE}/{name}")
-        except OSError:
-            pass
+        for name in self._listed(service, DONE) or ():
+            try:
+                self.root.remove(f"{DONE}/{name}")
+            except OSError:
+                pass
 
 
 def _left_over(command) -> bool:

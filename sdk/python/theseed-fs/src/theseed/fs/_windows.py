@@ -659,17 +659,17 @@ if _LOADED:        # pragma: no cover - exercised on Windows only
                     break
                 offset += following
 
-    def scan(start: Handle, parts, meter=None) -> list[tuple[str, str]]:
+    def scan(start: Handle, parts, meter=None, collect=sorted) -> list[tuple[str, str]]:
         """(name, kind) of every entry of the directory `start/parts...`, sorted, read through a handle of its own; every
         entry is charged to `meter` before it is looked at."""
-        found = []
-        with walk(start, parts) as directory:
+        def rows(directory):
             for name, attrs in _directory_entries(directory):
                 if meter is not None:
                     meter.entry()
-                found.append((name, kind_of(attrs)))
-        found.sort()
-        return found
+                yield name, kind_of(attrs)
+
+        with walk(start, parts) as directory:
+            return collect(rows(directory))
 
     def open_file(start: Handle, parts, access: int = FILE_READ_DATA | FILE_READ_ATTRIBUTES) -> Handle:
         """A handle for the regular file `start/parts...`: the directories walked, the file opened as itself and checked

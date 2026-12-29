@@ -46,6 +46,23 @@ class PlayChecks(PlayCase):
                     root.remove(name)
             self.assertEqual(play.unfinished_on_disk(files), [])
 
+    def test_many_commands_do_not_prevent_a_start(self):
+        for place in (play_admin.INBOX, play_admin.DONE):
+            with self.subTest(place=place), SaveRoot.open(self.base / place, create=True) as root:
+                folder = root.path / place
+                folder.mkdir(parents=True)
+                for n in range(4097):
+                    path = folder / f"1800000000000-{n:08x}.json"
+                    path.write_bytes(b'{"command":"pause"}')
+                    os.utime(path, (1, 1))
+                inbox = play_admin.Inbox(root)
+                inbox.run(mock.Mock(closing=False), waiting_apart=False)
+                if place == play_admin.INBOX:
+                    self.assertEqual(len(inbox.earlier), 4097 - play_admin.MAX_COMMANDS)
+                    self.assertIn(path.name, inbox.earlier)
+                else:
+                    self.assertFalse(list(folder.iterdir()))
+
     def test_consent_window_expires(self):
         service = self.start()
         service.consent_changes.take("player", self.now() - 61)

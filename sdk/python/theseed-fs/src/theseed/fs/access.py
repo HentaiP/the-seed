@@ -433,13 +433,18 @@ def scan_beneath(root, parts, meter: "Meter | None" = None) -> list[tuple[str, s
     identity (device and inode) of the directory, before the listing and again after it. A directory that is gone, is
     a link or cannot be looked at has none, and is an OSError, never a listing of the process working directory.
     Raises OSError (ValueError for a closed root)."""
+    return _scan_beneath(root, parts, meter, sorted)
+
+
+def _scan_beneath(root, parts, meter, collect):
+    """Collect a result while the checked directory is open; never return its iterator."""
     _live(root)
     parts = _plain_parts(parts)
     if _pinned(root) and root.handle is not None:
-        return _windows.scan(root.handle, parts, meter)
+        return _windows.scan(root.handle, parts, meter, collect)
     if _windows_path(root):
         with _windows.open_root(_base(root)) as handle:
-            return _windows.scan(handle, parts, meter)
+            return _windows.scan(handle, parts, meter, collect)
     path = _base(root).joinpath(*parts)
     fd = held = None
     try:
@@ -465,18 +470,19 @@ def scan_beneath(root, parts, meter: "Meter | None" = None) -> list[tuple[str, s
             listing = fd
         else:
             listing = path
-        found = []
-        with os.scandir(listing) as entries:
+        def rows(entries):
             for entry in entries:
                 if meter is not None:
                     meter.entry()
-                found.append((entry.name, _kind(entry)))
+                yield entry.name, _kind(entry)
+
+        with os.scandir(listing) as entries:
+            found = collect(rows(entries))
         if held is not None and _directory_identity(path) != held:
             raise OSError(errno.EXDEV, "the directory changed while it was listed", str(path))
     finally:
         if fd is not None:
             os.close(fd)
-    found.sort()
     return found
 
 
