@@ -539,3 +539,14 @@ test('the end of the sign-in: says so to this site’s pages, closes, and says s
   for (const code of ['denied', 'state_invalid', 'not_member', 'unavailable', 'expired', '__proto__', '<b>x</b>']) { const [closed, said] = await end(`?login_error=${encodeURIComponent(code)}`); assert.equal(closed, 0); assert.doesNotMatch(said, /object|<b>/); why.push(said); }
   assert.equal(new Set(why).size, 6);                            // each its own, and one for what is not known
 });
+
+test('an incompatible second ready ends the existing connection', async () => {
+  const p = await open({ kit: false });
+  const ready = (v) => p.fromWindow({ seed: 'scene', type: 'ready', versions: [v], supports: [] });
+  ready(1); await pass();
+  assert.ok(p.shell.link.connected);
+  ready(7); await pass();
+  assert.ok(!p.shell.link.connected);
+  assert.equal(p.iframe.parentNode, null);
+  assert.equal(p.shell.door.view, 'trouble');
+});

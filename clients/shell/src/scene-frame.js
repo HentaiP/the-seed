@@ -77,7 +77,7 @@ export function createSceneFrame({ into, scene, reducedMotion = false, heard, re
     if (pages.length > PAGES_PER_MINUTE) { gone('flood'); return; }
     clearTimeout(slow);
     if (owed) owed = false; else spoke = true;
-    if (!hello.versions.includes(VERSION)) { trouble('version'); return; }
+    if (!hello.versions.includes(VERSION)) { gone('version'); return; }
     const first = port === null;
     drop();
     const channel = new MessageChannel();
