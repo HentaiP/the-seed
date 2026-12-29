@@ -512,7 +512,8 @@ def read_config(path: Path) -> dict:
         text = raw.decode("utf-8")
         if json_nesting_exceeds(text):
             raise ValueError("nesting is too deep")
-        data = json.loads(text, parse_constant=_not_json)
+        from .play_store import _unique
+        data = json.loads(text, parse_constant=_not_json, object_pairs_hook=_unique)
     except (UnicodeDecodeError, ValueError, RecursionError):
         raise ValueError("the configuration is not one JSON document (UTF-8)") from None
     if not isinstance(data, dict):

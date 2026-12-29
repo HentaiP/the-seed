@@ -1652,6 +1652,14 @@ class SettingsTests(unittest.TestCase):
         self.base = Path(tempfile.mkdtemp(prefix="seed-server-settings-"))
         self.addCleanup(shutil.rmtree, self.base, True)
 
+    def test_a_configuration_key_may_be_set_only_once(self):
+        config = self.base / "server.json"
+        for raw in ('{"allowed_origins": [], "allowed_origins": []}', '{"play":{"enabled":true,"enabled":false}}'):
+            with self.subTest(raw):
+                config.write_text(raw, "utf-8")
+                with self.assertRaises(ValueError):
+                    read_config(config)
+
     def test_a_configuration_file_sets_known_keys_only(self):
         config = self.base / "server.json"
         config.write_text(json.dumps({"port": 9000, "max_concurrency": 2, "allowed_origins": ["http://localhost:3000"]}),
