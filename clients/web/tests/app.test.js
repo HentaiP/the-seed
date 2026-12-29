@@ -1428,3 +1428,30 @@ test('withdrawal without a character still succeeds when the proxy strips the vi
   assert.ok(!p.over() && p.$('view-create').visible && !p.$('consent-dialog').open);
   assert.match(p.$('notice').textContent, words('consent.saved.declined'));
 });
+
+test('a successful answer returning a new unanswered notice still requires a choice', async () => {
+  for (const playing of [true, false]) for (const move of [false, true]) {
+    const api = playApi({ ids: true });
+    const player = api.signIn('p_a');
+    const notice = (n) => ({ state: 'unanswered', version: null, current_version: n, question: '說明 ' + n, notice: '請閱讀' });
+    player.consent = notice(1);
+    if (playing) Object.assign(player.consent, { state: 'granted', version: 1 });
+    const fetch = api.fetch;
+    api.fetch = async (url, init) => {
+      const response = await fetch(url, init);
+      if (!String(url).endsWith('/me/consent') || player.consent.current_version !== 1) return response;
+      const { me } = await response.json();
+      me.consent = player.consent = notice(2);
+      if (move) me.state_version = ++player.version;
+      return Response.json({ me }, { headers: response.headers });
+    };
+    const p = await open(api);
+    if (playing) p.$('btn-consent').click();
+    p.$('btn-consent-agree').click(); await settle(100);
+    assert.ok(p.$('consent-dialog').open && p.$('btn-consent-close').hidden);
+    assert.equal(p.$('consent-question').textContent, '說明 2');
+    assert.equal(p.$('view-play').visible, playing);
+    await fresh(); p.$('btn-consent-decline').click(); await settle(160);
+    assert.ok(p.$('view-play').visible && !p.$('consent-dialog').open);
+  }
+});

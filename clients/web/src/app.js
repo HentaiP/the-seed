@@ -1538,8 +1538,8 @@ async function answerConsent(collect) {
       const { data: fresh } = await api.getMe();
       if (!fresh?.me) throw new ApiError({ network: true });
       if (!takeMe(fresh.me, revision)) return;
-      if (mustAsk(readConsent(me?.consent))) { consentSaving = false; openConsent(true); return; }
     }
+    if (mustAsk(readConsent(me?.consent))) { consentSaving = false; openConsent(true); return; }
     endConsent(true);
     if (!ui.viewPlay.hidden) renderMe();
     const current = readConsent(me?.consent);
