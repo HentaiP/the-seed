@@ -97,6 +97,29 @@ class EndTests(UntilCase):
             self.assertEqual(engine.unseen_entities("回頭", set(), "岸" * 20000), [])
             self.assertFalse(fold.called)
 
+    def test_one_check_per_quest(self):
+        from unittest.mock import patch
+        self.quest("quest-find", rules=[(f"found_{i}", "{}") for i in range(30)])
+        self.reload()
+        world = World(self.zones["zone-a"])
+        with patch.object(world, "absent_names", wraps=world.absent_names) as absent:
+            self.assertIn("found_1", world.settable_flags())
+            self.assertLessEqual(absent.call_count, len(world.zone.quests))
+
+    def test_exclusions_share_a_set(self):
+        class Flags(list):
+            scans = 0
+
+            def __iter__(self):
+                self.scans += 1
+                return super().__iter__()
+
+        world = World(self.zones["zone-a"])
+        world.exclusive = {frozenset(("lantern_lit", str(i))) for i in range(30)}
+        flags = Flags(["lantern_lit"])
+        world.check_snapshot({**world.snapshot(), "flags": flags})
+        self.assertLess(flags.scans, 5)
+
     def test_a_direct_session_rechecks_the_cast_at_commit(self):
         self.guard(until=["lantern_lit"])
         self.reload()

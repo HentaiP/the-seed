@@ -194,11 +194,12 @@ class World:
             raise ValueError(f"the minute must be at most {MAX_NUMBER}")
         if not isinstance(flags, list) or not all(isinstance(f, str) for f in flags) or len(set(flags)) != len(flags):
             raise ValueError("the flags must be a list of distinct names")
-        undeclared = sorted(set(flags) - self.allowed_flags)
+        local = set(flags)
+        undeclared = sorted(local - self.allowed_flags)
         if undeclared:
             raise ValueError(f"this zone declares no flag {undeclared[0]!r}")
         held = sorted(sorted(pair) for pair in self.exclusive
-                      if not any("/" in ref for ref in pair) and self._pair_holds(pair, set(flags)))
+                      if not any("/" in ref for ref in pair) and self._pair_holds(pair, local))
         if held:
             raise ValueError(f"the snapshot holds two flags that exclude each other: {' and '.join(held[0])}")
         if not isinstance(last, str) or len(last) > LAST_REPLY_CHARS:
@@ -329,12 +330,15 @@ class World:
 
     def rule_ok(self, flag: str, cast: set[str] | None = None) -> bool:
         """`cast` = NPC ids actually on stage. None = eligibility preview (offering the flag)."""
+        return self._rule_ok(flag, cast, self._not_told_of)
+
+    def _rule_ok(self, flag, cast, not_told_of) -> bool:
         rule = self.rules.get(flag, {})
         if flag in self.ending and all(map(self.quest_ended, self.ending[flag])):
             return False
         if any(not self.ref_is_set(f) for f in rule.get("requires_flags", [])):
             return False
-        if not rule.get("trigger") and self._not_told_of(flag):
+        if not rule.get("trigger") and not_told_of(flag):
             return False                          # nobody is told of the quest, and nothing says what would bring the flag about
         if any(self.excludes_hold(flag, f) for f in rule.get("excludes_flags", [])):
             return False
@@ -372,7 +376,13 @@ class World:
     def settable_flags(self) -> set[str]:
         if self.only_looked:
             return set()
-        return {f for f in self.allowed_flags - self.flags if not self.blocked_by_exclusivity(f) and self.rule_ok(f)}
+        candidates = self.allowed_flags - self.flags
+        untold = {f for f in candidates if not self.rules.get(f, {}).get("trigger")}
+        if untold:
+            for quest in self.zone.quests:
+                if not untold.isdisjoint(quest.flags) and quest_open(self, quest):
+                    untold.difference_update(quest.flags)
+        return {f for f in candidates if not self.blocked_by_exclusivity(f) and self._rule_ok(f, None, untold.__contains__)}
 
     REASON_TEXT = {"only_looked": "玩家只是看看四周", "established": "已成立", "one_per_turn": "每回合限一個", "undeclared": "未宣告",
                    "conditions": "條件不符", "cast": "需要的人物不在場", "owner_only": "只有 owner 區可以寫入"}
