@@ -114,6 +114,17 @@ class SaveGameTests(TempPack):
         self.addCleanup(root.close)
         return root
 
+    def test_guard_read_failure(self):
+        from unittest import mock
+        for where in ("world.json", "world.v1.json"):
+            root = mock.Mock()
+            root.look.return_value = "file"
+            root.listdir.return_value = []
+            root.read_bytes.side_effect = [OSError("busy")] if where == "world.json" else [b"old", OSError("busy")]
+            with self.subTest(where), self.assertLogs("theseed.session.save"):
+                SaveGame._sweep(root, set(), False, 1024)
+            root.write_atomic.assert_not_called()
+
     def test_a_guard_that_cannot_be_checked_is_reported_too(self):
         from unittest import mock
         root = mock.Mock()

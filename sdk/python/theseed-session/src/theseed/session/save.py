@@ -75,6 +75,7 @@ save past it is a SaveError, never a memory that silently stops recording.
 from __future__ import annotations
 
 import contextlib
+import errno
 import functools
 import hashlib
 import json
@@ -443,10 +444,12 @@ def _backup_names(data: bytes, name: str) -> list[str]:
     return [name, f"{own}.json", *(f"{own}.{n}.json" for n in range(2, 10))]
 
 
-def _holds(root: SaveRoot, name: str, data: bytes) -> bool:
+def _holds(root: SaveRoot, name: str, data: bytes, *, checking: bool = False) -> bool:
     try:
         return root.read_bytes(name, limit=len(data)) == data
-    except OSError:                               # not there, larger, or no regular file: not this one
+    except OSError as failure:
+        if checking and failure.errno not in (errno.ENOENT, errno.EFBIG):
+            raise
         return False
 
 
@@ -467,13 +470,11 @@ def _is_kept(root: SaveRoot, limit: int) -> bool:
     """Whether there is a world.json and a backup of the very same bytes."""
     if _there(root, WORLD_FILE) != "file":
         return False
-    try:
-        data = root.read_bytes(WORLD_FILE, limit=limit)
-    except OSError:
-        return False
+    data = root.read_bytes(WORLD_FILE, limit=limit)
     if data == PLACEHOLDER:
         return False
-    return any(_holds(root, name, data) for old in (V1_BACKUP_FILE, V2_BACKUP_FILE) for name in _backup_names(data, old))
+    return any(_there(root, name) == "file" and _holds(root, name, data, checking=True)
+               for old in (V1_BACKUP_FILE, V2_BACKUP_FILE) for name in _backup_names(data, old))
 
 
 def _validate_zone_entry(entry, where: str = WORLD_FILE) -> None:
