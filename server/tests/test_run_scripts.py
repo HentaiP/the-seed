@@ -924,6 +924,16 @@ class ShellScript(ScriptCase):
         self.assertEqual((code, calls), (2, []), err)
         self.assertTrue(self.has_acl(kind, log))
 
+    def test_private_setgid_erasure_archive(self):
+        erasure = self.erasure_dir()
+        erasure.chmod(0o2700)
+        archive = erasure / "archive"
+        archive.mkdir(mode=0o700)
+        archive.chmod(0o2700)
+        self.assertEqual(self.start_with_erasure(str(erasure), image="present")[0], 0)
+        archive.chmod(0o2710)
+        self.assertEqual(self.start_with_erasure(str(erasure), protect=True)[0], 2)
+
     def test_private_erasure_archive(self):
         erasure = self.erasure_dir()
         archive = erasure / "archive"

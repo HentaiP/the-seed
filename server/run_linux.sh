@@ -613,8 +613,10 @@ check_erasure() (
             if [ -L "$file" ] || [ "$(owner "$file")" != "$uid" ] || has_acl "$file"; then
                 refuse "$SEED_ERASURE/${file#./}" "expected a private entry owned by the server user"
             fi
-            case $(mode "$file") in
-                d???------) check_entries "$file" || exit 2 ;;
+            shown=$(mode "$file")
+            case $shown in
+                d*) if open_to_others "$shown"; then refuse "$file" "not a private directory"; fi
+                    check_entries "$file" || exit 2 ;;
                 -???--[xsS-]--[xtT-]) [ "$(links "$file")" = 1 ] || refuse "$file" "more than one name" ;;
                 *) refuse "$SEED_ERASURE/${file#./}" "not a private directory or regular file" ;;
             esac
