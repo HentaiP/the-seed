@@ -144,7 +144,15 @@ def parse_model_json(text: str):
         if "{" in text:
             raise _UnsafeReply("nesting is too deep")
         raise UnusableResponse("nesting is too deep")
-    decoder = _decoder(float)                      # check_decoded_json refuses it with the candidate in hand
+    non_finite = False
+
+    def number(token):
+        nonlocal non_finite
+        value = float(token)
+        non_finite |= not math.isfinite(value)
+        return value
+
+    decoder = _decoder(number)
     failure = obj = None
     deep = False
     try:
@@ -168,6 +176,8 @@ def parse_model_json(text: str):
         found = _after_text(decoder, text)
         if found is not None:
             obj, (candidate, layers), after_text = found, reply_object(found), True
+    if non_finite:                                # another defect cannot make this proposal retryable
+        raise _UnsafeReply("not a finite number", candidate)
     if failure is not None and candidate is None:   # nothing to judge in what was found: the plain decoding failure
         raise _not_json(failure)
     try:

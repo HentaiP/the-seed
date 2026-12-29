@@ -233,6 +233,16 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual(len(model.calls), len(script) - 1)                            # one try, no retry
                 self.assertEqual((session.world.snapshot(), session.turn), (before, 0))
 
+    def test_non_finite_is_not_hidden_by_another_fault(self):
+        for number, defect in (("Infinity", r'"\ud800"'), ("NaN", r'"\ud800"'), ("1e999", "[" * 17 + "]" * 17)):
+            for planning in (False, True):
+                content = json.dumps(PLAN if planning else {**SCENE, "set_flags": []})[:-1] + f', "a": {number}, "b": {defect}}}'
+                next_reply = [completion(PLAN), completion(SCENE)] if planning else [completion({**SCENE, "set_flags": []})]
+                model, wire = over_the_wire(json.dumps({"choices": [{"message": {"content": content}}]}), *next_reply)
+                with self.subTest(number, planning=planning):
+                    result = Session(world(), model, plan=planning).act("我提起油燈。")
+                    self.assertEqual((result.status, len(wire.requests)), ("discarded", 1))
+
     def test_unsafe_reply_does_not_get_another_proposal(self):
         for planning in (False, True):
             forbidden = {**(PLAN if planning else SCENE), "set_flags": ["mw_beast_slain"]}
