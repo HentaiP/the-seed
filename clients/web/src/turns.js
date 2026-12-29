@@ -359,7 +359,7 @@ export function turnPoller(getTurn, turnId) {
   return async ({ signal } = {}) => {
     const res = await getTurn(turnId, { signal });
     const turn = res?.data?.turn;
-    if (!turn) return null;
+    if (!turn || turn.id !== turnId) return null;
     return { type: 'snapshot', turn, terminal: turn.status === 'committed' || turn.status === 'voided' };
   };
 }

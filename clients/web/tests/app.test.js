@@ -1455,3 +1455,32 @@ test('a successful answer returning a new unanswered notice still requires a cho
     assert.ok(p.$('view-play').visible && !p.$('consent-dialog').open);
   }
 });
+
+for (const route of ['me/consent', 'travel', 'turns/t_1']) test('empty 200 is not a player or a turn: ' + route, async () => {
+  const api = playApi({ ids: true });
+  const player = api.signIn('p_a');
+  player.consent = { state: 'granted', version: 1, current_version: 1, question: '可以嗎？', notice: '說明' };
+  if (route === 'turns/t_1') api.otherTab('p_a', '走');
+  const fetch = api.fetch;
+  api.fetch = async (url, init) => String(url).endsWith('/' + route)
+    ? Response.json({}, { headers: { 'X-Seed-View-Checked': '1' } }) : fetch(url, init);
+  const p = await open(api);
+  const previous = p.$('status-list').textContent;
+  if (route === 'me/consent') { p.$('btn-consent').click(); p.$('btn-consent-decline').click(); }
+  if (route === 'travel') { p.document.querySelector('.travel-dest').click(); p.$('btn-travel-go').click(); }
+  await settle(120);
+  assert.equal(p.$('status-list').textContent, previous);
+  assert.equal(p.$('btn-consent').hidden, false);
+  assert.match(p.$(({ 'me/consent': 'consent-error', travel: 'travel-error', 'turns/t_1': 'notice' })[route]).textContent, words('error.network'));
+});
+
+test('a turn snapshot must belong to the turn being attached', async () => {
+  const api = playApi({ ids: true });
+  api.signIn('p_a'); api.otherTab('p_a', '走');
+  const fetch = api.fetch;
+  api.fetch = async (url, init) => String(url).endsWith('/turns/t_1')
+    ? Response.json({ turn: { id: 't_other', status: 'queued' } }, { headers: { 'X-Seed-View-Checked': '1' } }) : fetch(url, init);
+  const p = await open(api);
+  assert.match(p.$('notice').textContent, words('error.network'));
+  assert.equal(api.streams.length, 0);
+});

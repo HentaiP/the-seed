@@ -312,6 +312,7 @@ const olderMe = (next) => typeof session?.view === 'string' && next?.state_versi
 
 /** Take a `/me`. False when it is of another view: then this life is over. */
 function takeMe(next, revision) {
+  if (typeof next?.character?.name !== 'string' || typeof next?.location?.zone !== 'string') throw new ApiError({ network: true });
   if (!isSameView(session, next)) { leaveFor(next); return false; }
   restarts = 0;
   played = true;
@@ -375,7 +376,7 @@ async function start() {
 async function enterWithCharacter() {
   const revision = consentRevision;
   const { data } = await api.getMe();
-  if (!takeMe(data.me, revision)) return;
+  if (!takeMe(data?.me, revision)) return;
   if (creating) {
     creating = false;
     ui.createForm.reset();
@@ -521,7 +522,7 @@ async function refreshMe() {
   try {
     const revision = consentRevision;
     const { data } = await api.getMe();
-    if (!takeMe(data.me, revision)) return null;
+    if (!takeMe(data?.me, revision)) return null;
     renderMe();
     return me;
   } catch (err) {
@@ -545,7 +546,7 @@ async function loadWorld() {
     if (here && here.zone !== me?.location?.zone) {
       const revision = consentRevision;
       const { data: fresh } = await api.getMe();
-      if (asked !== worldAsked || !takeMe(fresh.me, revision)) return;
+      if (asked !== worldAsked || !takeMe(fresh?.me, revision)) return;
       renderMe();
       if (here.zone !== me.location?.zone) return;             // the next reading says it
     }
@@ -729,7 +730,7 @@ async function loadOlder(newestPage = false) {
       if (newestPage && turn.phase !== Phase.IDLE && ['queued', 'running'].includes(tr.status)) {
         // The player sent again before history arrived. Finish the old entry without taking over the new stream.
         api.getTurn(tr.id).then(({ data }) => {
-          if (entries.get(tr.id) === entry && liveEntry !== entry && data?.turn) renderPastTurn(entry, data.turn);
+          if (entries.get(tr.id) === entry && liveEntry !== entry && data?.turn?.id === tr.id) renderPastTurn(entry, data.turn);
         }).catch(handleAuthError);
       }
     }
@@ -925,7 +926,10 @@ async function submitAction(text) {
 async function standing(ids, mine) {
   for (const id of ids.slice().reverse()) {
     let tr = null;
-    try { tr = (await within(LOOK_MS, (signal) => api.getTurn(id, { signal }), mine.life.signal)).data?.turn ?? null; } catch (err) {
+    try {
+      tr = (await within(LOOK_MS, (signal) => api.getTurn(id, { signal }), mine.life.signal)).data?.turn;
+      if (tr?.id !== id) throw new ApiError({ network: true });
+    } catch (err) {
       if (!(err instanceof ApiError) || err.status !== 404 || err.code !== 'turn_not_found') throw err;
       noMoreDoubt(id);
     }
@@ -959,6 +963,7 @@ async function attachTurn(turnId, resumed) {
   if (resumed) showNotice(t('turn.resumed'));
   try {
     const { data } = await readPatiently(() => api.getTurn(turnId), (ms) => sleep(ms, life.signal));
+    if (data?.turn?.id !== turnId) throw new ApiError({ network: true });
     settleSend(data.turn);
     dispatch({ type: 'snapshot', turn: data.turn });
   } catch (err) {
@@ -1033,12 +1038,12 @@ function scheduleCorrectionCheck(turnId, attempt) {
     let tr = null;
     try {
       const { data } = await api.getTurn(turnId);
-      tr = data?.turn ?? null;
+      tr = data?.turn;
+      if (tr?.id !== turnId) throw new ApiError({ network: true });
     } catch (err) {
       if (!handleAuthError(err) && (isRetryable(err) || err.status === 429)) scheduleCorrectionCheck(turnId, attempt + 1);
       return;
     }
-    if (!tr) return;
     if (tr.status === 'committed' && tr.corrected) applyCorrection(tr);
     else if (tr.status === 'voided') scheduleCorrectionCheck(turnId, attempt + 1);
   }, RECHECK_DELAYS[attempt]);
@@ -1245,7 +1250,8 @@ async function confirmTravel() {
     const { data } = await api.travel(dest.zoneId);
     const next = data?.me ?? data;
     hideTravelConfirm();
-    if (next && typeof next === 'object') { if (!takeMe(next, revision)) return; } else await refreshMe();
+    if (next == null) { if (!await refreshMe()) return; }
+    else if (!takeMe(next, revision)) return;
     if (life !== mine) return;
     renderMe();
     showNotice(t('travel.done', { name: dest.name }));
@@ -1532,12 +1538,11 @@ async function answerConsent(collect) {
     }
     const next = data?.me ?? data;
     const stale = olderMe(next);
-    if (next && typeof next === 'object' && !takeMe(next, null)) return;
+    if (!takeMe(next, null)) return;
     if (stale) {
       const revision = consentRevision;
       const { data: fresh } = await api.getMe();
-      if (!fresh?.me) throw new ApiError({ network: true });
-      if (!takeMe(fresh.me, revision)) return;
+      if (!takeMe(fresh?.me, revision)) return;
     }
     if (mustAsk(readConsent(me?.consent))) { consentSaving = false; openConsent(true); return; }
     endConsent(true);
@@ -1561,8 +1566,7 @@ async function answerConsent(collect) {
       try {
         const revision = consentRevision;
         const { data } = await api.getMe();
-        if (!data?.me) throw new ApiError({ network: true });
-        if (!takeMe(data.me, revision)) return;
+        if (!takeMe(data?.me, revision)) return;
         const must = mustAsk(readConsent(me?.consent));        // what they read is no answer to this one
         if (consentWaiter && !must) { endConsent(true); showNotice(t('consent.elsewhere')); return; }      // answered elsewhere: on with the game
         if (!openConsent(must)) { endConsent(true); return; }

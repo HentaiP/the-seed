@@ -576,3 +576,8 @@ test('a refused id stays refused if the next press stops before acceptance', asy
     assert.deepEqual(posts, ['id-1', 'id-2']);
   }
 });
+
+test('a snapshot of a different turn cannot end polling for this one', async () => {
+  const poll = turnPoller(async () => ({ data: { turn: { id: 'other', status: 'committed' } } }), 'mine');
+  assert.equal(await poll(), null);
+});
