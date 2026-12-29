@@ -114,7 +114,7 @@ DIFFERENT = [
     (re.compile(r"\bdocument\s*\.\s*cookie\b"), "document.cookie is an error in the shell"),
     (re.compile(r"\bnavigator\s*(?:\?\.|\.)\s*locks\b"), "locks hold for this page only in the shell"),
 ]
-VERSION = re.compile(r"/(?!(?:.*/)?(?:\.|%2[eE]){1,2}(?:/|$))(?:[\w.~-]+/)*?[0-9a-f]{16}/", re.A)
+VERSION = re.compile(r"/(?!.*(?:\\|%2[fF]|%5[cC]))(?!(?:.*/)?(?:\.|%2[eE]){1,2}(?:/|$))(?:[\w.~-]+/)*?[0-9a-f]{16}/", re.A)
 VERSION_END = re.compile(r"[0-9a-f]{16}/$")
 #: a browser asks each time whether what it has is still so (any of them)
 FRESH = {"no-cache", "no-store", "max-age=0"}

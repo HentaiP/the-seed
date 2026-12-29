@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { OPENS, isCode, readMessage, readReady, slug } from '../src/protocol.js';
-import { kinship, readScene } from '../src/scenes.js';
+import { kinship, readScene, SceneError } from '../src/scenes.js';
 import { createSpeech } from '../src/speech.js';
 
 const codes = new Set(['guard', 'musician']);
@@ -183,4 +183,12 @@ test('who made the scene: only words and a plain https address, of a length; a l
 test('two codes cannot be the same name after spaces are folded', () => {
   const npcs = { a: { name: '林\u3000安' }, b: { name: '林 安' } };
   assert.throws(() => readScene(list({ npcs }), 'one', PAGE), { code: 'bad_list' });
+});
+
+test('scene URLs reject ambiguous path separators but keep encoded names and queries', () => {
+  const at = (tail) => readScene(list({ url: `https://scenes.example/${V}/${tail}` }), 'one', PAGE);
+  for (const tail of ['..%2fother/', '%2e%2e%2Fother/', '..%5cother/', '..\\other/']) {
+    assert.throws(() => at(tail), SceneError, tail);
+  }
+  assert.ok(at('north%20gate/入口.html?to=%2Fhelp'));
 });

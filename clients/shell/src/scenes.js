@@ -71,6 +71,7 @@ export function readScene(list, id, page) {
       + 'if both are the same name below a multi-part suffix (play.example.co.uk and scenes.example.co.uk are one site), do not; '
       + 'else give scenes a domain of their own');
   }
+  if (/\\/.test(raw.url.split(/[?#]/, 1)[0]) || /%2f|%5c/i.test(url.pathname)) throw new SceneError('bad_list', 'url path');
   if (url.username || url.password) throw new SceneError('bad_list', 'url');
   // Only what somebody has read is opened, and only that version of it: another one is not reviewed by changing the address
   const local = url.protocol === 'http:';

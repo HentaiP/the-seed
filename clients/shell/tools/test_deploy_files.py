@@ -1081,6 +1081,16 @@ print("done")
             self.assertEqual(code, 2, reviewed)
             self.assertIn("somebody has to have read this one", err)
 
+    def test_scene_address_tail_separators(self):
+        scenes = self.dir / "scenes.json"
+        def pack(tail):
+            scenes.write_text(json.dumps({"scenes": {"a": {"url": f"https://scene.example/{V1}/{tail}"}}}))
+            return d.shell_files(scenes, "https://play.example.net")
+        for tail in ("..%2fother/", "%2e%2e%2Fother/", "..%5cother/", r"..\other/"):
+            with self.subTest(tail=tail), self.assertRaises(d.Refused):
+                pack(tail)
+        pack("north%20gate/入口.html?to=%2Fhelp")
+
     def test_scene_addresses_have_plain_hosts_and_no_dot_directories(self):
         scenes = self.dir / "scenes.json"
         for site, host, prefix in (("play.example", "scene.example", "../"), ("play.example", "scene.example", "a/./"),
