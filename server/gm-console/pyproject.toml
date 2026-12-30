@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "seed-gm-console"
+version = "0.2.0"
+description = "The Seed GM console: a local web page for the operator of a seed-server (reads <data>, acts through `play admin`'s command directory)"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = [
+    "theseed-core==0.2.0",
+    "theseed-fs==0.2.0",
+    "theseed-world==0.2.0",
+    "seed-server==0.2.0",
+]
+
+[project.scripts]
+seed-gm-console = "theseed_gm:main"
+seed-gm-prices = "theseed_gm.update_prices:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["theseed_gm", "theseed_gm.*"]
+
+[tool.setuptools.package-data]
+theseed_gm = ["static/*", "static/src/*"]

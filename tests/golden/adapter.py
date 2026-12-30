@@ -30,6 +30,7 @@ from theseed.memory import SqliteStore  # noqa: E402
 from theseed.pack import load_zone as _load_zone  # noqa: E402
 from theseed.probe import boundary as probe  # noqa: E402
 from theseed.session import Session  # noqa: E402
+from theseed.session.save import SaveGame  # noqa: E402
 from theseed.world import World, speakable  # noqa: E402
 
 EXAMPLE = REPO / "kernel" / "runtime" / "examples" / "mistweir"
@@ -57,7 +58,14 @@ def memory_session(zone, model, *, seed: int, start_minute: int, minutes_per_tur
     world = World(zone, seed=seed, start_minute=start_minute)
     models = model if decision is None and embedding is None else ModelSet(text=model, decision=decision,
                                                                            embedding=embedding)
-    return Session(world, models, memory=store, minutes_per_turn=minutes_per_turn)
+    session = Session(world, models, memory=store, minutes_per_turn=minutes_per_turn)
+    SaveGame(store.place).start(session)              # a memory that stays on disk is a save's
+    return session
+
+
+def save(session) -> None:
+    """The save written, as `seed play` writes it after every line."""
+    SaveGame(session.memory.place).write(session, {"files": {}})
 
 
 def memory_store(save_dir: Path):

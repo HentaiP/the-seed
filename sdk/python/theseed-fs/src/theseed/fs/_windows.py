@@ -39,15 +39,15 @@ import errno
 import os
 import struct
 
+from theseed.core.ids import WINDOWS_DEVICE_STEMS
+
 from ._posix import check_spelling
 
 NAME = "windows"
 IS_WINDOWS = os.name == "nt"
 
 _SUPERSCRIPTS = "¹²³"
-RESERVED_NAMES = frozenset({"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
-                           | {f"COM{d}" for d in "123456789" + _SUPERSCRIPTS}
-                           | {f"LPT{d}" for d in "123456789" + _SUPERSCRIPTS})
+RESERVED_NAMES = WINDOWS_DEVICE_STEMS | {"CONIN$", "CONOUT$"} | {f"{stem}{d}" for stem in ("COM", "LPT") for d in _SUPERSCRIPTS}
 _REFUSED_CHARACTERS = frozenset('<>:"/\\|?*') | {chr(c) for c in range(32)}
 
 
@@ -413,6 +413,9 @@ if _LOADED:        # pragma: no cover - exercised on Windows only
     _REACH = (0x0001 | 0x0002 | 0x0004 | 0x0040 | 0x00010000 | 0x00040000 | 0x00080000 | 0x10000000 | 0x40000000
               | 0x80000000)
     _TRUSTED = {"S-1-5-18", "S-1-5-32-544"}    # SYSTEM, Administrators
+    #: OWNER RIGHTS: whoever owns the thing, and nobody else. What `os.mkdir(path, 0o700)` and `tempfile.mkdtemp` give since
+    #: Python 3.12.4, instead of the user's own name
+    _OWNER_RIGHTS = "S-1-3-4"
 
     def privacy_problem(handle: Handle) -> str | None:
         """Why what `handle` is open on is not this user's alone (None when it is): owned by another account than the
@@ -431,6 +434,7 @@ if _LOADED:        # pragma: no cover - exercised on Windows only
             found = _sid_text(owner.value)
             if found not in mine:
                 return f"it is owned by another account ({found})"
+            mine.add(_OWNER_RIGHTS)                    # (the owner is this user's, so these rights are)
             if not dacl.value:
                 return "it has no access list, which lets everyone in"
             size = ACL_SIZE_INFORMATION()
@@ -655,17 +659,17 @@ if _LOADED:        # pragma: no cover - exercised on Windows only
                     break
                 offset += following
 
-    def scan(start: Handle, parts, meter=None) -> list[tuple[str, str]]:
+    def scan(start: Handle, parts, meter=None, collect=sorted) -> list[tuple[str, str]]:
         """(name, kind) of every entry of the directory `start/parts...`, sorted, read through a handle of its own; every
         entry is charged to `meter` before it is looked at."""
-        found = []
-        with walk(start, parts) as directory:
+        def rows(directory):
             for name, attrs in _directory_entries(directory):
                 if meter is not None:
                     meter.entry()
-                found.append((name, kind_of(attrs)))
-        found.sort()
-        return found
+                yield name, kind_of(attrs)
+
+        with walk(start, parts) as directory:
+            return collect(rows(directory))
 
     def open_file(start: Handle, parts, access: int = FILE_READ_DATA | FILE_READ_ATTRIBUTES) -> Handle:
         """A handle for the regular file `start/parts...`: the directories walked, the file opened as itself and checked

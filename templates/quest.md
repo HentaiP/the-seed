@@ -5,7 +5,9 @@ type: "side_story" # main_story | side_story | dynamic_ecology | hidden_chain
 zone_id: "zone-001"
 recommended_level: 5
 repeatable: false
-# 選填：flag_rules（旗標的成立條件）。不寫就沒有條件：旗標只要規劃者判定玩家的行動夠格，隨時都能成立。
+# 選填：until_flags（寫法和下面的 requires_flags 相同）：列出的旗標有任何一個成立，這個任務就結束，不再送給模型，它的旗標也不能再成立。
+# 選填：flag_rules（旗標的成立條件）。不寫就沒有條件：旗標只要規劃者判定玩家的行動夠格，隨時都能成立；
+#   但任務還在等前置旗標、或標題寫到還沒登場的 NPC 時，沒有 trigger 的旗標不能成立（有 trigger 的可以），所以建議每個旗標都寫 trigger。
 # 要加條件時，取消下面整段的註解。鍵是旗標名稱（下方「世界編年史旗標」那一行宣告的，或在這裡直接宣告新的）。
 # 每條規則必須是 mapping，只接受這五個鍵，而且都選填；完全沒有條件就寫成 {}（例如 zone001_bell_restored: {}），不能留空。
 # flag_rules:

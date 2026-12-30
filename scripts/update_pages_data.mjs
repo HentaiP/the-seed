@@ -347,9 +347,13 @@ Live snapshot: HEAD ${data.repo.head_sha} (${data.last_modified_date}) · ${data
 - [Autonomous World Kernel Spec](${REPO_URL}/blob/main/kernel/KERNEL_SPEC.md): Five-sense physics bus, dynamic ecology equilibrium, telegraphed combat frames, and NPC knowledge boundaries.
 - [Seed Nexus Protocol v1.0](${REPO_URL}/blob/main/nexus/NEXUS_PROTOCOL.md): Five conversion laws, proficiency mapping (0–1000), currency/item vaulting, and SHA-256 integrity_hash packets.
 - [Core Mechanics Spec](${REPO_URL}/blob/main/systems/CORE_MECHANICS_SPEC.md): Lv.1–100 EXP/HP/DEF formulas, Pre-Motion / Active / Recovery frame protocol, Just Parry, Switch relay.
-- [Python SDK README](${REPO_URL}/blob/main/sdk/python/README.md): 11 PEP 420 theseed packages (Python 3.11+, stdlib + PyYAML only) with descriptor-pinned anti-symlink IO.
+- [Python SDK README](${REPO_URL}/blob/main/sdk/python/README.md): 11 PEP 420 theseed packages (Python 3.11+, stdlib + PyYAML + markdown-it-py only) with descriptor-pinned anti-symlink IO.
 - [SDK Invariants](${REPO_URL}/blob/main/sdk/python/INVARIANTS.md): Every engine choke point and the table-driven test suite that enforces it.
 - [Docker Server README](${REPO_URL}/blob/main/server/README.md): seed-server MCP over HTTP with Linux, macOS, and Windows launchers.
+- [GM Console README](${REPO_URL}/blob/main/server/gm-console/README.md): the operator's web console beside one server (health, players, usage, prices, records, and the same commands as seed-server play admin), on 127.0.0.1 only.
+- [Web Text Client README](${REPO_URL}/blob/main/clients/web/README.md): the static web client of the play API (/play/v1/*), no build step and no external resources, with its local fake server.
+- [3D Bridge README](${REPO_URL}/blob/main/clients/bridge3d/README.md): the module that joins a page of this site to the play API (no drawing, no DOM).
+- [Scene Shell README](${REPO_URL}/blob/main/clients/shell/README.md): the shell page that holds sign-in and the talk beside a 3D scene in a sandboxed iframe from another origin, with the kit for scene authors and the deploy check.
 - [AI Agent Kernel Skill](${REPO_URL}/blob/main/kernel/skills/the-seed-kernel/SKILL.md): Agent skill guide plus 10 reference specs verified by test_skill_docs.py.
 
 ## Ecosystem Worlds
@@ -433,8 +437,9 @@ function buildMarkdownCompanion(lang, data) {
 - **Snapshot**: \`${data.repo.head_sha}\` (${data.last_modified_date}) · ${data.repo.stars} stars · ${data.metrics.sdk_packages} SDK packages · ${data.metrics.ecosystem_worlds} ecosystem worlds
 
 ## Core Technologies
-1. **11-Package Python SDK (\`theseed\`)**: Python 3.11+, stdlib + PyYAML only, descriptor-pinned anti-symlink I/O (\`O_NOFOLLOW\` / Windows handle pinning), strict anti-duplicate-key JSON decoder, enforced invariants (\`sdk/python/INVARIANTS.md\`).
+1. **11-Package Python SDK (\`theseed\`)**: Python 3.11+, stdlib + PyYAML + markdown-it-py only, descriptor-pinned anti-symlink I/O (\`O_NOFOLLOW\` / Windows handle pinning), strict anti-duplicate-key JSON decoder, enforced invariants (\`sdk/python/INVARIANTS.md\`).
 2. **MCP & Docker Server**: Offline \`seed-mcp\` JSON-RPC 2.0 stdio server with read-only/validation tools (\`scaffold_zone\` only returns content; \`validate_zone_files\` verifies in an ephemeral scratch dir — the server never writes to pack files, and the agent writes after passing), plus \`seed-server\` MCP over HTTP Docker image (\`server/run_linux.sh\`, \`run_mac.sh\`, \`run_windows.ps1\`).
+   - The player API of a shared world (\`/play/v1\`, served by \`seed-server\`, off by default), the GM console [\`server/gm-console\`](${REPO_URL}/tree/main/server/gm-console), the web text client [\`clients/web\`](${REPO_URL}/tree/main/clients/web), and for 3D scenes the bridge [\`clients/bridge3d\`](${REPO_URL}/tree/main/clients/bridge3d) and the shell page [\`clients/shell\`](${REPO_URL}/tree/main/clients/shell).
 3. **Web3D PBR Runtime**: Meshopt \`.glb\` loader with real-time GPU 9-bone procedural auto-skinning, world-space anti-tiling weathering + contact AO shaders, 0%-idle-CPU optical shatter VFX, and zero-dependency Five-Sense Full-Dive login overlay (\`engine/web3d/dive-login.js\`).
 4. **Five-Sense Physics Bus & Combat**: \`sensory-bus.schema.yaml\` (sight, hearing, touch/thermoception, smell, taste), \`180–450 ms\` telegraphed action combat frames, Just Parry, Switch relay.
 5. **Seed Nexus Protocol v1.0**: Cross-world avatar conversion with \`0–1000\` proficiency scaling, currency/artifact vaulting, and SHA-256 \`integrity_hash\` verification.
@@ -459,8 +464,9 @@ ${recent}
 - **スナップショット**: \`${data.repo.head_sha}\` (${data.last_modified_date}) · ${data.repo.stars} stars · SDK ${data.metrics.sdk_packages} パッケージ · 認定ワールド ${data.metrics.ecosystem_worlds} 件
 
 ## 主要テクノロジー
-1. **11パッケージ Python SDK（\`theseed\`）**: Python 3.11+、標準ライブラリ＋PyYAML のみ、\`O_NOFOLLOW\` / Windows ハンドル固定の安全な I/O、重複キー拒否 JSON デコーダ、\`INVARIANTS.md\` で全不変量をテスト保証。
+1. **11パッケージ Python SDK（\`theseed\`）**: Python 3.11+、標準ライブラリ＋PyYAML＋markdown-it-py のみ、\`O_NOFOLLOW\` / Windows ハンドル固定の安全な I/O、重複キー拒否 JSON デコーダ、\`INVARIANTS.md\` で全不変量をテスト保証。
 2. **MCP & Docker サーバー**: 読み取り／検証専用のオフライン JSON-RPC 2.0 stdio \`seed-mcp\`（\`scaffold_zone\` は内容を返すだけ、\`validate_zone_files\` は一時検証のみでサーバー側は書き込まず、合格後にエージェントが書き込み）、HTTP 対応 Docker イメージ \`seed-server\`。
+   - 共有ワールドのプレイヤー API（\`/play/v1\`、\`seed-server\` が提供、既定では無効）、GM コンソール [\`server/gm-console\`](${REPO_URL}/tree/main/server/gm-console)、Web テキスト版 [\`clients/web\`](${REPO_URL}/tree/main/clients/web)、3D シーン用のブリッジ [\`clients/bridge3d\`](${REPO_URL}/tree/main/clients/bridge3d) とシェルページ [\`clients/shell\`](${REPO_URL}/tree/main/clients/shell)。
 3. **Web3D PBR ランタイム**: Meshopt \`.glb\` GPU 9ボーン自動スキニング、ワールド空間 PBR 風化シェーダー、アイドル負荷0%の光学破片エフェクト、依存ゼロの五感ダイブログイン（\`dive-login.js\`）。
 4. **五感物理バス＆予兆戦闘**: 視覚・聴覚・温冷触覚・嗅覚・味覚の \`sensory-bus.schema.yaml\` と \`180–450 ms\` 予兆アクション戦闘フレーム。
 5. **Seed Nexus Protocol v1.0**: 熟練度（0–1000）マッピング、通貨・固有装備の隔離保管、SHA-256 \`integrity_hash\` による往復整合性。
@@ -483,8 +489,9 @@ ${recent}
 - **快照**: \`${data.repo.head_sha}\` (${data.last_modified_date}) · ${data.repo.stars} stars · ${data.metrics.sdk_packages} SDK 套件 · ${data.metrics.ecosystem_worlds} 個生態世界
 
 ## 前沿核心技術
-1. **11 套件跨平台 Python SDK（\`theseed\`）**: Python 3.11+、零重框架依賴（標準庫 + PyYAML）、\`O_NOFOLLOW\` / Windows handle 釘選安全 I/O、嚴格拒絕重複鍵的單一 JSON 解碼器與 \`INVARIANTS.md\` 測試鎖定。
+1. **11 套件跨平台 Python SDK（\`theseed\`）**: Python 3.11+、零重框架依賴（標準庫 + PyYAML + markdown-it-py）、\`O_NOFOLLOW\` / Windows handle 釘選安全 I/O、嚴格拒絕重複鍵的單一 JSON 解碼器與 \`INVARIANTS.md\` 測試鎖定。
 2. **MCP 與 Docker 伺服器**: 唯讀／驗證導向的離線 JSON-RPC 2.0 stdio 伺服器 \`seed-mcp\`（\`scaffold_zone\` 僅回傳內容、\`validate_zone_files\` 僅在私有暫存目錄驗證後清除，伺服器端不寫檔；通過後由代理自行寫入），以及支援 HTTP 的 \`seed-server\` Docker 映像（Linux / macOS / Windows 啟動腳本）。
+   - 多人共用世界的玩家 API（\`/play/v1\`，\`seed-server\` 提供，預設關閉）、GM 後台 [\`server/gm-console\`](${REPO_URL}/tree/main/server/gm-console)、網頁文字版 [\`clients/web\`](${REPO_URL}/tree/main/clients/web)、3D 場景的橋接 [\`clients/bridge3d\`](${REPO_URL}/tree/main/clients/bridge3d) 與外殼頁 [\`clients/shell\`](${REPO_URL}/tree/main/clients/shell)。
 3. **Web3D PBR 執行時**: Meshopt \`.glb\` 即時 GPU 9 骨骼自動綁骨、世界空間反重複風化＋接觸陰影 Shader、閒置 0% CPU/GPU 多邊形消散特效，以及零依賴五感潛行登入過場（\`dive-login.js\`）。
 4. **五感物理總線與預判戰鬥**: \`sensory-bus.schema.yaml\`（視/聽/觸溫/嗅/味五感參數）、\`180–450 ms\` 前搖動作幀數、\`Just Parry\` 與 \`Switch\` 輪換機制。
 5. **Seed Nexus Protocol v1.0**: 跨世界熟練度（0–1000）無損映射、貨幣與專屬裝備安全封存、SHA-256 \`integrity_hash\` 往復校驗。

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import os
 import shutil
@@ -13,6 +14,7 @@ import sqlite3
 import stat
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -95,6 +97,11 @@ class SaveRootTests(TempSave):
             self.assertEqual(mode(self.base / "memory"), 0o700)
             self.assertEqual(mode(self.base / "memory" / "npc-a"), 0o700)
             self.assertEqual(mode(self.base / "memory" / "npc-a" / "core.md"), 0o600)
+
+    def test_a_disk_that_takes_nothing_is_a_failure_and_no_wait_without_end(self):
+        with mock.patch.object(SAVES.os, "write", side_effect=[2, 0]) as write, self.assertRaises(OSError) as caught:
+            SAVES._write_all(-1, b"after")
+        self.assertEqual((caught.exception.errno, write.call_count), (errno.ENOSPC, 2))
 
     def test_a_failed_write_leaves_the_old_file_and_no_temporary(self):
         save = self.opened(self.base, create=True)
@@ -198,6 +205,167 @@ with SaveRoot.open(sys.argv[1]) as save, save.lock(sys.argv[2]):
 """
 
 
+class DoneTests(unittest.TestCase):
+    def test_what_was_done_is_not_said_to_have_failed_for_what_a_close_says(self):
+        """Each close of the operating system in turn fails, once it has closed: the operation is done and says so, or it says that it
+        failed and nothing of it is there."""
+        real = os.close
+        for operation in ("write_atomic", "append", "mkdir", "remove", "publish", "lock"):
+            for at in range(50):
+                with self.subTest(operation, at=at), tempfile.TemporaryDirectory() as folder, SaveRoot.open(Path(folder) / "save", create=True) as root:
+                    root.mkdir("below")
+                    if operation in ("append", "remove", "write_atomic"):
+                        root.write_atomic("below/x", b"old")
+                    left = [at]
+
+                    def close(fd):
+                        real(fd)
+                        left[0] -= 1
+                        if left[0] == -1:
+                            raise OSError(errno.EIO, "I/O error")
+                    there = Path(folder) / "save" / "below"
+                    before = there.joinpath("x").read_bytes() if there.joinpath("x").exists() else None
+                    done = {"write_atomic": b"new", "append": b"oldnew", "publish": b"new", "remove": None}.get(operation)
+                    with mock.patch.object(os, "close", close):
+                        try:
+                            if operation == "lock":
+                                with root.lock("below/.lock"):
+                                    root.write_atomic("y", b"changed inside it")
+                            else:
+                                getattr(root, operation)("below/x", *([b"new"] if operation in ("write_atomic", "append", "publish") else []))
+                            failed = False
+                        except OSError as failure:
+                            self.assertEqual(failure.errno, errno.EIO)
+                            failed = True
+                    if operation == "mkdir":
+                        self.assertEqual((there / "x").is_dir(), not failed)
+                    elif operation == "lock":
+                        self.assertEqual((there.parent / "y").exists(), not failed)
+                    else:
+                        self.assertEqual(there.joinpath("x").read_bytes() if there.joinpath("x").exists() else None, before if failed else done)
+                    if left[0] >= 0:
+                        break
+            self.assertLess(at, 49)
+
+
+class ListingTests(unittest.TestCase):
+    def test_a_directory_that_goes_between_the_look_and_the_listing_is_one_that_is_not_there(self):
+        with tempfile.TemporaryDirectory() as folder, SaveRoot.open(folder) as root:
+            for at in (0, 1):                      # (looked at first, and again once the listing found nothing)
+                root.mkdir("below")
+                real, left = SaveRoot.look, [at]
+
+                def look(this, rel):
+                    said = real(this, rel)
+                    if not left[0]:
+                        os.rmdir(Path(folder) / "below")
+                    left[0] -= 1
+                    return said
+                with mock.patch.object(SaveRoot, "look", look):
+                    self.assertEqual(root.listdir("below"), [])
+                if (Path(folder) / "below").exists():
+                    root.rmdir("below") if root.backend != "windows" else os.rmdir(Path(folder) / "below")
+
+
+class HeldWhileClosedTests(unittest.TestCase):
+    """A root that is closed holds nothing, and reaches nothing by its path, whatever was under way."""
+
+    def setUp(self):
+        self.folder = Path(os.path.realpath(tempfile.mkdtemp()))
+        self.addCleanup(shutil.rmtree, self.folder, True)
+        self.root = SaveRoot.open(self.folder / "save", create=True)
+        self.addCleanup(self.root.close)
+
+    def test_a_lock_that_is_given_while_the_root_is_closed_is_let_go_of(self):
+        real, closing = SAVES._try_lock, []
+
+        def given(fd):
+            said = real(fd)
+            if not closing:
+                closing.append(threading.Thread(target=self.root.close, daemon=True))
+                closing[0].start(), closing[0].join(20)
+                self.assertFalse(closing[0].is_alive())             # it waits for no lock that is waited for
+            return said
+        with mock.patch.object(SAVES, "_try_lock", given), self.assertRaisesRegex(ValueError, "closed root"):
+            self.root.hold_lock("a.lock")
+        with SaveRoot.open(self.folder / "save") as other:
+            other.hold_lock("a.lock", timeout=0)
+        self.assertFalse(self.root.holds_lock("a.lock"))
+
+    def test_two_threads_that_ask_for_one_lock_both_have_it(self):
+        real, second, said = SAVES._try_lock, [], []
+
+        def given(fd):
+            if not second:                                         # the other asks while this one is being given it
+                second.append(threading.Thread(target=lambda: said.append(self.root.hold_lock("a.lock", timeout=20)), daemon=True))
+                second[0].start()
+            return real(fd)
+        with mock.patch.object(SAVES, "_try_lock", given):
+            self.root.hold_lock("a.lock")
+            second[0].join(20)
+        self.assertEqual((said, self.root.holds_lock("a.lock")), ([None], True))
+        self.root.release_lock("a.lock")
+        with SaveRoot.open(self.folder / "save") as other:
+            other.hold_lock("a.lock", timeout=0)
+
+    def test_whoever_waits_for_one_lock_holds_up_nobody_who_asks_for_another(self):
+        with SaveRoot.open(self.folder / "save") as other:
+            other.hold_lock("a.lock")
+            real, waiting, said = SAVES._try_lock, threading.Event(), []
+
+            def tried(fd):
+                given = real(fd)
+                if not given:
+                    waiting.set()
+                return given
+            with mock.patch.object(SAVES, "_try_lock", tried):
+                first = threading.Thread(target=lambda: said.append(self.root.hold_lock("a.lock", timeout=20)), daemon=True)
+                first.start()
+                self.assertTrue(waiting.wait(10))
+                self.root.hold_lock("b.lock", timeout=0)
+                self.assertTrue(first.is_alive())
+                other.release_lock("a.lock")
+                first.join(20)
+        self.assertEqual((said, self.root.holds_lock("a.lock"), self.root.holds_lock("b.lock")), ([None], True, True))
+
+    def test_what_is_under_way_when_the_root_is_closed_does_not_go_on_by_its_path(self):
+        """Closed right after each time an operation asked whether it is open: it fails, or was done already, and nothing is read or
+        written by the path."""
+        self.root.write_atomic("x", b"old")
+        live = SaveRoot._live
+        operations = {"write_atomic": ("x", b"new"), "append": ("x", b"new"), "publish": ("y", b"new"), "remove": ("x",), "mkdir": ("d",),
+                      "makedirs": ("d",), "listdir": (".",), "look": ("x",)}
+        for operation, arguments in {**operations, "read_bytes": ("x",)}.items():
+            for at in range(20):
+                with self.subTest(operation, at=at):
+                    root, left = SaveRoot.open(self.folder / "save"), [at]
+                    self.addCleanup(root.close)
+
+                    def open_until_now(this):
+                        live(this)
+                        if this is root:
+                            left[0] -= 1
+                            if left[0] == -1:
+                                root.close()
+                    by_path = mock.patch.object(os, "lstat", side_effect=AssertionError("by its path"))
+                    with mock.patch.object(SaveRoot, "_live", open_until_now), by_path:
+                        try:
+                            getattr(root, operation)(*arguments, **({"limit": 10} if operation == "read_bytes" else {}))
+                        except (ValueError, OSError):
+                            pass
+                        else:
+                            self.assertGreaterEqual(left[0], 0)
+                if left[0] >= 0:
+                    break
+                self.assertEqual({p.name: p.read_bytes() for p in (self.folder / "save").iterdir()}, {"x": b"old"})
+            for name in ("y", "d"):
+                if (self.folder / "save" / name).is_dir():
+                    (self.folder / "save" / name).rmdir()
+                elif (self.folder / "save" / name).exists():
+                    (self.folder / "save" / name).unlink()
+            (self.folder / "save" / "x").write_bytes(b"old")
+
+
 class LockTests(TempSave):
     def setUp(self):
         super().setUp()
@@ -235,6 +403,47 @@ class LockTests(TempSave):
                 holder.wait()
             holder.stdin.close()
             holder.stdout.close()
+
+    @unittest.skipUnless(backend_name() == "posix", "a lock file that is open stays on this platform")
+    def test_a_lock_whose_file_went_while_it_was_waited_for_is_not_given(self):
+        """Its holder takes the file away with its directory: the one that waited would hold what keeps nobody out."""
+        out, refused = [], threading.Event()
+        real = SAVES._try_lock
+
+        def trying(fd):                              # the one that waits has the file open, and was told no
+            given = real(fd)
+            if not given:
+                refused.set()
+            return given
+
+        def waiting():
+            with SaveRoot.open(self.base / "one") as other:
+                try:
+                    with other.lock("memory/npc/.lock"):
+                        out.append("held")
+                except FileNotFoundError as failure:
+                    out.append(failure.errno)
+        with SaveRoot.open(self.base / "one", create=True) as save, mock.patch.object(SAVES, "_try_lock", trying):
+            with save.lock("memory/npc/.lock"):
+                thread = threading.Thread(target=waiting)
+                thread.start()
+                self.assertTrue(refused.wait(10))
+                with self.assertRaises(OSError):
+                    save.rmdir("memory/npc")                                   # not empty
+                save.remove("memory/npc/.lock")
+                save.rmdir("memory/npc")
+            thread.join(10)
+            self.assertEqual(out, [errno.ENOENT])
+            self.assertIsNone(save.kind("memory/npc"))
+            for name in ("memory/npc", "world.json", "link"):                # not there, a file, a link to a directory
+                with self.subTest(name):
+                    if name == "world.json":
+                        save.write_atomic(name, b"{}")
+                    elif name == "link":
+                        (self.base / "one" / "link").symlink_to("memory")
+                    with self.assertRaises(OSError):
+                        save.rmdir(name)
+            self.assertEqual(save.kind("memory"), "dir")
 
     @unittest.skipUnless(SYMLINKS, NO_SYMLINKS)
     def test_a_lock_is_never_taken_through_a_link(self):
@@ -370,6 +579,26 @@ WINDOWS = os.name == "nt"
 def fallback():
     """The patches that make SaveRoot.open choose the fallback backend."""
     return (mock.patch.object(_posix, "HAVE_DIR_FD", False), mock.patch.object(_windows, "available", lambda: False))
+
+
+class SameDirectoryTests(TempSave):
+    def test_the_directories_that_were_opened_are_compared_and_not_what_their_paths_name_now(self):
+        for name, patches in (("this system", ()), ("fallback", fallback())):
+            with self.subTest(name), contextlib.ExitStack() as patched:
+                for patch in patches:
+                    patched.enter_context(patch)
+                outer = self.base / name
+                outer.mkdir()
+                first = self.opened(outer / "save", create=True)
+                self.assertTrue(first.same_directory(self.opened(outer / "save")))
+                (outer / "save").rename(outer / "moved")
+                second = self.opened(outer / "save", create=True)              # another directory where it was
+                self.assertFalse(first.same_directory(second))
+                self.assertFalse(second.same_directory(first))
+                self.assertTrue(first.same_directory(self.opened(outer / "moved")))
+                second.close()
+                (outer / "save").rmdir()
+                self.assertTrue(first.same_directory(self.opened(outer / "moved")))         # nothing is at its path any more
 
 
 class PublishTests(TempSave):
@@ -646,6 +875,25 @@ class PrivateReadTests(TempSave):
                         subprocess.run(["icacls", path, "/remove:g", grant.split(":")[0]], capture_output=True,
                                        check=True)
         self.assertEqual(save.read_private("secrets/token", limit=10), b"secret")
+
+    @unittest.skipUnless(WINDOWS, "a Windows access list")
+    def test_the_rights_of_the_owner_are_this_users(self):
+        """What `os.mkdir(path, 0o700)` and `tempfile.mkdtemp` give since Python 3.12.4 (OWNER RIGHTS, S-1-3-4), put back from a
+        backup with it, is private all the same; and somebody else beside it is not let in by that."""
+        import subprocess
+        save = self.made(self.base / "save")
+        path = str(self.base / "save")
+        for entry in ("*S-1-3-4:(OI)(CI)F", "*S-1-1-0:R"):
+            subprocess.run(["icacls", path, "/grant", entry], capture_output=True, check=True)
+            if entry.startswith("*S-1-3-4"):
+                self.assertEqual(save.read_private("secrets/token", limit=10), b"secret")
+        with self.assertRaisesRegex(PermissionError, "S-1-1-0"):
+            save.read_private("secrets/token", limit=10)
+        made = self.base / "made"
+        os.mkdir(made, 0o700)
+        with SaveRoot.open(made) as root:
+            root.write_atomic("token", b"secret")
+            self.assertEqual(root.read_private("token", limit=10), b"secret")
 
     def test_what_is_not_a_private_regular_file_is_not_read(self):
         save = self.made(self.base / "save")

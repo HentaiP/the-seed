@@ -131,7 +131,8 @@ def build_parser() -> argparse.ArgumentParser:
                             description="Play a zone: the planner, the gatekeeper and the writer, a turn per action. "
                                         "With --save the world is saved after every action (and resumed); with "
                                         "--memory the NPCs remember too.")
-    p.add_argument("zone", type=Path, help="zone directory")
+    p.add_argument("zone", type=Path, nargs="?", default=None,
+                   help="zone directory (may be left out with --save/--memory: the save's current_zone is played)")
     runtime.add_pack_root(p)
     runtime.add_script(p)
     runtime.add_model_options(p)
@@ -186,6 +187,8 @@ def main(argv: list[str] | None = None) -> int:
         return exc.code
     except KeyboardInterrupt:
         return 130
+    finally:
+        signals.uninstall()
 
 
 def mcp_main(argv: list[str] | None = None) -> int:

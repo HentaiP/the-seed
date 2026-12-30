@@ -14,9 +14,9 @@ everywhere else it is `"id": null`. `params.task` on a request is ignored: no `t
 2025-11-25 task rules say a receiver without it processes the request normally.
 
 SIGTERM, SIGHUP and SIGINT (Ctrl+C) end the server (exit status 143, 129 or 130), and on Windows Ctrl+Break (SIGBREAK,
-exit status 149), through `theseed.mcp.termination`: each waits while the scratch directory of a running call is made or
+exit status 149; an idle server hears of it with the next line, or ends with 0 when its input is closed), through `theseed.mcp.termination`: each waits while the scratch directory of a running call is made or
 removed, and that directory is removed before the server exits; this module is the one place that names and installs
-them. A server started with SIGINT ignored (a background job) keeps ignoring it, as Python does.
+them. A server started with one of them ignored (a background job, `nohup`) keeps ignoring it.
 
     seed-mcp --root .                 # installed (from a checkout: its templates and specs are served)
     seed-mcp --root . --checkout ~/the-seed     # installed anywhere else: name the checkout to serve
@@ -36,12 +36,12 @@ from typing import Any
 
 from theseed.core.text import json_nesting_exceeds
 
-from . import termination
+from . import awake, termination
 from .termination import TerminationSignal
 from .tools import (INSTRUCTIONS, MAX_ECHO_CHARS, MAX_RESULT_BYTES, SeedTools, StartupError, clip_chars)
 
 SERVER_NAME = "the-seed"
-SERVER_VERSION = "0.1.0"   # the packages' version
+SERVER_VERSION = "0.2.0"   # the packages' version
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
 DEFAULT_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
 BATCH_PROTOCOL_VERSION = "2025-03-26"        # requires receivers to accept JSON-RPC batches
@@ -391,6 +391,8 @@ class SeedServer(SeedTools):
                 line = self.read_line(stdin)
             except (OSError, ValueError):
                 break
+            if termination._terminating is not None:     # (whatever came with it)
+                raise TerminationSignal(termination._terminating)
             if line is None:
                 break
             if line is OVERSIZE:
@@ -460,16 +462,20 @@ def install_termination_handlers() -> None:
     """Make SIGTERM, SIGHUP and SIGINT (and Ctrl+Break on Windows) raise (see _exit_on_signal), each deferred while the
     scratch directory is made or removed: each would otherwise end the process with a scratch directory still on disk,
     or cut its creation or its removal in half (Ctrl+C as Python's KeyboardInterrupt, wherever it lands). The one place
-    the server names a signal; one this platform does not have is skipped, and SIGINT is left as it is when the server
-    was started with it ignored (a background job, a supervisor that keeps Ctrl+C for itself), as Python leaves it."""
+    the server names a signal; one this platform does not have is skipped, and one the server was started with ignored (a
+    background job, `nohup`, a supervisor that keeps Ctrl+C for itself) is left so. None of them is waited past
+    (`theseed.mcp.awake`)."""
+    installed, termination._terminating = [], None
     for name in TERMINATION_SIGNALS:
         try:
             signum = getattr(signal, name)
-            if name == "SIGINT" and signal.getsignal(signum) is signal.SIG_IGN:
+            if signal.getsignal(signum) is signal.SIG_IGN:
                 continue
             signal.signal(signum, termination._exit_on_signal)
+            installed.append(signum)
         except (AttributeError, ValueError):     # no such signal here, or not the main thread: nothing to install
             pass
+    awake.listen(installed, lambda: termination._terminating is not None)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -497,3 +503,6 @@ def main(argv: list[str] | None = None) -> int:
         return 130
     except TerminationSignal as exc:      # raised by the signal handler
         return exc.code
+    finally:
+        awake.stop()
+        termination._terminating = None      # (it was this server that was asked)

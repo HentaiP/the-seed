@@ -36,7 +36,9 @@ from __future__ import annotations
 import contextlib
 import errno
 import json
+import os
 import re
+import shlex
 from datetime import datetime
 from pathlib import Path
 from typing import Iterator
@@ -92,9 +94,10 @@ def write_key(directory, key: DeploymentKey) -> Path:
             if exc.where:                                    # the key file: there already
                 raise FileExistsError(errno.EEXIST, "a key of that id is there already", str(root.given / name)) \
                     from None
-            raise NexusError(f"{safe_line(directory)} is not private ({exc.strerror}), so no key is written there: "
-                             f"make it this user's alone (chmod 700 {safe_line(directory)}) or name a new directory"
-                             ) from None
+            shown = safe_line(directory)
+            hint = f" (chmod 700 {shlex.quote(shown)})" if os.name == "posix" and shown == str(directory) and not shown.startswith("-") else ""
+            raise NexusError(f"{shown} is not private ({exc.strerror}), so no key is written there: "
+                             f"make it this user's alone{hint} or name a new directory") from None
         else:
             raise FileExistsError(errno.EEXIST, "a key of that id is there already", str(root.given / name))
         root.publish(name, key.to_file_bytes())

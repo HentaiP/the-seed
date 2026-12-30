@@ -15,7 +15,7 @@
 
 Every network adapter talks through one client, `Endpoint` (`theseed.llm.client`), whose rules its docstring lists. A
 model's reply is decoded by `parse_model_json`, whose failures are all handled ones. The engine never branches on a
-model's name.
+model's name. A host that wants to know what its calls used (tokens, time) records it: `theseed.llm.usage`.
 """
 
 from .adapters import OpenAIEmbedding, OpenAISpeech, OpenAITranscription
@@ -34,8 +34,9 @@ from .decision import (MAX_CRITERIA, MAX_DECISION_BYTES, Answer, DecisionHTTP, D
 from .fakes import FakeEmbedding, FakeSpeech, FakeText, FakeTranscription, ScriptError, parse_script, silent_wav
 from .models import CAPABILITIES, ModelSet, parse_config
 from .replies import MAX_RESPONSE_DEPTH, MAX_WRAPPING, check_decoded_json, parse_model_json, reply_object, unwrap
+from .usage import CallUsage, judged, read_usage, recording
 
-__all__ = ["Answer", "CAPABILITIES", "Capability", "CloneSpeech", "DECODE_ERRORS", "DEFAULT_MAX_TOKENS", "Decision",
+__all__ = ["Answer", "CAPABILITIES", "CallUsage", "Capability", "CloneSpeech", "DECODE_ERRORS", "DEFAULT_MAX_TOKENS", "Decision",
            "DecisionHTTP", "DecisionInputError", "DecisionResult", "Embedding", "EmbeddingCapability", "Endpoint",
            "EndpointAdapter", "FakeDecision", "FakeEmbedding", "FakeSpeech", "FakeText", "FakeTranscription",
            "KEY_VARIABLE", "MAX_AUDIO_BYTES", "MAX_CRITERIA", "MAX_DECISION_BYTES", "MAX_HEADERS", "MAX_HEADER_BYTES",
@@ -46,6 +47,6 @@ __all__ = ["Answer", "CAPABILITIES", "Capability", "CloneSpeech", "DECODE_ERRORS
            "UnconfiguredEmbedding", "UnconfiguredSpeech", "UnconfiguredText", "UnconfiguredTranscription", "VERSION",
            "bind_session", "check_decoded_json", "check_extra_body", "check_headers", "check_request", "check_result",
            "check_user_agent", "criteria_keys", "criteria_pairs", "decision_schema", "decode_json_response",
-           "encode_multipart", "error_category", "is_configured", "new_session_id", "parse_config", "parse_extra_body",
-           "parse_header_options", "parse_model_json", "parse_script", "read_typed_answers", "reply_object",
+           "encode_multipart", "error_category", "is_configured", "judged", "new_session_id", "parse_config", "parse_extra_body",
+           "parse_header_options", "parse_model_json", "parse_script", "read_typed_answers", "read_usage", "recording", "reply_object",
            "request_parameters", "resolve_api_key", "sanitize_endpoint", "silent_wav", "unwrap"]

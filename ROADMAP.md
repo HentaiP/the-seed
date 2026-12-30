@@ -19,6 +19,7 @@
 - [ ] **Seed Nexus 網頁互動轉換器（Web UI）**：讓玩家在瀏覽器匯入／匯出 JSON 角色護照，即時預覽跨體裁技能換算與 SHA-256 簽章
 - [ ] **通用 3D 場景載入殼（`engine/web3d/world-shell.js`）**：只要傳入一份 `environment.yaml` + `map.yaml`，就能一鍵在瀏覽器長出對應天空、霧效、地形、HDRI 光照與 WASD 探索角色
 - [x] **AI Agent 協作標準接口（MCP / JSON Schema）**：讓任何 LLM / 程式碼代理讀取 `the-seed` 規格即可直接幫社群生成 100% 合規的新區域與測試（2026-12：Python SDK、`seed-server`、kernel skill 已進）
+- [ ] **共用世界與玩家 API**：多位玩家在同一個世界遊玩，文字與 3D 客戶端用同一組 API。規格（Draft）：[RFC-0002](./rfcs/0002-cross-zone-save.md)、[RFC-0003](./rfcs/0003-shared-world.md)、[RFC-0004](./rfcs/0004-play-api.md)、[RFC-0005](./rfcs/0005-until-flags.md)、[RFC-0006](./rfcs/0006-public-npcs.md)
 - [ ] 招募第 2、第 3 個不同體裁的外部社群世界（奇幻空島、深淵探索、科幻軌道站）完成真實跨世界角色互轉測試（第 2 個已登錄：Townplace #002）
 
 ---

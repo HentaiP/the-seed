@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="zh-Hant" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="color-scheme" content="dark light">
+  <title>The Seed</title>
+  <link rel="stylesheet" href="styles.css">
+  <script type="module" src="src/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#action-input" data-i18n="app.skipToInput"></a>
+  <noscript><p class="noscript">這個頁面需要 JavaScript。</p></noscript>
+
+  <header id="topbar" class="topbar" hidden>
+    <div class="topbar-world">
+      <span class="brand" data-i18n="app.title"></span>
+      <span id="world-info" class="world-info"></span>
+    </div>
+    <nav class="topbar-actions">
+      <a id="link-scene" class="btn btn-ghost" data-i18n="header.scene" hidden></a>
+      <button type="button" id="btn-panel" class="btn btn-ghost only-narrow" aria-controls="side-panel" aria-expanded="false" data-i18n-aria-label="header.panelAria"><span data-i18n="header.panel"></span> <span id="panel-badge" class="badge" hidden></span></button>
+      <button type="button" id="btn-support" class="btn btn-ghost" data-i18n="header.support" data-i18n-aria-label="header.supportAria"></button>
+      <button type="button" id="btn-consent" class="btn btn-ghost" data-i18n="header.consent" data-i18n-aria-label="header.consentAria" hidden></button>
+      <button type="button" id="btn-theme" class="btn btn-ghost btn-icon" data-i18n-aria-label="header.theme" data-i18n-title="header.theme">◐</button>
+      <button type="button" id="btn-logout" class="btn btn-ghost" data-i18n="header.logout"></button>
+    </nav>
+  </header>
+
+  <div id="notice" class="notice" role="status" hidden></div>
+
+  <main id="main">
+    <section id="view-loading" class="view view-center">
+      <div id="loading-box" class="card card-narrow"></div>
+    </section>
+
+    <section id="view-login" class="view view-center" aria-labelledby="login-heading" hidden>
+      <div class="card card-narrow">
+        <h1 id="login-heading" class="brand-title" data-i18n="app.title"></h1>
+        <h2 data-i18n="login.heading"></h2>
+        <p data-i18n="login.lead"></p>
+        <p id="login-error" class="alert alert-error" role="alert" hidden></p>
+        <a id="login-link" class="btn btn-primary btn-block" href="/play/v1/auth/login" data-i18n="login.button"></a>
+        <p class="hint" data-i18n="login.privacy"></p>
+      </div>
+    </section>
+
+    <section id="view-create" class="view view-center" aria-labelledby="create-heading" hidden>
+      <form id="create-form" class="card card-narrow" novalidate>
+        <h1 id="create-heading" data-i18n="create.heading"></h1>
+        <p data-i18n="create.lead"></p>
+        <div class="field">
+          <label for="create-name" data-i18n="create.name"></label>
+          <input id="create-name" name="name" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="64" required aria-describedby="create-name-hint create-name-error">
+          <p class="hint"><span id="create-name-hint" data-i18n="create.nameHint"></span> <span id="create-name-count" class="counter"></span></p>
+          <p id="create-name-error" class="field-error" aria-live="polite"></p>
+        </div>
+        <div class="field">
+          <label for="create-appearance" data-i18n="create.appearance"></label>
+          <textarea id="create-appearance" name="appearance" rows="3" maxlength="400" aria-describedby="create-appearance-hint create-appearance-error"></textarea>
+          <p class="hint"><span id="create-appearance-hint" data-i18n="create.appearanceHint"></span> <span id="create-appearance-count" class="counter"></span></p>
+          <p id="create-appearance-error" class="field-error" aria-live="polite"></p>
+        </div>
+        <p id="create-error" class="alert alert-error" role="alert" hidden></p>
+        <button type="submit" id="create-submit" class="btn btn-primary btn-block" data-i18n="create.submit"></button>
+      </form>
+    </section>
+
+    <section id="view-play" class="view play" hidden>
+      <div class="story">
+        <details id="opening-card" class="opening" open hidden>
+          <summary id="opening-title" class="opening-title"></summary>
+          <div class="opening-body">
+            <p id="opening-intro" class="opening-intro"></p>
+            <div id="opening-quests-box">
+              <h3 class="opening-sub" data-i18n="opening.quests"></h3>
+              <ul id="opening-quests" class="plain-list"></ul>
+            </div>
+            <p id="opening-no-quests" class="hint" data-i18n="opening.noQuests" hidden></p>
+          </div>
+        </details>
+        <div id="story-scroll" class="story-scroll" tabindex="0" role="region" aria-labelledby="story-label">
+          <h2 id="story-label" class="sr-only" data-i18n="play.logLabel"></h2>
+          <div id="older-sentinel" class="older">
+            <button type="button" id="btn-older" class="btn btn-small btn-ghost" data-i18n="play.loadOlder"></button>
+            <p id="older-status" class="hint" hidden></p>
+          </div>
+          <div id="story-log" class="story-log"></div>
+          <p id="empty-log" class="hint empty-log" data-i18n="play.emptyLog"></p>
+        </div>
+        <form id="action-form" class="action-bar">
+          <p id="turn-status" class="turn-status" role="status"></p>
+          <div id="suggestions" class="suggestions" role="group" aria-labelledby="suggestions-label" aria-describedby="suggestions-hint" hidden>
+            <span id="suggestions-label" class="suggestions-label" data-i18n="suggest.label"></span>
+            <span id="suggestions-hint" class="sr-only" data-i18n="suggest.hint"></span>
+            <span id="suggestions-list" class="suggestions-list"></span>
+          </div>
+          <label for="action-input" class="sr-only" data-i18n="play.actionLabel"></label>
+          <div class="action-row">
+            <textarea id="action-input" name="action" rows="2" enterkeyhint="send" maxlength="1000" data-i18n-placeholder="play.actionPlaceholder" aria-describedby="action-error action-count"></textarea>
+            <div class="action-buttons">
+              <button type="submit" id="btn-send" class="btn btn-primary" data-i18n="play.send"></button>
+              <button type="button" id="btn-cancel-turn" class="btn btn-ghost btn-small" data-i18n="play.cancelTurn" hidden></button>
+            </div>
+          </div>
+          <p class="action-meta"><span id="action-error" class="field-error" aria-live="polite"></span><button type="button" id="btn-undo-fill" class="btn-link" data-i18n="suggest.undo" hidden></button><span id="action-count" class="counter"></span></p>
+        </form>
+      </div>
+
+      <aside id="side-panel" class="side-panel" tabindex="-1" data-i18n-aria-label="header.panel">
+        <section class="panel" aria-labelledby="status-heading">
+          <h2 id="status-heading" data-i18n="status.heading"></h2>
+          <dl id="status-list" class="status-list"></dl>
+          <p id="rate-info" class="hint" hidden></p>
+          <button type="button" id="btn-refresh-status" class="btn btn-small btn-ghost" data-i18n="status.refresh"></button>
+        </section>
+        <section id="travel-panel" class="panel" aria-labelledby="travel-heading" hidden>
+          <h2 id="travel-heading" tabindex="-1" data-i18n="travel.heading"></h2>
+          <p class="hint" data-i18n="travel.lead"></p>
+          <ul id="travel-list" class="travel-list"></ul>
+          <p id="travel-busy" class="hint" data-i18n="travel.busyHint" hidden></p>
+          <div id="travel-confirm" class="travel-confirm" hidden>
+            <p id="travel-confirm-text"></p>
+            <div class="travel-confirm-buttons">
+              <button type="button" id="btn-travel-go" class="btn btn-primary btn-small" data-i18n="travel.confirmGo"></button>
+              <button type="button" id="btn-travel-cancel" class="btn btn-ghost btn-small" data-i18n="common.cancel"></button>
+            </div>
+          </div>
+          <p id="travel-error" class="alert alert-error" role="alert" hidden></p>
+        </section>
+        <section class="panel" aria-labelledby="ann-heading">
+          <h2 id="ann-heading" data-i18n="ann.heading"></h2>
+          <ol id="ann-list" class="ann-list"></ol>
+        </section>
+      </aside>
+    </section>
+  </main>
+
+  <dialog id="support-dialog" class="support-dialog" aria-labelledby="support-heading">
+    <div class="dialog-head">
+      <h2 id="support-heading" data-i18n="support.heading"></h2>
+      <button type="button" id="btn-support-close" class="btn btn-ghost btn-small" data-i18n="common.close"></button>
+    </div>
+    <p class="hint" data-i18n="support.lead"></p>
+    <p class="support-ask" data-i18n="support.askMe"></p>
+    <div id="support-log" class="support-log" tabindex="0" role="region" aria-live="polite" aria-labelledby="support-heading"></div>
+    <p id="support-error" class="alert alert-error" role="alert" hidden></p>
+    <form id="support-form" class="support-form">
+      <label for="support-input" class="sr-only" data-i18n="support.inputLabel"></label>
+      <textarea id="support-input" name="text" rows="2" maxlength="2000" enterkeyhint="send" data-i18n-placeholder="support.placeholder"></textarea>
+      <button type="submit" id="support-send" class="btn btn-primary" data-i18n="common.send"></button>
+    </form>
+  </dialog>
+
+  <dialog id="consent-dialog" class="consent-dialog" aria-labelledby="consent-heading" aria-describedby="consent-lead">
+    <div class="dialog-head">
+      <h2 id="consent-heading" tabindex="-1" data-i18n="consent.heading"></h2>
+      <button type="button" id="btn-consent-close" class="btn btn-ghost btn-small" data-i18n="common.close"></button>
+    </div>
+    <p id="consent-lead" class="hint"></p>
+    <p id="consent-question" class="consent-question"></p>
+    <h3 id="consent-notice-label" class="consent-sub" data-i18n="consent.noticeLabel"></h3>
+    <div id="consent-notice" class="consent-notice" tabindex="0" role="region" aria-labelledby="consent-notice-label"></div>
+    <p id="consent-current" class="consent-current" role="status"></p>
+    <p id="consent-error" class="alert alert-error" role="alert" hidden></p>
+    <div class="consent-choices" role="group" data-i18n-aria-label="consent.choiceLabel">
+      <button type="button" id="btn-consent-agree" class="btn consent-choice" data-i18n="consent.agree"></button>
+      <button type="button" id="btn-consent-decline" class="btn consent-choice" data-i18n="consent.decline"></button>
+    </div>
+    <p class="consent-foot"><button type="button" id="btn-consent-logout" class="btn-link" data-i18n="header.logout" hidden></button></p>
+  </dialog>
+</body>
+</html>

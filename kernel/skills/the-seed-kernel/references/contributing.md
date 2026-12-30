@@ -33,20 +33,21 @@ same bytes.
 1. **Dependency direction.** The graph in [sdk-api.md](sdk-api.md) is one-way. `core` does no IO. `theseed.fs` is
    the only package that opens files and the only one that uses descriptor-relative calls or `ctypes`, `msvcrt`,
    `_winapi`, `winreg`, `fcntl`. Signals are named only in `theseed.cli.signals` and `theseed.mcp.stdio`. Each
-   `pyproject.toml` declares the siblings its package imports, at `==0.1.0`. No SDK module imports the server.
+   `pyproject.toml` declares the siblings its package imports, at `==0.2.0`. No SDK module imports the server.
    `sdk/python/tests/test_import_direction.py` checks all of it from the source (a relative import resolved as Python
    resolves it; a builtin `open()` or a path's `read_text()` outside `theseed.fs` is caught: read a file the user
    names with `theseed.fs.read_named`).
-2. **Dependencies.** The SDK uses the standard library and PyYAML; nothing else. The server has no third-party
-   dependency either. All packages carry one version, and `the-seed` pins each with `==` (tested).
+2. **Dependencies.** The SDK uses the standard library, PyYAML and markdown-it-py (`theseed-pack` alone); nothing else,
+   and a new one goes into `THIRD_PARTY.md`. The server has no third-party dependency of its own. All packages carry one version, and `the-seed` pins each with `==` (tested).
 3. **One HTTP client.** Every request to a model service goes through `theseed.llm.client.Endpoint`: the configured
    endpoint only, no redirects, no environment proxies, keys from `SEED_*` variables only, `User-Agent: the-seed/<version>`,
    reserved headers refused, a bounded read, and failures reported by category and HTTP status only. A new adapter
    builds on `Endpoint` (or `EndpointAdapter`); it never opens its own connection, logs a header value, or puts an
    exception's message or a URL in a report. `sdk/python/tests/test_llm_http.py` has a test per rule against a
    127.0.0.1 stub.
-4. **The engine decides, the model proposes.** Anything a model chooses is an enum the engine listed; gate refusals of
-   a flag or the cast discard the turn and are never retried; only format, prose and transport problems are retried.
+4. **The engine decides, the model proposes.** Anything a model chooses is an enum the engine listed; a flag the
+   gate refuses is never set by a second try (the planner's: the plan is made again and the turn sets no flag; the
+   writer's, or someone who may not appear: the turn is discarded); only format, prose and transport problems are retried.
    No branch on a pack's, an NPC's or a model's name: put the behaviour in data or in a shared mechanism.
 5. **Unconfigured runs, auxiliaries degrade.** A capability that is not configured is off, not an error; memory,
    decisions and embeddings failing never block a turn (catch at the boundary, add a note).
@@ -61,7 +62,7 @@ runs on a push to `main` or to a `feat/**` branch, on a pull request, and by han
 job runs these on Ubuntu, macOS and Windows, each with Python 3.11 and the latest 3.x:
 
 ```bash
-python -m pip install "pyyaml==6.0.4"
+python -m pip install "pyyaml==6.0.4" "markdown-it-py==4.4.0" "mdurl==0.1.2"          # on Windows also "tzdata==2026.6": it has no time zones of its own
 python kernel/runtime/test_seed_runtime.py
 python kernel/runtime/test_boundary_probe.py
 python scripts/test_seed_mcp.py
@@ -79,7 +80,7 @@ macOS, `sdk\python\dev-install.ps1` under Windows PowerShell on Windows. From ou
 `seed-mcp --checkout <the checkout>` (`sdk/python/tests/seed_mcp_session.py`: it passes only when the templates of
 that checkout are listed). On Ubuntu it also runs the install check (`sdk/python/check_install.sh python`).
 
-The CI `specs` job installs PyYAML (the Nexus converter reads its profiles) and runs `python scripts/generate_nexus_card.py`, `python scripts/validate_world.py`,
+The CI `specs` job installs PyYAML and markdown-it-py and runs `python scripts/generate_nexus_card.py`, `python scripts/validate_world.py`,
 `python scripts/nexus_convert.py --test` and `node --check` on the four `engine/web3d/*.js` files; the `docker` job is
 described in [server-and-docker.md](server-and-docker.md). Run a single test with `python <file> <Class>.<test_name>`.
 
@@ -134,12 +135,13 @@ sdk/python/check_install.sh python3.11
 
 It builds two fresh virtual environments: every package installed editable one by one in dependency order, and every
 package installed normally from the wheels built from the local paths, each wheel given to pip as a file (pip resolves
-only PyYAML by name, never an SDK name it could take from the package index instead). In each it runs `seed --help`,
+only PyYAML and markdown-it-py by name, never an SDK name it could take from the package index instead). In each it runs `seed --help`,
 `python -m theseed.cli --help`, `seed-mcp --help`, `seed audit kernel/runtime/examples/mistweir --strict` and
 `seed nexus --test`, checks where the packages were imported from and, with `sdk/python/tests/installed_from.py`, that
 pip's record of where each SDK distribution came from names what the check made (the copy's package directory, or the
 wheel it built), and that `seed-mcp` outside a checkout refuses to start without `--checkout`. It ends with
-`install check passed`. `SEED_WHEELHOUSE=/path/to/wheels` makes it offline.
+`install check passed`. `SEED_WHEELHOUSE=/path/to/wheels` makes it offline: wheels of setuptools, PyYAML, markdown-it-py and
+mdurl in it.
 
 It writes and removes nothing but a directory of its own: a new one (`mktemp -d`) inside the work directory given as
 its second argument (it must exist; by default the temporary directory). It copies the sources there first (the

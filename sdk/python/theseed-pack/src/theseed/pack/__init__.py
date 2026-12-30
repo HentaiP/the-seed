@@ -11,12 +11,26 @@
 `limits` defaults to the budgets the command line uses (`ValidationLimits()`).
 """
 
-from .analysis import cross_validate
-from .auditing import AuditReport, audit, find_zone_dirs, run_audit, run_audit_report
-from .loader import (ValidationSession, load_zone, load_zone_at, parse_environment, parse_manifest, parse_npc,
-                     parse_persona, parse_quest, read_text, validate_zone)
-from .yaml_loader import load_yaml
+from importlib import import_module
 
-__all__ = ["AuditReport", "ValidationSession", "audit", "cross_validate", "find_zone_dirs", "load_yaml", "load_zone",
-           "load_zone_at", "parse_environment", "parse_manifest", "parse_npc", "parse_persona", "parse_quest",
-           "read_text", "run_audit", "run_audit_report", "validate_zone"]
+#: where each name is made. It is imported when it is first asked for: who needs one YAML file read (`theseed.nexus`) needs no reader
+#: of Markdown installed
+_MADE_IN = {name: module for module, names in {
+    "analysis": ("cross_validate",),
+    "auditing": ("AuditReport", "audit", "find_zone_dirs", "run_audit", "run_audit_report"),
+    "loader": ("ValidationSession", "load_zone", "load_zone_at", "parse_environment", "parse_manifest", "parse_npc", "parse_persona",
+               "parse_quest", "read_text", "validate_zone"),
+    "yaml_loader": ("load_yaml",)}.items() for name in names}
+
+__all__ = sorted(_MADE_IN)
+
+
+def __getattr__(name: str):
+    if name not in _MADE_IN:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = globals()[name] = getattr(import_module(f".{_MADE_IN[name]}", __name__), name)
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *__all__})

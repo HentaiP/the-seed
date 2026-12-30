@@ -28,11 +28,13 @@ for _src in sorted(HERE.parent.glob("*/src"), reverse=True):      # run from a c
     if str(_src) not in sys.path:
         sys.path.insert(0, str(_src))
 
+from theseed.fs import SaveRoot  # noqa: E402
 from theseed.llm import FakeDecision, FakeEmbedding, UnconfiguredDecision  # noqa: E402
 from theseed.memory import (FACT_IMPORTANCE, TIERS, InMemoryStore, MemoryConflict, MemoryEvent, MemoryRuleError,  # noqa: E402
                             MemoryStore,
                             RecallQuery, SqliteStore, TierPolicy, accept_model_core, bm25, build_core, cited, is_echo,
                             keyword_scores, plan_consolidation, tokens, unigrams)
+from theseed.memory import consolidation as CONSOLIDATION  # noqa: E402
 from theseed.memory.consolidation import hand_lines  # noqa: E402
 from theseed.memory import policy as POLICY  # noqa: E402
 from theseed.memory import stores as STORES  # noqa: E402
@@ -237,6 +239,27 @@ class TierPolicyTests(Stores):
         self.assertEqual((policy.scoped_to("zone-a"), policy.scoped_to("zone-b")), (["npc-trader"], []))
         with self.assertRaises(ValueError):
             TierPolicy.from_zone(zone("zone-a", "VENDOR")).add_zone(zone("zone-b", "COMPANION"))   # two tiers
+
+        def bare(zone_id):                                                     # the NPC, and no persona of theirs
+            return NS(personas=[], npcs=[NS(id="npc-trader")], env={"zone_id": zone_id}, readme_meta={})
+        for tier in ("COMPANION", "WORLD_UNIQUE", "QUEST_GIVER", "AMBIENT"):    # a zone that states no tier disagrees with none
+            for zones in ([zone("zone-a", tier), bare("zone-b")], [bare("zone-b"), zone("zone-a", tier)],
+                          [bare("zone-b"), bare("zone-c"), zone("zone-a", tier), bare("zone-d")]):
+                with self.subTest(tier=tier, zones=len(zones), first=zones[0].env["zone_id"]):
+                    policy = TierPolicy()
+                    for one in zones:
+                        policy.add_zone(one)
+                    self.assertEqual(policy.tier("npc-trader"), tier)
+                    with self.assertRaises(ValueError):                        # two personas that differ still do
+                        policy.add_zone(zone("zone-e", "VENDOR"))
+                    self.assertEqual(policy.tier("npc-trader"), tier)
+        for zones in ([zone("zone-a", "VENDOR"), bare("zone-b")], [bare("zone-b"), zone("zone-a", "VENDOR")]):
+            policy = TierPolicy.from_zone(zones[0])
+            known = policy.tier("npc-trader")
+            with self.assertRaises(ValueError) as caught:                      # a vendor's memory belongs to one zone
+                policy.add_zone(zones[1])
+            self.assertIn("belongs to one zone", str(caught.exception))
+            self.assertEqual(policy.tier("npc-trader"), known)
         travelling = TierPolicy.from_zone(zone("zone-a", "COMPANION"))
         travelling.add_zone(zone("zone-b", "COMPANION"))                       # a companion goes across zones
         self.assertEqual(travelling.tier("npc-trader"), "COMPANION")
@@ -646,8 +669,9 @@ class RecallTests(Stores):
 
     def test_the_echo_guard(self):
         memory = ["小芮說：第三根燈桿那裡，蘆葦往岸上倒。"]
-        self.assertTrue(is_echo("她又說了一次：「第三根燈桿那裡，蘆葦往岸上倒。」", memory))
-        self.assertTrue(is_echo("第三根燈桿那裡蘆葦往岸上倒", memory))               # spaces and punctuation aside
+        self.assertTrue(is_echo("小芮說：「第三根 燈桿那裡，蘆葦往岸上倒！」", memory))     # the marks and the kind of a pause aside
+        for other in ("她又說了一次：「第三根燈桿那裡，蘆葦往岸上倒。」", "第三根燈桿那裡，蘆葦往岸上倒", "小芮說：第三根燈桿那裡蘆葦往岸上倒"):
+            self.assertFalse(is_echo(other, memory), other)      # who says it is not known, or a pause is gone: rather twice than lost
         self.assertFalse(is_echo("燈桿", memory))                                     # too short to be an echo
         self.assertFalse(is_echo("霧起了，別待在水邊。", memory))
         self.assertFalse(is_echo("第三根燈桿那裡有一隻很大很大的白鷺鷥在等魚游過來", ["燈桿那裡"]))    # the memory is too short
@@ -764,6 +788,32 @@ class RecallTests(Stores):
         with self.assertRaises((MemoryRuleError, OSError)):
             store.record(ev("燈油還剩半桶。", npc=WARDEN))
         self.assertEqual(list(outside.iterdir()), [])
+
+    def test_cosine_is_independent_of_vector_scale(self):
+        from theseed.memory.ranking import cosine
+        for size in (1e200, 1e-200, 1.7e308, 5e-324):
+            with self.subTest(size):
+                vector = [size, size]
+                self.assertAlmostEqual(cosine(vector, vector), 1.0)
+                self.assertAlmostEqual(cosine(vector, [-1.0, -1.0]), -1.0)
+                self.assertEqual(cosine(vector, [1.0, -1.0]), 0.0)
+        for vector in ([], [0.0, 0.0], [1.0, float("nan")], [float("inf"), 1.0]):
+            with self.subTest(vector):
+                self.assertEqual(cosine(vector, [1.0, 1.0]), 0.0)
+
+    def test_extreme_embeddings_rank_before_the_candidate_cut(self):
+        class Extreme(FakeEmbedding):
+            def embed(self, texts):
+                vectors = {"query": [1e200, 1e200], "closest": [1e-200, 1e-200],
+                           "middle": [1e200, 0.0], "opposite": [-1e200, -1e200]}
+                return [vectors[text] for text in texts]
+
+        for label, store in self.stores():
+            with self.subTest(label):
+                for text in ("closest", "middle", "opposite"):
+                    store.record(ev(text))
+                found = store.recall(FERRY, RecallQuery("query", now_minute=10, embedding=Extreme(2), candidates=1))
+                self.assertEqual([r.event.text for r in found], ["closest", "middle"])
 
     def test_the_embedding_lane_adds_similarity_and_its_index_follows_the_model(self):
         for label, store in self.filled():
@@ -1234,8 +1284,8 @@ class RecallBudgetTests(Stores):
 
 class DirectoryRoomTests(Stores):
     """No directory of memory/ is ever made to hold more entries than a store lists (MAX_MEMORY_ENTRIES): a missing
-    directory of an NPC's place is made only under the lock that serializes the makers (memory/.lock, counted with the
-    rest), once its parent is listed again and holds fewer than that, and a record that would need one more is refused
+    directory of an NPC's place is made only under the lock that serializes the makers (memory/.lock, which is a
+    store's own and not counted), once its parent is listed again and holds fewer than that, and a record that would need one more is refused
     (MemoryRuleError) with nothing made. A store opened later, at the exact threshold, reads every NPC an earlier one
     made."""
 
@@ -1271,7 +1321,7 @@ class DirectoryRoomTests(Stores):
                     self.assertIsNotNone(refused, "a directory was made past the limit")
                     for top, _, files in os.walk(self.save / "memory"):
                         if not Path(top).name.startswith("npc-"):
-                            self.assertLessEqual(len(os.listdir(top)), limit, top)
+                            self.assertLessEqual(sum(not name.startswith(".") for name in os.listdir(top)), limit, top)
                     for policy, npc in made:                            # reopened at the exact threshold
                         self.assertEqual(len(self.reopened(policy, [npc])[npc]), 1, npc)
 
@@ -1314,7 +1364,7 @@ class DirectoryRoomTests(Stores):
                 results[npc] = "made"
             except MemoryRuleError:
                 results[npc] = "refused"
-        with mock.patch.object(STORES, "MAX_MEMORY_ENTRIES", 3), \
+        with mock.patch.object(STORES, "MAX_MEMORY_ENTRIES", 2), \
                 mock.patch.object(stores[0].root, "mkdir", side_effect=slowly(stores[0].root.mkdir)), \
                 mock.patch.object(stores[1].root, "mkdir", side_effect=slowly(stores[1].root.mkdir)):
             threads = [threading.Thread(target=make, args=(store, npc)) for store, npc in zip(stores, ("npc-b", "npc-c"))]
@@ -1323,10 +1373,79 @@ class DirectoryRoomTests(Stores):
             for thread in threads:
                 thread.join(60)
             self.assertEqual(sorted(results.values()), ["made", "refused"])
-            self.assertLessEqual(len(os.listdir(self.save / "memory")), 3)
+            self.assertEqual(sum(not name.startswith(".") for name in os.listdir(self.save / "memory")), 2)
             made = [npc for npc, result in results.items() if result == "made"]
             self.assertEqual(self.reopened(policy, ["npc-a"] + made),
                              {"npc-a": ["一件事。"], made[0]: ["另一件事。"]})
+
+
+    def test_what_a_store_writes_for_itself_shuts_nobody_out(self):
+        """memory/ is as full as it may be, and a return cannot be made for a while: what is still owed is written down there, and a
+        store opened later lists every place all the same, and settles it."""
+        self.stores()
+        npcs = [f"npc-{n}" for n in range(5)]
+        policy = TierPolicy(dict.fromkeys(npcs, "COMPANION"))
+        with mock.patch.object(STORES, "MAX_MEMORY_ENTRIES", 5):
+            with SqliteStore(self.save, policy=policy) as store:
+                for npc in npcs:
+                    for turn in (1, 2):
+                        store.record(replace(at(turn, "一件事。"), npc_id=npc))
+                with mock.patch.object(SqliteStore, "_discard_place", side_effect=TimeoutError(110, "lock")), self.assertRaises(MemoryRuleError):
+                    store.discard_after(1)
+            memory = self.save / "memory"
+            for n in range(20):                                             # and what writes that stopped left
+                (memory / f".seed-save-{n:012d}.tmp").write_bytes(b"")
+            self.assertEqual((sum(p.is_dir() for p in memory.iterdir()), (memory / ".return").exists()), (5, True))
+            with SqliteStore(self.save, policy=policy) as again:
+                self.assertEqual(again.discard_after(1), 5)
+                self.assertFalse((memory / ".return").exists())
+                self.assertEqual([e.turn for npc in npcs for e in again.events(npc)], [1] * 5)
+                with self.assertRaisesRegex(MemoryRuleError, "as many entries"):
+                    again.policy = TierPolicy({"npc-late": "COMPANION"})
+                    again.record(replace(at(1, "一件事。"), npc_id="npc-late"))
+
+    def test_a_group_is_made_for_an_npc_of_a_full_memory(self):
+        self.stores()
+        npcs = [f"npc-{n}" for n in range(3)]
+        for n in npcs:
+            (self.save / "memory" / n).mkdir(parents=True)
+        with mock.patch.object(STORES, "MAX_MEMORY_ENTRIES", 3), SqliteStore(self.save, policy=TierPolicy(dict.fromkeys(npcs, "COMPANION"))) as store:
+            store.group_by_audience()
+            self.assertIsNotNone(store.record(replace(at(1, "一件事。"), npc_id="npc-0", audience="player:alice")))
+
+    def test_a_memory_that_is_never_listed_whole_owes_no_more_with_every_start(self):
+        """More than a return lists: each start finds the same, and what is written down does not grow; what was used between two starts
+        still goes back to the later one alone, and what was not, to the earliest."""
+        self.stores()
+        policy = TierPolicy({FERRY: "COMPANION", WARDEN: "COMPANION"})
+        with SqliteStore(self.save, policy=policy) as store:
+            for npc in (FERRY, WARDEN):
+                store.record(replace(at(1, "一件事。"), npc_id=npc))
+        sizes, zones = [], {f"zone-{n}": n for n in range(50)}
+        with mock.patch.object(SqliteStore, "_bases", lambda _: ([], False)):
+            for start in range(30):
+                with SqliteStore(self.save, policy=policy) as store:
+                    with self.assertRaises(MemoryRuleError):
+                        store.discard_after(5 + start, now_minute=start, zone_minutes=zones)
+                    if start < 10:
+                        store.events(FERRY)
+                    sizes.append((self.save / "memory" / ".return").stat().st_size)
+        self.assertLess(max(sizes[11:]) - sizes[10], 100)
+        with SqliteStore(self.save, policy=policy) as store:
+            self.assertEqual((store._owed.due(FERRY)[0], store._owed.due(WARDEN)[0]), (15, 5))
+
+    def test_the_clocks_go_before_what_is_owed_does(self):
+        """Written with the clocks of the save it would not be read back: it is written without, and each place goes back all the same."""
+        self.stores()
+        policy, zones = TierPolicy({FERRY: "COMPANION"}), {f"zone-{n}": n for n in range(200)}
+        with SqliteStore(self.save, policy=policy) as store:
+            store.record(at(1, "一件事。")), store.record(at(2, "又一件事。"))
+            with mock.patch.object(STORES, "MAX_RETURN_BYTES", 400), mock.patch.object(SqliteStore, "_bases", lambda _: ([], False)), \
+                    self.assertRaises(MemoryRuleError):
+                store.discard_after(1, now_minute=5, zone_minutes=zones)
+        self.assertLessEqual((self.save / "memory" / ".return").stat().st_size, 400)
+        with SqliteStore(self.save, policy=policy) as again:
+            self.assertEqual([e.turn for e in again.events(FERRY)], [1])
 
 
 class BoundedFilesTests(Stores):
@@ -1596,6 +1715,68 @@ class DiscardAfterTests(Stores):
                                 operation()
                     self.assertEqual([e.turn for e in store.events(FERRY)], [1, 1])  # caught up: the earliest save
                     self.assertEqual(store.record(at(2, "霧起了。")).id, "e-000007")
+
+
+class ReturnClockTests(Stores):
+    """RFC-0002 §2.8: the core impressions of a memory brought back to a save are rebuilt at the clock of that save (its
+    `elapsed_minutes`, or its zone's minute for a memory a zone owns), so a wait after the last event counts."""
+
+    COMPANION = TierPolicy({FERRY: "COMPANION"})
+
+    def test_the_core_is_rebuilt_at_the_clock_of_the_save(self):
+        """The last event kept is of minute 5,000 and the save's clock is 7,880 (2,880 minutes were waited): what is left
+        is weighed at 7,880, by a store that writes and by one that only reads."""
+        seen = []
+        real = CONSOLIDATION.plan_consolidation
+
+        def noting(*args, now_minute, **kw):
+            seen.append(now_minute)
+            return real(*args, now_minute=now_minute, **kw)
+
+        stores = self.stores(self.COMPANION)
+        for _, store in stores:
+            store.record(replace(ev("第一回合的話。", minute=5000), turn=1))
+            store.record(replace(ev("第二回合的話。", minute=7885), turn=2))
+        reader = SqliteStore(self.save, policy=self.COMPANION, read_only=True)
+        self.addCleanup(reader.close)
+        with mock.patch.object(CONSOLIDATION, "plan_consolidation", noting):
+            for kind, store in [("read only", reader), *stores]:
+                with self.subTest(kind):
+                    seen.clear()
+                    store.discard_after(1, now_minute=7880, zone_minutes={"zone-a": 30})
+                    self.assertEqual([e.turn for e in store.events(FERRY)], [1])
+                    self.assertEqual(set(seen), {7880})
+            _, store = stores[0]
+            store.record(replace(ev("又一次第二回合。", minute=7885), turn=2))
+            seen.clear()
+            store.discard_after(1)                                   # no clock named: the newest minute kept
+            self.assertEqual(seen, [5000])
+
+    def test_what_a_long_wait_wore_down_is_weighed_so(self):
+        """Seen from the save's clock both events have worn away to nothing and the newer one is kept; seen from the last
+        event the older, weightier one would be."""
+        rules = dict(POLICY.TIER_RULES, COMPANION=replace(POLICY.TIER_RULES["COMPANION"], max_events=1))
+        for now, kept in ((None, "舊而重"), (5000 + 2880, "新而輕")):
+            for kind, store in self.stores(self.COMPANION):
+                with self.subTest(kind, now=now), mock.patch.object(POLICY, "TIER_RULES", rules):
+                    store.record(replace(ev("舊而重的事。", minute=4999, importance=10), turn=1))
+                    store.record(replace(ev("新而輕的事。", minute=5000, importance=6), turn=1))
+                    store.record(replace(ev("還沒存檔的事。", minute=8000), turn=2))
+                    store.discard_after(1, half_life=2, now_minute=now)
+                    self.assertIn(kept, store.core(FERRY))
+                    self.assertEqual(store.core(FERRY).count("- "), 1)
+
+    def test_a_return_that_waits_keeps_the_clock_of_its_save(self):
+        for kind, store in self.stores(self.COMPANION):
+            with self.subTest(kind):
+                store.record(replace(ev("第一回合。", minute=5000), turn=1))
+                store.record(replace(ev("第二回合。", minute=5010), turn=2))
+                with mock.patch.object(store, "_discard_place", side_effect=TimeoutError):
+                    with self.assertRaises(MemoryRuleError):
+                        store.discard_after(1, now_minute=7880)
+                with mock.patch.object(STORES, "plan_rewind", wraps=STORES.plan_rewind) as planned:
+                    self.assertEqual(len(store.events(FERRY)), 1)
+                self.assertEqual(planned.call_args.kwargs["now_minute"], 7880)
 
 
 class PartialChangeTests(Stores):
@@ -2665,6 +2846,170 @@ class SqliteIndexTests(Stores):
     def test_the_store_meets_the_protocol(self):
         for _, store in self.stores():
             self.assertIsInstance(store, MemoryStore)
+
+
+class ForgetAudienceTests(Stores):
+    """A host deletes, at one player's request, everything NPC memory holds that came from them (`forget_audience`), on
+    both stores: every event of `player:<id>`, every inference resting on one, the core impressions showing them, the
+    intents and the consolidation log's backups; other audiences' events stay as they are. `None` and `world` are
+    refused, and a `SqliteStore` opened again afterwards holds none of the removed text in any file of its memory
+    directory."""
+
+    COMPANION = TierPolicy({FERRY: "COMPANION"})
+
+    def test_forget_audience_removes_that_players_events_and_what_rests_on_them(self):
+        for kind, store in self.stores(self.COMPANION):
+            with self.subTest(store=kind):
+                secret = "生鏽的鑰匙埋在燈塔下。"
+                alice = store.record(ev(f"玩家說：{secret}", origin="told", kind="utterance", importance=4,
+                                        audience="player:alice"))
+                inference = store.record(ev("她記得那把生鏽的鑰匙。", origin="inferred", kind="impression", minute=20,
+                                            importance=5, evidence=(alice.id,), audience="player:alice"))
+                bob = store.record(ev("玩家敲響了潮鐘。", importance=8, audience="player:bob"))
+                world = store.record(ev("港口起霧了。", importance=8, audience="world"))
+                store.consolidate(FERRY, now_minute=30)
+                core = store.core(FERRY)
+                self.assertIn(secret, core)
+                self.assertIn("潮鐘", core)
+                self.assertEqual(store.forget_audience("player:alice"), 2)
+                self.assertEqual([e.id for e in store.events(FERRY)], [bob.id, world.id])
+                for audience in ("player:alice", None):
+                    found = store.recall(FERRY, RecallQuery("鑰匙 燈塔 潮鐘 霧", now_minute=40, audience=audience))
+                    self.assertFalse(any("鑰匙" in item.text or "燈塔" in item.text for item in found))
+                core = store.core(FERRY)
+                self.assertNotIn("鑰匙", core)
+                self.assertNotIn("燈塔", core)
+                self.assertNotIn(alice.id, core)
+                self.assertNotIn(inference.id, core)
+                self.assertIn("潮鐘", core)
+                self.assertIn("港口起霧了。", core)
+                self.assertNotIn("鑰匙", store.log(FERRY))
+                self.assertIn("忘記：玩家記憶", store.log(FERRY))
+                self.assertEqual(store.forget_audience("player:alice"), 0)
+                self.assertEqual([e.id for e in store.events(FERRY)], [bob.id, world.id])
+
+    def test_forget_audience_says_so_when_a_place_cannot_be_reached(self):
+        """A vendor's zone directory that is no directory: the reachable memories are forgotten all the same, then
+        MemoryRuleError says the memory could not all be reached (never a count that looks complete)."""
+        policy = TierPolicy({FERRY: "COMPANION", WARDEN: "VENDOR"}, {WARDEN: "zone-a"})
+        _, store = self.stores(policy)[1]
+        store.record(ev("玩家說：鑰匙在燈塔下。", audience="player:alice"))
+        store.record(ev("玩家說：燈油快用完了。", npc=WARDEN, audience="player:alice"))
+        zones = self.save / "memory" / "zones"
+        shutil.rmtree(zones)
+        zones.write_bytes(b"not a directory\n")
+        fresh = SqliteStore(self.save, policy=policy)
+        self.addCleanup(fresh.close)
+        with self.assertRaises(MemoryRuleError) as caught:
+            fresh.forget_audience("player:alice")
+        self.assertIn("removed 1 event(s)", str(caught.exception))
+        self.assertEqual(fresh.events(FERRY), [])
+
+    def test_forget_audience_is_not_done_while_a_file_still_holds_the_words(self):
+        """The change is made, and one of its files cannot be written, or its record not be taken away: the NPCs after it are done all the
+        same, and the call says that not all of it was. Given again once the disk works, nothing of the words is left."""
+        secret, policy = "生鏽的鑰匙埋在燈塔下。", TierPolicy({FERRY: "COMPANION", WARDEN: "COMPANION"})
+        for failing in ("events.jsonl", "core.md", "intents.jsonl", "consolidation.md", ".change"):
+            with self.subTest(failing):
+                _, store = self.stores(policy)[1]
+                for npc in (FERRY, WARDEN):
+                    first = store.record(ev(f"玩家說：{secret}", npc=npc, importance=8, audience="player:alice"))
+                    store.record(ev("她記得那把鑰匙。", npc=npc, origin="inferred", kind="impression", minute=20, importance=5, evidence=(first.id,), audience="player:alice"))
+                    store.consolidate(npc, now_minute=50)
+                    (self.save / "memory" / npc / "intents.jsonl").write_text(secret, "utf-8")
+                root, first = self.save / "memory", sorted((FERRY, WARDEN))[0]
+                real_write, real_remove = SaveRoot.write_atomic, SaveRoot.remove
+
+                def write(this, rel, data):
+                    if rel == f"memory/{first}/{failing}" and failing != ".change":
+                        raise OSError(28, "No space left on device")
+                    return real_write(this, rel, data)
+
+                def remove(this, rel):
+                    if rel == f"memory/{first}/{failing}":
+                        raise OSError(13, "Permission denied")
+                    return real_remove(this, rel)
+                with mock.patch.object(SaveRoot, "write_atomic", write), mock.patch.object(SaveRoot, "remove", remove), \
+                        self.assertRaisesRegex(MemoryRuleError, r"removed 2 event\(s\), but .*1 place\(s\) unusable"):
+                    store.forget_audience("player:alice")
+                second = {FERRY, WARDEN}.difference((first,)).pop()
+                self.assertFalse([p.name for p in (root / second).iterdir() if secret.encode("utf-8") in p.read_bytes()])
+                self.assertEqual(store.events(FERRY) + store.events(WARDEN), [])                    # (nobody is shown them)
+                store.forget_audience("player:alice")
+                self.assertFalse([p.name for p in root.rglob("*") if p.is_file() and secret.encode("utf-8") in p.read_bytes()])
+                self.assertFalse(list(root.rglob(".change")))
+
+    def test_forget_audience_refuses_world_and_no_audience(self):
+        for kind, store in self.stores(self.COMPANION):
+            with self.subTest(store=kind):
+                store.record(ev("玩家的秘密。", audience="player:alice"))
+                world = store.record(ev("港口起霧了。", audience="world"))
+                legacy = store.record(ev("舊存檔的一句話。"))
+                before = [e.line() for e in store.events(FERRY)]
+                for bad in (None, "world", "", "alice", "player:", "player:bad id", "player:alice/x", 7):
+                    with self.subTest(bad=bad), self.assertRaises(ValueError):
+                        store.forget_audience(bad)
+                self.assertEqual([e.line() for e in store.events(FERRY)], before)
+                self.assertEqual(store.forget_audience("player:alice"), 1)
+                self.assertEqual([e.id for e in store.events(FERRY)], [world.id, legacy.id])
+
+    def test_forget_audience_leaves_none_of_the_removed_text_in_the_memory_directory_after_reopening(self):
+        policy = self.COMPANION
+        _, store = self.stores(policy)[1]
+        secret = "生鏽的鑰匙埋在燈塔下。"
+        alice = store.record(ev(f"玩家說：{secret}", origin="told", kind="utterance", importance=4,
+                                audience="player:alice"))
+        world = store.record(ev("港口起霧了。", importance=8, audience="world"))
+        store.record(ev("她記得那把生鏽的鑰匙。", origin="inferred", kind="impression", minute=20, importance=5,
+                        evidence=(alice.id,), audience="player:alice"))
+        store.consolidate(FERRY, now_minute=50)
+        later = store.record(ev("潮水退了。", importance=8, audience="world"))
+        store.consolidate(FERRY, now_minute=60)
+        self.assertIn(secret.encode("utf-8"),
+                      (self.save / "memory" / FERRY / "consolidation.md").read_bytes())    # a backup held it
+        self.assertEqual(store.forget_audience("player:alice"), 2)
+        store.close()
+        root = self.save / "memory"
+        for path in sorted(root.rglob("*")):
+            if path.is_file():
+                with self.subTest(file=path.relative_to(root).as_posix()):
+                    self.assertNotIn(secret.encode("utf-8"), path.read_bytes())
+                    self.assertNotIn("生鏽的鑰匙".encode("utf-8"), path.read_bytes())
+        with SqliteStore(self.save, policy=policy) as again:
+            self.assertEqual([e.id for e in again.events(FERRY)], [world.id, later.id])
+            found = again.recall(FERRY, RecallQuery("鑰匙 燈塔 霧 潮水", now_minute=70, audience="player:alice"))
+            self.assertFalse(any("鑰匙" in item.text for item in found))
+            core = again.core(FERRY)
+            self.assertNotIn("鑰匙", core)
+            self.assertIn("港口起霧了。", core)
+            self.assertIn("潮水退了。", core)
+            self.assertNotIn(secret, again.log(FERRY))
+            self.assertIn("忘記：玩家記憶", again.log(FERRY))
+
+    def test_forget_audience_reaches_a_vendors_zone_directory_too(self):
+        policy = TierPolicy({"npc-trader": "VENDOR", FERRY: "COMPANION"}, {"npc-trader": "zone-a"})
+        trader = "npc-trader"
+        for kind, store in self.stores(policy):
+            with self.subTest(store=kind):
+                store.record(ev("賣給玩家一盞燈。", npc=trader, importance=8, audience="player:alice"))
+                market = store.record(ev("市集開張了。", npc=trader, importance=8, audience="world"))
+                store.record(ev("玩家和船娘一起渡河。", importance=8, audience="player:alice"))
+                calm = store.record(ev("海面很平靜。", importance=8, audience="world"))
+                other = store.record(ev("別人說的話。", origin="told", kind="utterance", importance=4,
+                                        audience="player:bob"))
+                self.assertEqual(store.forget_audience("player:alice"), 2)
+                self.assertEqual([e.id for e in store.events(trader)], [market.id])
+                self.assertEqual([e.id for e in store.events(FERRY)], [calm.id, other.id])
+
+    def test_forget_audience_of_an_audience_the_store_holds_nothing_of_returns_zero(self):
+        for kind, store in self.stores(self.COMPANION):
+            with self.subTest(store=kind):
+                bob = store.record(ev("玩家敲響了潮鐘。", importance=8, audience="player:bob"))
+                world = store.record(ev("港口起霧了。", importance=8, audience="world"))
+                before = [e.line() for e in store.events(FERRY)]
+                self.assertEqual(store.forget_audience("player:nobody"), 0)
+                self.assertEqual([e.line() for e in store.events(FERRY)], before)
+                self.assertEqual([e.id for e in store.events(FERRY)], [bob.id, world.id])
 
 
 if __name__ == "__main__":

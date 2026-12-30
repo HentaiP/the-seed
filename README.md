@@ -59,7 +59,7 @@
 | **5. 10 核心＋1 搭檔開創模板** | [`templates/`](./templates/) · [`templates/README.md`](./templates/README.md) | 10 個核心範本（`world-pack`、區域、環境、首領、技能、道具、任務、NPC 卡、公會、空間聲景）＋敘事層搭檔 `persona.md` | 世界觀設計師、文檔架構師 |
 | **6. 自動化校驗與榮譽工具** | [`scripts/`](./scripts/) · [`.github/workflows/`](./.github/workflows/validate.yml) | 世界包 Schema 自動驗證器、單元測試、Seed Nexus 建築師 SVG 通行證生成器 | DevOps、自動化腳本開發者 |
 | **7. 開放治理與外部生態世界** | [`GOVERNANCE.md`](./GOVERNANCE.md) · [`rfcs/`](./rfcs/) · [`ECOSYSTEM.md`](./ECOSYSTEM.md) | 開放 RFC 提案評審、社群路線圖修訂、認證獨立外部世界包（World-Packs）登錄 | 社群維護者、世界創始人 |
-| **8. Python SDK、伺服器與代理技能** | [`sdk/python/`](./sdk/python/) · [`server/`](./server/) · [`docs/MCP.md`](./docs/MCP.md) · [`kernel/skills/the-seed-kernel/`](./kernel/skills/the-seed-kernel/SKILL.md) | 11 個 `theseed` 套件（Python 3.11+）、`seed` / `seed-mcp` CLI、MCP over HTTP / Docker 映像與 AI 代理核心技能 | Python / MCP / 後端開發者 |
+| **8. Python SDK、伺服器、客戶端與代理技能** | [`sdk/python/`](./sdk/python/) · [`server/`](./server/README.md) · [`server/gm-console/`](./server/gm-console/README.md) · [`clients/web/`](./clients/web/README.md) · [`clients/bridge3d/`](./clients/bridge3d/README.md) · [`clients/shell/`](./clients/shell/README.md) · [`docs/MCP.md`](./docs/MCP.md) · [`kernel/skills/the-seed-kernel/`](./kernel/skills/the-seed-kernel/SKILL.md) | 11 個 `theseed` 套件（Python 3.11+）、`seed` / `seed-mcp` CLI、伺服器（MCP over HTTP、多人共用世界的玩家 API、Docker 映像）、GM 後台、網頁文字版、3D 場景的橋接與外殼頁、AI 代理核心技能 | Python / MCP / 後端與前端開發者 |
 
 ---
 
@@ -133,7 +133,11 @@ the-seed/
 │   ├── theseed-nexus / theseed-mcp
 │   └── the-seed/                             # theseed.cli：seed、seed-mcp
 │
-├── server/                                   # seed-server：MCP over HTTP＋Docker（README.md、run_linux.sh / run_mac.sh / run_windows.ps1）
+├── server/                                   # seed-server：MCP over HTTP、多人共用世界的玩家 API（/play/v1）、Docker（README.md、run_linux.sh / run_mac.sh / run_windows.ps1）
+├── server/gm-console/                        # GM 後台：健康、用量與紀錄，另一個行程
+├── clients/web/                              # 網頁文字客戶端（玩家 API /play/v1；純靜態、零依賴）＋本機假伺服器
+├── clients/bridge3d/                         # 本站頁面用的 3D 橋接模組（同一組 /play/v1；不含繪圖、不碰 DOM）＋兩個來源的開發伺服器
+├── clients/shell/                            # 3D 場景的外殼頁：登入與對話在這裡，場景在另一個來源的 iframe；含給場景作者的接頭與部署核對工具
 │
 ├── nexus/                                    # Seed Nexus 跨世界化身轉換協議
 │   ├── NEXUS_PROTOCOL.md
@@ -171,7 +175,12 @@ the-seed/
 │   └── audio.md                              # 互動配樂與空間聲景模板
 │
 ├── rfcs/                                     # 開放架構提案（Request for Comments）
-│   └── 0000-template.md
+│   ├── 0000-template.md
+│   ├── 0002-cross-zone-save.md               # 跨區存檔與共用旗標
+│   ├── 0003-shared-world.md                  # 多人共用世界
+│   ├── 0004-play-api.md                      # 玩家 API（seed-server /play）
+│   ├── 0005-until-flags.md                   # 到某個旗標成立為止（until_flags）
+│   └── 0006-public-npcs.md                   # 作者標記「眾所周知」的 NPC
 │
 ├── scripts/                                  # 零依賴驗證、轉換與榮譽自動化腳本
 │   ├── validate_world.py                     # 核心完整度與世界包校驗器
@@ -204,8 +213,8 @@ the-seed/
 git clone https://github.com/waterdolphinkiller/the-seed.git
 cd the-seed
 
-# 0. 安裝 PyYAML（Seed Nexus 的轉換設定與 SDK 都用它讀 YAML）
-python -m pip install pyyaml
+# 0. 安裝 PyYAML（讀 YAML）與 markdown-it-py（讀各區的 README）；其餘都是標準函式庫
+python -m pip install pyyaml "markdown-it-py>=4.3,<5"
 
 # 1. 驗證核心結構、系統規範與 10 個核心模板完整度
 python scripts/validate_world.py
@@ -242,6 +251,8 @@ SDK 總覽：[`sdk/python/README.md`](./sdk/python/README.md) · 不變量清單
 
 Docker 伺服器：`server/run_linux.sh <packs> <config> <data>`（macOS：`server/run_mac.sh`、Windows：`server/run_windows.ps1`）；細節看 [`server/README.md`](./server/README.md)。
 
+多人共用世界：同一個伺服器開啟玩家 API（`/play/v1`，預設關閉）後，玩家用[網頁文字版](./clients/web/README.md)或 [3D 場景外殼頁](./clients/shell/README.md)遊玩，營運者用 [GM 後台](./server/gm-console/README.md)看健康、用量與紀錄。
+
 ---
 
 ## 🌍 生態世界名錄（Powered by The Seed）
@@ -258,6 +269,6 @@ Docker 伺服器：`server/run_linux.sh <packs> <config> <data>`（macOS：`serv
 
 ## ⚖️ 雙重開源授權與純淨版權聲明（Dual License & Clean IP）
 
-- **引擎代碼、協議、Schema、SDK、伺服器、腳本與測試**（`kernel/`、`nexus/`、`engine/`、`scripts/`、`sdk/`、`server/`、`tests/`）：採用 **[MIT License](./LICENSE)**（`sdk/python/` 與 `server/seed-server/` 共 12 份 `pyproject.toml` 皆標記 `license = "MIT"`），免費商用與非商用皆可自由使用、修改與二次分發。
+- **引擎代碼、協議、Schema、SDK、伺服器、客戶端、腳本與測試**（`kernel/`、`nexus/`、`engine/`、`scripts/`、`sdk/`、`server/`、`clients/`、`tests/`）：採用 **[MIT License](./LICENSE)**（`sdk/python/`、`server/seed-server/` 與 `server/gm-console/` 共 13 份 `pyproject.toml` 皆標記 `license = "MIT"`），免費商用與非商用皆可自由使用、修改與二次分發。
 - **世界建構模板與核心規格文件**（`templates/`、`kernel/*.md`、`nexus/*.md`）：依 [`LICENSE`](./LICENSE) 額外提供 **CC BY-SA 4.0** 授權，鼓勵社群持續演化並共享改良成果。
 - **嚴格 IP 防火牆**：`The Seed` 本身是 100% 原創、無任何第三方註冊商標的通用虛擬世界引擎；所有衍生或同人題材世界包均存放於外部獨立倉庫，並由各世界維護者自行承擔其內容合規責任。

@@ -1,0 +1,112 @@
+{
+ "prices": [
+  {
+   "model": "text-model-a",
+   "id": "vendor-a/text-model-a-1214",
+   "from": "2026-01-01",
+   "input": "0.000001",
+   "cached": "0.0000001",
+   "output": "0.000004",
+   "overrides": [
+    {
+     "utc_days": [
+      "saturday",
+      "sunday"
+     ],
+     "prompt": "0.000001",
+     "completion": "0.000004",
+     "input_cache_read": "0.0000001"
+    },
+    {
+     "utc_days": [
+      "monday",
+      "tuesday",
+      "wednesday",
+      "thursday",
+      "friday"
+     ],
+     "utc_start": 0,
+     "utc_end": 100,
+     "prompt": "0.000001",
+     "completion": "0.000004",
+     "input_cache_read": "0.0000001"
+    },
+    {
+     "utc_days": [
+      "monday",
+      "tuesday",
+      "wednesday",
+      "thursday",
+      "friday"
+     ],
+     "utc_start": 100,
+     "utc_end": 400,
+     "prompt": "0.000002",
+     "completion": "0.000008",
+     "input_cache_read": "0.0000002"
+    },
+    {
+     "utc_days": [
+      "monday",
+      "tuesday",
+      "wednesday",
+      "thursday",
+      "friday"
+     ],
+     "utc_start": 400,
+     "utc_end": 600,
+     "prompt": "0.000001",
+     "completion": "0.000004",
+     "input_cache_read": "0.0000001"
+    },
+    {
+     "utc_days": [
+      "monday",
+      "tuesday",
+      "wednesday",
+      "thursday",
+      "friday"
+     ],
+     "utc_start": 600,
+     "utc_end": 1000,
+     "prompt": "0.000002",
+     "completion": "0.000008",
+     "input_cache_read": "0.0000002"
+    },
+    {
+     "utc_days": [
+      "monday",
+      "tuesday",
+      "wednesday",
+      "thursday",
+      "friday"
+     ],
+     "utc_start": 1000,
+     "utc_end": 0,
+     "prompt": "0.000001",
+     "completion": "0.000004",
+     "input_cache_read": "0.0000001"
+    }
+   ]
+  },
+  {
+   "model": "decision-model-a",
+   "id": "vendor-b/decision-model-a",
+   "from": "2026-01-01",
+   "input": "0.0000005",
+   "output": "0"
+  },
+  {
+   "model": "embedding-model-a",
+   "id": "vendor-c/embedding-model-a",
+   "from": "2026-01-01",
+   "input": "0.00000001",
+   "output": "0"
+  }
+ ],
+ "checked": {
+  "text-model-a": "2026-01-01",
+  "decision-model-a": "2026-01-01",
+  "embedding-model-a": "2026-01-01"
+ }
+}

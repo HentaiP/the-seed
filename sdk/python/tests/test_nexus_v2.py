@@ -43,7 +43,8 @@ from theseed.nexus.canonical import CanonicalError, canonical_bytes, parse_json 
 from theseed.nexus.packet import HOME_KEYS, PACKET_KEYS, PACKET_REQUIRED, TARGET_KEYS, PacketError  # noqa: E402
 from theseed.nexus.profiles import ProfileCatalog, default_dir, list_profiles  # noqa: E402
 from theseed.nexus.trust import NexusTrustError, sign_packet  # noqa: E402
-from theseed.pack.auditing import run_audit  # noqa: E402
+from theseed.fs import PackRoot  # noqa: E402
+from theseed.pack.auditing import audit, run_audit  # noqa: E402
 
 EXAMPLE = REPO / "kernel" / "runtime" / "examples" / "mistweir"
 PROFILES = REPO / "seed" / "profiles"
@@ -243,6 +244,10 @@ class AuditTests(unittest.TestCase):
                     text, code = run_audit(root, True, profile_check=ProfileCatalog.load().audit_problem)
                     self.assertEqual(code, 1)
                     self.assertIn(message, text)
+                    for serving in (False, True):                             # by a root that is open, as a server's is, too
+                        with PackRoot.open(root) as opened:
+                            report = audit(opened, strict=True, serving=serving, profile_check=audit_problem)
+                        self.assertEqual((report.code, message in report.text), (1, True))
 
     def test_a_malformed_profile_fails_the_strict_audit(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1147,6 +1152,9 @@ class FormatTests(unittest.TestCase):
         with self.assertRaises(NexusTrustError) as caught:
             key_from_file_bytes(json.dumps(doc).encode())
         self.assertIn("nexus_key: 1", str(caught.exception))
+        for data in (b"[" * 200_000, b'{"nexus_key": NaN}', b'{"nexus_key": 1, "nexus_key": 1}', b"\xff", b"{"):
+            with self.assertRaisesRegex(NexusTrustError, "the key file is not JSON"):
+                key_from_file_bytes(data)
 
     def test_a_naive_now_is_refused(self):
         naive = datetime(2026, 12, 19, 3, 0, 0)
@@ -1194,6 +1202,17 @@ class LazyProfileTests(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual(out.stdout.split(), ["True"])
 
+    def test_the_converter_does_without_the_markdown_parser(self):
+        """`scripts/nexus_convert.py` needs PyYAML alone: what reads a README is loaded when one is read."""
+        code = ("import sys; sys.path[:0] = %r; sys.modules['markdown_it'] = None\n"
+                "import theseed.nexus, theseed.nexus.profiles, theseed.nexus.convert\n"
+                "import theseed.pack\n"
+                "try:\n    theseed.pack.audit\n    print('loaded')\nexcept ImportError as exc:\n    print('markdown' in str(exc))\n") % [
+                    str(p) for p in sorted(HERE.parent.glob("*/src"), reverse=True)]
+        import subprocess
+        out = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=120)
+        self.assertEqual((out.returncode, out.stdout.split()), (0, ["True"]), out.stderr)
+
 
 @NEEDS_SIGNING
 class CommandLineFixTests(unittest.TestCase):
@@ -1238,6 +1257,18 @@ class CommandLineFixTests(unittest.TestCase):
         code, out, err = seed("nexus", "import", str(packet), "--pack", str(EXAMPLE), "--trust", str(trust),
                               "--ledger", str(self.tmp / "ledger"), "--deployment", "mw-main")
         self.assertEqual(code, 0, err)                                       # nothing was recorded by the failures
+
+    def test_no_command_for_an_escaped_path(self):
+        if os.name != "posix":
+            self.skipTest("POSIX permissions")
+        keys = self.tmp / "keys\tdir"
+        keys.mkdir()
+        os.chmod(keys, 0o755)
+        code, _, err = self.keygen(keys)
+        self.assertEqual(code, 2)
+        self.assertNotIn("chmod 700", err)
+        self.assertIn(r"keys\tdir", err)
+
 
     def test_keygen_refuses_an_existing_directory_others_may_use(self):
         if os.name != "posix":

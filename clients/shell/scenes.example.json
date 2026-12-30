@@ -1,0 +1,48 @@
+{
+  "scenes": {
+    "harbor": {
+      "number": "第 1 區",
+      "title": "北港",
+      "place": "舊碼頭",
+      "author": {
+        "name": "阿海",
+        "url": "https://author.example/"
+      },
+      "url": "https://scenes.example/harbor/0123456789abcdef/index.html",
+      "reviewed": "0123456789abcdef",
+      "cover": [
+        "covers/harbor-wide.jpg",
+        "covers/harbor-tall.jpg"
+      ],
+      "zone": "zone-001",
+      "talkKey": "E",
+      "signInHere": false,
+      "npcs": {
+        "musician": {
+          "name": "老樂師",
+          "role": "樂師",
+          "pronoun": "他",
+          "voice": {
+            "pitch": 0.9,
+            "rate": 0.95,
+            "tone": 220
+          },
+          "waits": [
+            {
+              "act": "think",
+              "text": "他沉思片刻。"
+            },
+            {
+              "act": "tune",
+              "text": "他調了調琴弦。"
+            }
+          ]
+        },
+        "guard": {
+          "name": "守門人",
+          "role": "北門衛兵"
+        }
+      }
+    }
+  }
+}

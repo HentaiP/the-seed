@@ -1,0 +1,10 @@
+{
+  "name": "the-seed-web-client",
+  "private": true,
+  "description": "Text web client for the /play/v1 player API (RFC-0004). No dependencies, no build step.",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test tests/*.test.js"
+  }
+}

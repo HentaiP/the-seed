@@ -1,0 +1,31 @@
+schema: "the-seed/sensory-bus/v1"
+zone_id: "zone-b"
+zone_name: "望潮集"
+diameter_km: 0.8
+gravity_g: 1.0
+
+atmosphere:
+  temperature_c: 21.0
+  humidity_pct: 68
+  wind_speed_ms: 1.8
+  wind_direction: "E"
+  weather_cycle: ["bright_tide", "salt_haze", "evening_cloud"]
+
+sight:
+  sky_preset: "clear_coastal"
+  fog_density: 0.005
+  landmark_visibility_km: 2.0
+
+hearing:
+  acoustic_profile: "open_market"
+  ambient_db: 48
+  layers: ["stall_chatter", "wave_slap", "distant_bell"]
+
+touch:
+  ground_materials: ["worn_stone", "wet_sand"]
+  surface_friction: 0.6
+  air_feel: "warm air carried in off the water"
+
+smell:
+  primary_notes: ["dried_fish", "woodsmoke"]
+  secondary_notes: ["sea_salt"]

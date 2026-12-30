@@ -58,7 +58,7 @@ IO_MODULES = {"os", "pathlib", "io", "yaml", "socket", "urllib", "http", "shutil
 DESCRIPTOR_NAMES = {"O_NOFOLLOW", "O_DIRECTORY"}
 #: The operating system's own interfaces: the windows backend reaches the file system through them.
 SYSTEM_MODULES = {"ctypes", "msvcrt", "_winapi", "winreg", "fcntl"}
-SIGNAL_MODULES = {"theseed.cli.signals", "theseed.mcp.stdio"}
+SIGNAL_MODULES = {"theseed.cli.signals", "theseed.mcp.stdio", "theseed.mcp.awake"}
 
 
 def closure(package: str) -> set[str]:
@@ -289,7 +289,7 @@ class ImportDirectionTests(unittest.TestCase):
                  if top_level_imports(ast.parse(path.read_text(encoding="utf-8"))) & SYSTEM_MODULES}
         self.assertEqual(users, {"fs"})
 
-    def test_signals_are_named_by_the_command_line_helper_and_the_mcp_transport_only(self):
+    def test_signals_are_the_command_line_helpers_and_the_mcp_transports_only(self):
         users = sorted(module for _, module, path in self.modules
                        if "signal" in top_level_imports(ast.parse(path.read_text(encoding="utf-8"))))
         self.assertEqual(users, sorted(SIGNAL_MODULES))
@@ -305,16 +305,16 @@ class ImportDirectionTests(unittest.TestCase):
                 self.assertLessEqual(siblings, closure(package), "a dependency outside the graph")
                 self.assertLessEqual(GRAPH[package], siblings, "an edge of the graph is not declared")
                 self.assertLessEqual(imported[package], siblings, "an imported sibling is not declared")
-                self.assertEqual(others, ["PyYAML"] if package == "pack" else [], "stdlib and PyYAML only")
+                self.assertEqual(others, ["PyYAML", "markdown-it-py"] if package == "pack" else [], "stdlib, PyYAML and markdown-it-py only")
 
     def test_every_version_is_the_same_and_the_meta_package_pins_it(self):
         versions = {d: re.search(r'^version = "([^"]+)"', (SDK / d / "pyproject.toml").read_text(encoding="utf-8"), re.M).group(1)
                     for d in DISTRIBUTIONS.values()}
-        self.assertEqual(set(versions.values()), {"0.1.0"})
+        self.assertEqual(set(versions.values()), {"0.2.0"})
         text = (SDK / "the-seed" / "pyproject.toml").read_text(encoding="utf-8")
         for distribution in DISTRIBUTIONS.values():
             if distribution != "the-seed":
-                self.assertIn(f'"{distribution}==0.1.0"', text)
+                self.assertIn(f'"{distribution}==0.2.0"', text)
         for distribution in DISTRIBUTIONS.values():
             self.assertIn('requires-python = ">=3.11"', (SDK / distribution / "pyproject.toml").read_text(encoding="utf-8"))
 

@@ -143,6 +143,12 @@ class SameOutputTests(unittest.TestCase):
                     self.assertIn(option, err)
                     self.assertIn("a whole number that is not negative", err)
 
+    def test_a_clock_option_past_every_minute_a_save_holds_is_a_usage_error(self):
+        for option in ("--start-minute", "--minutes-per-turn"):
+            with self.subTest(option=option):
+                code, _, err = seed("preview", str(ZONE), "--pack-root", str(EXAMPLE), option, str(2 ** 53 + 1))
+                self.assertEqual((code, "at most 9007199254740992" in err), (2, True), err)
+
     def test_a_zone_that_does_not_validate_is_listed_the_same_way(self):
         with tempfile.TemporaryDirectory() as tmp:
             zone = Path(tmp) / "zones" / "z"
@@ -254,7 +260,7 @@ class OutputEncodingTests(unittest.TestCase):
 #: line and flushes it each time its loop starts waiting for the player's line: nothing here depends on a port, and
 #: readiness is a line that arrives.
 SEED_PLAY_OFFLINE = """
-import builtins, socket, sys
+import socket, sys
 from theseed.cli import main, runtime
 from theseed.llm.fakes import FakeText
 
@@ -265,18 +271,35 @@ def no_connection(*args, **kwargs):
 socket.socket.connect = no_connection
 socket.create_connection = no_connection
 runtime.OpenAICompatible = lambda *args, **kwargs: FakeText([{"error": "refused"}] * 16)
-ask = builtins.input
+class Player:
+    def __init__(self, stream):
+        self.stream = stream
 
-def ready_then_ask(prompt=""):
-    sys.stdout.write("\\n<seed play: waiting for the player>\\n")
-    sys.stdout.flush()
-    return ask(prompt)
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
 
-builtins.input = ready_then_ask
+    def readline(self):
+        sys.stdout.write("\\n<seed play: waiting for the player>\\n")
+        sys.stdout.flush()
+        return self.stream.readline()
+
+sys.stdin = Player(sys.stdin)
 sys.exit(main(sys.argv[1:]))
 """
 READY = b"<seed play: waiting for the player>"
 CONNECTED = b"<seed play: a connection was attempted>"
+
+
+def as_from_a_terminal() -> None:
+    """In a child, before it starts: the signals at their defaults, whatever this test was started with ignored (`nohup`, a job in the
+    background of a script): what is ignored stays ignored, and would not end it."""
+    for name in ("SIGHUP", "SIGINT", "SIGTERM"):
+        signal.signal(getattr(signal, name), signal.SIG_DFL)
+
+
+def as_from_nohup() -> None:
+    as_from_a_terminal()
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
 
 
 def read_until(stream, marker: bytes, seconds: float) -> bytes:
@@ -307,7 +330,7 @@ class SignalTests(unittest.TestCase):
             with self.subTest(signal.Signals(signum).name), tempfile.TemporaryFile() as errors:
                 proc = subprocess.Popen([sys.executable, "-B", "-c", SEED_PLAY_OFFLINE, "play", str(ZONE), "--pack-root",
                                          str(EXAMPLE), "--base-url", "http://model.invalid/v1", "--model", "m"],
-                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, bufsize=0,
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, bufsize=0, preexec_fn=as_from_a_terminal,
                                         cwd=str(REPO), env=environment())
                 try:
                     read_until(proc.stdout, READY, 60)
@@ -323,6 +346,71 @@ class SignalTests(unittest.TestCase):
                 said = errors.read()
                 self.assertEqual(code, 128 + signum, said.decode("utf-8", "replace")[-2000:])
                 self.assertNotIn(CONNECTED, said)
+
+    def ends(self, program: str, typed: bytes = b"", start=as_from_a_terminal) -> tuple[int, bytes]:
+        """(how `seed play`, changed so, ends without another signal, what it printed); `typed` is there from the beginning, and the
+        player types nothing more."""
+        proc = subprocess.Popen([sys.executable, "-B", "-c", program, "play", str(ZONE), "--pack-root", str(EXAMPLE), "--base-url",
+                                 "http://model.invalid/v1", "--model", "m"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, bufsize=0, cwd=str(REPO), env=environment(), preexec_fn=start)
+        try:
+            proc.stdin.write(typed)
+            code = proc.wait(timeout=60)
+            return code, proc.stdout.read()
+        finally:
+            proc.kill()
+            proc.wait()
+            proc.stdin.close()
+            proc.stdout.close()
+
+    def test_a_signal_that_does_not_cut_the_wait_short_is_not_waited_past(self):
+        """One the system gave to another thread, as one just before the wait begins, is only noted. Nobody sends another."""
+        for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            with self.subTest(signal.Signals(number).name):
+                program = SEED_PLAY_OFFLINE.replace("import socket,", "import signal, threading, socket,").replace(
+                    "        return self.stream", f"        threading.Timer(0.3, lambda: signal.pthread_kill(threading.get_ident(), {int(number)})).start()\n"
+                    "        return self.stream")
+                self.assertNotEqual(program, SEED_PLAY_OFFLINE)
+                self.assertEqual(self.ends(program)[0], 128 + number)
+
+    def test_a_signal_while_the_prompt_is_written_ends_it_before_anything_that_was_typed_is_done(self):
+        """`input` would throw it away, and go on with a line that is there already."""
+        out = ("class Out(io.TextIOWrapper):\n    def write(self, text):\n        self.last = text or self.last\n        return super().write(text)\n"
+               "    def flush(self):\n        super().flush()\n"
+               "        if self.last == '\\n> ' and sent: signal.raise_signal(sent.pop())\n"
+               "sent, sys.stdout = [%d], Out(open(1, 'wb', closefd=False), encoding='utf-8', write_through=True)\n"
+               "sys.exit(main(")
+        for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            for typed in (b"", b"/help\n/quit\n"):
+                with self.subTest(signal.Signals(number).name, typed=typed):
+                    program = SEED_PLAY_OFFLINE.replace("import socket,", "import io, signal, socket,").replace("sys.exit(main(", out % number)
+                    code, printed = self.ends(program, typed)
+                    self.assertEqual(code, 128 + number)
+                    self.assertNotIn(READY, printed)
+
+    def test_a_request_that_was_lost_on_the_way_is_kept(self):
+        """Raised where nobody hears of it (a destructor), with a line that is there already."""
+        program = SEED_PLAY_OFFLINE.replace("import socket,", "import signal, socket,").replace(
+            "        return self.stream.readline()", "        class Gone:\n            def __del__(self):\n                signal.raise_signal(signal.SIGTERM)\n"
+            "        line = self.stream.readline()\n        gone = Gone()\n        del gone\n        return line")
+        code, printed = self.ends(program, b"/help\n/quit\n")
+        self.assertEqual((code, printed.partition(READY)[2].strip()), (128 + signal.SIGTERM, b""))      # nor is /help done
+
+    def test_what_it_was_started_with_ignored_stays_ignored(self):
+        """`nohup seed play` goes on when the terminal closes."""
+        program = SEED_PLAY_OFFLINE.replace("import socket,", "import signal, socket,").replace(
+            "        return self.stream", "        signal.raise_signal(signal.SIGHUP)\n        return self.stream")
+        self.assertEqual(self.ends(program, b"/quit\n", start=as_from_nohup)[0], 0)
+        self.assertEqual(self.ends(program, b"/quit\n")[0], 128 + signal.SIGHUP)
+
+    def test_one_request_is_raised_once(self):
+        """What is on its way already, sent again or by somebody else, interrupts nothing of the way out."""
+        program = SEED_PLAY_OFFLINE.replace("import socket,", "import os, signal, time, socket,").replace(
+            "        return self.stream.readline()", "        try:\n            signal.raise_signal(signal.SIGTERM)\n        finally:\n"
+            "            for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):\n                signal.raise_signal(number)\n"
+            "            time.sleep(0.4)\n            os.write(1, b'<all of it>')")
+        code, printed = self.ends(program)
+        self.assertEqual((code, b"<all of it>" in printed), (128 + signal.SIGTERM, True))
 
     def test_a_child_that_prints_nothing_cannot_hold_the_wait_past_its_deadline(self):
         proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdin=subprocess.DEVNULL,

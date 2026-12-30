@@ -57,7 +57,7 @@
 | **5. コア10種＋物語層1種テンプレート** | [`templates/`](./templates/) · [`templates/README.md`](./templates/README.md) | コア10種（`world-pack`・エリア・環境・ボス・スキル・アイテム・クエスト・NPCカード・ギルド・音響）＋物語層コンパニオン `persona.md` | 世界観デザイナー・技術ライター |
 | **6. 自動検証＆表彰ツール** | [`scripts/`](./scripts/) · [`.github/workflows/`](./.github/workflows/validate.yml) | 世界パック自動バリデータ、単体テスト、動的SVGパスポート生成器 | DevOps・ツール開発者 |
 | **7. オープンガバナンス＆生態系** | [`GOVERNANCE.md`](./GOVERNANCE.md) · [`rfcs/`](./rfcs/) · [`ECOSYSTEM.md`](./ECOSYSTEM.md) | オープンRFC審査、コミュニティ編集可能ロードマップ、認定外部ワールドパック登録 | メンテナー・ワールド創設者 |
-| **8. Python SDK・サーバー・スキル** | [`sdk/python/`](./sdk/python/) · [`server/`](./server/) · [`docs/MCP.md`](./docs/MCP.md) · [`kernel/skills/the-seed-kernel/`](./kernel/skills/the-seed-kernel/SKILL.md) | 11個の `theseed` パッケージ（Python 3.11+）、`seed` / `seed-mcp` CLI、MCP over HTTP・Docker イメージ、AIエージェント向けコアスキル | Python / MCP / バックエンド開発者 |
+| **8. Python SDK・サーバー・クライアント・スキル** | [`sdk/python/`](./sdk/python/) · [`server/`](./server/README.md) · [`server/gm-console/`](./server/gm-console/README.md) · [`clients/web/`](./clients/web/README.md) · [`clients/bridge3d/`](./clients/bridge3d/README.md) · [`clients/shell/`](./clients/shell/README.md) · [`docs/MCP.md`](./docs/MCP.md) · [`kernel/skills/the-seed-kernel/`](./kernel/skills/the-seed-kernel/SKILL.md) | 11個の `theseed` パッケージ（Python 3.11+）、`seed` / `seed-mcp` CLI、サーバー（MCP over HTTP、共有ワールドのプレイヤー API、Docker イメージ）、GM コンソール、Web テキスト版、3D シーン用のブリッジとシェルページ、AIエージェント向けコアスキル | Python / MCP / バックエンド・フロントエンド開発者 |
 
 ---
 
@@ -90,8 +90,8 @@
 git clone https://github.com/waterdolphinkiller/the-seed.git
 cd the-seed
 
-# 0. PyYAML をインストール（Seed Nexus の変換プロファイルと SDK が YAML の読み込みに使用）
-python -m pip install pyyaml
+# 0. PyYAML（YAML の読み込み）と markdown-it-py（各エリアの README の読み込み）をインストール。ほかは標準ライブラリのみ
+python -m pip install pyyaml "markdown-it-py>=4.3,<5"
 
 # 1. コア構成・システム仕様・コア10種テンプレートを検証
 python scripts/validate_world.py
@@ -113,6 +113,8 @@ seed-mcp --root kernel/runtime/examples/mistweir
 
 SDK ドキュメント：[`sdk/python/README.md`](./sdk/python/README.md) · 不変条件：[`sdk/python/INVARIANTS.md`](./sdk/python/INVARIANTS.md) · MCP：[`docs/MCP.md`](./docs/MCP.md) · AIエージェント向けスキル：[`kernel/skills/the-seed-kernel/SKILL.md`](./kernel/skills/the-seed-kernel/SKILL.md) · Docker サーバー（`server/run_linux.sh` / `run_mac.sh` / `run_windows.ps1`）：[`server/README.md`](./server/README.md) · Web3D 性能・環境技法ノート：[`docs/techniques/web3d-world-pack-techniques.md`](./docs/techniques/web3d-world-pack-techniques.md)。
 
+複数人で共有するワールド：同じサーバーでプレイヤー API（`/play/v1`、既定では無効）を有効にすると、プレイヤーは [Web テキスト版](./clients/web/README.md)または [3D シーンのシェルページ](./clients/shell/README.md)で遊び、運営者は [GM コンソール](./server/gm-console/README.md)で稼働状況・使用量・記録を確認できます。
+
 参加したい方は **[`CONTRIBUTING.md`](./CONTRIBUTING.md)**、RFC は [`rfcs/0000-template.md`](./rfcs/0000-template.md)、ワールド登録は **[`ECOSYSTEM.md`](./ECOSYSTEM.md)** へ。
 
 ---
@@ -131,6 +133,6 @@ SDK ドキュメント：[`sdk/python/README.md`](./sdk/python/README.md) · 不
 
 ## ⚖️ デュアルライセンスと厳格なIP分離
 
-- **エンジンコード・プロトコル・スキーマ・SDK・サーバー・スクリプト・テスト**（`kernel/`、`nexus/`、`engine/`、`scripts/`、`sdk/`、`server/`、`tests/`）：**[MIT License](./LICENSE)**（`sdk/python/` と `server/seed-server/` の全12個の `pyproject.toml` で `license = "MIT"` を明記）
+- **エンジンコード・プロトコル・スキーマ・SDK・サーバー・クライアント・スクリプト・テスト**（`kernel/`、`nexus/`、`engine/`、`scripts/`、`sdk/`、`server/`、`clients/`、`tests/`）：**[MIT License](./LICENSE)**（`sdk/python/`、`server/seed-server/` と `server/gm-console/` の全13個の `pyproject.toml` で `license = "MIT"` を明記）
 - **ワールドテンプレートおよび仕様ドキュメント**（`templates/`、`kernel/*.md`、`nexus/*.md`）：[`LICENSE`](./LICENSE) に従い **CC BY-SA 4.0** でも利用可能
 - **IPファイアウォール**：`The Seed` のコアはオリジナルかつ商標フリーです。外部ワールドパックの内容と権利管理は、各リポジトリのメンテナーが責任を負います。

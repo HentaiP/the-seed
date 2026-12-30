@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from theseed.core.errors import BudgetSpent
-from theseed.core.ids import FLAG_SET_RE
+from theseed.core.ids import FLAG_SET_RE, WINDOWS_DEVICE_STEMS
 from theseed.core.limits import Meter, ValidationLimits
 from theseed.core.text import LISTED_NAMES, NAME_ECHO_CHARS, bounded_repr, describe_names, safe_line
 from theseed.fs.access import PackRoot, is_dir_beneath, scan_beneath
@@ -119,10 +119,6 @@ NAME_PART_RE = re.compile(r"[^a-z0-9_]")
 #: the zone's own flag in its place everywhere, so that an optional block uncommented later names a flag the zone
 #: declares.
 EXAMPLE_FLAG = "zone001_bell_restored"
-
-#: Windows reads these stems as devices, with any extension: they must never name a written file.
-WINDOWS_DEVICE_STEMS = frozenset(
-    {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)})
 
 #: get_spec allowlist: public name -> path inside the repository checkout.
 SPECS = {
@@ -239,7 +235,7 @@ def clip_text(text: str, limit: int = MAX_RESULT_TEXT_BYTES) -> tuple[str, bool]
 
 
 def cap_errors(errors: list[str], limit: int = MAX_ERRORS,
-               max_bytes: int = MAX_DIAGNOSTIC_BYTES, total: int | None = None) -> list[str]:
+               max_bytes: int = MAX_DIAGNOSTIC_BYTES, total: int | None = None, noun: str = "錯誤") -> list[str]:
     """Bound an unbounded error list: at most `limit` entries and `max_bytes` UTF-8 bytes in all.
 
     When something is left out, the last entry (counted in both limits) says how much. `total` is how
@@ -259,7 +255,7 @@ def cap_errors(errors: list[str], limit: int = MAX_ERRORS,
             break
         kept.append(text)
         used += size
-    kept.append(f"{OMISSION_PREFIX}{total - len(kept)} 個錯誤未列出（共 {total} 個）")
+    kept.append(f"{OMISSION_PREFIX}{total - len(kept)} 個{noun}未列出（共 {total} 個）")
     return kept
 
 
@@ -395,6 +391,8 @@ def zone_summary(zone) -> dict:
     return {
         "ok": zone.valid,
         "errors": cap_errors(list(zone.errors), total=zone.error_total),
+        # what does not stop the zone from running (the prerequisite analysis passed its work budget)
+        "warnings": cap_errors(list(getattr(zone, "warnings", ())), noun="警告"),
         "zone_id": zone_id if isinstance(zone_id, str) and zone_id.strip() else None,
         "npcs": sorted({sanitize_text(npc.id) for npc in zone.npcs}),
         # a quest without a quest_id is named after its file, and a file name is not necessarily text
@@ -411,6 +409,7 @@ def zone_text(label: str, summary: dict, total: int | None = None) -> str:
         for key, caption in (("npcs", "NPC"), ("quests", "任務"), ("flags", "旗標")):
             values = summary[key]
             lines.append(f"- {caption} {len(values)}" + (f"：{', '.join(values)}" if values else ""))
+        lines += [f"- 警告：{warning}" for warning in summary.get("warnings", [])]
         return "\n".join(lines)
     errors = summary["errors"]
     listed = len(errors) - (1 if errors and errors[-1].startswith(OMISSION_PREFIX) else 0)
@@ -475,13 +474,10 @@ def private_scratch():
         termination._release()
         yield scratch
     finally:
-        received = None
-        while True:
-            try:
-                termination._hold(received)
-                break
-            except termination.TerminationSignal as exc:
-                received = exc.signum
+        try:
+            termination._hold()
+        except termination.TerminationSignal as exc:
+            termination._hold(exc.signum)       # once received, further signals do not interrupt
         try:
             for problem in scratch.remove():
                 print(f"seed_mcp: {problem}", file=sys.stderr)
@@ -584,6 +580,7 @@ def _text(description: str, **constraints) -> dict:
 
 ZONE_OUTPUT = {
     "errors": _string_array(),
+    "warnings": _string_array(),
     "zone_id": {"type": ["string", "null"]},
     "npcs": _string_array(),
     "quests": _string_array(),

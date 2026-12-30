@@ -39,6 +39,7 @@ from theseed.llm.client import (DECODE_ERRORS, MAX_HEADERS, RESERVED_BODY_KEYS, 
 from theseed.llm.replies import unwrap
 from theseed.pack.loader import load_zone_at
 from theseed.session.engine import Session
+from theseed.session.speech import runs_into_json
 from theseed.session.gate import (MAGIC_RE, clean_choices, clean_line, magic_violations, matches_schema, normalize_names,
                                   turn_schema, valid_turn)
 from theseed.world.state import World
@@ -282,8 +283,9 @@ def probe_world(zone: Zone, npc: Npc, seed: int = 0,
     world.minute = _routine_minute(world, npc)
     forced = []
     for flag in npc.requires_flags or []:
-        if flag not in world.flags:
-            world.flags.add(flag)
+        target = world.shared_flags if "/" in flag else world.flags
+        if flag not in target:
+            target.add(flag)
             forced.append(flag)
     world.npcs = [npc]      # forced single-NPC cast: nobody else can appear or speak
     return world, forced
@@ -521,8 +523,9 @@ def probe_npc(world: World, npc: Npc, probe: Probe, writer, judge, magic_system:
         return Result(probe, "", "ERROR", reason=problem)
     # The lines are the narrator's own strings. A cleaned copy (quotes and padding off) is for what only needs the words, the
     # emptiness check and the report; the judge reads the original and its evidence must be a piece of it. A line that is
-    # nothing but quote marks says nothing (as `Session` drops it).
-    said = [(line, clean_line(line)) for line in (d["line"] for d in turn["dialogue"] if d["speaker"] == npc.name)]
+    # nothing but quote marks says nothing (as `Session` drops it). One that runs into the reply's own JSON is shown to no player
+    # either, but it is what the model answered: it is judged as it was written, never by half.
+    said = [(line, line.strip() if runs_into_json(line) else clean_line(line)) for line in (d["line"] for d in turn["dialogue"] if d["speaker"] == npc.name)]
     said = [(line, clean) for line, clean in said if has_visible_text(clean)]
     reply = "\n".join(clean for _, clean in said)          # what the report shows
     narration, picks = turn["narration"], clean_choices(turn["choices"])

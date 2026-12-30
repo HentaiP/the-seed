@@ -16,19 +16,18 @@ from pathlib import Path
 import yaml
 
 from theseed.core.errors import BudgetSpent, PackError
-from theseed.core.ids import FLAG_SET_RE, NAME_RE
+from theseed.core.ids import FLAG_SET_RE, NAME_RE, WINDOWS_DEVICE_STEMS, ZONES_DIR
 from theseed.core.limits import Diagnostics, Meter, ValidationLimits, _file_scope, _nerr
 from theseed.core.sections import PERSONA_FORBIDDEN_TAGS
-from theseed.core.text import (_list_text, _short, _show, _text, has_visible_text, reject_format_characters, safe_line,
-                               visible_form)
+from theseed.core.text import (SECTION_HEADS, _list_text, _short, _show, _text, has_visible_text, line_head,
+                               reject_format_characters, safe_line, visible_form)
 from theseed.core.types import Npc, Persona, Phase, Quest, ValidationResult, Zone
 from theseed.fs.access import (PackRoot, _link_below, _plain_parts, is_dir_beneath, is_link_beneath, kind_beneath,
                                lexists_beneath, read_limited, safe_file, scan_beneath, single_root)
 
-from .analysis import cross_validate
-from .fields import (ENV_REQUIRED, ENV_SPEC, MAGIC_SYSTEMS, MANIFEST_SPEC, NPC_SPEC, PERSONA_FM_SPEC, PERSONA_SPEC,
-                     QUEST_SPEC, RULE_KEYS, ZONE_README_SPEC, _is_num, _name_list, _num, _text_list, _txt, _unknown,
-                     check_fields)
+from .fields import (AFTERWARDS_CHARS, APPEARS_KEYS, ENV_REQUIRED, ENV_SPEC, MAGIC_SYSTEMS, MANIFEST_SPEC, NPC_SPEC, PERSONA_FM_SPEC, PERSONA_SPEC,
+                     QUEST_SPEC, RULE_KEYS, RULE_SCOPES, ZONE_README_SPEC, _flag_ref_list, _is_num, _name_list, _num, _text_list,
+                     _txt, _unknown, check_fields)
 from .yaml_loader import load_yaml
 
 FRONT_RE = re.compile(r"\A---[ \t]*\n(?:(.*?)\n)??---[ \t]*(?:\n|\Z)", re.S)
@@ -151,9 +150,34 @@ def parse_manifest(path: Path, errors: list[str], root: Path | None, session: "V
         errors.append(f"{where}: must be a mapping")
         return {}
     check_fields(data, MANIFEST_SPEC, where, errors)
+    parse_shared_flags(data, errors)
     if not (isinstance(data.get("ruleset"), dict) and "magic_system" in data["ruleset"]):
         errors.append(f"{where}: ruleset.magic_system is required ({' / '.join(MAGIC_SYSTEMS)})")
     return data
+
+
+def parse_shared_flags(data: dict, errors: list[str]) -> None:
+    """The optional `shared_flags` mapping of the manifest: `<flag>: {owner: <zone_id>}`. The flag name follows the
+    flag-name rule; `owner` is the zone that alone may make the flag hold (and is the only key of the mapping)."""
+    if "shared_flags" not in data:
+        return
+    where = "world-pack.yaml shared_flags"
+    shared = data["shared_flags"]
+    if not isinstance(shared, dict):
+        errors.append(f"{where}: must be a mapping of flag name -> {{owner: zone_id}}")
+        return
+    for name, spec in shared.items():
+        if not (isinstance(name, str) and NAME_RE.fullmatch(name)):
+            errors.append(f"{where}: invalid flag name {_show(name)}")
+            continue
+        w = f"{where}.{name}"
+        if not isinstance(spec, dict) or set(spec) != {"owner"}:
+            errors.append(f"{w}: must be {{owner: <zone_id>}}")
+            continue
+        owner = spec["owner"]
+        if not (isinstance(owner, str) and owner and "/" not in owner and "\x00" not in owner
+                and has_visible_text(owner)):
+            errors.append(f"{w}.owner: must be a zone id (text without /)")
 
 
 def parse_phases(items, where: str, errors: list[str]) -> list[Phase]:
@@ -263,13 +287,34 @@ def parse_npc(path: Path, errors: list[str], root: Path | None, session: "Valida
     for k in ("npc_id", "name"):
         if k not in card:
             errors.append(f"{where}: {k} is required")
-    requires = None
+    npc_id = card.get("npc_id")
+    if isinstance(npc_id, str):
+        if npc_id.casefold() == "player":
+            errors.append(f"{where}: npc_id 'player' is what the engine calls whoever plays (their words, as the NPCs "
+                          "remember them): give the NPC another id")
+        elif npc_id.casefold() == ZONES_DIR:
+            errors.append(f"{where}: npc_id {_show(npc_id)} names the directory of the zones' memories: give the NPC another id")
+        elif npc_id.upper() in WINDOWS_DEVICE_STEMS:
+            errors.append(f"{where}: npc_id {_show(npc_id)} names a device on Windows: give the NPC another id")
+    requires, until, afterwards = None, (), ""
     if "appears_when" in card:
         aw = card["appears_when"]
-        if not isinstance(aw, dict) or set(aw) - {"requires_flags"} or not _name_list(aw.get("requires_flags", [])):
-            errors.append(f"{where}: appears_when must be {{requires_flags: [flag names]}}")
+        if not isinstance(aw, dict) or set(aw) - APPEARS_KEYS \
+                or not all(_flag_ref_list(refs) for key, refs in aw.items() if key != "afterwards"):
+            errors.append(f"{where}: appears_when must be {{requires_flags: [flag names or <zone_id>/<flag> "
+                          f"references], until_flags: [the same]}}, either or both, and with until_flags afterwards: a line of text")
         else:
-            requires = list(aw.get("requires_flags", []))
+            requires, until = list(aw.get("requires_flags", [])), tuple(aw.get("until_flags", ()))
+            if "afterwards" in aw:
+                said = aw["afterwards"]
+                if not until:
+                    errors.append(f"{where}: appears_when.afterwards is what is said once until_flags ended it: there are none")
+                elif not isinstance(said, str) or not has_visible_text(said) or len(said.strip()) > AFTERWARDS_CHARS \
+                        or not said.strip().isprintable() or line_head(said).startswith(SECTION_HEADS):
+                    errors.append(f"{where}: appears_when.afterwards must be one line of 1 to {AFTERWARDS_CHARS} characters that does "
+                                  "not begin with a section marker (【 or =====)")
+                else:
+                    afterwards = said.strip()
     persona = card.get("persona")
     if not isinstance(persona, dict):
         errors.append(f"{where}: persona must be a mapping")
@@ -287,7 +332,8 @@ def parse_npc(path: Path, errors: list[str], root: Path | None, session: "Valida
     if _nerr(errors) > before:
         return None
     return Npc(path, card["npc_id"], card["name"].strip(), card.get("role", "").strip(),
-               [a.strip() for a in card.get("aliases", [])], requires, persona)
+               [a.strip() for a in card.get("aliases", [])], requires, persona, card.get("publicly_known", False),
+               until, afterwards)
 
 
 def _table_cells(line: str) -> list[str] | None:
@@ -394,7 +440,14 @@ def split_anchor_section(body: str, where: str, errors: list[str]) -> tuple[str,
     level-one or level-two heading (or at the end of the body); whatever follows stays in the body."""
     lines = body.splitlines()
     shown = [visible_form(ln) for ln in lines]     # a heading is recognised by what a reader sees, not by its raw text
-    hits = [i for i, v in enumerate(shown) if v.lstrip().startswith("#") and "測試錨點" in v]
+    hits = [i for i, v in enumerate(shown) if "測試錨點" in v and v.lstrip().startswith("#")]
+    if any("測試錨點" in v and not v.lstrip().startswith("#") for v in shown):
+        from .places import _MARKDOWN
+        for token in _MARKDOWN.parse("\n".join(shown)):
+            if token.type == "heading_open" and token.markup in ("=", "-"):
+                start, stop = token.map
+                if any("測試錨點" in v for v in shown[start:stop - 1]):
+                    hits.append(start)
     if not hits:
         return body, None
     if len(hits) > 1:
@@ -423,6 +476,10 @@ def strip_html_comments(text: str) -> tuple[str, bool]:
         if end < 0:
             return "".join(out), True
         i = end + 3
+
+
+#: each marker no line of a persona's body may begin with, and it as such a line is compared with it: spaces make no difference
+_FORBIDDEN_HEADS = tuple((tag, "".join(line_head(tag).split())) for tag in PERSONA_FORBIDDEN_TAGS)
 
 
 def parse_persona(path: Path, errors: list[str], root: Path | None, session: "ValidationSession") -> Persona | None:
@@ -460,8 +517,8 @@ def parse_persona(path: Path, errors: list[str], root: Path | None, session: "Va
     shown = [visible_form(ln) for ln in lines]      # what a reader sees: every check below looks at this, not at raw text
     if any("```" in v or "~~~" in v for v in shown):      # anywhere in a visible line (a quote or a list item too), as for backticks
         errors.append(f"{where}: the body must be prose (code fences are refused)")
-    for head in (v.lstrip() for v in shown):    # the body is data: it may not forge a delimiter or a section
-        tag = next((t for t in PERSONA_FORBIDDEN_TAGS if head.startswith(t)), None)
+    for head in map(line_head, lines):          # the body is data: it may not forge a delimiter or a section
+        tag = next((t for t, form in _FORBIDDEN_HEADS if "".join(head.split()).startswith(form)), None)
         if head.startswith("====="):
             errors.append(f"{where}: a body line may not start with '=====' "
                           "(that delimiter belongs to the persona block)")
@@ -488,11 +545,16 @@ def validate_rule(name: str, rule, where: str, errors: list[str]) -> dict | None
         return None
     before = _nerr(errors)
     _unknown(rule, RULE_KEYS, f"{where}.{name}", errors)
-    for k in ("requires_flags", "excludes_flags", "phases", "npc_present"):
+    for k in ("requires_flags", "excludes_flags"):
+        if k in rule and not _flag_ref_list(rule[k]):
+            errors.append(f"{where}.{name}.{k}: must be a list of flag names or <zone_id>/<flag> references")
+    for k in ("phases", "npc_present"):
         if k in rule and not _name_list(rule[k]):
             errors.append(f"{where}.{name}.{k}: must be a list of names")
     if "trigger" in rule and not _text(rule["trigger"]):
         errors.append(f"{where}.{name}.trigger: must be text")
+    if "scope" in rule and rule["scope"] not in RULE_SCOPES:
+        errors.append(f"{where}.{name}.scope: must be player or world")
     return rule if _nerr(errors) == before else None
 
 
@@ -520,7 +582,7 @@ def parse_quest(path: Path, errors: list[str], root: Path | None, session: "Vali
     if _nerr(errors) > before:
         return None
     flags = list(dict.fromkeys(list(rules) + FLAG_SET_RE.findall(body)))
-    return Quest(path, meta, body, flags, rules)
+    return Quest(path, meta, body, flags, rules, tuple(meta.get("until_flags", ())))
 
 
 def _files(folder: Path, root: PackRoot, errors: list[str], meter: "Meter | None" = None) -> list[Path]:
@@ -700,6 +762,7 @@ def _load_zone(path: Path, pack: PackRoot, limits: ValidationLimits | None,
     zone = Zone(path, root, world, readme_meta, readme_body, env, npcs, quests, errors, personas, stopped)
     zone._primary, zone._extra = primary, extra  # type: ignore[attr-defined]
     if not stopped:
+        from .analysis import cross_validate      # (it reads READMEs, and their Markdown: `parse_manifest` alone needs none of it)
         cross_validate(zone, limits)
     return zone
 

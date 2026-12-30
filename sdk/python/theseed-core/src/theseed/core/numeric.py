@@ -15,6 +15,9 @@ from __future__ import annotations
 import math
 
 MAX_INT_DIGITS = 64          # digits of a JSON integer that is read as a number
+#: The largest minute of a world's clock, and the largest turn: every whole number up to it is exactly a float, so nothing made
+#: of one overflows. A save, a snapshot and a memory hold none past it.
+MAX_NUMBER = 2 ** 53
 
 
 class _InvalidNumber:

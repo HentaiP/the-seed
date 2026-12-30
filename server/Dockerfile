@@ -1,10 +1,10 @@
 # The Seed server image: seed-server (MCP over HTTP) and the SDK packages it uses, built from this repository.
 #
-#   docker build -f server/Dockerfile -t the-seed/seed-server:0.1.0 .          (from the repository root)
+#   docker build -f server/Dockerfile -t the-seed/seed-server:0.2.0 .          (from the repository root)
 #
 # The base is pinned by the digest of the multi-platform index of python:3.11-slim (amd64 and arm64 alike). Our own
 # code comes from the build context only (server/Dockerfile.dockerignore lets in nothing else). From PyPI come only
-# the build backend (server/requirements-build.txt) and PyYAML (server/requirements.txt), each pinned by version and
+# the build backend (server/requirements-build.txt) and PyYAML, markdown-it-py and mdurl (server/requirements.txt), each pinned by version and
 # SHA-256 and fetched with pip --require-hashes: the packages are built without build isolation, so nothing else is
 # fetched for them, and the image installs from those wheels alone (--no-index). compose.yaml never pulls the image
 # either (pull_policy: never): the run scripts build it from this checkout. The server runs as an unprivileged user,
@@ -19,13 +19,18 @@ WORKDIR /build
 COPY sdk/python/theseed-core/ sdk/python/theseed-core/
 COPY sdk/python/theseed-fs/ sdk/python/theseed-fs/
 COPY sdk/python/theseed-pack/ sdk/python/theseed-pack/
+COPY sdk/python/theseed-world/ sdk/python/theseed-world/
+COPY sdk/python/theseed-llm/ sdk/python/theseed-llm/
+COPY sdk/python/theseed-memory/ sdk/python/theseed-memory/
+COPY sdk/python/theseed-session/ sdk/python/theseed-session/
 COPY sdk/python/theseed-nexus/ sdk/python/theseed-nexus/
 COPY sdk/python/theseed-mcp/ sdk/python/theseed-mcp/
 COPY server/seed-server/ server/seed-server/
 COPY server/requirements-build.txt server/requirements.txt server/
 RUN python -m pip install --require-hashes --no-deps --root-user-action=ignore -r server/requirements-build.txt \
  && python -m pip wheel --no-deps --no-build-isolation --wheel-dir /wheels \
-        sdk/python/theseed-core sdk/python/theseed-fs sdk/python/theseed-pack sdk/python/theseed-nexus \
+        sdk/python/theseed-core sdk/python/theseed-fs sdk/python/theseed-pack sdk/python/theseed-world \
+        sdk/python/theseed-llm sdk/python/theseed-memory sdk/python/theseed-session sdk/python/theseed-nexus \
         sdk/python/theseed-mcp server/seed-server \
  && python -m pip download --require-hashes --no-deps --only-binary=:all: --dest /wheels -r server/requirements.txt
 # The checkout the MCP tools serve templates and specs from: those files of the repository and nothing else.
@@ -40,7 +45,7 @@ COPY AI_COLLABORATION.md LICENSE /checkout/
 FROM python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34
 LABEL org.opencontainers.image.title="seed-server" \
       org.opencontainers.image.description="The Seed server: MCP over HTTP for one trusted world-pack root" \
-      org.opencontainers.image.version="0.1.0" \
+      org.opencontainers.image.version="0.2.0" \
       org.opencontainers.image.licenses="MIT"
 ENV PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_CACHE_DIR=1 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 RUN --mount=type=bind,from=build,source=/wheels,target=/wheels \

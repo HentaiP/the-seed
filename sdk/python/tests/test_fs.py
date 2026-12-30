@@ -251,6 +251,44 @@ class PackRootTests(TempTree):
                 PackRoot.open(bad)
 
 
+class OpenedAloneTests(TempTree):
+    """`PackRoot.opened_alone`: what is asked of a file is asked of the open one, on every backend."""
+
+    def check(self):
+        root = self.tree(self.base / "pack", {"d/a.txt": "abc", "d/two.txt": "two"})
+        os.link(root / "d" / "two.txt", self.base / "other")
+        pack = self.opened(root)
+        with pack.opened_alone("d/a.txt") as f:
+            fd = f.fileno()
+            self.assertEqual((os.fstat(fd).st_size, f.seek(1), f.read()), (3, 1, b"bc"))
+        with self.assertRaises(OSError) as closed:
+            os.fstat(fd)
+        self.assertEqual(closed.exception.errno, errno.EBADF)
+        for rel, number in (("d/two.txt", errno.EMLINK), ("d", None), ("..", errno.EINVAL), ("d/none", errno.ENOENT)):
+            with self.subTest(rel, backend=pack.backend), self.assertRaises(OSError) as caught, pack.opened_alone(rel):
+                pass
+            self.assertIn(number, (None, caught.exception.errno))
+        if SYMLINKS:
+            os.symlink(root / "d" / "a.txt", root / "d" / "link")
+            with self.assertRaises(OSError), pack.opened_alone("d/link"):
+                pass
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(root / "d" / "fifo")
+            with self.assertRaises(OSError), pack.opened_alone("d/fifo"):       # (nor waited for)
+                pass
+        pack.close()
+        with self.assertRaises(ValueError), pack.opened_alone("d/a.txt"):
+            pass
+
+    def test_a_regular_file_of_one_name_and_nothing_else(self):
+        self.check()
+
+    def test_the_same_on_the_fallback(self):
+        with mock.patch.object(_posix, "HAVE_DIR_FD", False), mock.patch.object(_windows, "available", lambda: False):
+            self.assertEqual(backend_name(), "fallback")
+            self.check()
+
+
 @unittest.skipUnless(SYMLINKS, NO_SYMLINKS)
 class FallbackTests(TempTree):
     """Without descriptor-relative calls or handles the operations go by path, but every component is looked at first:
@@ -471,6 +509,7 @@ class UnspellableNameTests(TempTree):
             "SaveRoot.makedirs": lambda n: save.makedirs(n), "SaveRoot.publish": lambda n: save.publish(n, b"x"),
             "SaveRoot.read_private": lambda n: save.read_private(n, limit=10),
             "SaveRoot.read_text": lambda n: save.read_text(n, limit=10), "SaveRoot.remove": lambda n: save.remove(n),
+            "SaveRoot.rmdir": lambda n: save.rmdir(n),
             "SaveRoot.lock": locked, "SaveRoot.sub": lambda n: save.sub(n, create=True).close(),
             "SaveRoot.listdir": lambda n: save.listdir(n),
         }

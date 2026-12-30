@@ -1,0 +1,285 @@
+{
+  "about": "Text players send, and whether the server's plain_text (play_names.py: NFC, CRLF as one LF, Python strip, 1..max characters, no Cc/Cf/Cs/Co/Cn or U+2028/U+2029 control characters, line feeds only where allowed) takes them, for appearance (max 200, empty allowed, no newlines), action (max 500, at most 5 lines) and support (max 1000). This server copy is the source of truth the web client's copy (clients/web/tests/text-cases.json, read by tests/validate.test.js) is synced from. The client leaves Cn to the server: which code points are unassigned differs between Unicode versions, and it must not refuse what a newer server takes.",
+  "appearance": {
+    "accept": [
+      {
+        "text": "",
+        "why": "appearance is optional: empty is taken"
+      },
+      {
+        "text": " \t\n ",
+        "why": "whitespace only: taken as empty"
+      },
+      {
+        "text": "披著灰色斗篷的旅人",
+        "why": "ordinary text"
+      },
+      {
+        "text": "  披著灰色斗篷的旅人 \n",
+        "why": "surrounding whitespace is stripped"
+      },
+      {
+        "text": "字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字",
+        "why": "200 characters"
+      },
+      {
+        "text": "\u001c披風",
+        "why": "Python's strip removes U+001C and U+0085 around the text; trim() would not"
+      },
+      {
+        "text": "揮手 \ufe0f",
+        "why": "variation selector U+FE0F is Mn, not a control character"
+      },
+      {
+        "text": "👋",
+        "why": "emoji are not control characters"
+      },
+      {
+        "text": "\u3000披風\u00a0",
+        "why": "ideographic space and no-break space around are stripped"
+      }
+    ],
+    "reject": [
+      {
+        "text": "a\u0000b",
+        "why": "NUL is Cc"
+      },
+      {
+        "text": "a\u200db",
+        "why": "zero-width joiner U+200D is Cf"
+      },
+      {
+        "text": "a\u2028b",
+        "why": "U+2028 LINE SEPARATOR is refused as a control"
+      },
+      {
+        "text": "a\u2029b",
+        "why": "U+2029 PARAGRAPH SEPARATOR is refused as a control"
+      },
+      {
+        "text": "a\ue000b",
+        "why": "private use U+E000 is Co"
+      },
+      {
+        "text": "a\ufeffb",
+        "why": "U+FEFF is Cf"
+      },
+      {
+        "text": "\ufeff披風",
+        "why": "a leading U+FEFF is not stripped by Python strip and is Cf"
+      },
+      {
+        "text": "字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字",
+        "why": "201 characters"
+      },
+      {
+        "text": "a\nb",
+        "why": "appearance is one line: a line feed is refused"
+      },
+      {
+        "text": "a\rb",
+        "why": "a lone CR is Cc"
+      },
+      {
+        "text": "a\tb",
+        "why": "a tab is Cc"
+      }
+    ]
+  },
+  "action": {
+    "accept": [
+      {
+        "text": "我向老樂師打聽那支笛子。",
+        "why": "ordinary text"
+      },
+      {
+        "text": "  看看四周  ",
+        "why": "surrounding whitespace is stripped"
+      },
+      {
+        "text": "字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字",
+        "why": "500 characters"
+      },
+      {
+        "text": "1\n2\n3\n4\n5",
+        "why": "5 lines"
+      },
+      {
+        "text": "1\r\n2\r\n3\r\n4\r\n5",
+        "why": "CRLF is one line feed"
+      },
+      {
+        "text": "揮手 👋",
+        "why": "emoji are not forbidden in actions"
+      },
+      {
+        "text": "揮手 \ufe0f",
+        "why": "variation selector U+FE0F is allowed"
+      },
+      {
+        "text": "\u001c行動",
+        "why": "Python's strip removes U+001C and U+0085 around the text"
+      },
+      {
+        "text": "行動\u2028",
+        "why": "a trailing U+2028 is stripped"
+      }
+    ],
+    "reject": [
+      {
+        "text": "",
+        "why": "empty"
+      },
+      {
+        "text": " \n ",
+        "why": "empty after stripping"
+      },
+      {
+        "text": "字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字",
+        "why": "501 characters"
+      },
+      {
+        "text": "1\n2\n3\n4\n5\n6",
+        "why": "6 lines"
+      },
+      {
+        "text": "a\tb",
+        "why": "a tab is Cc"
+      },
+      {
+        "text": "a\u001bb",
+        "why": "ESC is Cc"
+      },
+      {
+        "text": "1\r2",
+        "why": "a lone CR is not folded to LF and is refused as a control"
+      },
+      {
+        "text": "a\u200db",
+        "why": "zero-width joiner U+200D is Cf"
+      },
+      {
+        "text": "a\u200bb",
+        "why": "zero-width space U+200B is Cf"
+      },
+      {
+        "text": "a\u2028b",
+        "why": "U+2028 inside is a control"
+      },
+      {
+        "text": "a\ue000b",
+        "why": "private use U+E000 is Co"
+      },
+      {
+        "text": "家人👨\u200d👩\u200d👧",
+        "why": "an emoji ZWJ sequence holds U+200D (Cf)"
+      },
+      {
+        "text": "a\ufeffb",
+        "why": "U+FEFF is Cf"
+      },
+      {
+        "text": "\ufeffabc",
+        "why": "a leading U+FEFF is not stripped by Python strip and is Cf"
+      }
+    ]
+  },
+  "support": {
+    "accept": [
+      {
+        "text": "請問怎麼登出？",
+        "why": "ordinary text"
+      },
+      {
+        "text": "字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字",
+        "why": "1000 characters"
+      },
+      {
+        "text": "第一行\n第二行",
+        "why": "line feeds are allowed"
+      },
+      {
+        "text": "第一行\r\n第二行",
+        "why": "CRLF is one line feed"
+      },
+      {
+        "text": "1\n2\n3\n4\n5\n6",
+        "why": "support text has no line limit"
+      },
+      {
+        "text": "揮手 👋",
+        "why": "emoji are allowed"
+      },
+      {
+        "text": "揮手 \ufe0f",
+        "why": "variation selector U+FE0F is allowed"
+      },
+      {
+        "text": "\u001c訊息",
+        "why": "Python's strip removes U+001C and U+0085 around the text"
+      },
+      {
+        "text": "訊息\u2028",
+        "why": "a trailing U+2028 is stripped"
+      }
+    ],
+    "reject": [
+      {
+        "text": "",
+        "why": "empty"
+      },
+      {
+        "text": "   ",
+        "why": "empty after stripping"
+      },
+      {
+        "text": "字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字字",
+        "why": "1001 characters"
+      },
+      {
+        "text": "a\tb",
+        "why": "a tab is Cc"
+      },
+      {
+        "text": "a\u0007b",
+        "why": "BEL is Cc"
+      },
+      {
+        "text": "a\u200db",
+        "why": "zero-width joiner U+200D is Cf"
+      },
+      {
+        "text": "家人👨\u200d👩\u200d👧",
+        "why": "an emoji ZWJ sequence holds U+200D (Cf)"
+      },
+      {
+        "text": "1\r2",
+        "why": "a lone CR is not folded to LF and is refused as a control"
+      },
+      {
+        "text": "a\u200bb",
+        "why": "zero-width space U+200B is Cf"
+      },
+      {
+        "text": "a\u2028b",
+        "why": "U+2028 inside is a control"
+      },
+      {
+        "text": "a\ue000b",
+        "why": "private use U+E000 is Co"
+      },
+      {
+        "text": "a\ufeffb",
+        "why": "U+FEFF is Cf"
+      },
+      {
+        "text": "\ufeffabc",
+        "why": "a leading U+FEFF is not stripped by Python strip and is Cf"
+      },
+      {
+        "text": "a\u0000b",
+        "why": "NUL is Cc"
+      }
+    ]
+  }
+}

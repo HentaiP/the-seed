@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark light">
+  <title>營運後台</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/src/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到內容</a>
+  <noscript><p class="noscript">這個頁面需要 JavaScript。</p></noscript>
+  <header class="topbar">
+    <div class="topbar-row">
+      <span id="title" class="brand"></span>
+      <div id="chips" class="chips" role="status"></div>
+    </div>
+    <nav class="tabs" aria-label="頁面">
+      <a href="#/" data-tab="overview">總覽</a>
+      <a href="#/players" data-tab="players">玩家</a>
+      <a href="#/world" data-tab="world">世界</a>
+      <a href="#/usage" data-tab="usage">用量</a>
+      <a href="#/records" data-tab="records" id="records-tab"></a>
+    </nav>
+  </header>
+  <div id="notes" class="notes" role="status" aria-live="polite"></div>
+  <main id="main" tabindex="-1"></main>
+  <footer class="foot">
+    <a href="#/audit">稽核紀錄</a>
+    <span id="who"></span>
+    <span id="stamp"></span>
+    <button type="button" id="refresh" class="btn btn-small">重新整理</button>
+  </footer>
+  <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+</body>
+</html>

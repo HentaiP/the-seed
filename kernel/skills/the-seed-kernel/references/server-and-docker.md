@@ -43,16 +43,17 @@ It exited 143. Started again on the same data directory: `seed-server: using the
 
 The configuration file takes only `host`, `port`, `max_body_bytes`, `max_concurrency`, `max_connections`,
 `request_timeout_seconds`, `read_timeout_seconds`, `max_sessions`, `session_idle_seconds`, `health_cache_seconds`,
-`health_timeout_seconds` and `allowed_origins`; options win over the file. Another key: `seed-server: cannot start:
+`health_timeout_seconds`, `allowed_origins` and `play` (an object: the play API's own settings, off unless its
+`enabled` is true; `server/README.md`); options win over the file. Another key: `seed-server: cannot start:
 unknown configuration key 'colour' (known: allowed_origins, health_cache_seconds, health_timeout_seconds, host,
-max_body_bytes, max_concurrency, max_connections, max_sessions, port, read_timeout_seconds, request_timeout_seconds,
-session_idle_seconds)`.
+max_body_bytes, max_concurrency, max_connections, max_sessions, play, port, read_timeout_seconds,
+request_timeout_seconds, session_idle_seconds)`.
 
 ## Routes
 
 | Route | Token | Behaviour (real answers) |
 | :--- | :--- | :--- |
-| `GET /health` | no | `200` `ok` when the pack root audits cleanly (strict), else `503` `fail`: a root with no zone is `fail` on purpose (nothing to serve); computed at most every `health_cache_seconds` (10), by a worker like any request, waited for at most `health_timeout_seconds` (5), else the last answer is said (`fail` while there is none); `Age` says how old the answer is |
+| `GET /health` | no | `200` `ok` when the pack root audits cleanly (strict), else `503` `fail`: a root with no zone is `fail` on purpose (nothing to serve). With `play.enabled` the pack is judged as the shared world that is played: what only the zones together make impossible fails without `shared_flags` too, and a name that gives somebody away is a warning. Computed at most every `health_cache_seconds` (10), by a worker like any request, waited for at most `health_timeout_seconds` (5), else the last answer is said (`fail` while there is none); `Age` says how old the answer is |
 | `POST /mcp` | yes | JSON-RPC; `initialize` returns an `Mcp-Session-Id` header that every later request must send (400 without, 404 unknown or ended); a sent `MCP-Protocol-Version` must be the session's (400); only notifications or responses: `202` |
 | `DELETE /mcp` | yes | ends the session named by `Mcp-Session-Id` |
 | `GET /mcp` | yes | `405 method not allowed: POST JSON-RPC here (this server opens no event stream)` |
@@ -94,10 +95,12 @@ a request refused before then gets its final answer and no `100`.
   user, with no allow entry that lets anyone but the user, SYSTEM and Administrators read or change them. Otherwise
   the start stops (exit 2), without the token, with: `secrets/token below the data directory is not private to the
   server's user (secrets/token: its group or others have permissions on it (mode 0644)), so others may have read or
-  replaced the token and it must never be used again: remove the secrets directory below the data directory (it holds
-  the token alone) and a new token, private, is made on the next start`. It never offers to make that token private
-  and keep it, and removing the directory, not the token alone, is also the way out when it is `secrets/` that others
-  could get into. When it is the data directory itself that is not the server's alone, a token made yet or not, the
+  replaced the token and it must never be used again: remove that token file, and the next start makes a new token,
+  private; ...`. It never offers to make that token private and keep it. When it is `secrets/` that others could get
+  into, the way out is to remove the directory, for the token alone would not help. It holds more than the token:
+  `play_key` (made anew), and with the play API `discord_client_secret`, `discord_bot_token` and the support persona.
+  The message says so: put those back before starting with the play API, and rotate the two Discord secrets at Discord
+  if others could read them. When it is the data directory itself that is not the server's alone, a token made yet or not, the
   start stops with `the data directory itself is not private to the server's user (the save directory itself: ...):
   make it the server's alone (...; the run scripts' --protect-data and -ProtectData do it) and start again`: removing
   `secrets/` would not help, and a private token below it is used again once the directory is private.
@@ -107,8 +110,8 @@ a request refused before then gets its final answer and no `100`.
   and `check_server.py` take the file by the same rule: a script prints a fingerprint only for a file that is the token
   alone, so it is always the one the log shows, and any other file is its failure (exit 1, nothing of it shown:
   `run_linux.sh: /path/to/data/secrets/token holds no usable token (the token alone: 32 to 256 of A-Z, a-z, 0-9, _ and
-  -, with nothing around it, not even a line end), so nothing of it is shown: remove it, then stop the server
-  (run_linux.sh down) and start it again, and it makes a new one`). Each of them reads the token once, 257 bytes at
+  -, with nothing around it, not even a line end), so nothing of it is shown: remove the token file (the rest of
+  the secrets directory stays), then stop the server (run_linux.sh down) and start it again, and it makes a new one`). Each of them reads the token once, 257 bytes at
   most, and judges and hashes (or sends) those very bytes. The container writes below the data directory and may have
   put anything at `secrets/` or its token by then, so each reads the file itself: `secrets` must be a directory and the
   token a regular file, neither a link (on Windows, any reparse point); anything else (a link to a file of the host, a
@@ -121,7 +124,8 @@ a request refused before then gets its final answer and no `100`.
 - Send it as `Authorization: Bearer <token>`; it is compared in constant time.
 - To rotate it, delete the file and restart. A file that holds no usable token stops the start with:
   `secrets/token below the data directory holds no usable token (the token alone: 32 to 256 of A-Z, a-z, 0-9, _ and -,
-  with nothing around it, not even a line end): remove it and a new one is made on the next start`.
+  with nothing around it, not even a line end): remove that token file and a new one is made on the next start; the rest of the
+  secrets directory stays`.
 
 ## Checking a running server
 
@@ -180,11 +184,11 @@ holds its concurrency slot until then; many timeouts at once make new requests g
 ## Docker
 
 The image (`server/Dockerfile`, built from the repository root) holds the server, the SDK packages it uses
-(`theseed-core`, `-fs`, `-pack`, `-nexus`, `-mcp`) and the templates and specs the tools serve, at
+(`theseed-core`, `-fs`, `-pack`, `-world`, `-llm`, `-memory`, `-session`, `-nexus`, `-mcp`) and the templates and specs the tools serve, at
 `/opt/the-seed/checkout`:
 
 - base `python:3.11-slim`, pinned by the digest of its multi-platform index; a multi-stage build that installs wheels
-  only; from PyPI only the build backend and PyYAML, each pinned by version and SHA-256
+  only; from PyPI only the build backend, PyYAML, markdown-it-py and mdurl, each pinned by version and SHA-256
   (`server/requirements-build.txt`, `server/requirements.txt`, fetched with `pip --require-hashes`; PyYAML with a
   hash for amd64 and one for arm64), the packages built without build isolation so nothing else is fetched;
   `compose.yaml` never pulls the image (`pull_policy: never`): the run scripts build it from this checkout;
@@ -205,7 +209,18 @@ The image (`server/Dockerfile`, built from the repository root) holds the server
 | :--- | :--- | :--- |
 | `/packs` | `SEED_PACKS`: the pack root | read only |
 | `/config` | `SEED_CONFIG`: may hold `server.json` | read only |
-| `/data` | `SEED_DATA`: the token (`secrets/token`) | the only writable mount |
+| `/data` | `SEED_DATA`: the token (`secrets/token`) | writable |
+| `/erasure` (optional) | `SEED_ERASURE`: the directory of `play.erasure_log` | writable; not mounted unless set |
+
+The `/erasure` mount is in `server/compose.erasure.yaml`, which the run scripts hand compose after `compose.yaml` only
+when `SEED_ERASURE` (Windows: `-Erasure` or `SEED_ERASURE`) is set; unset or empty, nothing of it is looked at and
+`compose.yaml` alone is used. It holds the erasure log, which must lie outside `<data>` and its backups (RFC-0004
+§2.5): `server.json` names `"erasure_log": "/erasure/erasure.log"`. The scripts check it as they check the data
+directory (an existing absolute directory without `..` or a control character; neither inside the data directory nor
+holding it, nor overlapping packs or config, compared by device and inode or volume and file id; owned by the
+container's user on Linux and macOS, by you, SYSTEM or Administrators on Windows, where a junction there is refused;
+yours alone, refused with the fix, which `--protect-data`/`-ProtectData` runs). Keep it out of the data directory's
+backups, and keep it at least as long as the longest of them.
 
 ### The run scripts
 
@@ -213,6 +228,7 @@ The image (`server/Dockerfile`, built from the repository root) holds the server
 server/run_linux.sh /path/to/packs /path/to/config /path/to/data
 server/run_mac.sh /path/to/packs /path/to/config /path/to/data
 server/run_linux.sh --protect-data /path/to/packs /path/to/config /path/to/data
+server/run_linux.sh --accept-pack-change /path/to/packs /path/to/config /path/to/data
 server/run_linux.sh down
 ```
 
@@ -222,9 +238,13 @@ powershell -ExecutionPolicy Bypass -File server\run_windows.ps1 -Packs C:\path\t
 powershell -ExecutionPolicy Bypass -File server\run_windows.ps1 -Down
 ```
 
+`--accept-pack-change` (the pack changed since the world was saved) and `--after-restore TIME` (a backup was put back;
+Windows: `-AcceptPackChange`, `-AfterRestore TIME`) are handed to the server for one start alone, through
+`compose.options.yaml`: once it is healthy the script starts it again without them, so no restart repeats them.
+
 The directories can also come from `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` (arguments win). Each script, in order:
 
-1. **Checks the three mount sources**: each must be an absolute path (on Windows one on a drive, `C:\...`) without a
+1. **Checks the three mount sources** (four with `SEED_ERASURE`): each must be an absolute path (on Windows one on a drive, `C:\...`) without a
    `..` component and without a control character (U+0000 to U+001F, or U+007F) in any component of the path as given
    or as it resolves (links followed: a shell would drop a trailing line feed and act on another directory, and none of
    them can be shown as it is, so a refused path is not shown), and an existing directory. U+007F is refused with the
@@ -289,11 +309,20 @@ The directories can also come from `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` (
    showing it, `run_mac.sh` also refuses a data directory whose list has an allow entry (`ls -le`; deny entries alone,
    such as the `everyone deny delete` of a home folder's own folders, let no one in), with `chmod -N '<data>' && chmod
    700 '<data>'`, which `--protect-data` runs the same careful way; a `secrets` folder or token with such a list is
-   never repaired, only refused with `rm -rf '<data>/secrets'`. Before any list is looked at, the Linux and macOS
+   never repaired, only refused. Before any list is looked at, the Linux and macOS
    scripts require `secrets` to be a directory and its token a regular file, neither a link: a link (to anywhere, or
-   to nothing), a FIFO, a device or a directory there is refused with the same `rm -rf '<data>/secrets'`,
+   to nothing), a FIFO, a device or a directory there is refused too,
    `--protect-data` included, so what a link leads to is never judged, opened or repaired, and a FIFO is never
-   opened. On Linux an access control list can give others no
+   opened. A `secrets` folder, or a folder in it, that cannot be listed is not taken for empty: nothing is started. Each of
+   the others is refused with the command that deletes the one that is wrong, and no more:
+   - the token alone: `rm -rf '<data>/secrets/token'`. The rest of the directory (`play_key`, the Discord secrets, the
+     support persona) was not exposed and stays; the next start makes a new token.
+   - the `secrets` directory itself: `rm -rf '<data>/secrets'`. The next start makes a new token and a new `play_key`.
+     The Discord secrets (`discord_client_secret`, `discord_bot_token`) and the support persona go with it: put them back
+     (or give the Discord secrets in the environment) before a start with the play API, and rotate the Discord client
+     secret and bot token at Discord if others could read them.
+
+   On Linux an access control list can give others no
    more than the mode's group letters show. On Windows (Docker Desktop, where a file the container writes takes the folder's access list),
    `run_windows.ps1` first refuses a Data folder, `secrets` folder or token that is a junction or a link (any reparse
    point, the data directory itself included: it could send the look, or the repair, anywhere; nothing it leads to is
@@ -301,16 +330,18 @@ The directories can also come from `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` (
    refuses a Data folder, or a `secrets` folder or token already in it, whose access list lets anyone but you, SYSTEM
    and Administrators read or change it (read, write, append, delete or delete a child, change its access list or owner;
    a write-only entry counts too), and names who. The data directory is refused with the `icacls` command that fixes it,
-   written with SIDs so it works in any language: `icacls "<data>" /inheritance:r /grant:r "*<your SID>:(OI)(CI)F"
-   "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"` (with `/remove:g` for accounts that have entries of the folder's
+   written with SIDs so it works in any language: `icacls '<data>' /inheritance:r /grant:r '*<your SID>:(OI)(CI)F'
+   '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'` (for PowerShell, as every command the script prints: a path in single
+   quotes, where a `$` in a name is not expanded; with `/remove:g` for accounts that have entries of the folder's
    own). `-ProtectData` runs that command, for the data directory only and only while it is the directory that was
    looked at: its volume serial number and file id, read of the directory itself (a junction is never followed) before
    anything about it is looked at and found to be those compared with the other mounts, are required again right
    before and right after the `icacls` call, and its owner is looked at once more right before it; another directory
    or a junction put in its place, or an owner given away, is refused and reported. A `secrets` folder or token that is exposed, or owned by someone else, is never repaired:
-   `-ProtectData` included, it is refused with the command that deletes the secrets directory
-   (`Remove-Item -LiteralPath "<data>\secrets" -Recurse -Force`); the next start makes a new token, yours alone.
-3. Builds the image from this checkout when `SEED_IMAGE` (default `the-seed/seed-server:0.1.0`) is not there yet.
+   `-ProtectData` included, it is refused with the command that deletes the one that is wrong: the secrets directory
+   (`Remove-Item -LiteralPath '<data>\secrets' -Recurse -Force`), or the token file alone
+   (`Remove-Item -LiteralPath '<data>\secrets\token' -Force`); the next start makes a new token, yours alone.
+3. Builds the image from this checkout when `SEED_IMAGE` (default `the-seed/seed-server:0.2.0`) is not there yet.
 4. Runs `docker compose -f server/compose.yaml --env-file server/compose.env up -d` (port `SEED_PORT`, default 8765;
    on Windows each path becomes the final path of the directory that was checked, read from an open handle of it
    (links, junctions, 8.3 names and the trailing dots and spaces Windows drops resolved), never the path as given, in
@@ -320,8 +351,11 @@ The directories can also come from `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` (
    which the server may have refused, only where the server's log is, and exits 1:
 
    ```text
-   the server did not become healthy; see its log: docker compose -f /path/to/server/compose.yaml --env-file /path/to/server/compose.env logs
+   the server did not become healthy; see its log: docker logs 0123456789abcdef...
    ```
+
+   That is the container's id (one that has ended included), so the command runs in any window. A `docker compose ... logs`
+   there first needs `SEED_PACKS`, `SEED_CONFIG` and `SEED_DATA` set, to any absolute path: compose refuses its file without them.
 
 The script's own lines from a full run, with the test suite's stand-in `docker` (no Docker daemon was available
 here; docker's own progress lines, on stderr, came in between and are left out):

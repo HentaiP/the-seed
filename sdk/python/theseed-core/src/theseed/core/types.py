@@ -28,6 +28,13 @@ class Npc:
     aliases: list[str]
     requires_flags: list[str] | None   # None = no appears_when
     persona: dict
+    #: the author's word that whoever comes to this zone knows of this NPC and their name: a client may be told it before
+    #: they have met. It decides nothing about who appears, and no model is told
+    publicly_known: bool = False
+    #: the `appears_when` flags that end it: once any of them holds the NPC does not appear any more
+    until_flags: tuple[str, ...] = ()
+    #: what anybody here may say of them once they have left (`appears_when.afterwards`), or "": told to no model before
+    afterwards: str = ""
 
     @property
     def knows(self) -> list[str]:
@@ -45,6 +52,13 @@ class Quest:
     body: str
     flags: list[str]        # declared in this quest (flag_rules keys + body assignments)
     rules: dict[str, dict]
+    #: the flags that end it: once any of them holds no model is told of the quest, and none of its flags can be established
+    until_flags: tuple[str, ...] = ()
+
+    @property
+    def title(self) -> str:
+        """What the quest is called wherever it is told of: its title, or, without one, its file."""
+        return str(self.meta.get("title") or self.path.stem)
 
 
 @dataclass
@@ -76,6 +90,10 @@ class Zone:
     personas: list[Persona] = field(default_factory=list)
     #: validation ended early because an aggregate budget was spent (see BudgetSpent)
     stopped: bool = False
+    #: what the validation has to say that does not stop the zone from running: the prerequisite analysis passed its work
+    #: budget, so a flag or an NPC that can never unlock may not have been found. `valid` does not look at them
+    warnings: list[str] = field(default_factory=list)
+    unfinished: list[str] = field(default_factory=list)     # those of `warnings` that say a check was not made to its end
 
     @property
     def error_total(self) -> int:
@@ -124,3 +142,8 @@ class ValidationResult:
     @property
     def stopped(self) -> bool:
         return self.zone.stopped
+
+    @property
+    def warnings(self) -> list[str]:
+        """What does not stop the zone from running (`Zone.warnings`)."""
+        return self.zone.warnings

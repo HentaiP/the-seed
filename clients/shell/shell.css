@@ -1,0 +1,159 @@
+/* The shell page. The scene has the whole window; what is ours lies over it and is all there is while it is open. No boxes:
+   the words stand on a dark that begins above them and is dark enough for white snow behind it (4.5:1 for the palest). */
+:root { --build: ""; --bg: #111317; --input: #0d0f12; --border: #3a414d; --text: #f1eee6; --tale: #cdc7ba; --dim: #bdb8ad; --accent: #8fb6ff; --accent-strong: #b5cdff; --accent-text: #0b1220; --name: #e5d3a0; --error: #ff9a8f; --focus: #ffd479;
+  --font: "Shell Text", "Shell More", "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", system-ui, sans-serif; --vh: 100dvh; --kb: 0px; -webkit-text-size-adjust: 100%; }
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: #0a0d11; overscroll-behavior: none; }
+body { color: var(--text); font-family: var(--font); font-synthesis: none; font-size: 17px; line-height: 1.7; }
+button, input { font: inherit; color: inherit; }
+button { cursor: pointer; touch-action: manipulation; }
+button:disabled { cursor: default; }
+:focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+[tabindex="-1"]:focus { outline: none; }                     /* only a place for the focus to be */
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.err { color: var(--error); } .small { color: var(--dim); font-size: 15px; line-height: 1.65; }
+.noscript, .signed-in { display: grid; place-items: center; min-height: 100%; }
+
+.scene-place, .cover, .ground { position: fixed; inset: 0 0 var(--kb); }
+.scene-place iframe { display: block; width: 100%; height: 100%; border: 0; }
+.cover { width: 100%; height: 100%; object-fit: cover; opacity: 0; pointer-events: none; transition: opacity .5s; background: #0a0d11; }
+[data-state="door"] .cover { opacity: 1; }
+.shade { position: fixed; inset: 0 0 var(--kb); pointer-events: none; opacity: 0; transition: opacity .5s; }
+[data-state="door"] .shade { opacity: 1; background: linear-gradient(90deg, rgb(8 10 14 / .86) 0, rgb(8 10 14 / .78) 38%, transparent 70%), linear-gradient(0deg, rgb(8 10 14 / .7), transparent 40%); }
+[data-state="over"] .shade { opacity: 1; background: rgb(8 10 14 / .8); }
+.ch { opacity: 0; } .ch.in { opacity: 1; }
+.by { margin-right: .4em; color: var(--name); font-weight: inherit; font-size: .87em; }
+
+.btn { display: inline-flex; align-items: center; justify-content: center; min-height: 52px; padding: 8px 24px; border: 1px solid var(--border); border-radius: 8px; background: rgb(17 19 23 / .86); color: var(--text); font-size: 18px; text-decoration: none; }
+.btn:hover { border-color: var(--accent); }
+.btn.main { background: var(--accent); border-color: var(--accent); color: var(--accent-text); font-weight: 700; }
+.btn.main:hover { background: var(--accent-strong); }
+.quiet { min-height: 36px; padding: 2px 10px; border: 0; background: none; color: var(--dim); font-size: 15px; }
+.quiet:hover { color: var(--text); text-decoration: underline; text-underline-offset: 4px; }
+
+/* The door, and the steps */
+.door { position: fixed; inset: 0; z-index: 20; display: flex; flex-direction: column; justify-content: flex-start; padding: max(24px, env(safe-area-inset-top)) max(24px, env(safe-area-inset-right)) max(56px, env(safe-area-inset-bottom)) max(6vw, env(safe-area-inset-left)); overflow-y: auto; transition: opacity .5s; }
+.door.leaving { opacity: 0; pointer-events: none; }
+.door > * { flex: none; max-width: 33rem; margin: 0; }
+.door > :first-child { margin-top: auto; }                     /* at the bottom, and what is too high begins at the top and can be scrolled */
+.door .no { color: var(--name); font-size: 20px; }
+.door .to-text { position: absolute; right: max(18px, env(safe-area-inset-right)); bottom: calc(10px + env(safe-area-inset-bottom)); display: inline-flex; align-items: center; min-height: 36px; border-radius: 18px; padding-inline: 14px; background: rgb(8 10 14 / .82); text-decoration: none; }
+[data-state="over"] .door .to-text { width: auto; }
+.door h1 { margin: 2px 0 6px; font: 400 clamp(33px, 4.4vw, 58px)/1.28 var(--font); letter-spacing: .02em; text-wrap: balance; }
+.door h2 { margin: 0 0 8px; font: 400 clamp(26px, 2.6vw, 34px)/1.4 var(--font); }
+.door .now { color: var(--dim); } .door .by { overflow-wrap: anywhere; } .door .by a { display: inline-block; color: var(--text); }
+.door .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; width: 100%; margin: 26px 0 14px; }
+.door .pair .btn { min-height: 60px; font-size: 19px; }
+.door p { text-wrap: pretty; } .door small, .door .small { color: var(--dim); font-size: 15px; line-height: 1.65; } .door .err { color: var(--error); }
+.door .load { position: absolute; bottom: calc(18px + env(safe-area-inset-bottom)); display: flex; align-items: center; gap: 12px; color: var(--dim); font-size: 15px; }
+.door .load i { flex: none; width: 120px; height: 3px; border-radius: 2px; background: rgb(255 255 255 / .22); overflow: hidden; }
+.door .load i::after { content: ""; display: block; height: 100%; width: var(--p, 0%); background: var(--name); transition: width .3s; }
+[data-state="over"] .door { align-items: center; padding-inline: 24px; } [data-state="over"] .door .pair { margin-bottom: auto; } [data-state="over"] .door > * { width: 100%; }
+.door label { display: block; margin: 16px 0 6px; font-weight: 600; }
+.door input { display: block; margin-bottom: 9px;           /* the ring of the focus is 5px wide: nothing is under it */
+  width: 100%; padding: 12px 14px; border: 1px solid #5b6575; border-radius: 8px; background: var(--input); color: var(--text); font: inherit; font-size: 18px; }
+.notice { max-height: 9.5em; overflow-y: auto; margin: 12px 0 0; padding: 12px 14px; border: 1px solid var(--border); border-radius: 8px; background: rgb(13 15 18 / .8); font-size: 16px; }
+.door .step { color: var(--name); font-size: 16px; }
+
+.door .trouble { font-size: 19px; } .door details { margin: 14px 0 0; } .door summary { color: var(--dim); font-size: 16px; cursor: pointer; } .door .load[data-known="false"] i::after { width: 34%; animation: breath-x 1.4s ease-in-out infinite alternate; }
+@keyframes breath-x { to { transform: translateX(194%); } }
+/* Until the program is there (index.html), and when it does not come (main.js) */
+.boot { position: fixed; right: 18px; bottom: 18px; z-index: 40; animation: boot 0s 6s both; } @keyframes boot { from { visibility: hidden; } to { visibility: visible; } }
+
+.way-out { display: flex; flex-wrap: wrap; align-items: center; align-content: center; justify-content: center; gap: 14px; min-height: 100%; padding: 24px; } .way-out p { width: 100%; text-align: center; }
+
+/* The use of the player's data */
+.consent { width: min(36rem, calc(100vw - 32px)); max-height: calc(var(--vh) - 24px); overflow-y: auto; padding: 22px 24px; border: 1px solid var(--border); border-radius: 12px; background: var(--bg); color: var(--text); }
+.consent::backdrop { background: rgb(8 10 14 / .72); }
+.consent h2 { margin: 0 0 6px; font: 400 clamp(24px, 2.4vw, 30px)/1.4 var(--font); } .consent h3 { margin: 12px 0 0; color: var(--name); font-size: 15px; } .consent p { margin: 6px 0; } .consent p:empty { display: none; } .consent .notice p { margin: 0 0 8px; }
+.consent .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 14px; } .consent .quiet { display: block; margin: 8px 0 0 auto; }
+
+/* Walking */
+.arrive { position: fixed; left: 50%; translate: -50%; width: min(620px, 100vw); padding: 22px 0 30px; background: linear-gradient(90deg, transparent, rgb(8 10 14 / .74) 22%, rgb(8 10 14 / .74) 78%, transparent); mask: linear-gradient(transparent, #000 18px, #000 calc(100% - 22px), transparent); top: 13%; z-index: 5; text-align: center; pointer-events: none; text-shadow: 0 1px 14px rgb(0 0 0 / .8); animation: arrive 4.2s ease both; }
+.arrive b { display: block; font: 400 clamp(34px, 4vw, 52px)/1.3 var(--font); letter-spacing: .1em; }
+body:not([data-state="walk"]) .arrive { display: none; }
+@keyframes arrive { 0%, 100% { opacity: 0; } 14%, 74% { opacity: 1; } }
+.round { position: fixed; top: max(12px, env(safe-area-inset-top)); right: max(14px, env(safe-area-inset-right)); z-index: 7; display: grid; place-items: center; width: 48px; height: 48px; border: 0; border-radius: 50%; background: rgb(8 10 14 / .66); }
+.round:hover { background: rgb(8 10 14 / .9); }
+.round svg { width: 24px; fill: none; stroke: currentcolor; stroke-width: 2; stroke-linecap: round; }
+kbd { display: inline-block; min-width: 27px; margin-right: 8px; padding: 0 7px; border: 1px solid rgb(255 255 255 / .7); border-radius: 5px; background: rgb(8 10 14 / .5); font: 600 15px/25px system-ui, sans-serif; text-align: center; }
+.cue { position: fixed; left: 50%; bottom: calc(52px + env(safe-area-inset-bottom)); transform: translateX(-50%); z-index: 6; min-height: 52px; padding: 8px 26px; border: 1px solid var(--name); border-radius: 26px; background: rgb(8 10 14 / .8); font-size: 18px; white-space: nowrap; }
+.cue:hover { background: rgb(34 30 18 / .92); }
+.toast { border: 0; color: var(--text); line-height: 1.6; position: fixed; left: 50%; top: 76px; transform: translateX(-50%); z-index: 30; max-width: calc(100vw - 32px); padding: 8px 20px; border-radius: 22px; background: rgb(8 10 14 / .88); font-size: 16px; text-align: center; }
+
+/* The talk. --fs decides everything: a column of 32 characters in the middle, and each page's words in the middle of it */
+.talk { --fs: clamp(23px, 1.95vw, 36px); --col: 32em; --lines: 3; position: fixed; left: 0; right: 0; bottom: var(--kb); z-index: 10; padding: 0 max(20px, env(safe-area-inset-right)) calc(4vh + env(safe-area-inset-bottom)) max(20px, env(safe-area-inset-left)); }
+/* The dark goes with the words: .84 from the name's line on, so that the palest have 6:1 over white */
+.talk::before { content: ""; position: absolute; z-index: -1; inset: -110px 0 0; pointer-events: none; background: linear-gradient(180deg, transparent 0, rgb(8 10 14 / .5) 55px, rgb(8 10 14 / .84) 110px, rgb(8 10 14 / .93) 220px, rgb(8 10 14 / .96) 100%); }
+.talk-in { position: relative; font-size: var(--fs); max-width: var(--col); margin: 0 auto; }
+.plate-name { position: relative; display: flex; justify-content: center; align-items: baseline; gap: 12px; margin-bottom: .1em; }
+.plate-name b { color: var(--name); font: 400 1.3em/1.4 var(--font); }
+#role { color: var(--dim); font-size: 16px; } .plate-name .btns { position: absolute; right: 0; bottom: 0; white-space: nowrap; }
+.line { width: fit-content; max-width: 100%; height: calc(var(--lines) * 1.65em); margin: 0 auto; line-height: 1.65; cursor: pointer; }
+.line:empty { height: 0; } .line.probe { position: absolute; left: 0; right: 0; visibility: hidden; width: 100%; height: auto; } .talk:is([data-phase="who"], [data-phase="wait"]) .line { height: auto; }
+.line p { margin: 0; text-wrap: pretty; } .line .n { color: #cdc7ba; font-size: .87em; line-height: 1.75; }
+.line .you { max-height: 4.4em; overflow-y: auto; overscroll-behavior: contain; color: var(--dim); font-size: .8em; } .line .wait { color: #ddd7ca; font-size: .87em; animation: soft .8s ease; }
+@keyframes soft { from { opacity: 0; } }
+.foot { display: flex; align-items: center; justify-content: flex-end; gap: 14px; min-height: 40px; color: var(--dim); font-size: 16px; }
+.foot:empty { min-height: 10px; }
+.foot .more { min-height: 38px; padding: 0 6px; border: 0; background: none; color: var(--text); font-size: 16px; } .foot .more::after { content: ""; display: inline-block; margin-left: 10px; border: 7px solid transparent; border-top: 9px solid var(--name); border-bottom: 0; animation: nod 1.1s infinite; }
+@keyframes nod { 50% { transform: translateY(4px); } }
+.breath { flex: 1; height: 2px; border-radius: 1px; background: linear-gradient(90deg, transparent, var(--name), transparent) 0 0 / 34% 100% no-repeat; animation: breath 2.8s ease-in-out infinite alternate; }
+@keyframes breath { from { background-position: 0 0; } to { background-position: 100% 0; } }
+.reply { font-size: 18px; }
+.ideas { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.ideas button { min-height: 52px; padding: 6px 14px; border: 1px solid var(--border); border-radius: 8px; background: rgb(25 28 34 / .82); line-height: 1.4; }
+.ideas button:hover { border-color: var(--name); }
+.ideas button[data-mode="act"]::before { content: "行動"; margin-right: 8px; padding: 1px 6px; border-radius: 4px; background: #3a3524; color: var(--name); font-size: 15px; }
+.say { display: flex; margin-top: 12px; border: 1px solid #5b6575; border-radius: 10px; background: rgb(13 15 18 / .92); }
+.say:focus-within { border-color: var(--focus); box-shadow: 0 0 0 1px var(--focus); }
+.say input { flex: 1; min-width: 0; padding: 13px 6px; border: 0; background: none; font-size: 19px; outline: none; } .say input::placeholder { color: #a5a196; }
+.say button { flex: none; min-width: 52px; border: 0; background: none; color: var(--name); font-size: 17px; }
+.say .send { margin: 5px; padding: 0 22px; border-radius: 7px; background: var(--accent); color: var(--accent-text); font-weight: 700; }
+.say .send:disabled { background: #333a46; color: #a9afb9; cursor: default; }
+.gate { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; } .gate p { flex: 1 1 300px; margin: 0; } .gate small { display: block; color: var(--dim); font-size: 16px; }
+
+/* What was said, and the menu */
+.talk:has(~ .log:not([hidden])), [data-state="over"] .talk { visibility: hidden; }
+.log { position: fixed; inset: 0 0 var(--kb); z-index: 15; display: flex; flex-direction: column; padding: max(16px, env(safe-area-inset-top)) 20px 20px; background: rgb(8 10 14 / .92); }
+.log > * { width: 100%; max-width: 900px; margin: 0 auto; } .log header { display: flex; align-items: center; justify-content: space-between; } .log h2 { margin: 0; font: 400 24px/1.5 var(--font); }
+.log .all { flex: 1; min-height: 0; overflow-y: auto; font-size: 20px; } .log .all p { margin: 0 0 10px; max-width: 40em; } .log .n { color: #c4beb1; } .log .you { margin-top: 26px !important; color: var(--accent); }
+.menu { position: fixed; inset: 0 0 0 auto; z-index: 16; width: min(360px, 100vw); padding: max(14px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) 20px 20px; overflow-y: auto; background: rgb(17 19 23 / .96); }
+.menu header { display: flex; align-items: center; justify-content: space-between; } .menu h2 { margin: 0; font: 400 24px/1.5 var(--font); }
+.menu h3 { margin: 20px 0 2px; color: var(--name); font-size: 15px; } .menu .item { display: flex; justify-content: space-between; align-items: center; width: 100%; min-height: 46px; padding: 6px 2px; border: 0; border-bottom: 1px solid #2c313a; background: none; color: var(--text); font-size: 17px; text-align: left; text-decoration: none; }
+.menu .item:hover { color: var(--accent-strong); } .menu .item span { color: var(--dim); font-size: 15px; min-width: 0; padding-left: 16px; overflow-wrap: anywhere; text-align: right; } .menu p.item { margin: 0; }
+
+/* A phone */
+@media (max-width: 700px) {
+  .door { padding-inline: 20px; padding-bottom: calc(52px + env(safe-area-inset-bottom)); }
+  [data-state="door"] .shade { background: linear-gradient(0deg, rgb(8 10 14 / .96) 0, rgb(8 10 14 / .84) 50%, transparent 68%); }
+  .door .load { left: 20px; right: 134px; bottom: calc(10px + env(safe-area-inset-bottom)); min-height: 36px; line-height: 1.3; } .door .load i { width: 48px; }       /* (beside the way to the text client; two lines when it has to be) */
+  .door .pair { grid-template-columns: 1fr; gap: 10px; margin: 18px 0 12px; }
+  .talk { --fs: 20px; --col: 100%; --lines: 4; padding-inline: 18px; padding-bottom: calc(16px + env(safe-area-inset-bottom)); }
+  .talk:is([data-phase="wait"], [data-phase="read"]) { padding-bottom: calc(34px + env(safe-area-inset-bottom)); }       /* nothing below the words: they stay clear of the bar one swipes on, also where a browser does not say how high it is */
+  .plate-name { justify-content: flex-start; } .plate-name b { font-size: 30px; } #role { font-size: 15px; } .line { width: 100%; }
+  .ideas { grid-template-columns: 1fr; gap: 6px; } .ideas button { min-height: 44px; text-align: left; }
+  .say { margin-top: 10px; } 
+  .menu { width: 100vw; } }
+/* A phone on its side */
+@media (max-height: 480px) and (min-width: 560px) {
+  [data-state="door"] .shade { background: linear-gradient(90deg, rgb(8 10 14 / .88) 0, rgb(8 10 14 / .8) 60%, transparent 86%); }
+  .door { padding-block: 14px calc(44px + env(safe-area-inset-bottom)); } .door > * { max-width: 27rem; } .door h1 { font-size: 30px; margin: 0; } .door h2 { font-size: 23px; margin: 0; } .door .no { font-size: 16px; } .door small, .door .small { font-size: 14px; line-height: 1.5; }
+  .door .pair { margin: 10px 0 8px; } .door .pair .btn { min-height: 48px; font-size: 17px; } .door .load { bottom: calc(10px + env(safe-area-inset-bottom)); } .door label { margin: 8px 0 4px; } .notice { max-height: 5.4em; margin-top: 6px; padding: 8px 12px; font-size: 15px; }
+  [data-state="over"] .door > * { max-width: 34rem; }
+  .cue { bottom: calc(22px + env(safe-area-inset-bottom)); min-height: 48px; }   .talk::before { inset: -56px 0 0; background: linear-gradient(180deg, transparent 0, rgb(8 10 14 / .84) 56px, rgb(8 10 14 / .94) 100%); }
+  .talk { --fs: 19px; --col: 34em; --lines: 2; padding-bottom: calc(10px + env(safe-area-inset-bottom)); }
+  .plate-name b { font-size: 24px; } #role { font-size: 15px; } .reply { font-size: 16px; }
+  .foot { min-height: 26px; } 
+  .ideas { gap: 6px; } .ideas button { min-height: 40px; padding: 2px 10px; font-size: 15px; } .say { margin-top: 6px; } .say input { padding: 8px 6px; font-size: 16px; } .say .send { margin: 3px; min-height: 36px; }
+}
+/* A keyboard on the screen: what is left is for the face and the input */
+.squat .talk::before { inset: -36px 0 0; background: linear-gradient(180deg, transparent 0, rgb(8 10 14 / .84) 36px, rgb(8 10 14 / .94) 100%); }
+.kb .ideas { display: none; } .kb .line { width: 100%; height: auto; max-height: calc(3 * 1.65em); overflow-y: auto; } .kb .line .you { max-height: 2.4em; } .kb .foot { min-height: 8px; } .kb .reply { min-height: 0; } .kb .say { margin-top: 0; } .kb .talk { padding-bottom: 8px; }
+.squat #role, .squat #btn-log, .squat .foot:empty { display: none; } .squat .foot { font-size: 15px; line-height: 1.4; } .squat .line { max-height: 1.6em; } .squat .line p:not(:last-child) { display: none; } .squat .plate-name b { font-size: 18px; } .squat #btn-leave { margin-left: auto; }
+@media (max-height: 480px) { .consent { padding: 12px 18px; } .consent .btn { min-height: 44px; } }
+.kb .door { inset: 0 0 var(--kb); padding-block: 8px; } .kb .door :is(details:not([open], :focus-within), .to-text, .load, .pair .btn:not(.main)) { display: none; } .kb .door .pair { grid-template-columns: 1fr; margin: 8px 0 0; } .kb .door .pair .btn { min-height: 44px; } .kb .door :is(h2, label, .small) { margin-block: 2px; }
+.squat .door h2 { display: none; }
+@media (prefers-reduced-motion: reduce) { .breath, .foot .more::after, .arrive, .line .wait, .door .load i::after { animation: none; } .cover, .shade, .door { transition: none; } }
+

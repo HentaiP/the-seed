@@ -6,8 +6,9 @@ The rules version (`plan_consolidation`), in order:
 2. `supersedes`: an event that a later one of equal or higher trust supersedes goes (TRUST: what the engine confirmed
    and what the pack's author wrote, then an inference, then words someone said and prose a model wrote; so words
    never remove a fact, and an earlier event, or the event itself, supersedes nothing);
-3. duplicates go: of the events with the same origin, kind and text (as a reader sees it) the newest stays, with the
-   highest importance of them and their flags; an inference that cited one that went cites the one that stays;
+3. duplicates go: of the events with the same origin, kind and text (as a reader sees it), and for what the engine
+   confirmed the very same flags and people (`light_house` and `lighthouse` are two flags, however alike they read), the
+   newest stays, with the highest importance of them; an inference that cited one that went cites the one that stays;
 4. the ledger is trimmed to its tier's cap, keeping the highest importance x decay (newer first on a tie);
    an inferred event resting on an event that went with no equivalent (an echo, a superseded event, a trimmed one, or
    an id the ledger never held) goes too, and so does every inference resting on it in turn (`settle`), so every
@@ -38,13 +39,15 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
+from theseed.core.said import said_form
 from theseed.core.text import visible_form
 
-from .events import EVENT_ID, LINE_BREAKS, MAX_FLAGS, ConsolidationReport, MemoryEvent, MemoryRuleError, event_number
+from .events import (EVENT_ID, LINE_BREAKS, MAX_FLAGS, SPOKEN, WORLD_AUDIENCE, ConsolidationReport, MemoryEvent, MemoryRuleError,
+                     event_number)
 from .policy import TierRule
-from .ranking import compact, decay
+from .ranking import decay
 
 NOT_USED = "not used"
 FACT_IMPORTANCE = 6
@@ -83,12 +86,13 @@ MAX_HAND_BYTES = 64 * 1024
 @dataclass
 class Plan:
     """What a consolidation would write: the ledger after it (chronological), what left it, the new core (None for a
-    tier that keeps none) and the report."""
+    tier that keeps none), the report, and `merged`: the id of each duplicate that went -> the id that stands for it."""
 
     events: list[MemoryEvent]
     removed: list[MemoryEvent]
     core: str | None
     report: ConsolidationReport
+    merged: dict[str, str] = field(default_factory=dict)
 
 
 def _sources(line: str) -> list[str] | None:
@@ -102,6 +106,18 @@ def _sources(line: str) -> list[str] | None:
 def _lines(core: str) -> list[str]:
     """The lines of a core: split at line feeds only (a carriage return before one goes with it)."""
     return [line[:-1] if line.endswith("\r") else line for line in core.split("\n")]
+
+
+def renumbered(core: str) -> str:
+    """A core as one player's request carries it: the ids its lines end with numbered from one, in the order of their
+    numbers. The ids of an NPC come from one counter for everybody: as they are they would tell how much others said
+    between two of them."""
+    names = {source: f"e-{n:06d}" for n, source in enumerate(sorted(cited(core), key=event_number), 1)}
+
+    def line_of(line: str) -> str:
+        found = SOURCE_RE.search(line)
+        return line if not found else line[:found.start()] + re.sub(EVENT_ID, lambda m: names[m[0]], line[found.start():])
+    return "\n".join(line_of(line) for line in core.split("\n")) if names else core
 
 
 def cited(core: str) -> set[str]:
@@ -177,7 +193,7 @@ def hand_lines(core: str) -> list[str]:
 RULE_SECTIONS = (SECTION_FACTS, SECTION_SAID, SECTION_AUTHORED, SECTION_INFERRED)
 
 
-def shown_core(core: str, events: dict, ids: set) -> str:
+def shown_core(core: str, events: dict, ids: set, *, hand: bool = True) -> str:
     """`core` as a store hands it out: never believed as read (a save is often downloaded), and laid out as the rules lay
     out a core (`build_core`): the title, the hand-written lines, then each section the rules write, a blank line before
     each heading, a section left empty left out. Under the engine-confirmed heading only the line the rules write for
@@ -188,7 +204,9 @@ def shown_core(core: str, events: dict, ids: set) -> str:
     never a heading), where a rebuild keeps it too (`hand_lines`), with any line ending in ids that stood outside the
     sections of the rules; and no line but a heading that names a section the rules write, nor one outside the
     engine-confirmed section that says what the engine says of what it confirmed (`_claims`). A heading written twice
-    is one section. A core the rules wrote comes back as it is."""
+    is one section. A core the rules wrote comes back as it is. With `hand=False` no hand-written line is shown at all:
+    a line resting on no event has no audience, so a core shown to one player of a shared world (RFC-0003) never
+    carries one (a save is often downloaded, and its core.md may hold anything)."""
     kept: dict[str, list[str]] = {heading: [] for heading in (SECTION_HAND,) + RULE_SECTIONS}
     section = None
     for line in _lines(core):
@@ -200,9 +218,9 @@ def shown_core(core: str, events: dict, ids: set) -> str:
             continue
         sources = _sources(line.strip())
         if sources is None:                           # a person's line: shown as one, under the heading that says so,
-            hand = None if section == SECTION_FACTS else _hand(line)    # never as what the engine confirmed
-            if hand is not None:
-                kept[SECTION_HAND].append(hand)
+            written = None if section == SECTION_FACTS or not hand else _hand(line)   # never as what the engine
+            if written is not None:                                                   # confirmed
+                kept[SECTION_HAND].append(written)
             continue
         where = section if section in RULE_SECTIONS else SECTION_HAND
         if not set(sources) <= ids or _claims(line, where):
@@ -217,6 +235,75 @@ def shown_core(core: str, events: dict, ids: set) -> str:
         if lines:
             out += ["", heading, *lines]
     return "" if len(out) == 1 else "\n".join(out) + "\n"
+
+
+def core_items(core: str) -> list[tuple[str, str]]:
+    """The lines of a core a store hands out (`shown_core`), each with the section it stands under."""
+    section, out = SECTION_HAND, []
+    for line in _lines(core):
+        heading = _heading(line)
+        if heading is not None:
+            section = heading
+        elif _plain(line):
+            out.append((section, line))
+    return out
+
+
+def laid_out(items: list[tuple[str, str]]) -> str:
+    """One core made of (section, line) pairs, laid out as the rules lay one out: the hand-written lines first, then
+    each section's lines by the first event they rest on (the ids of one NPC's groups come from one counter, so that is
+    their order in time); "" for none."""
+    out = [CORE_TITLE]
+    for heading in (SECTION_HAND,) + RULE_SECTIONS:
+        lines = [line for section, line in items if section == heading]
+        if heading != SECTION_HAND:
+            lines.sort(key=lambda line: event_number((_sources(line.strip()) or ["e-000000"])[0]))
+        if lines:
+            out += ["", heading, *lines]
+    return "" if len(out) == 1 else "\n".join(out) + "\n"
+
+
+def merged_core(cores: list[str]) -> str:
+    """The cores of several groups of one NPC (each as `shown_core` gives it) as one; a single one as it is."""
+    cores = [core for core in cores if core]
+    return cores[0] if len(cores) == 1 else laid_out([item for core in cores for item in core_items(core)])
+
+
+def core_for_request(own: str, public: str, stand_ins: dict[str, tuple[str, ...]], recalled: set[str],
+                     limit: int) -> str:
+    """What one player's request carries of an NPC's core impressions in a shared world (RFC-0003 §2.3), at most `limit`
+    characters: whole lines of the player's own group (`own`) and of the world's (`public`), half of the room for each,
+    what one does not use left to the other. `stand_ins` maps a world event to the player's events that say everything it
+    says (`groups.stand_ins`) and `recalled` holds the ids recalled into the same request. The player's group is chosen
+    first: a world line resting on an event one of the player's stands for is left out only when that one, or a line
+    resting on it, is really sent, so one thing is said at most once and never lost from both."""
+    mine, world = core_items(own), core_items(public)
+
+    def fits(items, room: int) -> bool:
+        return len(laid_out(items).strip()) <= room
+
+    def said(items) -> set[str]:
+        return recalled | {source for _, line in items for source in (_sources(line.strip()) or ())}
+
+    def doubled(item, sent: set[str]) -> bool:
+        return any(sent.intersection(stand_ins.get(source, ())) for source in (_sources(item[1].strip()) or ()))
+
+    chosen: list[tuple[str, str]] = []
+    for item in mine:                             # the player's half
+        if fits(chosen + [item], limit // 2):
+            chosen.append(item)
+    sent = said(chosen)
+    beside: list[tuple[str, str]] = []
+    for item in world:                            # the world's half, and what the player's left
+        if not doubled(item, sent) and fits(chosen + beside + [item], limit):
+            beside.append(item)
+    if len(chosen) < len(mine):                   # what the world's left goes back to the player's
+        for item in mine:
+            if item not in chosen and fits(chosen + beside + [item], limit):
+                chosen.append(item)
+        sent = said(chosen)
+        beside = [item for item in beside if not doubled(item, sent)]
+    return laid_out(chosen + beside).strip()
 
 
 def _assembled(lines: list[str]) -> str:
@@ -327,14 +414,21 @@ def superseded_ids(events: list[MemoryEvent]) -> set[str]:
     return out
 
 
-def settle(events: list[MemoryEvent], merged: dict[str, str] | None = None) -> tuple[list[MemoryEvent], set[str]]:
+def outside(events: list[MemoryEvent], core: str = "") -> set[str]:
+    """The ids the inferences of `events` and the lines of `core` rest on that `events` does not hold."""
+    return ({s for e in events if e.origin == "inferred" for s in e.evidence} | cited(core)) - {e.id for e in events}
+
+
+def settle(events: list[MemoryEvent], merged: dict[str, str] | None = None,
+           also: frozenset[str] = frozenset()) -> tuple[list[MemoryEvent], set[str]]:
     """The events of `events` that stand on what `events` holds, and the ids of those that do not. Every inferred
     event's evidence is first read through `merged` (the id of a duplicate that went -> the id of the event that stands
     for it), each id once and never its own; then an inference citing an id that is not among `events` (an echo, a
     superseded or trimmed event, one forgotten or discarded, one the ledger never held), or nothing at all, goes, and
-    so does every inference resting on it, through any chain (`dependents`). What stands cites only what stands."""
+    so does every inference resting on it, through any chain (`dependents`). What stands cites only what stands. `also`
+    holds ids kept elsewhere that count as held (a player's group: the world's events, RFC-0003 §2.3)."""
     merged = merged or {}
-    present = {e.id for e in events}
+    present = {e.id for e in events} | also
     remapped, unsupported = [], set()
     for event in events:
         if event.origin == "inferred":
@@ -360,6 +454,12 @@ def _first_that_fit(lines: list[str], limit: int) -> list[str]:
     return out
 
 
+def _of_the_world(event: MemoryEvent) -> bool:
+    """Whether an event is one the world's group keeps before any other (RFC-0003 §2.3): a world flag the engine
+    confirmed. The scenes of any player's plain turns are in that group too, and never push it out."""
+    return event.audience == WORLD_AUDIENCE and event.origin == "witnessed" and bool(event.flags)
+
+
 def build_core(events: list[MemoryEvent], old_core: str, cap: int) -> str:
     """The rules' core impressions (see the module docstring); "" when there is nothing to keep. What is counted against
     `cap` is the text as written: the title, the headings and the blank lines between sections included. The
@@ -372,7 +472,7 @@ def build_core(events: list[MemoryEvent], old_core: str, cap: int) -> str:
     opened: set[str] = set()
     chosen: list[MemoryEvent] = []
     for event in sorted((e for e in events if _qualifies(e)),
-                        key=lambda e: (e.importance, e.world_minute, event_number(e.id)), reverse=True):
+                        key=lambda e: (_of_the_world(e), e.importance, e.world_minute, event_number(e.id)), reverse=True):
         section, line = _item(event)
         if _claims(line, section):
             continue
@@ -401,16 +501,22 @@ def build_core(events: list[MemoryEvent], old_core: str, cap: int) -> str:
 
 
 def plan_consolidation(npc_id: str, events: list[MemoryEvent], old_core: str, rule: TierRule, *, now_minute: int,
-                       half_life: int) -> Plan:
-    """The rules version (see the module docstring) over `events` (the whole ledger, chronological)."""
+                       half_life: int, also: frozenset[str] = frozenset(), moved: dict[str, str] | None = None) -> Plan:
+    """The rules version (see the module docstring) over `events` (the whole ledger, chronological). For a player's
+    group, `also` holds the ids of the world's events its inferences may rest on, and `moved` what a consolidation of
+    the world's group made of its duplicates (`Plan.merged`): an inference that cited one cites the one that stays."""
+    also = also - {e.id for e in events}
     echoes = [e for e in events if e.recalled]
     live = [e for e in events if not e.recalled]
     replaced = superseded_ids(live)
     superseded = [e for e in live if e.id in replaced]
     live = [e for e in live if e.id not in replaced]
     groups: dict[tuple, list[MemoryEvent]] = {}
-    for event in live:
-        groups.setdefault((event.origin, event.kind, compact(event.text)), []).append(event)
+    for event in live:                            # one audience's memory never stands for another's (RFC-0003)
+        # nor what one of them said for what another did, whatever they are called
+        who = event.actors[:1] if event.kind in SPOKEN else ()
+        facts = (frozenset(event.flags), frozenset(event.actors)) if event.origin == "witnessed" else who
+        groups.setdefault((event.audience, event.origin, event.kind, facts, said_form(event.text) or event.text), []).append(event)
     kept, duplicates, merged = [], [], {}
     for group in groups.values():
         newest = max(group, key=lambda e: (e.world_minute, event_number(e.id)))
@@ -420,14 +526,14 @@ def plan_consolidation(npc_id: str, events: list[MemoryEvent], old_core: str, ru
             if event is not newest:
                 duplicates.append(event)
                 merged[event.id] = newest.id
-    kept, unsupported = settle(kept, merged)      # what cited a duplicate cites the one that stays; what rested on
+    kept, unsupported = settle(kept, {**(moved or {}), **merged}, also)      # what cited a duplicate cites the one that stays; what rested on
     trimmed: list[MemoryEvent] = []                # an echo or a superseded event goes
     if len(kept) > rule.max_events:
-        ranked = sorted(kept, key=lambda e: (e.importance * decay(now_minute, e.world_minute, half_life), e.world_minute,
-                                             event_number(e.id)), reverse=True)
+        ranked = sorted(kept, key=lambda e: (_of_the_world(e), e.importance * decay(now_minute, e.world_minute, half_life),
+                                             e.world_minute, event_number(e.id)), reverse=True)
         keep = {e.id for e in ranked[:rule.max_events]}
         trimmed = [e for e in kept if e.id not in keep]
-        kept, more = settle([e for e in kept if e.id in keep])     # and what rested on a trimmed one
+        kept, more = settle([e for e in kept if e.id in keep], also=also)     # and what rested on a trimmed one
         unsupported |= more
     kept.sort(key=lambda e: event_number(e.id))
     core = build_core(kept, old_core, rule.max_core_chars) if rule.core else None
@@ -439,30 +545,37 @@ def plan_consolidation(npc_id: str, events: list[MemoryEvent], old_core: str, ru
                                  unsupported=len(unsupported), core_changed=core_changed)
     removed = sorted(echoes + superseded + duplicates + trimmed + [e for e in events if e.id in unsupported],
                      key=lambda e: event_number(e.id))
-    return Plan(kept, removed, core, report)
+    return Plan(kept, removed, core, report, merged)
 
 
 def plan_rewind(npc_id: str, events: list[MemoryEvent], old_core: str, rule: TierRule | None, turn: int, *,
-                half_life: int) -> tuple[list[MemoryEvent], list[MemoryEvent], str | None] | None:
+                half_life: int, now_minute: int | None = None,
+                also: frozenset[str] = frozenset()) -> tuple[list[MemoryEvent], list[MemoryEvent], str | None] | None:
     """What bringing one NPC's memory back to the world save of `turn` makes of it (the world save is the commit
-    point): None when its ledger holds nothing of a later turn and its core cites no id the ledger lacks; else (the
-    events kept, the events that go, the new core impressions or None when they stay as they are). The events of a
-    later turn go, and every inference resting on one (`dependents`); the ledger keeps the others as they are. For a
+    point): None when its ledger holds nothing of a later turn and neither an inference of it nor its core rests on an id
+    it lacks; else (the events kept, the events that go, the new core impressions or None when they stay as they are). The
+    events of a later turn go, and every inference resting on one, or on an id that is not there (a player's, on a world's
+    event of a later turn: `dependents`); the ledger keeps the others as they are. For a
     tier that keeps core impressions (`rule`, of the NPC the policy keeps there) the core is rebuilt from what is kept
-    by the rules version (`plan_consolidation`, at the newest minute kept: the hand-written lines stay); any other core
+    by the rules version (`plan_consolidation`: the hand-written lines stay) at `now_minute`, the clock of the save it is
+    brought back to (RFC-0002 §2.8: a wait after the last event counts as time gone by, as it does in a consolidation),
+    or at the newest minute kept when the caller names no clock (a shared world's return); any other core
     only loses the lines resting on what went or on an id the ledger does not hold (what a change that stopped part
-    way, in an earlier version, left behind). A function of the kept ledger and the old core alone, so a store that
-    only reads gets the same as one that writes."""
+    way, in an earlier version, left behind). `also` is the ids of the world's events a player's group may rest on, of
+    those the world's group holds once it is brought back too. A function of the kept ledger, the old core, `also` and the save's clock alone, so a store
+    that only reads gets the same as one that writes."""
     later = {e.id for e in events if e.turn > turn}
-    stray = cited(old_core) - {e.id for e in events}
-    if not later and not stray:
+    stray = cited(old_core) - {e.id for e in events} - also
+    lost = outside(events) - also
+    if not later and not stray and not lost:
         return None
-    gone = dependents(events, later)
+    gone = dependents(events, later | lost)
     kept = [e for e in events if e.id not in gone]
     removed = [e for e in events if e.id in gone]
     if rule is not None and rule.core:
-        newest = max((e.world_minute for e in kept), default=0)
-        core = plan_consolidation(npc_id, kept, old_core, rule, now_minute=newest, half_life=half_life).core or ""
+        now = max((e.world_minute for e in kept), default=0) if now_minute is None else now_minute
+        core = plan_consolidation(npc_id, kept, old_core, rule, now_minute=now, half_life=half_life,
+                                  also=also).core or ""
     else:
         core = without_events(old_core, gone | stray)
     return kept, removed, (core if core != old_core else None)

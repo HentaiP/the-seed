@@ -1,0 +1,10 @@
+# Options of one start of the server, after those of the image (its ENTRYPOINT): --after-restore TIME (a manual rollback:
+# the server README, 刪除與重置的紀錄) and --accept-pack-change (the world pack changed since the world was saved). The run
+# scripts add this file last (-f compose.yaml [-f compose.erasure.yaml] -f compose.options.yaml) only when they are given
+# one, wait until the server is healthy, for what the option asks is done by then, and start it again without this file:
+# no container is left with an option that a later restart would carry out once more.
+#
+#   SEED_SERVER_OPTIONS  the options, as one line of words
+services:
+  seed-server:
+    command: "${SEED_SERVER_OPTIONS:?set SEED_SERVER_OPTIONS to the options of this one start}"

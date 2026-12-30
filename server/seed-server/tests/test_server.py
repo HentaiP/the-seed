@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import http.client
 import io
+import itertools
 import json
 import os
 import shutil
@@ -180,12 +181,34 @@ class TokenTests(Running):
         theseed.fs says it refused."""
         for where, says, never in (("", "the data directory itself is not private", "remove the secrets directory"),
                                    ("secrets", "remove the secrets directory", "the data directory itself"),
-                                   ("secrets/token", "remove the secrets directory", "the data directory itself")):
+                                   ("secrets/token", "remove that token file", "remove the secrets directory")):
             with self.subTest(where=where or "the data directory"):
                 with self.assertRaises(tokens.TokenError) as caught:
                     tokens.load_or_create(self.Refusing(where))
                 self.assertIn(says, str(caught.exception))
                 self.assertNotIn(never, str(caught.exception))
+
+    @unittest.skipIf(WINDOWS or getattr(os, "geteuid", lambda: 0)() == 0, "a file its owner may not read is a mode's doing")
+    def test_a_token_that_cannot_be_opened_costs_nothing_but_itself(self):
+        """The system's own refusal says no path: the advice is of what could not be opened, never the whole directory for a
+        token alone."""
+        from theseed.fs import SaveRoot
+        data = self.base / "data"
+        with SaveRoot.open(data, create=True) as root:
+            root.publish(tokens.TOKEN_FILE, self.GOOD.encode("ascii"))
+            for path, says, never in (("secrets/token", "remove that token file", "remove the secrets directory"),
+                                      ("secrets", "remove the secrets directory", "remove that token file")):
+                with self.subTest(path):
+                    was = (data / path).stat().st_mode & 0o777
+                    (data / path).chmod(0)
+                    try:
+                        with self.assertRaises(tokens.TokenError) as caught:
+                            tokens.load_or_create(root)
+                    finally:
+                        (data / path).chmod(was)
+                    self.assertIn(says, str(caught.exception))
+                    self.assertNotIn(never, str(caught.exception))
+            self.assertEqual(tokens.load_or_create(root), (self.GOOD, False))
 
     @unittest.skipIf(WINDOWS, "a data directory's mode bits (the same rule is held on Windows by test_fs_windows)")
     def test_a_data_directory_others_may_change_stops_the_start_until_it_is_private(self):
@@ -310,9 +333,11 @@ class TokenTests(Running):
     @unittest.skipIf(WINDOWS, "POSIX modes (the Windows access-list test is below)")
     def test_a_token_that_is_not_private_is_never_offered_back_and_the_way_out_makes_a_new_one(self):
         """A token others could read or replace is no secret any more: the start stops saying it must never be used
-        again, without offering to make it private and keep it, and what it says to do (remove the secrets directory)
-        makes a new token on the next start, also when it is the directory that others could get into: there, removing
-        the token alone would leave the start stopping on the directory."""
+        again, without offering to make it private and keep it, and what it says to do makes a new token on the next
+        start: the token file alone when it is the token that is not private (the rest of the secrets directory, which
+        holds play_key and, with the play API, the Discord secrets and the support persona, stays), the secrets
+        directory when it is the directory that others could get into (removing the token alone would leave the start
+        stopping on the directory), there also saying to put the others back and to rotate the Discord secrets."""
         for name, mode in (("secrets/token", 0o644), ("secrets", 0o755)):
             with self.subTest(open=name, mode=oct(mode)):
                 data = self.base / name.replace("/", "-")
@@ -325,21 +350,32 @@ class TokenTests(Running):
                     return made
                 self.assertTrue(again())
                 old = (data / "secrets" / "token").read_text(encoding="ascii")
+                (data / "secrets" / "play_key").write_bytes(b"k" * 43)     # (a file of the play API's beside it)
                 (data / name).chmod(mode)
                 with self.assertRaises(tokens.TokenError) as caught:
                     again()
                 message = str(caught.exception)
                 self.assertIn("must never be used again", message)
-                self.assertIn("remove the secrets directory", message)
                 self.assertNotIn("yours alone", message)
                 self.assertNotIn(old, message)
                 if name == "secrets":
+                    self.assertIn("remove the secrets directory", message)
+                    self.assertIn("play_key", message)
+                    self.assertIn("rotate the Discord client secret and bot token", message)
                     (data / "secrets" / "token").unlink()
                     with self.assertRaises(tokens.TokenError):              # the token alone: still stopped
                         again()
-                shutil.rmtree(data / "secrets")
-                self.assertTrue(again())
-                self.assertNotEqual((data / "secrets" / "token").read_text(encoding="ascii"), old)
+                    shutil.rmtree(data / "secrets")
+                    self.assertTrue(again())
+                    self.assertNotEqual((data / "secrets" / "token").read_text(encoding="ascii"), old)
+                else:
+                    self.assertIn("remove that token file", message)
+                    self.assertNotIn("rotate the Discord", message)
+                    (data / "secrets" / "token").unlink()                   # the token file alone: enough
+                    self.assertTrue(again())
+                    self.assertEqual((data / "secrets" / "play_key").read_bytes(), b"k" * 43)
+                    self.assertNotEqual((data / "secrets" / "token").read_text(encoding="ascii"), old)
+                    self.assertFalse(again())                               # (the next start reads the new one back)
 
     @unittest.skipUnless(WINDOWS, "a Windows access list")
     def test_a_token_whose_access_list_lets_others_in_is_refused(self):
@@ -356,7 +392,7 @@ class TokenTests(Running):
                         start(Settings(root=EXAMPLE, data=self.base / "data", checkout=REPO, port=0).check(), log=io.StringIO())
                     self.assertIn("private", str(caught.exception))
                     self.assertIn("must never be used again", str(caught.exception))
-                    self.assertIn("remove the secrets directory", str(caught.exception))
+                    self.assertIn("remove that token file", str(caught.exception))
                 finally:
                     subprocess.run(["icacls", str(token_file), "/remove:g", grant.split(":")[0]], capture_output=True,
                                    check=True)
@@ -435,6 +471,20 @@ class BodyTests(Running):
                           + b"\r\nContent-Type: application/json\r\nContent-Length: 10000000\r\n\r\n")
         self.assertTrue(answer.startswith(b"HTTP/1.1 413 "), answer[:80])       # answered without the body ever coming
         self.assertEqual(self.rpc(b"[" + b"1," * 2100 + b"1]")[0], 413)
+
+    def test_json_may_be_refused_even_by_a_client_accepting_anything_else(self):
+        for accept in ("application/json; q=0", "*/*;q=0", "*/*, application/json;q=0"):
+            self.assertEqual(self.request("POST", "/mcp", b"{}", {"Accept": accept})[0], 406, accept)
+        self.assertNotEqual(self.request("POST", "/mcp", b"{}", {"Accept": "*/*;q=0, application/json;q=1"})[0], 406)
+
+    def test_split_accept_matches_one_line(self):
+        for first, last in (("*/*;q=0", "application/json"), ("*/*", "application/json;q=0")):
+            with self.subTest(first=first):
+                single = self.request("POST", "/mcp", b"{}", {"Accept": first + ", " + last})[0]
+                head = (f"POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {self.app.token}\r\n"
+                        f"Accept: {first}\r\nAccept: {last}\r\nContent-Type: application/json\r\n"
+                        "Content-Length: 2\r\nConnection: close\r\n\r\n{}")
+                self.assertEqual(int(self.raw(head.encode()).split()[1]), single)
 
     def test_the_body_must_be_json_with_a_length(self):
         self.assertEqual(self.request("POST", "/mcp", b"{}", {"Content-Type": "text/plain"})[0], 415)
@@ -643,12 +693,68 @@ class ContinueTests(RawRequests):
         self.assertEqual(answer.count(b"HTTP/1.1 "), 1)
 
 
+class RefusedByTheParserTests(RawRequests):
+    """What the base class refuses by itself is answered as everything else is: the headers every answer has, and nothing of
+    what was sent."""
+
+    def test_it_has_the_headers_of_every_answer_and_quotes_nothing(self):
+        whole = {b"cache-control": b"no-store", b"x-content-type-options": b"nosniff", b"connection": b"close",
+                 b"content-type": b"text/plain; charset=utf-8"}
+        for data, status, said in (
+                (b"<IMG/SRC=X> /health HTTP/1.1\r\nHost: x\r\n\r\n", 501, b"501 not implemented\n"),
+                (b"QUERY /mcp HTTP/1.1\r\nHost: x\r\nContent-Length: 40\r\n\r\nGET /health HTTP/1.1\r\nHost: smuggled\r\n\r\n", 501,
+                 b"501 not implemented\n"),
+                (b"GET /health HTTP/1.1\r\n" + b"".join(b"X-<b>%d: y\r\n" % n if n == 0 else b"X-%d: y\r\n" % n for n in range(1, 150)) + b"\r\n", 431,
+                 b"431 request header fields too large\n"),
+                (b"GET /health HTTP/1.1\r\nX-B: " + b"<b>" * 22000 + b"\r\n\r\n", 431, None),
+                (b"GET /" + b"<b>" * 23000 + b" HTTP/1.1\r\nHost: x\r\n\r\n", 414, None)):
+            with self.subTest(data[:30]):
+                head, _, body = self.exchange(data).partition(b"\r\n\r\n")
+                line, *lines = head.split(b"\r\n")
+                headers = dict((name.lower(), value.strip()) for name, _, value in (one.partition(b":") for one in lines))
+                self.assertTrue(line.startswith(b"HTTP/1.1 %d " % status), line)
+                self.assertEqual({name: headers.get(name) for name in whole}, whole)
+                self.assertEqual(int(headers[b"content-length"]), len(body))
+                self.assertEqual(body.count(b"\n"), 1)
+                if said is not None:
+                    self.assertEqual(body, said)
+                for sent in (b"<", b"IMG", b"QUERY", b"smuggled"):
+                    self.assertNotIn(sent, head + body)
+
+    def test_a_version_it_does_not_speak_is_answered_with_a_status_line_too(self):
+        """It refuses the version before it has noted it, or the method: what it says is an answer all the same."""
+        for line, status in ((b"GET /health HTTP/2.0", 505), (b"GET /health HTTP/9.9", 505), (b"GET /health HTTP/x", 400), (b"GET /health <b>", 400),
+                             (b"HEAD /health HTTP/2.0", 505), (b"HEAD /health HTTP/x", 400), (b"GET", 400), (b"PUT /health", 400),
+                             (b"GET /health a b HTTP/1.1", 400)):
+            with self.subTest(line):
+                head, _, body = self.exchange(line + b"\r\nHost: x\r\n\r\n").partition(b"\r\n\r\n")
+                self.assertTrue(head.startswith(b"HTTP/1.1 %d " % status), head[:80])
+                for header in (b"Cache-Control: no-store", b"X-Content-Type-Options: nosniff", b"Connection: close"):
+                    self.assertIn(b"\r\n" + header, head)
+                self.assertEqual(body.startswith(b"%d " % status), not line.startswith(b"HEAD"), body)
+                self.assertNotIn(b"<b>", body)
+
+    def test_a_head_request_it_refuses_has_no_body(self):
+        head, _, body = self.exchange(b"HEAD /health HTTP/1.1\r\n" + b"".join(b"X-%d: y\r\n" % n for n in range(150)) + b"\r\n").partition(b"\r\n\r\n")
+        self.assertTrue(head.startswith(b"HTTP/1.1 431 "), head[:80])
+        self.assertEqual(body, b"")
+
+
 class HeaderLineTests(Running):
     """The header block is judged as physical lines while they are read, before the email-style parser takes them: a
     carriage return inside a line, a line that is no header (the first one too, which the parser would read as an
     envelope), a folded line and a block that ends at the end of the file without its empty line are refused (400, the
     connection closed) through the real Handler.parse_request; a well-formed block still parses and its body stays in
     the stream for the route."""
+
+    def test_a_new_request_does_not_inherit_a_successful_status(self):
+        import http.server
+        handler = Handler.__new__(Handler)
+        handler.rfile = mock.Mock()
+        handler.status_sent = 200
+        with mock.patch.object(http.server.BaseHTTPRequestHandler, "handle_one_request"):
+            handler.handle_one_request()
+        self.assertGreaterEqual(getattr(handler, "status_sent", 500), 400)
 
     class Connection:
         def settimeout(self, seconds):
@@ -1449,9 +1555,10 @@ class CheckServerTests(unittest.TestCase):
         outside.mkdir()
         (outside / "token").write_bytes(b"e" * 40)                # token-shaped: it would be sent, were it read
         cases = {}                                                  # label -> the token file given
+        places = (base / f"data-{n}" for n in itertools.count())    # each its own, one that could not be made too
 
         def case(label: str, make) -> None:
-            data = base / f"data-{len(cases)}"
+            data = next(places)
             (data / "secrets").mkdir(parents=True)
             try:
                 make(data / "secrets")
@@ -1553,6 +1660,14 @@ class SettingsTests(unittest.TestCase):
     def setUp(self):
         self.base = Path(tempfile.mkdtemp(prefix="seed-server-settings-"))
         self.addCleanup(shutil.rmtree, self.base, True)
+
+    def test_a_configuration_key_may_be_set_only_once(self):
+        config = self.base / "server.json"
+        for raw in ('{"allowed_origins": [], "allowed_origins": []}', '{"play":{"enabled":true,"enabled":false}}'):
+            with self.subTest(raw):
+                config.write_text(raw, "utf-8")
+                with self.assertRaises(ValueError):
+                    read_config(config)
 
     def test_a_configuration_file_sets_known_keys_only(self):
         config = self.base / "server.json"

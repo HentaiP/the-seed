@@ -33,6 +33,7 @@ import os
 import re
 import secrets
 import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -40,13 +41,15 @@ import urllib.request
 import uuid
 
 from theseed.core.errors import DuplicateKeyError, UnusableResponse
+from theseed.core.numeric import finite_number
 from theseed.core.text import _short, decoded_nodes, json_nesting_exceeds
 
 from .contracts import Capability
-from .replies import MAX_RESPONSE_DEPTH, REPEATED_KEY, _pairs_hook, check_decoded_json, decode_strict, parse_model_json
+from .replies import MAX_RESPONSE_DEPTH, REPEATED_KEY, _UnsafeReply, _pairs_hook, check_decoded_json, decode_strict, parse_model_json
+from .usage import watched
 
 #: The SDK's version: every package of it has this one (a test holds it to their pyproject.toml files).
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 #: What a request says it is unless `user_agent` says otherwise. Never the HTTP library's default: some services refuse it.
 USER_AGENT = f"the-seed/{VERSION}"
 MAX_USER_AGENT = 256
@@ -71,11 +74,11 @@ def parse_extra_body(text: str) -> dict:
         raise ValueError("not valid JSON (nesting is too deep)") from None
     if not isinstance(extra, dict):
         raise ValueError("must be a JSON object")
+    check_extra_body(extra)
     try:
         check_decoded_json(extra)
     except UnusableResponse as e:
         raise ValueError(f"{e} (at most {MAX_RESPONSE_DEPTH} levels, valid Unicode text)") from None
-    check_extra_body(extra)
     return extra
 
 
@@ -520,10 +523,10 @@ def decode_json_response(data: bytes, *, check: bool = True):
         value = decode_strict(data)
     except DuplicateKeyError:
         failed = DuplicateKeyError(REPEATED_KEY)
-    except UnusableResponse:
-        failed = UnusableResponse("nesting is too deep")
+    except UnusableResponse as error:
+        failed = type(error)(str(error))
     except RecursionError:
-        failed = UnusableResponse("nesting is too deep")
+        failed = _UnsafeReply("nesting is too deep")
     except ValueError:
         failed = ValueError("the response is not JSON")
     if failed is not None:      # raised here, outside the handler: the decoder's error (which holds the body) is gone
@@ -579,6 +582,8 @@ class Endpoint:
     def __init__(self, base_url: str, *, api_key: str | None = None, timeout: float = 600, user_agent: str | None = None,
                  headers=None, session_id: str | None = None):
         parsed, _ = check_endpoint_url(base_url)
+        if not finite_number(timeout) or not 0 < timeout <= threading.TIMEOUT_MAX:
+            raise ValueError("timeout must be a positive number of seconds within the platform limit")
         if api_key is not None and api_key != "" and (not isinstance(api_key, str) or not _KEY_RE.match(api_key)):
             raise ValueError(BAD_KEY) from None
         self._base = f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}"
@@ -696,6 +701,8 @@ class OpenAICompatible(EndpointAdapter):
     capability names), the URL built from its parsed parts, userinfo and fragments refused, the response read up to a
     limit, and an error saying its category and HTTP status, never its message."""
 
+    tells_usage = True                          # every request it sends is told to a recorder (`theseed.llm.usage`)
+
     def __init__(self, base_url: str, model: str, api_key: str | None = None, temperature: float = 0.8,
                  max_tokens: int = DEFAULT_MAX_TOKENS, extra: dict | None = None, timeout: int = 600, *,
                  user_agent: str | None = None, headers=None, session_id: str | None = None):
@@ -735,15 +742,35 @@ class OpenAICompatible(EndpointAdapter):
         # The envelope is not checked as a whole (its nesting depth still is, by the decoder): only the content is used,
         # and `parse_model_json` checks it while keeping the object it could decode, so that an unusable reply is still
         # judged.
-        data = self.endpoint.post_json("chat/completions", body, check=False)
-        choices = data.get("choices") if isinstance(data, dict) else None
-        message = choices[0].get("message") if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
-        content = message.get("content") if isinstance(message, dict) else None
-        if not isinstance(content, str):
-            raise ValueError("malformed completion envelope")
-        text = THINK_RE.sub("", content, count=1).strip() if content.lstrip().startswith("<think>") else content.strip()
-        text = text.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
-        return parse_model_json(text)
+        with watched("text", name, self.model) as call:
+            data = call.answer = self.endpoint.post_json("chat/completions", body, check=False)
+            choices = data.get("choices") if isinstance(data, dict) else None
+            choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+            call.cut = choice.get("finish_reason") == "length"
+            message = choice.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            try:
+                if not isinstance(content, str):
+                    raise ValueError("malformed completion envelope")
+                text = THINK_RE.sub("", content, count=1).strip() if content.lstrip().startswith("<think>") else content.strip()
+                text = text.removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+                return parse_model_json(text)
+            except ValueError as failure:
+                # what the reply itself cannot say: whether it was cut at the limit of its length, or never came. A code
+                # (`reply_fault`), nothing of the reply
+                if choice.get("finish_reason") == "length":
+                    failure.fault = "cut"
+                elif content is None or isinstance(content, str) and not content.strip():
+                    failure.fault = "empty"
+                raise
+
+
+def reply_fault(failure: BaseException, default: str = "json") -> str:
+    """What was wrong with a reply no usable object came of, as a code for the host's records: "cut" (the model stopped
+    at the limit of its length: `max_tokens` is too small for what it thinks and writes), "empty" (it answered with
+    nothing), else `default`."""
+    fault = getattr(failure, "fault", None)
+    return fault if fault in ("cut", "empty") else default
 
 
 DECODE_ERRORS = (KeyError, IndexError, TypeError, ValueError, AttributeError)

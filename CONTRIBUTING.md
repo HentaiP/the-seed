@@ -37,6 +37,17 @@
    node --check engine/web3d/glb-rig-loader.js
    node --check engine/web3d/pbr-weathering.js
    node --check engine/web3d/optical-vfx.js
+   node --test clients/web/tests/*.test.js
+   python clients/web/dev/test_fake_play_server.py
+   node --test clients/bridge3d/tests/*.test.js
+   python clients/bridge3d/dev/test_serve.py
+   node --test clients/shell/tests/*.test.js
+   python clients/shell/tools/test_deploy_files.py
+   node --test server/gm-console/tests/format.test.js
+   python server/gm-console/tests/test_console_access.py
+   python server/gm-console/tests/test_console_actions.py
+   python server/gm-console/tests/test_console_pages.py
+   python server/gm-console/tests/test_console_usage.py
 
    sdk/python/dev-install.sh
    python sdk/python/tests/test_import_direction.py

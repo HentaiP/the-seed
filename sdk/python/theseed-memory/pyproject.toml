@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "theseed-memory"
-version = "0.1.0"
+version = "0.2.0"
 description = "The Seed SDK: NPC memory (event ledger, recall, consolidation, tiers) kept in the save"
 requires-python = ">=3.11"
 license = "MIT"
 dependencies = [
-    "theseed-core==0.1.0",
-    "theseed-fs==0.1.0",
+    "theseed-core==0.2.0",
+    "theseed-fs==0.2.0",
 ]
 
 [tool.setuptools.packages.find]

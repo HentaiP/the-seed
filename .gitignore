@@ -1,0 +1,5 @@
+# what tools and runs leave in a checkout
+__pycache__/
+*.egg-info/
+.venv/
+venv/

@@ -175,10 +175,15 @@ def json_nesting_exceeds(text: str, limit: int = MAX_JSON_DEPTH) -> bool:
     nothing), so `"[["` is not nesting. Iterative over the text, so the check cannot overflow; invalid JSON is scanned
     like any text and the parser still judges it. The explicit depth guard of every JSON reader here, the same on
     every Python version."""
+    return _nesting_exceeds(text, limit)
+
+
+def _nesting_exceeds(text: str, limit: int, start: int | None = None) -> bool:
+    """With a start, count only the first container there, not any trailing prose."""
     depth = 0
     in_string = False
     escaped = False
-    for ch in text:
+    for ch in text if start is None else text[start:]:
         if in_string:
             if escaped:
                 escaped = False
@@ -195,6 +200,8 @@ def json_nesting_exceeds(text: str, limit: int = MAX_JSON_DEPTH) -> bool:
         elif ch == "]" or ch == "}":
             if depth:
                 depth -= 1
+                if not depth and start is not None:
+                    break
     return False
 
 
@@ -225,6 +232,23 @@ def visible_form(text: str) -> str:
     if text.isascii() and text.isprintable():
         return text
     return strip_format_characters(text).translate(_INVISIBLE_TABLE)
+
+
+#: what no line of somebody else's text in a request may begin with, as `line_head` reads it: a section of the engine's
+#: (`theseed.core.sections`), and the edge of a persona's or a memory's block
+SECTION_HEADS = ("【", "=====")
+_SECTION_FORMS = str.maketrans("〖⟦═⹀🟰", "【【===")
+
+
+def line_head(line: str) -> str:
+    """`line` as its beginning is compared with that of a section: as a reader sees it (`visible_form`), each letter the plain one
+    it is a form of (NFKD: `＝` is `=`, the vertical `︻` is `【`), without the marks that are drawn on or around another
+    character (Mn, Me: one before a `【`, or on it, hides it from nobody but a program), and without what space it begins with. To
+    be compared, never to be shown: marks that belong to a letter are gone too."""
+    if line.isascii() and line.isprintable():
+        return line.lstrip()
+    plain = visible_form(unicodedata.normalize("NFKD", visible_form(line)))
+    return "".join(ch for ch in plain if unicodedata.category(ch) not in ("Mn", "Me")).lstrip().translate(_SECTION_FORMS)
 
 
 def has_visible_text(text: str) -> bool:
@@ -273,3 +297,111 @@ def report_text(value) -> str:
     quote must be a piece of the reply as the model wrote it)."""
     flat = replace_surrogates(" ".join(str(value).split()))
     return " ".join(visible_form(flat).split())
+
+
+# --------------------------------------------------------------------------- names, as they are compared
+
+
+def fold_name(text: str) -> str:
+    """`text` as names are compared: its compatibility form (NFKC: full-width and other variants are
+    their plain letters), without what a reader does not see as a letter of its own (`visible_form`: format characters
+    such as zero-width spaces, joiners and bidi marks, variation selectors, the combining grapheme joiner, the Hangul
+    fillers and the other ignorable code points; and every combining mark left once NFKC composed what it could, so
+    a stray accent does not hide a name), folded for case, its runs of whitespace made one space and its ends
+    stripped. A mark that is part of a letter in its script (one NFKC does not compose) is set aside too: the
+    comparison then matches a little more than it must, never less."""
+    # Case folding can itself leave a mark (İ, ǰ). Keep ignoring marks in the source too:
+    # U+0345 would otherwise turn into a letter.
+    return "".join(ch for ch in legacy_name_key(text) if unicodedata.category(ch) not in ("Mn", "Me"))
+
+
+def legacy_name_key(text: str) -> str:
+    """The key for NPCs, pack text and existing player files, where Ivan and İvan can coexist."""
+    folded = visible_form(unicodedata.normalize("NFKC", text))
+    bare = "".join(ch for ch in folded if unicodedata.category(ch) not in ("Mn", "Me"))
+    return " ".join(bare.casefold().split())
+
+
+def _latin_or_digit(ch: str) -> bool:
+    """Whether a character is a Latin letter or a digit: two of them side by side are one word."""
+    return ch.isdigit() or unicodedata.name(ch, "").startswith("LATIN ")
+
+
+def names_of(npc) -> list[str]:
+    """What an NPC is called where an author's words may give them away (a name of one character counts wherever it stands: rather too
+    little told than too much; whether a player calls somebody is `called_in`), folded, each once: the id, the name and the aliases; but
+    no alias that is one Latin letter or digit alone (`A walk` says nobody's name). Looked for with `name_in`."""
+    names = map(legacy_name_key, (npc.id, npc.name, *(a for a in npc.aliases if len(legacy_name_key(a)) != 1 or not _latin_or_digit(legacy_name_key(a)))))
+    return [name for name in dict.fromkeys(names) if name]
+
+
+def _distinct_key(key: str) -> str:
+    """Keep a folded letter and its mark together at word boundaries (Ali is not a prefix of Alİ)."""
+    return unicodedata.normalize("NFC", key.replace("i\u0307", "İ"))
+
+
+class _NameSet(set):
+    """Legacy keys to look for, keeping distinct spellings when a looser match would name two people."""
+
+    def __init__(self, keys, *, among=()):
+        super().__init__(keys)
+        self.exact = set()
+        first = {}
+        for key in self.union(among) if self else ():
+            folded = fold_name(key)
+            other = first.setdefault(folded, key)
+            if key != other:
+                self.exact.update((key, other))
+            if key != folded and len(_distinct_key(key)) == 1:
+                self.exact.add(key)             # İ is not the English pronoun I
+
+    def in_text(self, text: str, *, calling=False):
+        """A test for each legacy key in one text. A player calling a single letter needs a word of its own."""
+        loose = fold_name(text)
+        strict = _distinct_key(legacy_name_key(text)) if self.exact else ""
+
+        def mentions(key):
+            if key in self.exact:
+                return name_in(_distinct_key(key), strict)
+            name = fold_name(key)
+            return (called_in if calling and len(name) == 1 else name_in)(name, loose)
+        return mentions
+
+
+def tells_of(names, text: str) -> bool:
+    """Whether a text says one of these folded names (`name_in`)."""
+    keys = names if isinstance(names, _NameSet) else _NameSet(names)
+    return any(map(keys.in_text(text), keys))
+
+
+def called_in(name: str, text: str) -> bool:
+    """Whether what a player writes calls somebody by a name (neither folded yet; whether an author's words tell of them is `tells_of`):
+    as `name_in`, and for a name of one character, which is in
+    many a word, only where it stands like a name: with no other letter before it but a word that leads to one, and after it
+    nothing or a word that follows one (`霜的`; not 「霜降」)."""
+    name, text = legacy_name_key(name), legacy_name_key(text)
+    if len(name) != 1:
+        return name_in(name, text)
+    return re.search(rf"(?:^|[^\w]|[的是在和與跟找給叫由被向對問]){re.escape(name)}(?=$|[^\w]|[的是在和與跟住說會要去呢])", text) is not None
+
+
+def name_in(folded_name: str, folded_text: str) -> bool:
+    """Whether a folded name is said in a folded text (RFC-0003 §2.3: the audit of world flag ids). An
+    end of the name that is a Latin letter or a digit is held to a word boundary: no Latin letter or digit
+    right beside it (`Ann` is not in `Annual`, nor `20` in `2026`, nor `小明2` in `小明23`). An end that is neither (Han,
+    kana) may stand beside anything: `VIP小明2` says `小明2`."""
+    if not folded_name:
+        return False
+    bound_before, bound_after = _latin_or_digit(folded_name[0]), _latin_or_digit(folded_name[-1])
+    if not (bound_before or bound_after):
+        return folded_name in folded_text
+    start = folded_text.find(folded_name)
+    while start != -1:
+        end = start + len(folded_name)
+        before = folded_text[start - 1] if start else ""
+        after = folded_text[end] if end < len(folded_text) else ""
+        if not (bound_before and before and _latin_or_digit(before)) \
+                and not (bound_after and after and _latin_or_digit(after)):
+            return True
+        start = folded_text.find(folded_name, start + 1)
+    return False

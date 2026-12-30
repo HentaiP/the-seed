@@ -34,7 +34,9 @@ sys.dont_write_bytecode = True
 SERVER = Path(__file__).resolve().parents[1]
 COMPOSE = SERVER / "compose.yaml"
 ENV_FILE = SERVER / "compose.env"
-BUNDLE = ("run_linux.sh", "run_mac.sh", "run_windows.ps1", "compose.yaml", "compose.env", "Dockerfile")
+BUNDLE = ("run_linux.sh", "run_mac.sh", "run_windows.ps1", "compose.yaml", "compose.erasure.yaml",
+          "compose.options.yaml", "compose.env", "Dockerfile")
+ERASURE_COMPOSE = SERVER / "compose.erasure.yaml"
 WINDOWS = os.name == "nt"
 TOKEN = b"stand-in-token-6f1e2d-0123456789abcdefghijk"      # a token as the server makes one: 43 characters
 STANDIN = r'''
@@ -46,9 +48,11 @@ plan = json.loads((state / "plan.json").read_text(encoding="utf-8"))
 argv = sys.argv[1:]
 # compose's own options come before its command; like compose, without --env-file the .env beside the (first) compose
 # file is read, and a variable of the environment wins over one of the file
-options, rest = {}, argv[1:] if argv[:1] == ["compose"] else []
+options, files, rest = {}, [], argv[1:] if argv[:1] == ["compose"] else []
 while len(rest) > 1 and rest[0] in ("-f", "--file", "--env-file", "-p", "--project-name", "--project-directory"):
     options.setdefault(rest[0], rest[1])
+    if rest[0] in ("-f", "--file"):
+        files.append(rest[1])
     rest = rest[2:]
 effective, env_file = dict(os.environ), None
 if argv[:1] == ["compose"]:
@@ -62,7 +66,7 @@ if argv[:1] == ["compose"]:
     else:
         env_file = None
 seen = {k: effective.get(k) for k in ("SEED_PACKS", "SEED_CONFIG", "SEED_DATA", "SEED_IMAGE", "SEED_PORT", "SEED_UID",
-                                      "SEED_GID", "COMPOSE_PROJECT_NAME")}
+                                      "SEED_GID", "SEED_ERASURE", "SEED_ERASURE_CHECKED", "SEED_SERVER_OPTIONS", "COMPOSE_PROJECT_NAME")}
 with open(state / "calls.jsonl", "a", encoding="utf-8") as log:
     log.write(json.dumps({"argv": argv, "env": seen, "env_file": env_file, "command": rest[:1]}) + "\n")
 
@@ -89,6 +93,8 @@ def act(kind, *paths):
         Path(paths[0]).write_bytes(TOKEN)
     elif kind == "mkdir":
         os.mkdir(paths[0])
+    elif kind == "shut":
+        os.chmod(paths[0], 0)
     elif kind == "fifo":
         os.mkfifo(paths[0])
     elif kind == "link":
@@ -99,6 +105,8 @@ def act(kind, *paths):
 
 
 if argv[:2] == ["image", "inspect"]:
+    if plan.get("open_erasure"):
+        os.chmod(effective["SEED_ERASURE"], 0o777)
     if plan.get("image") == "present":
         answer(0, out=["[{}]"])
     answer(1, out=["[]"], err=["Error response from daemon: No such image: " + argv[-1]])
@@ -107,6 +115,10 @@ if argv[:1] == ["build"]:
                                       "#1 [internal] load build definition from Dockerfile", "#1 DONE 0.0s", ""])
 if argv[:1] == ["compose"] and "-f" in options and rest:
     unset = [k for k in ("SEED_PACKS", "SEED_CONFIG", "SEED_DATA") if not effective.get(k)]
+    if any(os.path.basename(f) == "compose.erasure.yaml" for f in files) and not effective.get("SEED_ERASURE"):
+        unset.append("SEED_ERASURE")            # the optional mount's file names it as required
+    if any(os.path.basename(f) == "compose.options.yaml" for f in files) and not effective.get("SEED_SERVER_OPTIONS"):
+        unset.append("SEED_SERVER_OPTIONS")
     if unset:
         answer(1, err=["error while interpolating services.seed-server.volumes.[]: required variable "
                        + unset[0] + " is missing a value"])
@@ -119,12 +131,24 @@ if argv[:1] == ["compose"] and "-f" in options and rest:
                 act(*step)
         answer(plan.get("up", 0), err=["", " Network the-seed_default  Created", "",
                                        " Container the-seed-seed-server-1  Started"])
-    if rest[0] == "ps":
-        answer(0, out=["0123456789ab"])
+    if rest[0] == "run":
+        answer(plan.get("run", 0), err=["seed-server: after a rollback: ..." if plan.get("run", 0) == 0 else
+                                        "seed-server: cannot start: after the rollback, ..."])
+    if rest[0] == "ps":                         # (a container that has ended is listed with -a alone)
+        there = plan.get("container", "running")
+        answer(0, out=["0123456789ab"] if there == "running" or there == "ended" and "-a" in rest else [])
+    if rest[0] == "logs":
+        answer(0, out=["seed-server-1  | seed-server: cannot start: ..."])
     if rest[0] == "down":
         answer(plan.get("down", 0), err=[" Container the-seed-seed-server-1  Removed", "",
                                          " Network the-seed_default  Removed"])
+if argv[:1] == ["logs"]:
+    if argv[1:] == ["0123456789ab"]:
+        answer(0, out=["seed-server: cannot start: ..."])
+    answer(1, err=["Error response from daemon: No such container: " + " ".join(argv[1:])])
 if argv[:2] == ["inspect", "--format"]:
+    if argv[-1] != "0123456789ab":
+        answer(1, err=["error: no such object: " + argv[-1]])
     answer(0, out=[plan.get("health", "healthy")])
 answer(99, err=["stand-in docker: unexpected call " + " ".join(argv)])
 '''.replace("TOKEN)", repr(TOKEN) + ")")
@@ -146,8 +170,9 @@ if command == "ls" and any(a.startswith("-") and "e" in a for a in args):
     args = [a.replace("e", "") if a.startswith("-") else a for a in args]
     done = subprocess.run([real, *args], capture_output=True)
     sys.stdout.buffer.write(done.stdout)
-    for path in paths:
-        for entry in acls.get(os.path.realpath(path), []):
+    for path in paths:                    # (of a link, its own list: ls -d follows none)
+        itself = os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path)) if os.path.islink(path) else os.path.realpath(path)
+        for entry in acls.get(itself, []):
             print(entry)
     sys.exit(done.returncode)
 os.execv(real, [real, *args])
@@ -157,6 +182,16 @@ os.execv(real, [real, *args])
 def calls_of(state: Path) -> list[dict]:
     log = state / "calls.jsonl"
     return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+
+
+def window_encoding() -> str:
+    """What a script writes in: on Windows the code page of the window it runs in (the one this process has, and hands on),
+    which need not be the one of the system."""
+    if not WINDOWS:
+        return "utf-8"
+    import ctypes
+    page = ctypes.windll.kernel32.GetConsoleOutputCP()
+    return "utf-8" if page == 65001 else f"cp{page}" if page else "oem"
 
 
 class ScriptCase(unittest.TestCase):
@@ -209,8 +244,7 @@ class ScriptCase(unittest.TestCase):
             log.unlink()
         done = subprocess.run(command or self.command(args), capture_output=True, timeout=timeout,
                               env=self.environment(extra), cwd=str(cwd or self.root))
-        decode = (lambda b: b.decode("utf-8", "replace")) if not WINDOWS else (lambda b: b.decode("mbcs", "replace"))
-        out, err = decode(done.stdout), decode(done.stderr)
+        out, err = done.stdout.decode(window_encoding(), "replace"), done.stderr.decode(window_encoding(), "replace")
         self.assertNotIn("RemoteException", out + err)              # never an error record shown by its type name
         return done.returncode, out, err, calls_of(self.state)
 
@@ -281,30 +315,74 @@ class ScriptCase(unittest.TestCase):
 
     # ------------------------------------------------------------------ what every script does
 
-    def compose(self, *command: str) -> list[str]:
-        """A docker compose call as every script makes it: the bundle's compose file and its own env file, never a .env."""
-        return ["compose", "-f", str(self.server / "compose.yaml"), "--env-file", str(self.server / "compose.env"),
-                *command]
+    def compose(self, *command: str, erasure: bool = False) -> list[str]:
+        """A docker compose call as every script makes it: the bundle's compose file (and after it the erasure log's
+        mount, compose.erasure.yaml, when that directory is given) and its own env file, never a .env."""
+        files = ["-f", str(self.server / "compose.yaml")]
+        if erasure:
+            files += ["-f", str(self.server / "compose.erasure.yaml")]
+        return ["compose", *files, "--env-file", str(self.server / "compose.env"), *command]
 
-    def bundle(self) -> Path:
+    def bundle(self, name: str = "bundle") -> Path:
         """A copy of the server bundle (the scripts, compose.yaml, compose.env, the Dockerfile) that the scripts then run
         from, for a test that plants a file beside them."""
-        copy = self.root / "bundle" / "server"
+        copy = self.root / name / "server"
         copy.mkdir(parents=True)
         for name in BUNDLE:
             shutil.copy2(SERVER / name, copy / name)
         self.server = copy
         return copy
 
-    def check_started(self, code, out, err, calls, *, built=True):
+    #: names a shell reads as something else than a name unless they are quoted; NTFS takes them all
+    AWKWARD = ("$old", "$(exit 7)", "a`b", "it's", "''", "\u2019x\u2018 \u201b", "a; b & c", "[x]", "-Force", "(y) {z} @q #r, ~ !", "%TEMP%")
+
+    def paste(self, command: str, extra: dict | None = None) -> subprocess.CompletedProcess:
+        """Run `command` as somebody who pastes it into the shell of another window does: nothing the script was told, or set, is
+        in its environment."""
+        raise NotImplementedError
+
+    def tree(self, top: Path) -> list[str]:
+        return sorted(p.relative_to(top).as_posix() for p in top.rglob("*"))
+
+    def test_the_command_that_shows_the_log_shows_it_in_a_window_of_its_own(self):
+        """The directories were given as arguments, so nothing there says what they are, and compose refuses its file without
+        them: the container is asked by its id, one that has ended too (a server that refuses to start does)."""
+        for what, args, plan in (("it is unhealthy", [], {"health": "unhealthy"}), ("it is gone", [], {"health": "gone"}),
+                                 ("it has ended", [], {"container": "ended"}), ("there is no token yet", [], {"token": None}),
+                                 ("an option was given", self.once_args(accept=True), {"health": "unhealthy"}),
+                                 ("an option was given, and it has ended", self.once_args(accept=True), {"container": "ended"})):
+            with self.subTest(what):
+                self.clear_secrets()
+                code, _, err, _ = self.run_script([*args, *self.start_args()], image="present", **plan)
+                self.assertEqual(code, 0 if "token" in plan else 1, err)
+                [command] = re.findall(r"see(?: its log)?: (docker [^;\r\n]*)", err)
+                done = self.paste(command)
+                self.assertEqual((done.returncode, done.stdout.split()[-3:]), (0, [b"cannot", b"start:", b"..."]), (command, done.stderr))
+
+    def test_where_no_container_is_found_the_command_says_what_it_needs(self):
+        self.bundle("it's $HOME (1) & `co`")
+        code, _, err, _ = self.run_script(self.start_args(), image="present", container="none")
+        self.assertEqual(code, 1, err)
+        command, needs = re.search(r"see its log: (docker compose .* logs) \((.*)\)", err).groups()
+        self.assertIn("set SEED_PACKS, SEED_CONFIG and SEED_DATA first, to any absolute path", needs)
+        self.assertEqual(self.paste(command).returncode, 1)
+        (self.state / "calls.jsonl").unlink()
+        self.assertEqual(self.paste(command, {f"SEED_{name}": "/any" for name in ("PACKS", "CONFIG", "DATA")}).returncode, 0)
+        self.assertEqual([call["argv"] for call in calls_of(self.state)], [self.compose("logs")])
+
+    def check_started(self, code, out, err, calls, *, built=True, erasure=False):
         self.assertEqual(code, 0, out + err)
         kinds = [" ".join(c["argv"][:1] if c["argv"][0] != "compose" else c["command"]) for c in calls]
         self.assertEqual(kinds, ["image", *(["build"] if built else []), "up", "ps", "inspect"])
-        self.assertEqual(calls[0]["argv"], ["image", "inspect", "the-seed/seed-server:0.1.0"])
+        self.assertEqual(calls[0]["argv"], ["image", "inspect", "the-seed/seed-server:0.2.0"])
         up = calls[-3]
-        self.assertEqual(up["argv"], self.compose("up", "-d"))
+        self.assertEqual(up["argv"], self.compose("up", "-d", erasure=erasure))
+        self.assertEqual(calls[-2]["argv"], self.compose("ps", "-q", "seed-server", erasure=erasure))
         self.assertEqual(up["env_file"], str(self.server / "compose.env"))
-        self.assertEqual((up["env"]["SEED_IMAGE"], up["env"]["SEED_PORT"]), ("the-seed/seed-server:0.1.0", "8765"))
+        self.assertEqual(up["env"]["SEED_ERASURE_CHECKED"], "/erasure" if erasure else None)     # said once it is so, by the script
+        if getattr(self, "shell", "").startswith(("powershell", "pwsh")):   # and to that start alone: its environment is that of the window it was called in
+            self.assertIsNone(calls[-2]["env"]["SEED_ERASURE_CHECKED"])
+        self.assertEqual((up["env"]["SEED_IMAGE"], up["env"]["SEED_PORT"]), ("the-seed/seed-server:0.2.0", "8765"))
         self.assertIn("seed-server: healthy, MCP at http://127.0.0.1:8765/mcp", out)
         self.assertIn(f"token fingerprint: {hashlib.sha256(TOKEN).hexdigest()[:8]}", out)
         return up
@@ -388,8 +466,7 @@ class ScriptCase(unittest.TestCase):
                 self.assertIn(f"seed-server: {health}", out)
                 self.assertNotIn("token fingerprint", out + err)
                 self.assertNotIn("Authorization", out + err)
-                self.assertIn("did not become healthy; see its log: docker compose -f ", err)
-                self.assertIn(" --env-file ", err)
+                self.assertIn("did not become healthy; see its log: docker logs 0123456789ab", err)
 
     #: label -> what the token file holds: anything around the token, or anything that is no token
     UNUSABLE = {"a line feed after it": TOKEN.decode() + "\n", "a carriage return and a line feed after it":
@@ -437,6 +514,11 @@ class ScriptCase(unittest.TestCase):
                     self.assertEqual(code, 1, out + err)
                     self.assertIn(said, err)
                     self.assertIn("nothing of it is read or shown", err)
+                    if label.startswith("the secrets directory replaced by a"):
+                        self.assertNotIn("Remove-Item", err)     # no command goes through it: what is behind is somebody's
+                        if WINDOWS:
+                            self.assertIn(f"[System.IO.Directory]::Delete('{self.dirs['data'] / 'secrets'}')", err)
+                        self.assertNotRegex(err, r"rm -rf \S*/token")
                     self.assertNotIn("token fingerprint", out + err)
                     self.assertNotIn(hidden, out + err)
                     self.assertNotIn("Authorization", out + err)
@@ -561,6 +643,56 @@ class ScriptCase(unittest.TestCase):
                 self.assertEqual([(c["argv"], c["env"]["SEED_PORT"]) for c in calls],
                                  [(self.compose("down", "--remove-orphans"), "8765")])
 
+    def once_args(self, after: str | None = None, accept: bool = False) -> list[str]:
+        """The arguments that hand the server its options for one start."""
+        raise NotImplementedError
+
+    def test_an_option_of_one_start_is_given_once_and_the_container_left_without_it(self):
+        """--after-restore and --accept-pack-change go to the server through compose.options.yaml; once it is healthy it is
+        started again as ever, for a restart of a container that kept one would carry it out once more."""
+        since = "2026-12-20T03:00:00Z"
+        for args, said in ((self.once_args(after=since), f"--after-restore {since}"),
+                           (self.once_args(accept=True), "--accept-pack-change"),
+                           (self.once_args(after="2026-12-20T03:00:00.5+08:00", accept=True),
+                            "--after-restore 2026-12-20T03:00:00.5+08:00 --accept-pack-change")):
+            with self.subTest(said):
+                (self.state / "calls.jsonl").unlink(missing_ok=True)
+                code, out, err, calls = self.run_script([*args, *self.start_args()], image="present")
+                self.assertEqual(code, 0, out + err)
+                self.assertEqual([c["command"] for c in calls if c["argv"][0] == "compose"], [["up"], ["ps"]] * 2)
+                ups = [c for c in calls if c["command"] == ["up"]]
+                files = ["-f", str(self.server / "compose.yaml"), "-f", str(self.server / "compose.options.yaml")]
+                self.assertEqual(ups[0]["argv"], ["compose", *files, "--env-file", str(self.server / "compose.env"), "up", "-d"])
+                self.assertEqual(ups[0]["env"]["SEED_SERVER_OPTIONS"], said)
+                self.assertEqual(ups[1]["argv"], self.compose("up", "-d"))
+                self.assertIn(f"healthy, what {said} asks is done", out)
+                self.assertLess(out.index(f"should this be interrupted now, the container left still has {said}: never restart"),
+                                out.index("seed-server: healthy, MCP at"))
+                self.assertIn("seed-server: healthy, MCP at", out)
+
+    def test_a_start_with_an_option_that_fails_is_not_followed_by_one_without(self):
+        code, out, err, calls = self.run_script([*self.once_args(accept=True), *self.start_args()], image="present",
+                                                health="unhealthy")
+        self.assertEqual(code, 1)
+        self.assertEqual(sum(c["command"] == ["up"] for c in calls), 1)
+        self.assertIn("give the same command again", err)
+        self.assertNotIn("token", out)
+        self.assertNotIn("interrupted", out)                        # (that is said before the second start alone)
+
+    def test_a_time_that_could_be_more_than_one_word_or_none_starts_nothing(self):
+        for given in ("", "yesterday", "2026-12-20 03:00", "$(id)", "2026-12-20T03:00:00Z --accept-pack-change"):
+            with self.subTest(given):
+                code, out, err, calls = self.run_script([*self.once_args(after=given), *self.start_args()])
+                self.assertNotEqual(code, 0, out)
+                self.assertIn("nothing was started", err)
+                self.assertEqual(calls, [])
+
+    def test_down_takes_no_option_of_a_start(self):
+        code, out, err, calls = self.run_script([*self.once_args(accept=True), *self.down_args()])
+        self.assertNotEqual(code, 0)
+        self.assertIn("for starting", err)
+        self.assertEqual(calls, [])
+
     def test_down_needs_none_of_the_directories(self):
         for path in self.dirs.values():
             shutil.rmtree(path)
@@ -572,6 +704,129 @@ class ScriptCase(unittest.TestCase):
         code, out, err, calls = self.run_script(self.down_args(), down=1)
         self.assertEqual(code, 1)
         self.assertIn("docker compose down failed (exit code 1)", err)
+
+    # ------------------------------------------------------------------ the erasure log's directory (optional)
+
+    def erasure_option(self, path: str) -> tuple[list[str], dict]:
+        """The arguments and the environment that give the erasure log's directory, `path` as given."""
+        raise NotImplementedError
+
+    def make_private(self, path: Path) -> None:
+        """Make the directory `path` yours alone, as data/ is at the start of each test."""
+        raise NotImplementedError
+
+    def mounted(self, path: Path) -> str:
+        """What a script hands compose as the mount source for the directory `path`."""
+        raise NotImplementedError
+
+    def erasure_dir(self, path: Path | None = None) -> Path:
+        """A directory for the erasure log, yours alone (beside packs/, config/ and data/ unless `path` says)."""
+        path = path or self.root / "erasure"
+        path.mkdir(parents=True, exist_ok=True)
+        self.make_private(path)
+        return path
+
+    def start_with_erasure(self, erasure: str, *, protect: bool = False, data: Path | None = None,
+                           packs: Path | None = None, config: Path | None = None, extra: dict | None = None, **plan):
+        args, env = self.erasure_option(erasure)
+        mount = self.mount_args(str(packs or self.dirs["packs"]), str(config or self.dirs["config"]),
+                                str(data or self.dirs["data"]))
+        return self.run_script([*(self.protect_args(mount) if protect else mount), *args], extra={**env, **(extra or {})},
+                               **plan)
+
+    def test_without_an_erasure_log_directory_compose_yaml_alone_is_used(self):
+        """Unset or empty, the erasure log's directory is not looked at, and compose gets compose.yaml alone: the start
+        is what it is without the optional mount."""
+        for extra in ({}, {"SEED_ERASURE": ""}):
+            with self.subTest(extra=extra):
+                code, out, err, calls = self.run_script(self.start_args(), extra=extra, image="present")
+                up = self.check_started(code, out, err, calls, built=False)
+                self.assertFalse(up["env"]["SEED_ERASURE"])
+                self.assertNotIn("erasure", out + err)
+
+    def test_an_erasure_log_directory_is_mounted_through_compose_erasure_yaml(self):
+        erasure = self.erasure_dir()
+        code, out, err, calls = self.start_with_erasure(str(erasure), image="present")
+        up = self.check_started(code, out, err, calls, built=False, erasure=True)
+        self.assertEqual(up["env"]["SEED_ERASURE"], self.mounted(erasure))
+        for key in ("packs", "config", "data"):
+            self.assertEqual(up["env"][f"SEED_{key.upper()}"], self.mounted(self.dirs[key]))
+
+    def test_a_missing_relative_or_dotdot_erasure_log_directory_starts_nothing(self):
+        self.erasure_dir()
+        dotdot = os.path.join(str(self.dirs["packs"]), "..", "erasure")     # the erasure directory, the long way round
+        missing = str(self.root / "no-erasure")
+        cases = [("erasure", "these mount sources are refused", "erasure: erasure is not an absolute path"),
+                 (dotdot, "these mount sources are refused", f"erasure: {dotdot} has a .. component"),
+                 (missing, "these mount sources are missing", f"erasure: {missing} is not an existing directory")]
+        for given, heading, shown in cases:
+            with self.subTest(given=given):
+                code, out, err, calls = self.start_with_erasure(given)     # the working directory holds erasure/
+                self.assertEqual(code, 2, out + err)
+                self.assertIn(heading, err)
+                self.assertIn(shown, err)
+                self.assertEqual(calls, [])
+
+    def test_an_erasure_log_directory_that_overlaps_the_data_directory_starts_nothing(self):
+        """The erasure log must lie outside the data directory and its backups: an erasure log's directory inside the
+        data directory, one that holds it, the data directory itself, or one inside it reached through a link or a
+        junction, is refused before anything is changed (--protect-data included)."""
+        data = self.dirs["data"]
+        inside = data / "erasure"
+        inside.mkdir()
+        outer = self.root / "outer"
+        held = outer / "data"
+        held.mkdir(parents=True)
+        cases = [(inside, data), (outer, held), (data, data)]
+        alias = self.alias(data)
+        if alias is not None:
+            cases.append((alias / "erasure", data))                 # inside the data directory, by a link to it
+        for erasure, d in cases:
+            with self.subTest(erasure=str(erasure), data=str(d)):
+                self.open_up(d)
+                before = self.exposure(d)
+                code, out, err, calls = self.start_with_erasure(str(erasure), data=d, protect=True)
+                self.assertEqual(code, 2, out + err)
+                self.assertIn("the erasure-log directory", err)
+                self.assertIn("and the data directory", err)
+                self.assertIn("overlap: the erasure log must lie outside the data directory and its backups", err)
+                self.assertEqual(calls, [])
+                self.assertEqual(self.exposure(d), before)              # refused before anything was changed
+
+    def test_an_erasure_log_directory_that_overlaps_packs_or_config_starts_nothing(self):
+        packs, config = self.dirs["packs"], self.dirs["config"]
+        (packs / "erasure").mkdir()
+        holder = self.root / "holder"
+        (holder / "config").mkdir(parents=True)
+        for erasure, c, other in ((packs / "erasure", config, "packs"), (holder, holder / "config", "config"),
+                                  (config, config, "config")):
+            with self.subTest(erasure=str(erasure), other=other):
+                code, out, err, calls = self.start_with_erasure(str(erasure), config=c)
+                self.assertEqual(code, 2, out + err)
+                self.assertIn(f"the {other} directory", err)
+                self.assertIn("overlap: a writable mount may neither lie inside a read-only one nor hold one", err)
+                self.assertEqual(calls, [])
+
+    def test_an_erasure_log_directory_others_can_use_is_refused_or_made_yours_alone(self):
+        erasure = self.erasure_dir()
+        self.open_up(erasure)
+        before = self.exposure(erasure)
+        code, out, err, calls = self.start_with_erasure(str(erasure), image="present")
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("and the erasure log is kept there; nothing was started", err)
+        self.assertIn("or run again with", err)                         # the fix, and the option that runs it
+        self.assertEqual(calls, [])
+        self.assertEqual(self.exposure(erasure), before)                # nothing was changed
+        code, out, err, calls = self.start_with_erasure(str(erasure), protect=True, image="present")
+        self.check_started(code, out, err, calls, built=False, erasure=True)
+        self.assertNotEqual(self.exposure(erasure), before)
+        self.assertRegex(out, r"made \S*erasure yours alone")
+
+    def test_down_never_looks_at_the_erasure_log_directory(self):
+        args, env = self.erasure_option(str(self.root / "gone"))
+        code, out, err, calls = self.run_script([*self.down_args(), *args], extra=env)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual([c["argv"] for c in calls], [self.compose("down", "--remove-orphans")])
 
 
 # --------------------------------------------------------------------------- Linux and macOS
@@ -590,6 +845,29 @@ class ShellScript(ScriptCase):
 
     def down_args(self):
         return ["down"]
+
+    def once_args(self, after=None, accept=False):
+        return [*(["--after-restore", after] if after is not None else []), *(["--accept-pack-change"] if accept else [])]
+
+    def test_a_restore_alone_serves_nobody(self):
+        """In a container of its own that publishes nothing and is removed when it ends; none is left, none started after."""
+        since = "2026-12-20T03:00:00Z"
+        for code in (0, 2):
+            with self.subTest(code):
+                got, out, err, calls = self.run_script(["--restore-only", *self.once_args(after=since), *self.start_args()],
+                                                       image="present", run=code)
+                self.assertEqual([c["command"] for c in calls if c["argv"][0] == "compose"], [["run"]])
+                one = calls[-1]
+                self.assertEqual(one["argv"], ["compose", "-f", str(self.server / "compose.yaml"), "-f",
+                                               str(self.server / "compose.options.yaml"), "--env-file",
+                                               str(self.server / "compose.env"), "run", "--rm", "-T", "seed-server"])
+                self.assertEqual(one["env"]["SEED_SERVER_OPTIONS"], f"--after-restore {since} --restore-only")
+                self.assertNotIn("token", out)
+                self.assertEqual(got, 1 if code else 0)
+                self.assertIn("give the same command again" if code else "the restore is done, and nobody was served", err if code else out)
+        got, out, err, calls = self.run_script(["--restore-only", *self.start_args()])
+        self.assertEqual((got, calls), (2, []))
+        self.assertIn("nothing was started", err)
 
     def protect_args(self, args):
         return ["--protect-data", *args]
@@ -628,6 +906,131 @@ class ShellScript(ScriptCase):
 
     def protect_baseline(self):
         self.dirs["data"].chmod(0o700)
+
+    def erasure_option(self, path):
+        return [], {"SEED_ERASURE": path}
+
+    def make_private(self, path):
+        path.chmod(0o700)
+
+    def mounted(self, path):
+        return os.path.realpath(path)
+
+    def test_an_erasure_file_with_an_allow_acl_is_never_repaired(self):
+        kind = self.acls()
+        erasure = self.erasure_dir()
+        log = erasure / "erasure.log.generation"
+        log.touch(mode=0o600)
+        self.give_acl(kind, log)
+        code, out, err, calls = self.start_with_erasure(str(erasure), protect=True)
+        self.assertEqual((code, calls), (2, []), err)
+        self.assertTrue(self.has_acl(kind, log))
+
+    def test_erasure_root_is_checked_again_after_the_build(self):
+        erasure = self.erasure_dir()
+        code, out, err, calls = self.start_with_erasure(str(erasure), open_erasure=True)
+        self.assertEqual(code, 2, err)
+        self.assertEqual([c["argv"][0] for c in calls], ["image", "build"])
+        self.make_private(erasure)
+        self.assertEqual(self.start_with_erasure(str(erasure), image="present")[0], 0)
+
+    def test_private_setgid_erasure_archive(self):
+        erasure = self.erasure_dir()
+        erasure.chmod(0o2700)
+        archive = erasure / "archive"
+        archive.mkdir(mode=0o700)
+        archive.chmod(0o2700)
+        self.assertEqual(self.start_with_erasure(str(erasure), image="present")[0], 0)
+        archive.chmod(0o2710)
+        self.assertEqual(self.start_with_erasure(str(erasure), protect=True)[0], 2)
+
+    def test_private_erasure_archive(self):
+        erasure = self.erasure_dir()
+        archive = erasure / "archive"
+        archive.mkdir(mode=0o700)
+        log = archive / "old"
+        log.touch(mode=0o600)
+        self.assertEqual(self.start_with_erasure(str(erasure), image="present")[0], 0)
+        log.chmod(0o644)
+        self.assertEqual(self.start_with_erasure(str(erasure), protect=True)[0], 2)
+        log.chmod(0o600)
+        archive.chmod(0o750)
+        self.assertEqual(self.start_with_erasure(str(erasure), protect=True)[0], 2)
+
+    def test_erasure_files_must_be_private_and_have_one_name(self):
+        erasure = self.erasure_dir()
+        for name, mode in (("erasure.log", 0o640), (".generation", 0o602)):
+            log = erasure / name
+            log.touch()
+            log.chmod(mode)
+            with self.subTest(name=name):
+                code, out, err, calls = self.start_with_erasure(str(erasure), protect=True)
+                self.assertEqual((code, calls), (2, []), err)
+                self.assertEqual(stat.S_IMODE(log.stat().st_mode), mode)
+            log.chmod(0o600)
+        os.link(log, self.root / "another")
+        code, out, err, calls = self.start_with_erasure(str(erasure))
+        self.assertEqual((code, calls), (2, []), err)
+        (self.root / "another").unlink()
+        self.assertEqual(self.start_with_erasure(str(erasure), image="present")[0], 0)
+
+    def test_erasure_ancestors_must_not_allow_replacement(self):
+        parent = self.root / "shared"
+        parent.mkdir()
+        erasure = self.erasure_dir(parent / "here")
+        parent.chmod(0o777)
+        code, out, err, calls = self.start_with_erasure(str(erasure), protect=True)
+        self.assertEqual((code, calls), (2, []), err)
+        parent.chmod(0o1777)
+        self.assertEqual(self.start_with_erasure(str(erasure), image="present")[0], 0)
+
+    def test_a_link_to_an_erasure_log_directory_mounts_the_directory_it_leads_to(self):
+        erasure = self.erasure_dir()
+        alias = self.alias(erasure)
+        code, out, err, calls = self.start_with_erasure(str(alias), image="present")
+        up = self.check_started(code, out, err, calls, built=False, erasure=True)
+        self.assertEqual(up["env"]["SEED_ERASURE"], os.path.realpath(erasure))
+
+    def test_an_erasure_log_directory_others_can_enter_or_read_names_the_chmod_that_fixes_it(self):
+        erasure = self.erasure_dir()
+        fix = f"chmod 700 '{os.path.realpath(erasure)}'"
+        for mode in (0o755, 0o750, 0o705, 0o701):
+            with self.subTest(mode=oct(mode)):
+                erasure.chmod(mode)
+                code, out, err, calls = self.start_with_erasure(str(erasure))
+                self.assertEqual(code, 2, out + err)
+                self.assertIn("  " + fix + "\n", err)
+                self.assertEqual(calls, [])
+                self.assertEqual(stat.S_IMODE(erasure.stat().st_mode), mode)
+        code, out, err, calls = self.start_with_erasure(str(erasure), protect=True, image="present")
+        self.check_started(code, out, err, calls, built=False, erasure=True)
+        self.assertEqual(stat.S_IMODE(erasure.stat().st_mode), 0o700)
+        self.assertIn(f"made {os.path.realpath(erasure)} yours alone: {fix}", out)
+
+    def test_an_erasure_log_directory_owned_by_another_user_starts_nothing(self):
+        """The server writes the erasure log as the container's user: a directory that user does not own is refused
+        with the chown that fixes it, before anything is changed (--protect-data never changes an owner)."""
+        erasure = self.erasure_dir()
+        other = str(os.getuid() + 1 if os.getuid() < 2147483647 else 1)
+        self.dirs["data"].chmod(0o755)                                  # what --protect-data would change
+        code, out, err, calls = self.start_with_erasure(str(erasure), protect=True,
+                                                        extra={"SEED_UID": other, "SEED_GID": str(os.getgid() or 1)})
+        self.assertEqual(code, 2, out + err)
+        self.assertIn(f"is owned by user {os.getuid()}, not by the user the container runs as ({other})", err)
+        self.assertIn(f"  chown {other}:", err)
+        self.assertEqual(calls, [])
+        self.assertEqual(self.mode(), 0o755)                            # refused before anything was changed
+
+    def test_a_control_character_in_the_erasure_log_directory_starts_nothing(self):
+        self.erasure_dir()
+        for given in (str(self.root / "erasure") + "\n", str(self.root / "era\tsure")):
+            with self.subTest(given=given):
+                code, out, err, calls = self.start_with_erasure(given)
+                self.assertEqual(code, 2, out + err)
+                self.assertIn("erasure: the path holds a control character", err)
+                self.assertNotIn(given, err)
+                self.assertEqual(calls, [])
+
 
     def mode(self) -> int:
         return stat.S_IMODE(self.dirs["data"].stat().st_mode)
@@ -847,16 +1250,12 @@ class ShellScript(ScriptCase):
                      "root can enter a directory its mode keeps others from")
     def test_a_secrets_directory_that_cannot_be_entered_is_not_reported_as_changed(self):
         """The token is 0600 inside a 0700 secrets directory owned by the container's user; a caller who is not that
-        user cannot enter the directory (here its mode is 000): the token gets the line that it is there but cannot
+        user cannot enter the directory (here its mode is 000 once the server is up): the token gets the line that it is there but cannot
         be read, not the line that it changed while it was read."""
         secrets = self.dirs["data"] / "secrets"
         secrets.mkdir(mode=0o700)
-        token = secrets / "token"
-        token.write_bytes(TOKEN)
-        token.chmod(0o600)
-        secrets.chmod(0o000)
         try:
-            code, out, err, calls = self.run_script(self.start_args(), image="present", token=None)
+            code, out, err, calls = self.run_script(self.start_args(), image="present", then=[["shut", str(secrets)]])
         finally:
             secrets.chmod(0o700)
         self.assertEqual(code, 0, out + err)
@@ -984,11 +1383,125 @@ class ShellScript(ScriptCase):
                     code, out, err, calls = self.run_script(args)
                     self.assertEqual(code, 2, out + err)
                     self.assertIn(f"{os.path.realpath(path)} has an access control list", err)
-                    self.assertIn(f"\n  rm -rf '{os.path.realpath(secrets)}'\n", err)
+                    self.assertIn(f"\n  rm -rf '{os.path.realpath(path)}'\n", err)    # (the token alone, or the directory)
                     self.assertEqual(calls, [])
                     self.assertTrue(self.has_acl(kind, path))                       # never repaired
                     self.assertEqual(token.read_bytes(), TOKEN)
                     self.clear_acl(kind, path)
+
+    def test_nothing_in_the_secrets_directory_may_have_an_access_control_list(self):
+        """Not the token alone: a file that was moved in keeps the list it had, whatever the directory's is. Each one is named
+        with what to do about it, the token's word that the rest is not exposed is said only when that is so, and a link's own
+        list is asked, never what it leads to."""
+        kind = self.acls()
+        secrets = self.dirs["data"] / "secrets"
+        (secrets / "personas").mkdir(parents=True, mode=0o700)
+        secrets.chmod(0o700)
+        names = ("token", "play_key", "discord_client_secret", "discord_bot_token", "persona of ours.md", ".hidden", "..odd", "personas/persona.md")
+        for name in names:
+            (secrets / name).write_bytes(TOKEN)
+            (secrets / name).chmod(0o600)
+        real = os.path.realpath(secrets)
+        outside = self.root / "outside"
+        outside.write_bytes(TOKEN)
+        (secrets / "link").symlink_to(outside)
+        self.give_acl(kind, outside)
+        self.assertEqual(self.run_script(self.start_args(), image="present")[0], 0)       # (what a link leads to is no matter here)
+        rest = "the rest of the secrets directory"
+        for name in (*names[1:], "personas"):
+            for args in (self.start_args(), self.protect_args(self.start_args())):
+                with self.subTest(name=name, args=args[:1]):
+                    self.give_acl(kind, secrets / name)
+                    code, out, err, calls = self.run_script(args)
+                    self.assertEqual((code, calls), (2, []), out + err)
+                    self.assertIn(f"{real}/{name} has an access control list", err)
+                    self.assertIn(f"\n  rm -rf '{real}/{name}'\n", err)
+                    self.assertEqual(err.count("  rm -rf "), 1)
+                    self.assertIn("rotated at Discord first", err)
+                    self.assertNotIn(rest, err)
+                    self.assertTrue(self.has_acl(kind, secrets / name))
+                    self.clear_acl(kind, secrets / name)
+        for name in ("token", "play_key", "discord_bot_token"):
+            self.give_acl(kind, secrets / name)
+        code, out, err, calls = self.run_script(self.start_args())
+        self.assertEqual((code, calls), (2, []), out + err)
+        for name in ("token", "play_key", "discord_bot_token"):
+            self.assertIn(f"\n  rm -rf '{real}/{name}'\n", err)
+        self.assertNotIn(rest, err)
+        for name in ("token", "play_key", "discord_bot_token"):
+            self.clear_acl(kind, secrets / name)
+        (secrets / "a\nb").write_bytes(b"")
+        code, out, err, calls = self.run_script(self.start_args())
+        self.assertEqual((code, calls), (2, []), out + err)
+        self.assertIn("whose name holds a control character", err)
+
+    def paste(self, command, extra=None):
+        return subprocess.run(["sh", "-c", command], env=self.environment(extra), cwd=str(self.root), capture_output=True, timeout=60)
+
+    def test_the_command_that_deletes_something_deletes_that_alone(self):
+        """Whatever it is named: read by the shell it is pasted into, `$old` in the secrets directory is not the directory."""
+        kind = self.acls()
+        secrets = self.dirs["data"] / "secrets"
+        (secrets / "personas").mkdir(parents=True, mode=0o700)
+        secrets.chmod(0o700)
+        for name in ("token", "play_key", "personas/ours.md"):
+            (secrets / name).write_bytes(TOKEN)
+        kept = self.tree(secrets)
+        for name in (*self.AWKWARD, "back\\tslash\\c", '"', "*", "personas/$old"):
+            with self.subTest(name):
+                (secrets / name).write_bytes(TOKEN)
+                self.give_acl(kind, secrets / name)
+                code, out, err, calls = self.run_script(self.start_args())
+                self.assertEqual((code, calls), (2, []), out + err)
+                [command] = re.findall(r"^  (rm .*)$", err, re.M)
+                self.paste(command)
+                self.assertEqual(self.tree(secrets), kept)
+                if kind != "real":                                    # (a real one went with the file)
+                    self.clear_acl(kind, secrets / name)
+
+    def test_the_command_that_makes_a_directory_yours_alone_is_of_that_directory(self):
+        for name in (*self.AWKWARD, "back\\tslash\\c"):
+            with self.subTest(name):
+                data = self.root / "odd" / name
+                (data / "secrets" / "token").mkdir(parents=True)          # (no file: it is refused with a command as well)
+                (data / "secrets").chmod(0o700)
+                data.chmod(0o755)
+                for tool, stays in (("rm", ["secrets"]), ("chmod", ["secrets"])):
+                    code, out, err, calls = self.run_script(self.mount_args(str(self.dirs["packs"]), str(self.dirs["config"]), str(data)))
+                    self.assertEqual((code, calls), (2, []), out + err)
+                    [command] = re.findall(rf"^  ({tool} .*)$", err, re.M)
+                    self.paste(command)
+                    self.assertEqual(self.tree(data), stays)
+                self.assertEqual(stat.S_IMODE(data.stat().st_mode), 0o700)
+                data.chmod(0o755)
+                code, out, err, calls = self.run_script(self.protect_args(self.mount_args(
+                    str(self.dirs["packs"]), str(self.dirs["config"]), str(data))), image="present")
+                self.assertEqual(code, 0, out + err)
+                self.assertIn(f"made {os.path.realpath(data)} yours alone: {command}\n", out)        # (as it is, no letter of it changed)
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root can list a directory its mode keeps others from")
+    def test_what_cannot_be_listed_is_not_taken_for_empty(self):
+        """Who may read what it holds is not known: nothing is started, and the directory is named. (An empty one is fine.)"""
+        secrets = self.dirs["data"] / "secrets"
+        inner = secrets / "personas" / "old"
+        inner.mkdir(parents=True)
+        secrets.chmod(0o700)
+        (inner / "persona.md").write_bytes(TOKEN)
+        (secrets / "empty").mkdir()
+        self.assertEqual(self.run_script(self.start_args(), image="present")[0], 0)
+        for place in (inner, secrets):
+            for mode in (0o111, 0o100, 0o400, 0o000):
+                for args in (self.start_args(), self.protect_args(self.start_args())):
+                    with self.subTest(place=place.name, mode=oct(mode), args=args[:1]):
+                        place.chmod(mode)
+                        try:
+                            code, out, err, calls = self.run_script(args)
+                        finally:
+                            place.chmod(0o700)
+                        self.assertEqual((code, calls), (2, []), out + err)
+                        self.assertIn(f"what {os.path.realpath(place)} holds cannot be listed", err)
+                        self.assertIn("nothing was started", err)
+        self.assertEqual(self.run_script(self.start_args(), image="present")[0], 0)
 
     def test_a_control_character_in_a_mount_path_starts_nothing(self):
         """A mount source, or a component of what it resolves to (a link followed), that holds a control character
@@ -1177,7 +1690,11 @@ class ShellScript(ScriptCase):
                         code, out, err, calls = self.run_script(args, timeout=60, token="")    # the stand-in
                         self.assertEqual(code, 2, out + err)                                  # writes none
                         self.assertIn("nothing was started", err)
-                        self.assertIn(f"\n  rm -rf '{secrets}'\n", err)
+                        target = secrets if where == "secrets" else secrets + "/token"
+                        self.assertIn(f"\n  rm -rf '{target}'\n", err)
+                        self.assertIn("rotate the Discord client secret and bot token at Discord" if where == "secrets"
+                                      else "the rest of the secrets directory (play_key, the Discord secrets, the "
+                                           "support persona) is not exposed and stays", err)
                         self.assertNotIn("access control list", err)
                         self.assertEqual(calls, [])
                         self.assertEqual(self.mode(), 0o755)                         # nothing was changed
@@ -1236,7 +1753,7 @@ def short_path(path: Path) -> str | None:
 
 def readers(path: Path) -> set[str]:
     """The SIDs of the Allow entries of `path`'s access list."""
-    literal = str(path).replace("'", "''")
+    literal = re.sub("(['‘-‛])", r"\1\1", str(path))         # (each of them is a quote to PowerShell)
     script = (f"(Get-Acl -LiteralPath '{literal}').GetAccessRules($true, $true, "
               "[System.Security.Principal.SecurityIdentifier]) | Where-Object { $_.AccessControlType -eq 'Allow' } | "
               "ForEach-Object { $_.IdentityReference.Value }")
@@ -1257,6 +1774,9 @@ class PowerShellScript(ScriptCase):
 
     def down_args(self):
         return ["-Down"]
+
+    def once_args(self, after=None, accept=False):
+        return [*(["-AfterRestore", after] if after is not None else []), *(["-AcceptPackChange"] if accept else [])]
 
     def protect_args(self, args):
         return [*args, "-ProtectData"]
@@ -1307,9 +1827,9 @@ class PowerShellScript(ScriptCase):
 
     def fix(self, *explicit: str) -> str:
         """The one command the script prints: the spec'd icacls line, plus /remove:g for readers with explicit entries."""
-        removals = (" /remove:g " + " ".join(f'"*{sid}"' for sid in explicit)) if explicit else ""
-        return (f'icacls "{self.dirs["data"]}" /inheritance:r{removals} /grant:r "*{self.me}:(OI)(CI)F" '
-                f'"*{SYSTEM}:(OI)(CI)F" "*{ADMINISTRATORS}:(OI)(CI)F"')
+        removals = (" /remove:g " + " ".join(f"'*{sid}'" for sid in explicit)) if explicit else ""
+        return (f"icacls '{self.dirs['data']}' /inheritance:r{removals} /grant:r '*{self.me}:(OI)(CI)F' "
+                f"'*{SYSTEM}:(OI)(CI)F' '*{ADMINISTRATORS}:(OI)(CI)F'")
 
     def shared_data(self) -> Path:
         """data/ in a directory that lets Everyone read what it holds: data/ inherits that entry, as a folder made in an
@@ -1320,6 +1840,40 @@ class PowerShellScript(ScriptCase):
         self.dirs["data"] = shared / "data"
         self.dirs["data"].mkdir()
         return self.dirs["data"]
+
+    def erasure_option(self, path):
+        return ["-Erasure", path], {}
+
+    def make_private(self, path):
+        icacls(str(path), "/inheritance:r", "/remove:g", f"*{EVERYONE}", f"*{USERS}", f"*{AUTHENTICATED}",
+               f"*{OWNER_RIGHTS}", "/grant:r", f"*{self.me}:(OI)(CI)F", f"*{SYSTEM}:(OI)(CI)F", f"*{ADMINISTRATORS}:(OI)(CI)F")
+
+    def mounted(self, path):
+        return self.docker_path(path)
+
+    def test_owner_rights_are_the_trusted_owners(self):
+        erasure = self.erasure_dir()
+        icacls(str(erasure), "/grant", f"*{OWNER_RIGHTS}:(OI)(CI)F")
+        self.assertEqual(self.start_with_erasure(str(erasure), image="present")[0], 0)
+
+    def test_erasure_ancestors_must_not_allow_replacement(self):
+        parent = self.root / "shared"
+        parent.mkdir()
+        erasure = self.erasure_dir(parent / "here")
+        icacls(str(parent), "/grant", f"*{EVERYONE}:(DC)")
+        code, out, err, calls = self.start_with_erasure(str(erasure), protect=True)
+        self.assertEqual((code, calls), (2, []), err)
+
+    def test_a_junction_as_the_erasure_log_directory_is_refused(self):
+        """As for Data: a junction (or a link) given as the erasure log's directory is refused before its access list
+        is looked at or changed (-ProtectData included)."""
+        erasure = self.erasure_dir()
+        alias = self.alias(erasure)
+        code, out, err, calls = self.start_with_erasure(str(alias), protect=True)
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("is a junction or a link (a reparse point)", err)
+        self.assertIn("erasure log's directory", err)
+        self.assertEqual(calls, [])
 
     @staticmethod
     def docker_path(path: Path) -> str:
@@ -1441,8 +1995,12 @@ class PowerShellScript(ScriptCase):
                         self.assertIn(f"{path} lets others read or change it", err)
                         self.assertIn(f"({sid})", err)
                         self.assertIn("may be known to them already", err)
-                        self.assertIn(f'\n  Remove-Item -LiteralPath "{secrets}" -Recurse -Force\n',
+                        self.assertIn((f"\n  Remove-Item -LiteralPath '{secrets}' -Recurse -Force\n" if path == secrets
+                                       else f"\n  Remove-Item -LiteralPath '{token}' -Force\n"),
                                       err.replace("\r\n", "\n"))
+                        self.assertIn("rotate the Discord client secret and bot token at Discord" if path == secrets
+                                      else "the rest of the secrets directory (play_key, the Discord secrets, the "
+                                           "support persona) is not exposed and stays", err)
                         self.assertNotIn("icacls", err)                                  # nothing to fix: delete it
                         self.assertEqual(calls, [])
                         self.assertEqual((readers(secrets), readers(token)), before)     # nothing was changed
@@ -1460,12 +2018,148 @@ class PowerShellScript(ScriptCase):
                 self.assertIn(f"{secrets} lets others read or change it", err)
                 self.assertIn(f"({EVERYONE})", err)
                 self.assertIn("and the token would be made there", err)
-                self.assertIn(f'\n  Remove-Item -LiteralPath "{secrets}" -Recurse -Force\n', err.replace("\r\n", "\n"))
+                self.assertIn(f"\n  Remove-Item -LiteralPath '{secrets}' -Recurse -Force\n", err.replace("\r\n", "\n"))
                 self.assertNotIn("icacls", err)
                 self.assertEqual(calls, [])
                 self.assertEqual(readers(secrets), before)
                 icacls(str(secrets), "/reset")
         self.assertEqual(self.run_script(self.start_args(), image="present")[0], 0)
+
+    def moved_in(self, target: Path, content: bytes) -> None:
+        """`target`, made in a directory Everyone may read and moved to its place: it keeps the access list it had there, in a
+        directory that is nobody else's."""
+        shared = self.root / "downloads"
+        if not shared.exists():
+            shared.mkdir()
+            icacls(str(shared), "/grant", f"*{EVERYONE}:(OI)(CI)R")
+        (shared / target.name).write_bytes(content)
+        os.replace(shared / target.name, target)
+        self.assertIn(EVERYONE, readers(target))
+
+    def test_nothing_in_the_secrets_directory_may_be_anothers_to_read(self):
+        """Not the token alone: Windows opens a file somebody may read whoever may enter the directory above it. Each one is
+        named with the command that deletes it, -ProtectData included, and that the rest is not exposed is said only when it
+        is not; once they are gone it starts."""
+        secrets = self.dirs["data"] / "secrets"
+        (secrets / "personas").mkdir(parents=True)
+        (secrets / "token").write_bytes(TOKEN)
+        held = [secrets / name for name in ("play_key", "discord_client_secret", "discord_bot_token", "personas/persona [1].md")]
+        for path in held:
+            self.moved_in(path, TOKEN)
+            for args in (self.start_args(), self.protect_args(self.start_args())):
+                with self.subTest(path=path.name, args=args[-1]):
+                    code, out, err, calls = self.run_script(args)
+                    self.assertEqual((code, calls), (2, []), out + err)
+                    self.assertIn(f"{path} lets others read or change it", err)
+                    self.assertIn(f"\n  Remove-Item -LiteralPath '{path}' -Force\n", err.replace("\r\n", "\n"))
+                    self.assertIn("rotated at Discord first", err)
+                    self.assertNotIn("is not exposed and stays", err)
+                    self.assertIn(EVERYONE, readers(path))                       # never repaired
+            path.unlink()
+        for path in (secrets / "token", secrets / "play_key"):
+            path.unlink(missing_ok=True)
+            self.moved_in(path, TOKEN)
+        code, out, err, calls = self.run_script(self.start_args())
+        self.assertEqual((code, calls), (2, []), out + err)
+        for path in (secrets / "token", secrets / "play_key"):
+            self.assertIn(f"\n  Remove-Item -LiteralPath '{path}' -Force\n", err.replace("\r\n", "\n"))
+            path.unlink()
+        self.assertNotIn("is not exposed and stays", err)
+        for path in held:
+            path.write_bytes(TOKEN)                                              # (made here, it is yours alone)
+        self.assertEqual(self.run_script(self.start_args(), image="present")[0], 0)
+
+    def paste(self, command, extra=None):
+        return subprocess.run([self.shell, "-NoProfile", "-NonInteractive", "-Command", command], env=self.environment(extra),
+                              cwd=str(self.root), capture_output=True, timeout=120)
+
+    def test_the_command_that_deletes_something_deletes_that_alone(self):
+        """Whatever it is named: in double quotes `$old` in the secrets directory would be read as the directory itself."""
+        secrets = self.dirs["data"] / "secrets"
+        (secrets / "personas").mkdir(parents=True)
+        for name in ("token", "play_key", "personas/ours.md"):
+            (secrets / name).write_bytes(TOKEN)
+        kept = self.tree(secrets)
+        for name in (*self.AWKWARD, "personas/$old"):
+            with self.subTest(name):
+                self.moved_in(secrets / name, TOKEN)
+                code, out, err, calls = self.run_script(self.start_args())
+                self.assertEqual((code, calls), (2, []), out + err)
+                [command] = re.findall(r"^  (Remove-Item .*)$", err.replace("\r\n", "\n"), re.M)
+                self.paste(command)
+                self.assertEqual(self.tree(secrets), kept)
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "theirs").write_bytes(b"x")
+        link = secrets / "$old & it's"
+        import _winapi
+        _winapi.CreateJunction(str(outside), str(link))
+        code, out, err, calls = self.run_script(self.start_args())
+        self.assertEqual((code, calls), (2, []), out + err)
+        self.paste(re.search(r"\(in PowerShell: (\[System\.IO\.Directory\]::Delete\(.*?'\))\), which leaves", err).group(1))
+        self.assertEqual((self.tree(secrets), self.tree(outside)), (kept, ["theirs"]))
+
+    def test_the_command_that_makes_something_yours_alone_is_of_that_alone(self):
+        erasure = self.erasure_dir()
+        private = {self.me, SYSTEM, ADMINISTRATORS}
+        owner = {"S-1-3-4"}                                 # OWNER RIGHTS (a directory of Python's has it): some icacls keep it
+        for name in self.AWKWARD:
+            with self.subTest(name):
+                log = erasure / name
+                self.moved_in(log, b"")
+                before = readers(erasure)
+                code, out, err, calls = self.start_with_erasure(str(erasure))
+                self.assertEqual((code, calls), (2, []), out + err)
+                [command] = re.findall(r"^  (icacls .*)$", err.replace("\r\n", "\n"), re.M)
+                self.paste(command)
+                self.assertEqual((readers(log) - owner, readers(erasure)), (private, before))
+                log.unlink()
+        self.dirs["data"] = self.root / "$old it's"
+        self.dirs["data"].mkdir()
+        self.open_up(self.dirs["data"])
+        code, out, err, calls = self.run_script(self.start_args())
+        self.assertEqual((code, calls), (2, []), out + err)
+        [command] = re.findall(r"^  (icacls .*)$", err.replace("\r\n", "\n"), re.M)
+        self.paste(command)
+        self.assertEqual(readers(self.dirs["data"]) - owner, private)
+
+    def test_a_junction_in_the_secrets_or_beside_the_erasure_log_is_refused(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        secrets, erasure = self.dirs["data"] / "secrets", self.erasure_dir()
+        secrets.mkdir()
+        for link in (secrets / "personas", erasure / "old"):
+            with self.subTest(link.name):
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside)], capture_output=True, check=True)
+                code, out, err, calls = self.start_with_erasure(str(erasure), protect=True)
+                self.assertEqual((code, calls), (2, []), out + err)
+                self.assertIn(f"{link} is a junction or a link (a reparse point)", err)
+                os.rmdir(link)
+
+    def test_what_is_in_the_erasure_logs_directory_is_nobody_elses_either(self):
+        """A log that was moved in keeps its access list: it is refused with the command that fixes it, which -ProtectData does
+        not run, for it is to be looked at first. What a directory that is repaired had handed on goes with the repair."""
+        erasure = self.erasure_dir()
+        log = erasure / "erasures.jsonl"
+        self.moved_in(log, b"")
+        fix = f"icacls '{log}' /inheritance:r /grant:r '*{self.me}:F' '*{SYSTEM}:F' '*{ADMINISTRATORS}:F'"
+        for protect in (False, True):
+            with self.subTest(protect=protect):
+                code, out, err, calls = self.start_with_erasure(str(erasure), protect=protect)
+                self.assertEqual((code, calls), (2, []), out + err)
+                self.assertIn(f"{log} lets others read or change it", err)
+                self.assertIn(f"\n  {fix}\n", err.replace("\r\n", "\n"))
+                self.assertIn(EVERYONE, readers(log))
+        icacls(str(log), "/inheritance:r", "/grant:r", f"*{self.me}:F", f"*{SYSTEM}:F", f"*{ADMINISTRATORS}:F")      # (what it says)
+        self.assertEqual(readers(log), {self.me, SYSTEM, ADMINISTRATORS})
+        self.assertEqual(self.start_with_erasure(str(erasure), image="present")[0], 0)
+        log.unlink()
+        icacls(str(erasure), "/grant", f"*{EVERYONE}:(OI)(CI)R")
+        log.write_bytes(b"")
+        self.assertIn(EVERYONE, readers(log))
+        code, out, err, calls = self.start_with_erasure(str(erasure), protect=True, image="present")
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn(EVERYONE, readers(log))
 
     def test_protect_data_does_not_repair_an_exposed_secrets_directory(self):
         """-ProtectData repairs the data directory only: a secrets directory with an entry of its own is refused with
@@ -1478,7 +2172,7 @@ class PowerShellScript(ScriptCase):
         code, out, err, calls = self.run_script([*self.start_args(), "-ProtectData"])
         self.assertEqual(code, 2, out + err)
         self.assertIn(f"{secrets} lets others read or change it", err)
-        self.assertIn(f'\n  Remove-Item -LiteralPath "{secrets}" -Recurse -Force\n', err.replace("\r\n", "\n"))
+        self.assertIn(f"\n  Remove-Item -LiteralPath '{secrets}' -Recurse -Force\n", err.replace("\r\n", "\n"))
         self.assertNotIn("icacls", err)
         self.assertEqual(calls, [])
         self.assertEqual((readers(data), readers(secrets)), before)
@@ -1606,8 +2300,12 @@ class PowerShellScript(ScriptCase):
                     self.assertEqual(calls, [])
                 finally:
                     (self.state / "icacls.cmd").unlink(missing_ok=True)
-                    subprocess.run(["icacls", str(data), "/setowner", f"*{self.me}"], capture_output=True)
+                    if stand_in and stand_in[1] == owner:
+                        subprocess.run(["icacls", str(data), "/setowner", f"*{self.me}"], capture_output=True)
                     if saved.exists():
+                        # What stands there has the entries of the test's own directory, which newer Pythons open to its owner alone
+                        # (OWNER RIGHTS): one who is no administrator may need an entry of their own to take it away.
+                        subprocess.run(["icacls", str(data), "/grant", f"*{self.me}:(OI)(CI)F"], capture_output=True)
                         try:
                             os.rmdir(data)          # what was put in its place: empty, or a junction (not followed)
                         except OSError:
@@ -1627,7 +2325,7 @@ class PowerShellScript(ScriptCase):
             self.assertIn(f"{secrets} is owned by", err)
             self.assertIn(f"({USERS})", err)
             self.assertIn("delete the secrets directory", err)
-            self.assertIn(f'Remove-Item -LiteralPath "{secrets}" -Recurse -Force', err)
+            self.assertIn(f"Remove-Item -LiteralPath '{secrets}' -Recurse -Force", err)
             self.assertEqual(calls, [])
         finally:
             subprocess.run(["icacls", str(secrets), "/setowner", f"*{self.me}"], capture_output=True)
@@ -1716,7 +2414,6 @@ def powershell_case(shell: str):
 RunWindows_powershell = powershell_case("powershell.exe")      # Windows PowerShell 5.1
 RunWindows_pwsh = powershell_case("pwsh")                      # PowerShell 7, when installed
 
-del ShellScript, PowerShellScript, ScriptCase     # bases only: the cases above run them
 
 
 # --------------------------------------------------------------------------- commands written out for someone to run
@@ -1731,6 +2428,61 @@ def written_compose_calls(line: str) -> list[str]:
     of the line or to the next shell operator."""
     return [m.group(0).strip() for m in WRITTEN_COMPOSE.finditer(line)
             if re.search(r"\s(-f|--file)\s", m.group(0))]
+
+
+def powershells() -> list[str]:
+    return [found for found in map(shutil.which, ("powershell.exe" if WINDOWS else "", "pwsh")) if found]
+
+
+class PastedPaths(unittest.TestCase):
+    """A path in a command the run scripts print is read back as that path by the shell it is pasted into."""
+
+    #: ... and what a window may show as something else, or as nothing: a prime (a quote, in many code pages), a full-width
+    #: quote and dollar sign, letters some have not, a mark that turns the text around, a joiner, a line separator
+    NAMES = (*ScriptCase.AWKWARD, "\u2032; exit 7; \u2032", "\u02bc", "\uff02\uff04\uff07", "老樂師 é", "\u202eexe.txt", "a\u200db", "a\u2028b",
+             "\U0001f512", '"', "back\\slash", "")
+
+    @unittest.skipUnless(powershells(), "no PowerShell is installed here")
+    def test_powershell_reads_the_path_that_was_meant(self):
+        text = (SERVER / "run_windows.ps1").read_text(encoding="utf-8")
+        function = re.search(r"^function ConvertTo-Literal.*?^}$", text, re.M | re.S).group(0)
+        with tempfile.TemporaryDirectory(prefix="seed-paste-") as tmp:
+            script, names = Path(tmp, "paste.ps1"), Path(tmp, "names.json")
+            names.write_text(json.dumps(self.NAMES), encoding="ascii")
+            script.write_text("param([string]$Names, [int]$CodePage)\n$ErrorActionPreference = 'Stop'\n" + function + r"""
+function Read-Back { param([string]$LiteralPath, [switch]$Recurse, [switch]$Force)
+    if ($args.Count -or -not $Recurse -or -not $Force) { return "not one path" }
+    return $LiteralPath }
+[Console]::OutputEncoding = [System.Text.Encoding]::GetEncoding($CodePage)
+$old = "expanded"
+$window = [Console]::Error.Encoding
+foreach ($name in (Get-Content -Raw -LiteralPath $Names | ConvertFrom-Json)) {
+    $shown = $window.GetString($window.GetBytes((ConvertTo-Literal ("C:\secrets\" + $name))))     # as the window shows it
+    $read = Invoke-Expression "Read-Back -LiteralPath $shown -Recurse -Force"
+    [Console]::Out.WriteLine((@($read.ToCharArray() | ForEach-Object { [int]$_ }) -join ","))
+}
+""", encoding="utf-8")
+            for shell, page in itertools.product(powershells(), (65001, 437, 1252, 950)):
+                done = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script), str(names), str(page)],
+                                      capture_output=True, timeout=120)
+                lines = done.stdout.decode("ascii", "replace").split()
+                self.assertEqual((done.returncode, len(lines)), (0, len(self.NAMES)), done.stderr)
+                for name, line in zip(self.NAMES, lines):
+                    with self.subTest(shell=Path(shell).name, code_page=page, name=ascii(name)):
+                        units = ("C:\\secrets\\" + name).encode("utf-16-le")
+                        self.assertEqual(line, ",".join(str(int.from_bytes(units[i:i + 2], "little")) for i in range(0, len(units), 2)))
+
+    def test_no_path_is_put_into_a_command_but_through_the_functions_that_quote_it(self):
+        text = (SERVER / "run_windows.ps1").read_text(encoding="utf-8")
+        self.assertNotIn('`"', text)                       # (what double quotes in a message are written as)
+        tools = r"Remove-Item -LiteralPath|takeown /F|icacls|docker compose -f|--env-file|\]::Delete\("
+        bare = [line.strip() for line in text.splitlines() if not line.lstrip().startswith("#")
+                and re.search(rf"(?:{tools}) *(?:'|\$(?!\((?:ConvertTo-Literal|Get-|Format-)|exposed|erasure))", line)]
+        self.assertEqual([line for line in bare if "Invoke-Native" not in line], [])
+        for name in ("run_linux.sh", "run_mac.sh"):
+            text = (SERVER / name).read_text(encoding="utf-8")
+            printed = [line.strip() for line in text.splitlines() if re.search(r"(?:echo|say|printf) .*(?:rm -rf|ch(?:mod|own)|docker compose -f)", line)]
+            self.assertEqual([line for line in printed if re.search(r"(?:rm -rf|chmod(?: -N| 700)?|chown|-f|--env-file) +[\"$]", line)], [])
 
 
 class WrittenCommands(unittest.TestCase):
@@ -1819,6 +2571,43 @@ def unpinned_build_inputs(dockerfile: str, read) -> list[str]:
     return problems
 
 
+# --------------------------------------------------------------------------- what the secrets deletion advice says
+
+class SecretsDeletionAdvice(unittest.TestCase):
+    """Since 0.2.0 the secrets directory holds more than the token (play_key, and with the play API
+    discord_client_secret, discord_bot_token and the support persona). When only the token file is at fault the token
+    file alone is deleted and the rest stays, not exposed; when the secrets directory itself is at fault it goes
+    whole, the others have to be put back, and the Discord client secret and bot token rotated at Discord. The three
+    run scripts and the server say the same."""
+
+    #: the sentence of the directory that goes whole, and of the token file alone
+    DIRECTORY = ("the next start makes a new token and a new play_key. It also holds the Discord secrets "
+                 "(discord_client_secret, discord_bot_token) and the support persona: put those back (or give the "
+                 "Discord secrets in the environment) before starting with the play API, and rotate the Discord "
+                 "client secret and bot token at Discord if others could read them")
+    TOKEN = ("the rest of the secrets directory (play_key, the Discord secrets, the support persona) is not exposed "
+             "and stays")
+
+    #: ... and of anything else in it
+    FILE = ("play_key is made anew by the next start, without revoking existing sessions; a Discord client secret or bot token "
+            "that others could read is to be rotated at Discord first")
+
+    def test_the_run_scripts_say_what_else_the_secrets_directory_holds(self):
+        for name in ("run_linux.sh", "run_mac.sh", "run_windows.ps1"):
+            with self.subTest(script=name):
+                text = (SERVER / name).read_text(encoding="utf-8")
+                for sentence in (self.DIRECTORY, self.TOKEN, self.FILE):
+                    self.assertIn(sentence, text)
+
+    def test_the_server_says_the_same(self):
+        text = (SERVER / "seed-server" / "src" / "theseed_server" / "token.py").read_text(encoding="utf-8")
+        joined = re.sub(r'"\s*\n\s*"', "", text)              # (adjacent string literals, as one says them)
+        for sentence in (self.DIRECTORY, self.TOKEN):
+            self.assertIn(sentence, joined)
+
+
+# --------------------------------------------------------------------------- what the bundle's own files say
+
 class BundleFiles(unittest.TestCase):
     """compose.yaml and the Dockerfile read as the files they are: what the container may hold and use, and how its
     health is asked."""
@@ -1838,6 +2627,24 @@ class BundleFiles(unittest.TestCase):
             with self.subTest(key):
                 self.assertEqual(service.get(key), expected)
 
+    def test_the_erasure_log_mount_is_optional_and_in_its_own_file(self):
+        """compose.yaml alone mounts /packs, /config and /data, nothing for the erasure log; compose.erasure.yaml, which
+        the run scripts add only when the erasure log's directory is given, adds /erasure alone: a writable long-form
+        bind of SEED_ERASURE, a required variable there, that Docker never creates."""
+        import yaml
+        targets = [v["target"] for v in self.service()["volumes"]]
+        self.assertEqual(targets, ["/packs", "/config", "/data"])
+        self.assertNotIn("SEED_ERASURE}", COMPOSE.read_text(encoding="utf-8"))
+        extra = yaml.safe_load(ERASURE_COMPOSE.read_text(encoding="utf-8"))
+        self.assertEqual(list(extra), ["services"])
+        self.assertEqual(list(extra["services"]), ["seed-server"])
+        self.assertEqual(extra["services"]["seed-server"].pop("environment"), {"SEED_ERASURE_CHECKED": "${SEED_ERASURE_CHECKED:-}"})     # (no script: not looked at)
+        self.assertEqual(list(extra["services"]["seed-server"]), ["volumes"])
+        [mount] = extra["services"]["seed-server"]["volumes"]
+        self.assertEqual((mount["type"], mount["target"], mount["bind"]), ("bind", "/erasure", {"create_host_path": False}))
+        self.assertTrue(mount["source"].startswith("${SEED_ERASURE:?"))
+        self.assertFalse(mount.get("read_only", False))
+
     def test_compose_never_pulls_the_image(self):
         """The run scripts build the image from this checkout when it is missing: compose never pulls one of that name
         from a registry instead."""
@@ -1845,7 +2652,7 @@ class BundleFiles(unittest.TestCase):
 
     def test_everything_the_build_takes_from_outside_is_pinned_by_hash(self):
         """The base images by digest; from PyPI only what a requirements file pins by version and SHA-256 (pip
-        --require-hashes), PyYAML for both platforms of the base image; the packages built without build isolation (so
+        --require-hashes), PyYAML for both platforms of the base image, and what the SDK's packages need of others; the packages built without build isolation (so
         nothing else is fetched for them) and installed from the wheels alone. The bundle's files say so, and each way
         of breaking it is caught."""
         dockerfile = (SERVER / "Dockerfile").read_text(encoding="utf-8")
@@ -1853,6 +2660,7 @@ class BundleFiles(unittest.TestCase):
         def read(name):
             return (SERVER.parent / name).read_text(encoding="utf-8")
         self.assertEqual(unpinned_build_inputs(dockerfile, read), [])
+        self.assertEqual(re.findall(r"^([a-z-]+)==", read("server/requirements.txt"), re.M), ["pyyaml", "markdown-it-py", "mdurl"])
         named = re.findall(r"-r (\S+)", re.sub(r"\\\n", " ", dockerfile))
         self.assertTrue(named)
         ignore = (SERVER / "Dockerfile.dockerignore").read_text(encoding="utf-8").splitlines()
@@ -1937,6 +2745,9 @@ class BundleFiles(unittest.TestCase):
                                       capture_output=True, timeout=60)
                 self.assertEqual(done.returncode, expected, done.stderr)
                 self.assertNotIn("proxy", asked)
+
+
+del ShellScript, PowerShellScript, ScriptCase     # bases only: the cases above run them
 
 
 if __name__ == "__main__":

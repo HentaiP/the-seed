@@ -17,6 +17,7 @@ for the one call.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
 import os
@@ -178,6 +179,30 @@ class PackRoot:
             raise OSError(errno.EFBIG, f"larger than {limit} bytes")
         return data
 
+    @contextlib.contextmanager
+    def opened_alone(self, rel):
+        """The regular file `rel`, open to be read (a binary file, closed after the block), when it has no other name: for
+        whoever reads a part of it, or shows it to somebody who may not see what the other name is of. Reached and checked
+        as `read_bytes` does, and what is asked of it (`os.fstat`) is asked of the open file. OSError EMLINK for one with
+        other names (hard links)."""
+        self._live()
+        parts = _plain_parts(rel)
+        if self.fd is not None:
+            fd = open_beneath(self, parts)
+        elif self.handle is not None:
+            fd = _windows.as_fd(_windows.open_file(self.handle, parts), os.O_RDONLY)
+        else:
+            if kind_beneath(self, parts) not in (None, "file"):
+                raise OSError(errno.EINVAL, "not a regular file")
+            fd = _open_regular(self.path.joinpath(*parts))
+        try:
+            if os.fstat(fd).st_nlink > 1:
+                raise OSError(errno.EMLINK, "it has other names (hard links)", parts[-1])
+            with os.fdopen(fd, "rb", closefd=False) as f:
+                yield f
+        finally:
+            os.close(fd)
+
     def listdir(self, rel=".", *, limit: int | None = None, meter: Meter | None = None) -> list[Entry]:
         """The entries of the directory `rel`, sorted by name. Each is charged to `meter` (or, with `limit`, to a budget of
         that many entries) before it is looked at: BudgetSpent ends a listing that is larger."""
@@ -197,6 +222,15 @@ class PackRoot:
         try:
             return kind_beneath(self, _plain_parts(rel))
         except OSError:
+            return None
+
+    def look(self, rel) -> str | None:
+        """`kind`, for whoever goes on as if nothing were there when this says None: only what is not there (or below a
+        directory that is not there) is None, and what cannot be looked at raises OSError."""
+        self._live()
+        try:
+            return kind_beneath(self, _plain_parts(rel))
+        except FileNotFoundError:
             return None
 
     def is_dir(self, rel=".") -> bool:
@@ -263,7 +297,14 @@ def _live(root) -> None:
 
 
 def _pinned(root) -> bool:
-    return isinstance(root, PackRoot) and (root.fd is not None or root.handle is not None)
+    """Whether `root` holds its directory open. One that holds nothing was opened by path alone, or closed since it was asked:
+    ValueError then, for its path is no stand-in."""
+    if not isinstance(root, PackRoot):
+        return False
+    if root.fd is not None or root.handle is not None:
+        return True
+    root._live()
+    return False
 
 
 def _descriptors(root) -> bool:
@@ -392,13 +433,18 @@ def scan_beneath(root, parts, meter: "Meter | None" = None) -> list[tuple[str, s
     identity (device and inode) of the directory, before the listing and again after it. A directory that is gone, is
     a link or cannot be looked at has none, and is an OSError, never a listing of the process working directory.
     Raises OSError (ValueError for a closed root)."""
+    return _scan_beneath(root, parts, meter, sorted)
+
+
+def _scan_beneath(root, parts, meter, collect):
+    """Collect a result while the checked directory is open; never return its iterator."""
     _live(root)
     parts = _plain_parts(parts)
     if _pinned(root) and root.handle is not None:
-        return _windows.scan(root.handle, parts, meter)
+        return _windows.scan(root.handle, parts, meter, collect)
     if _windows_path(root):
         with _windows.open_root(_base(root)) as handle:
-            return _windows.scan(handle, parts, meter)
+            return _windows.scan(handle, parts, meter, collect)
     path = _base(root).joinpath(*parts)
     fd = held = None
     try:
@@ -424,18 +470,19 @@ def scan_beneath(root, parts, meter: "Meter | None" = None) -> list[tuple[str, s
             listing = fd
         else:
             listing = path
-        found = []
-        with os.scandir(listing) as entries:
+        def rows(entries):
             for entry in entries:
                 if meter is not None:
                     meter.entry()
-                found.append((entry.name, _kind(entry)))
+                yield entry.name, _kind(entry)
+
+        with os.scandir(listing) as entries:
+            found = collect(rows(entries))
         if held is not None and _directory_identity(path) != held:
             raise OSError(errno.EXDEV, "the directory changed while it was listed", str(path))
     finally:
         if fd is not None:
             os.close(fd)
-    found.sort()
     return found
 
 
@@ -520,7 +567,12 @@ def _read_open(fd: int, limit: int) -> bytes:
 
 
 def _read_regular(path, limit: int) -> bytes:
-    """At most `limit + 1` bytes of the regular file at `path`, opened without blocking (a FIFO swapped in does not hold
+    """At most `limit + 1` bytes of the regular file at `path` (`_open_regular`)."""
+    return _read_open(_open_regular(path), limit)
+
+
+def _open_regular(path) -> int:
+    """A descriptor of the regular file at `path`, opened without blocking (a FIFO swapped in does not hold
     the read), never as a controlling terminal, without following a link at the end where the platform can say so, and
     checked with fstat before a byte is read (OSError EINVAL for anything but a regular file; the descriptor is given
     back either way)."""
@@ -533,7 +585,7 @@ def _read_regular(path, limit: int) -> bytes:
     except BaseException:
         os.close(fd)
         raise
-    return _read_open(fd, limit)
+    return fd
 
 
 class SharedWrite(PermissionError):

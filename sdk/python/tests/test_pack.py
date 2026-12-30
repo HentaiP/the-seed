@@ -23,6 +23,7 @@ for _src in sorted(HERE.parent.glob("*/src"), reverse=True):      # run from a c
     if str(_src) not in sys.path:
         sys.path.insert(0, str(_src))
 
+import links  # noqa: E402,F401
 from theseed.core import PackError, ValidationLimits, ValidationResult, Zone  # noqa: E402
 from theseed.fs import PackRoot  # noqa: E402
 from theseed.pack import audit, load_zone, load_zone_at, validate_zone  # noqa: E402
@@ -32,6 +33,101 @@ ZONE = "zones/zone-001"
 
 
 class PackTreeCase(unittest.TestCase):
+    def test_a_public_map_can_explain_what_it_omits(self):
+        from theseed.pack.places import extract_places
+        for title in ("公開地圖（不含隱藏地點）", "地圖（沒有隱藏地點）", "公开地图 Map（不含隐藏地点）", "地圖（未列出隱藏地點）", "公開地圖"):
+            self.assertEqual(list(extract_places(f"## {title}\n- **舊燈塔**：海邊。")), ["舊燈塔"], title)
+        for title in ("地圖（隱藏）", "Map [隐藏]", "隱藏地圖", "地圖：隱藏", "地圖【隱藏區域】", "地圖 隱藏", "Map｜隱藏",
+                      "隱藏區域地圖", "隱藏的地圖", "地圖（隱藏內容）", "地圖（GM、隱藏）", "地圖／隱藏"):
+            self.assertFalse(extract_places(f"## {title}\n- **鹽窖**：暗號。"), title)
+
+    def test_a_literal_comment_cannot_cut_the_map_title(self):
+        from theseed.pack.places import extract_places
+        for mark in (r"\<!-- -->", "&lt;!-- --&gt;", "<!-- note -->"):
+            with self.subTest(mark):
+                body = f"## 地圖（{mark}隱藏）\n- **密室**：秘密。\n## 公開地圖（不含隱藏地點）\n- **碼頭**：船。"
+                self.assertEqual(list(extract_places(body)), ["碼頭"])
+
+        body = "## 地圖（\\<!-- -->隱藏）<!-- 說明\n舊稿 -->\n\n- **密室**：秘密。"
+        self.assertFalse(extract_places(body))
+        body = "## 地圖 <!-- 隱藏\n舊稿 -->\n\n- **碼頭**：船。"
+        self.assertEqual(list(extract_places(body)), ["碼頭"])
+
+    def test_heading_hides_its_children(self):
+        from theseed.pack.places import extract_places, hidden_places
+        for comment in ("", "<!-- GM -->\n  "):
+            body = f"## 地圖\n- {comment}### **密道（隱藏）**\n  - **石室**：暗號山海。\n- ### **碼頭**：坐船。"
+            with self.subTest(comment):
+                self.assertEqual(list(extract_places(body)), ["碼頭"])
+                self.assertEqual(hidden_places(body), ["密道", "石室"])
+
+    def test_the_second_heading_can_hide_an_item(self):
+        from theseed.pack.places import extract_places, hidden_places
+        body = "## 地圖\n- <!-- note -->\n  ### **密室**\n  ### （隱藏）\n  - **石室**：秘密。\n- ### **海港**\n  ### 交通"
+        self.assertEqual(list(extract_places(body)), ["海港"])
+        self.assertEqual(hidden_places(body), ["密室", "石室"])
+
+    def test_a_second_heading_hides_the_branch_with_or_without_bold(self):
+        from theseed.pack.places import extract_places, hidden_places
+        for title in ("北區", "**北區**"):
+            with self.subTest(title):
+                body = (f"## 地圖\n- ### {title}\n  ### （隱藏）\n  - **密室**：暗號山海。\n"
+                        "- ### 南區\n  ### 交通\n  - **碼頭**：坐船。")
+                self.assertEqual(list(extract_places(body)), ["碼頭"])
+                self.assertEqual(hidden_places(body), ["北區", "密室"])
+
+    def test_comment_before_hidden_name(self):
+        from theseed.pack.places import extract_places, hidden_places
+        body = "## 地圖\n- <!-- GM -->\n  **密道（隱藏）**\n  - **石室**：暗號山海。\n- **碼頭**：公開"
+        self.assertEqual(list(extract_places(body)), ["碼頭"])
+        self.assertEqual(hidden_places(body), ["密道", "石室"])
+
+    def test_hidden_map_keeps_its_names_for_audit(self):
+        from theseed.pack.places import extract_places, hidden_places
+        body = "## 地圖（隱藏）\n- **鹽窖（隱藏）**\n  - **石室**：暗號山海。\n- **南港**：船。\n## 地圖\n- **碼頭**：公開"
+        self.assertEqual(list(extract_places(body)), ["碼頭"])
+        self.assertIn("鹽窖", hidden_places(body))
+        self.assertIn("石室", hidden_places(body))
+
+    def test_a_comment_before_a_hidden_marker_hides_the_whole_item(self):
+        from theseed.pack.places import extract_places, hidden_places
+        body = "## 地圖\n\n- **舊場**\n\n  <!-- 待編輯 -->\n\n  隱藏：第二章才開放\n  - **密室**：暗號山海。\n- **碼頭**：公開"
+        self.assertEqual(list(extract_places(body)), ["碼頭"])
+        self.assertEqual(hidden_places(body), ["舊場", "密室"])
+
+    def test_the_opening_and_map_must_be_public(self):
+        from theseed.pack.places import extract_places, notes_on_places, opening
+        for tag in ("textarea", "details"):
+            with self.subTest(tag):
+                self.assertFalse(opening(f"> <{tag}> https://example.org/\n\n> 白狼\n\n</{tag}>")[0])
+        for word in ("隱藏", "隐\u200b藏"):
+            body = f"## 地圖（{word}）\n- **白狼**：河\n\n## Map\n- **碼頭**：海\n"
+            with self.subTest(word):
+                self.assertEqual(list(extract_places(body)), ["碼頭"])
+                self.assertTrue(notes_on_places(body))
+
+    def test_place_name_line_breaks(self):
+        from theseed.pack.places import _name
+        for left, right in (("海", "港"), ("a", "港"), ("a", "b")):
+            space = "\t" * 10000
+            self.assertEqual(_name(left + space + "\n" + space + right),
+                             left + (space + " " + space if right == "b" else "") + right)
+
+    def test_an_underlined_heading_can_span_lines(self):
+        from theseed.pack.loader import split_anchor_section
+        errors = []
+        split_anchor_section("測試錨點\n\n說明文字\n---", "card", errors)
+        self.assertFalse(errors)
+        split_anchor_section("測試錨點\n說明文字\n---\n|秘密|", "card", errors)
+        self.assertTrue(errors)
+
+    def test_underlined_anchor_headings_are_near_misses(self):
+        from theseed.pack.loader import split_anchor_section
+        for rule in ("---", "===", "  -  "):
+            errors = []
+            split_anchor_section(f"故事\n\n測試錨點\n{rule}\n|秘密|", "test", errors)
+            self.assertTrue(errors)
+
     def setUp(self):
         self.base = Path(os.path.realpath(tempfile.mkdtemp(prefix="theseed-pack-")))
         self.addCleanup(shutil.rmtree, self.base, True)

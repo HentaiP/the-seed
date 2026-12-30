@@ -22,9 +22,9 @@ python scripts/seed_mcp.py --root .
   `--checkout`, or it exits 2 with one line naming that option.
 - A `--root` that does not exist: `seed_mcp: --root 'no-such-pack' cannot be used: not found` (exit 2). stdout carries
   protocol messages only; diagnostics go to stderr.
-- SIGTERM, SIGHUP and SIGINT (Ctrl+C) end it (exit 143, 129 or 130; on Windows Ctrl+Break, 149) after a running
+- SIGTERM, SIGHUP and SIGINT (Ctrl+C) end it (exit 143, 129 or 130; on Windows Ctrl+Break, 149, which an idle server acts on with the next line only: close its input to end it, exit 0) after a running
   call's scratch directory is removed, and none of them cuts its creation or removal in half; a server started with
-  SIGINT ignored (a background job) keeps ignoring it.
+  one of them ignored (a background job, `nohup`) keeps ignoring it.
 
 A client configuration (the command is any Python 3.11+ interpreter; on Windows the launcher `py` with `-3.11` works):
 
@@ -42,13 +42,13 @@ Newline-delimited JSON-RPC 2.0, one message per line (at most 1 MiB). Methods: `
 
 ```json
 {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "example-agent", "version": "1.0"}}}
-{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"the-seed","version":"0.1.0"},"instructions":"The Seed 世界包工具伺服器：唯讀規格與範本、離線的區域驗證。所有路徑都相對於 --root 指定的世界包根目錄；不連網、不執行外部程式，validate_zone／validate_zone_files／audit_pack 只會寫入私有暫存目錄（呼叫結束即刪除）。建議流程：get_spec／get_template 讀規格 → scaffold_zone 取得起點 → validate_zone_files 在寫入磁碟前驗證 → 依 errors 修正 → 寫檔後用 validate_zone 與 audit_pack 複驗。"}}
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"the-seed","version":"0.2.0"},"instructions":"The Seed 世界包工具伺服器：唯讀規格與範本、離線的區域驗證。所有路徑都相對於 --root 指定的世界包根目錄；不連網、不執行外部程式，validate_zone／validate_zone_files／audit_pack 只會寫入私有暫存目錄（呼叫結束即刪除）。建議流程：get_spec／get_template 讀規格 → scaffold_zone 取得起點 → validate_zone_files 在寫入磁碟前驗證 → 依 errors 修正 → 寫檔後用 validate_zone 與 audit_pack 複驗。"}}
 {"jsonrpc": "2.0", "method": "notifications/initialized"}
 {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
 ```
 
 (The notification gets no answer; `tools/list` answers with the eight tools below. `serverInfo.version` is the
-packages' version, `0.1.0`.) Before `initialize` only `ping` works: `tools/list` and
+packages' version, `0.2.0`.) Before `initialize` only `ping` works: `tools/list` and
 `tools/call` answer `-32002`.
 
 ## The eight tools: input schemas from `tools/list`
@@ -97,10 +97,10 @@ JSON object, so a client that reads only text can use them; `structuredContent` 
 
 ```text
 已依 templates/ 產生區域 zone-002（4 個檔案；尚未寫入磁碟）
-- README.md（1606 bytes）
+- README.md（1915 bytes）
 - environment.yaml（1655 bytes）
-- npcs/npc-zone-002-keeper.md（1453 bytes）
-- quests/q-zone-002-intro.md（2429 bytes）
+- npcs/npc-zone-002-keeper.md（2124 bytes）
+- quests/q-zone-002-intro.md（2804 bytes）
 - world_pack：world-pack.yaml（687 bytes）
 旗標：zone_002_intro_done；NPC id：npc-zone-002-keeper；任務 id：q-zone-002-intro
 下一步：把下面 JSON 的 files 與 world_pack 交給 validate_zone_files，errors 清空後再寫入磁碟。

@@ -8,17 +8,25 @@
 #
 #   SEED_PACKS   the world-pack root        -> /packs   (read only)
 #   SEED_CONFIG  may hold server.json       -> /config  (read only)
-#   SEED_DATA    the token, later the saves -> /data    (the one writable mount)
+#   SEED_DATA    the token, later the saves -> /data    (writable)
+#
+# One more mount is optional: SEED_ERASURE, the directory of the erasure log (play.erasure_log), which must lie outside
+# <data> and its backups, mounted writable at /erasure. It is in compose.erasure.yaml, which the run scripts add
+# (-f compose.yaml -f compose.erasure.yaml) only when SEED_ERASURE is set, after the same checks as the data directory
+# (and that it neither lies inside the data directory nor holds it, nor overlaps the packs or the configuration).
+# Without it, this file alone is used and /data is the one writable mount.
 #
 # Every mount is a long-form bind of an existing absolute path (create_host_path: false). The container's own file
 # system is read only, /tmp is a tmpfs, every capability is dropped, its memory (512 MiB, no swap beyond it) and its
 # processes and threads (256: the server's 64 connections and 4 workers by default, with room) are capped, and the port
-# is published on the host's loopback.
+# is published on the host's loopback. A stop (docker stop, docker compose down) gives the server 130 seconds before it
+# is killed: it waits up to 120 for a turn's save or a player's change under way (the server README: stopping).
 name: the-seed
 services:
   seed-server:
-    image: ${SEED_IMAGE:-the-seed/seed-server:0.1.0}
+    image: ${SEED_IMAGE:-the-seed/seed-server:0.2.0}
     pull_policy: never
+    stop_grace_period: 130s
     user: "${SEED_UID:-10001}:${SEED_GID:-10001}"
     read_only: true
     mem_limit: 512m
@@ -32,6 +40,14 @@ services:
       - no-new-privileges:true
     ports:
       - "127.0.0.1:${SEED_PORT:-8765}:8765"
+    # Secrets are never written in this file: each name alone passes the value the host's environment holds when the
+    # run script starts compose (a name the host does not set stays unset in the container). The model key is the
+    # variable the models file names (SEED_LLM_API_KEY unless /config/models.json names another; add that name here).
+    # The two Discord secrets may instead be files below <data>/secrets/ (see the README: Play API).
+    environment:
+      - SEED_LLM_API_KEY
+      - SEED_DISCORD_CLIENT_SECRET
+      - SEED_DISCORD_BOT_TOKEN
     volumes:
       - type: bind
         source: ${SEED_PACKS:?set SEED_PACKS to the absolute path of the world-pack root}

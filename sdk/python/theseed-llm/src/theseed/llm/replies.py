@@ -22,15 +22,21 @@ read is INVALID_NUMBER in its own field, so it can never cost the reply around i
 from __future__ import annotations
 
 import json
+import math
 
 from theseed.core.errors import DuplicateKeyError, MalformedResponse, UnusableResponse, WrappedTooDeep
 from theseed.core.numeric import parse_int
-from theseed.core.text import MAX_JSON_DEPTH, has_unpaired_surrogate, json_nesting_exceeds
+from theseed.core.text import MAX_JSON_DEPTH, _nesting_exceeds, has_unpaired_surrogate, json_nesting_exceeds
 
 
 MAX_RESPONSE_DEPTH = MAX_JSON_DEPTH      # nesting a decoded response may have; the schemas the engine sends are four levels deep at most
+MAX_CANDIDATE_DEPTH = 128    # leave room to judge an over-deep proposal before refusing the reply
 MAX_WRAPPING = 8             # one-element arrays around a reply's object that are looked through to judge it
 MAX_BRACES_TRIED = 16        # braces after text before the object that a reply is read from, in turn, to find it
+
+
+class _UnsafeReply(UnusableResponse):
+    """The reply is too deep to judge or contains a non-finite number. Never ask for a new proposal."""
 
 
 def check_decoded_json(obj) -> None:
@@ -41,6 +47,8 @@ def check_decoded_json(obj) -> None:
     stack = [(obj, 1)]
     while stack:
         node, depth = stack.pop()
+        if isinstance(node, float) and not math.isfinite(node):
+            raise _UnsafeReply("not a finite number")
         if isinstance(node, str):
             if has_unpaired_surrogate(node):
                 raise UnusableResponse("text that is not valid Unicode")
@@ -84,8 +92,15 @@ def reply_object(value) -> tuple[dict | None, int]:
     return value, layers
 
 
-def _decoder() -> json.JSONDecoder:
-    return json.JSONDecoder(object_pairs_hook=_pairs_hook, parse_int=parse_int)
+def _finite(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise _UnsafeReply("not a finite number")
+    return value
+
+
+def _decoder(number=_finite) -> json.JSONDecoder:
+    return json.JSONDecoder(object_pairs_hook=_pairs_hook, parse_int=parse_int, parse_constant=number, parse_float=number)
 
 
 def decode_strict(data):
@@ -98,7 +113,7 @@ def decode_strict(data):
     if isinstance(data, (bytes, bytearray)):
         data = bytes(data).decode(json.detect_encoding(data), "surrogatepass")
     if json_nesting_exceeds(data, MAX_RESPONSE_DEPTH):
-        raise UnusableResponse("nesting is too deep")
+        raise _UnsafeReply("nesting is too deep")
     return _decoder().decode(data)
 
 
@@ -123,7 +138,21 @@ def parse_model_json(text: str):
     from each brace in turn (`_after_text`): the first object holding something there is judged the same way, and the
     reply is still MalformedResponse. An object wrapped deeper is WrappedTooDeep. Nothing raised here holds the text (`_not_json`), and
     every second step runs outside the handler of the first, so no exception is chained to another."""
-    decoder = _decoder()
+    start = json.decoder.WHITESPACE.match(text, 0).end()
+    if text.startswith(("[", "{"), start) and _nesting_exceeds(text, MAX_CANDIDATE_DEPTH, start):
+        # An array with no object cannot hide a proposal: still an ordinary format failure.
+        if "{" in text:
+            raise _UnsafeReply("nesting is too deep")
+        raise UnusableResponse("nesting is too deep")
+    non_finite = False
+
+    def number(token):
+        nonlocal non_finite
+        value = float(token)
+        non_finite |= not math.isfinite(value)
+        return value
+
+    decoder = _decoder(number)
     failure = obj = None
     deep = False
     try:
@@ -134,19 +163,21 @@ def parse_model_json(text: str):
         deep = True
     if failure is not None:
         try:
-            obj, _ = decoder.raw_decode(text, json.decoder.WHITESPACE.match(text, 0).end())
+            obj, _ = decoder.raw_decode(text, start)
         except json.JSONDecodeError:
             obj = None
         except RecursionError:
             deep = True
     if deep:
-        raise UnusableResponse("nesting is too deep")
+        raise _UnsafeReply("nesting is too deep")
     candidate, layers = reply_object(obj)            # outside every handler: WrappedTooDeep carries no other error
     after_text = False
     if failure is not None and not candidate:       # no object at the start, or an empty one: the first one after it
         found = _after_text(decoder, text)
         if found is not None:
             obj, (candidate, layers), after_text = found, reply_object(found), True
+    if non_finite:                                # another defect cannot make this proposal retryable
+        raise _UnsafeReply("not a finite number", candidate)
     if failure is not None and candidate is None:   # nothing to judge in what was found: the plain decoding failure
         raise _not_json(failure)
     try:
@@ -177,6 +208,9 @@ def _after_text(decoder: json.JSONDecoder, text: str):
         if brace < 0:
             break
         at = brace + 1
+        if _nesting_exceeds(text, MAX_CANDIDATE_DEPTH, brace):
+            deep = True
+            continue
         try:
             obj, _ = decoder.raw_decode(text, brace)
         except json.JSONDecodeError:
@@ -187,7 +221,7 @@ def _after_text(decoder: json.JSONDecoder, text: str):
         if obj:                                     # a brace always decodes to an object: one that holds something
             return obj
     if deep:
-        raise UnusableResponse("nesting is too deep")
+        raise _UnsafeReply("nesting is too deep")
     return None
 
 

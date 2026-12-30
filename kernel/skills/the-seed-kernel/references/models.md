@@ -119,7 +119,7 @@ Every adapter talks through one client, `theseed.llm.client.Endpoint`:
 
 ## User-Agent
 
-Every request says `User-Agent: the-seed/0.1.0` (the SDK version), never the HTTP library's default, which some
+Every request says `User-Agent: the-seed/0.2.0` (the SDK version), never the HTTP library's default, which some
 services refuse. `--user-agent TEXT` (or `user_agent` in the models file, at the top or per section) replaces it:
 1-256 printable ASCII characters, no space at either end. `--user-agent` replaces every `user_agent` of the file.
 A bad value: `--user-agent: a User-Agent is 1-256 printable ASCII characters, without control characters or spaces at

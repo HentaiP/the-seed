@@ -46,6 +46,8 @@ NEXUS_SCHEMA = REPO / "nexus" / "character-conversion.schema.json"
 
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
+sys.path.append(str(HERE.parent / "sdk" / "python" / "tests"))
+import links  # noqa: E402,F401
 import seed_mcp as M  # noqa: E402  (unit tests for the pure helpers)
 from theseed.fs import _windows as FS_WINDOWS  # noqa: E402
 from theseed.fs import _posix as FS_POSIX, scratch as SCRATCH  # noqa: E402  (patch targets: where that code lives)
@@ -188,6 +190,15 @@ def check_stdout(lines: list[bytes], outstanding: collections.Counter, negotiate
     return messages
 
 
+def from_a_terminal() -> None:
+    """The termination signals at their defaults, as a command started from a terminal has them: one that `nohup` or a script's
+    background leaves ignored would stay so, and not end what is tested."""
+    for name in ("SIGHUP", "SIGTERM", "SIGBREAK"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), signal.SIG_DFL)
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+
+
 class Server:
     """One `python scripts/seed_mcp.py --root <root>` subprocess speaking JSON-RPC over pipes.
 
@@ -215,7 +226,7 @@ class Server:
         self.proc = subprocess.Popen(
             launch or [sys.executable, str(SERVER), "--root", str(root)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            cwd=str(REPO), env=environ)
+            cwd=str(REPO), env=environ, preexec_fn=None if WINDOWS else from_a_terminal)
         self._out = threading.Thread(target=self._pump_out, daemon=True)
         self._err = threading.Thread(target=self._pump_err, daemon=True)
         self._out.start()
@@ -235,6 +246,9 @@ class Server:
 
     @property
     def stderr_text(self) -> str:
+        """What was read of the server's stderr so far. It is a pipe of its own, read by a thread of its own: an answer on
+        stdout says nothing of how far that thread is. All of it is here once the server has ended (`close`,
+        `terminate`), so a test that looks for a line in it ends the server first."""
         return b"".join(self.stderr_chunks).decode("utf-8", "replace")
 
     def id(self) -> int:
@@ -300,13 +314,20 @@ class Server:
         except subprocess.TimeoutExpired:
             self.proc.kill()
             self.proc.wait(timeout=10)
-        self._out.join(timeout=5)
-        self._err.join(timeout=5)
+        self._read_to_the_end()
         for stream in (self.proc.stdout, self.proc.stderr):
             try:
                 stream.close()
             except (OSError, ValueError):
                 pass
+
+    def _read_to_the_end(self) -> None:
+        """(the server has ended, so both pipes have an end) Wait until the two threads have read all of them; one that
+        has not is said, never taken for a server that wrote no more."""
+        for thread in (self._out, self._err):
+            thread.join(timeout=20)
+            if thread.is_alive():
+                raise AssertionError("the server ended and its output was not read to the end")
 
     def terminate(self, signum: int = signal.SIGTERM) -> int:
         """Ask the server to stop the way a process supervisor (or a closing terminal) does; returns its exit code."""
@@ -314,8 +335,7 @@ class Server:
         try:
             return self.proc.wait(timeout=20)
         finally:
-            self._out.join(timeout=5)
-            self._err.join(timeout=5)
+            self._read_to_the_end()
             for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):     # the pipes are this side's to close
                 try:
                     stream.close()
@@ -329,16 +349,16 @@ class ServerTestCase(unittest.TestCase):
 
     def start(self, root: Path | None = None, handshake: bool = True) -> Server:
         self.server = Server(Path(root or self.root), self.server_env, handshake=handshake)
-        self.addCleanup(self._stop)
+        self.addCleanup(self._stop, self.server)     # this one, whichever `self.server` is by then
         return self.server
 
-    def _stop(self) -> None:
-        self.server.close()
-        self.assert_protocol_only(self.server)
-        self.assertEqual(len(self.server.raw), self.server.consumed,
+    def _stop(self, server: Server) -> None:
+        server.close()
+        self.assert_protocol_only(server)
+        self.assertEqual(len(server.raw), server.consumed,
                          "stdout carried a message no test asked for")
-        self.assertEqual(self.server.proc.returncode, 0,
-                         f"server did not exit cleanly; stderr:\n{self.server.stderr_text}")
+        self.assertEqual(server.proc.returncode, 0,
+                         f"server did not exit cleanly; stderr:\n{server.stderr_text}")
 
     def assert_protocol_only(self, server: Server) -> None:
         """Every line that ever appeared on stdout is one well-formed response to something that was asked
@@ -2063,6 +2083,20 @@ class TestTermination(unittest.TestCase):
                                        "params": {"name": "boom", "arguments": {}}}).encode("utf-8"))
 
     @unittest.skipIf(WINDOWS, POSIX_SIGNALS)
+    def test_a_signal_that_does_not_cut_the_wait_for_a_line_short_is_not_waited_past(self):
+        """One that comes just before the wait begins is only noted, as one the system gave to another thread: here it is given
+        to one. The client says nothing more."""
+        code = ("import runpy, signal, sys, threading; sys.argv = sys.argv[1:]; "
+                "threading.Timer(1, lambda: signal.pthread_kill(threading.get_ident(), signal.SIGTERM)).start(); "
+                "runpy.run_path(sys.argv[0], run_name='__main__')")
+        with subprocess.Popen([sys.executable, "-B", "-c", code, str(REPO / "scripts" / "seed_mcp.py"), "--root", str(EXAMPLE)],
+                              stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, preexec_fn=from_a_terminal) as proc:
+            try:
+                self.assertEqual(proc.wait(timeout=30), 128 + signal.SIGTERM)
+            finally:
+                proc.kill()
+
+    @unittest.skipIf(WINDOWS, POSIX_SIGNALS)
     def test_a_signal_when_idle_exits_without_extra_output(self):
         for signum in (signal.SIGTERM, signal.SIGHUP):
             with self.subTest(signal.Signals(signum).name):
@@ -2990,6 +3024,7 @@ class TestBatchesAndErrorIds(ServerTestCase):
             self._sessions = {}
         if version not in self._sessions:
             server = Server(self.root, handshake=False)
+            self.addCleanup(self._stop, server)
             if version is not None:
                 server.handshake(version)
             self._sessions[version] = server
@@ -3590,13 +3625,14 @@ class TestSigtermDeferral(unittest.TestCase):
         self.assertTrue((self.spool / "half-written").exists())
 
     def server_handlers(self) -> list[str]:
-        """Install the server's own termination handlers (put back when the test ends), SIGINT first at its default as
-        an interactive Ctrl+C finds it (a background job inherits it ignored); the names of the signals installed."""
+        """Install the server's own termination handlers (put back when the test ends), the signals first at their defaults as
+        a command started from a terminal has them (`nohup` and a background job leave some ignored); the names of the signals installed."""
         names = [name for name in ("SIGTERM", "SIGHUP", "SIGINT", "SIGBREAK") if hasattr(signal, name)]
         saved = {name: signal.getsignal(getattr(signal, name)) for name in names}
         self.addCleanup(lambda: [signal.signal(getattr(signal, name), handler) for name, handler in saved.items()])
-        signal.signal(signal.SIGINT, signal.default_int_handler)
+        from_a_terminal()
         STDIO.install_termination_handlers()
+        self.addCleanup(STDIO.awake.stop)
         return [name for name in names if name != "SIGBREAK"]
 
     def test_every_termination_signal_the_server_installs_is_deferred_the_same_way(self):
@@ -3633,15 +3669,19 @@ class TestSigtermDeferral(unittest.TestCase):
                     TERM._terminating = None
 
     def test_a_signal_the_server_was_started_ignoring_stays_ignored(self):
-        """A server started with SIGINT ignored (a background job, a supervisor that keeps Ctrl+C for itself) keeps
-        ignoring it, as Python does; the other termination signals are installed as ever."""
+        """A server started with one of them ignored (a background job, `nohup`, a supervisor that keeps Ctrl+C for itself)
+        keeps ignoring it; the others are installed as ever."""
         names = [name for name in ("SIGTERM", "SIGHUP", "SIGINT", "SIGBREAK") if hasattr(signal, name)]
         saved = {name: signal.getsignal(getattr(signal, name)) for name in names}
         self.addCleanup(lambda: [signal.signal(getattr(signal, name), handler) for name, handler in saved.items()])
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
-        STDIO.install_termination_handlers()
-        self.assertIs(signal.getsignal(signal.SIGINT), signal.SIG_IGN)
-        self.assertIs(signal.getsignal(signal.SIGTERM), TERM._exit_on_signal)
+        self.addCleanup(STDIO.awake.stop)
+        for ignored in [name for name in names if name != "SIGTERM"]:
+            with self.subTest(ignored):
+                from_a_terminal()
+                signal.signal(getattr(signal, ignored), signal.SIG_IGN)
+                STDIO.install_termination_handlers()
+                self.assertEqual([name for name in names if signal.getsignal(getattr(signal, name)) is not TERM._exit_on_signal], [ignored])
+                self.assertIs(signal.getsignal(getattr(signal, ignored)), signal.SIG_IGN)
 
     def test_a_signal_in_the_body_unwinds_immediately_and_cleans_up(self):
         with self.assertRaises(M.TerminationSignal):
@@ -3655,9 +3695,9 @@ class TestSigtermDeferral(unittest.TestCase):
         """It lands after the body has ended but before the removal's `_hold()` takes effect: nothing is held
         yet, so the handler raises right there. That must not skip the removal, and must not lose the signal."""
         real = M._hold
-        for burst in (1, 2):                              # a second signal arrives while the first one is dealt with
+        for burst in (1, 2):                              # a second signal while the first is dealt with raises nothing more
             with self.subTest(signals=burst):
-                calls = []
+                calls, TERM._terminating = [], None
 
                 def late_hold(received=None):
                     calls.append(received)
@@ -3670,7 +3710,7 @@ class TestSigtermDeferral(unittest.TestCase):
                         with M.private_scratch() as scratch:
                             scratch.write(["file"], b"x")
                 self.assertEqual(caught.exception.code, 128 + signal.SIGTERM)
-                self.assertEqual(len(calls), 2 + burst)
+                self.assertEqual(len(calls), 3)
                 self.assert_spool_empty()
                 self.assert_quiescent()
 
@@ -3695,6 +3735,8 @@ class TestSigtermDeferral(unittest.TestCase):
         with self.assertRaises(M.TerminationSignal):
             M._release()                                # the outer one ends: delivered
         self.assertEqual((TERM._critical, TERM._pending), (0, None))
+        M._exit_on_signal(signal.SIGTERM, None)         # the server is on its way out: once is enough
+        TERM._terminating = None
         with self.assertRaises(M.TerminationSignal):
             M._exit_on_signal(signal.SIGTERM, None)     # outside any section it raises at once
 
@@ -3754,7 +3796,6 @@ class TestSigtermDeferral(unittest.TestCase):
 #: pass first.
 HOLD_AT = """
 import pathlib, signal, sys, time
-signal.signal(signal.SIGINT, signal.default_int_handler)     # as an interactive Ctrl+C finds it, not as a job's
 sys.dont_write_bytecode = True
 sys.path.insert(0, sys.argv[1])
 import seed_mcp as M
@@ -4212,8 +4253,12 @@ class TestTempDirSelection(unittest.TestCase):
 
     def run_with(self, tmpdir, action) -> tuple[dict, Server]:
         server = Server(self.root, env={"TMPDIR": tmpdir})
+        self.addCleanup(server.close)
         result = action(server)
         self.assertEqual(server.request("ping")["result"], {})                 # the server is still serving
+        self.assertIsNone(server.proc.poll())
+        server.close()                                                         # its stderr is all here from now on
+        self.assertEqual(server.proc.returncode, 0, server.stderr_text)
         return result, server
 
     def validate(self, server: Server) -> dict:
@@ -4221,6 +4266,17 @@ class TestTempDirSelection(unittest.TestCase):
 
     def scratch_dirs_in(self, directory) -> set[str]:
         return {p.name for p in Path(directory).iterdir() if re.fullmatch(r"seed-mcp-[0-9a-f]{16}", p.name)}
+
+    def assert_none_left(self, directory, before: set[str]) -> None:
+        """No scratch directory that was not there `before` stays in `directory`. The machine's own temporary directory
+        is shared: another server (a second run of these tests) has its own there while a call of it runs, and takes it
+        away again. A name is never used twice, so one that is still there after a while was left behind."""
+        left = self.scratch_dirs_in(directory) - before
+        deadline = time.monotonic() + 20
+        while left and time.monotonic() < deadline:
+            time.sleep(0.02)
+            left &= self.scratch_dirs_in(directory)
+        self.assertEqual(left, set())
 
     def test_an_unusable_tmpdir_is_a_tool_error_and_never_falls_back_to_somewhere_else(self):
         repo_before = self.scratch_dirs_in(REPO)
@@ -4235,9 +4291,8 @@ class TestTempDirSelection(unittest.TestCase):
         diagnostic = server.stderr_text                                      # the bounded reason is the operator's
         self.assertIn("TMPDIR", diagnostic)
         self.assertIn(repr(bad)[1:-1], diagnostic)                             # quoted as repr() quotes it
-        self.assertEqual(self.scratch_dirs_in(REPO), repo_before)               # not the working directory (the server's cwd)
-        self.assertEqual(self.scratch_dirs_in(DEFAULT_TEMP) - tmp_before, set())  # and not the default behind its back
-        self.assertEqual(server.proc.poll(), None)
+        self.assert_none_left(REPO, repo_before)                               # not the working directory (the server's cwd)
+        self.assert_none_left(DEFAULT_TEMP, tmp_before)                        # and not the default behind its back
 
     def test_only_the_tool_that_writes_needs_a_usable_tmpdir(self):
         (self.root / "world-pack.yaml").write_text(MINIMAL_WORLD, encoding="utf-8")
@@ -4304,9 +4359,11 @@ class TestTempDirSelection(unittest.TestCase):
         before = self.scratch_dirs_in(DEFAULT_TEMP) if DEFAULT_TEMP.is_dir() else set()
         for value in (None, ""):
             server = Server(self.root, env={"TMPDIR": value})
+            self.addCleanup(server.close)
             result = self.validate(server)
             self.assertTrue(result["structuredContent"]["ok"], (value, result))
-        self.assertEqual(self.scratch_dirs_in(DEFAULT_TEMP) - before, set())
+            server.close()
+        self.assert_none_left(DEFAULT_TEMP, before)
 
     def test_the_documented_candidates_are_the_ones_in_the_code(self):
         self.assertEqual(M.TEMP_PARENT_DEFAULTS, ("/tmp", "/var/tmp", "/usr/tmp"))

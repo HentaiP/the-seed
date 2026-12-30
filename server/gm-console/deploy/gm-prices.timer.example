@@ -1,0 +1,12 @@
+[Unit]
+Description=Look up the model prices of the GM console once a day
+
+[Timer]
+Unit=gm-prices@daily.service
+# shortly after the UTC day begins: a price found then holds from that day
+OnCalendar=*-*-* 00:20:00 UTC
+RandomizedDelaySec=20min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
