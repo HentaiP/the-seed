@@ -5,7 +5,7 @@
 - **サイト**: https://waterdolphinkiller.github.io/the-seed/ja/
 - **リポジトリ**: https://github.com/waterdolphinkiller/the-seed
 - **ライセンス**: MIT（コード・SDK・サーバー・スキーマ・テスト）。`templates/`・`kernel/*.md`・`nexus/*.md` は CC BY-SA 4.0 でも利用可能
-- **スナップショット**: `2e6816f` (2026-12-30) · 1 stars · SDK 11 パッケージ · 認定ワールド 2 件
+- **スナップショット**: `c3560cc` (2026-12-30) · 1 stars · SDK 11 パッケージ · 認定ワールド 2 件
 
 ## 主要テクノロジー
 1. **11パッケージ Python SDK（`theseed`）**: Python 3.11+、標準ライブラリ＋PyYAML＋markdown-it-py のみ、`O_NOFOLLOW` / Windows ハンドル固定の安全な I/O、重複キー拒否 JSON デコーダ、`INVARIANTS.md` で全不変量をテスト保証。
@@ -20,8 +20,8 @@
 - [PR #6: RFC-0001｜角色骨架與動畫格式（Humanoid / VRMA）](https://github.com/waterdolphinkiller/the-seed/pull/6)
 
 ## 最新コミット
+- `c3560cc` (2026-12-30) chore(pages): auto-sync live telemetry, RFCs, llms.txt & sitemap [skip ci]
 - `2e6816f` (2026-12-30) Merge pull request #14 from HentaiP/feat/shared-world-pr
 - `5c04c57` (2026-12-30) Serialize taking and withdrawing an operator command from the inbox
 - `18e5dc4` (2026-12-30) Give slow runners longer to reach the points the thread tests wait for
 - `d270aa8` (2026-12-30) Keep a successful write distinct from an error reading its outcome
-- `2c07fc7` (2026-12-30) Do not count a cache pricing gap for two explicit zero totals

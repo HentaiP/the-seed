@@ -2,16 +2,16 @@
   "schema": "the-seed/pages-telemetry/v1",
   "base_url": "https://waterdolphinkiller.github.io/the-seed/",
   "repository": "https://github.com/waterdolphinkiller/the-seed",
-  "content_hash": "5a44676dffccdfbe",
-  "last_modified": "2026-12-30T08:42:09+08:00",
+  "content_hash": "b686e28ccf3dfda7",
+  "last_modified": "2026-12-30T00:42:47Z",
   "last_modified_date": "2026-12-30",
   "data_source": "github-api",
   "repo": {
-    "head_sha": "2e6816f",
+    "head_sha": "c3560cc",
     "stars": 1,
     "forks": 4,
-    "open_issues": 2,
-    "pushed_at": "2026-12-30T00:42:09Z"
+    "open_issues": 14,
+    "pushed_at": "2026-12-30T00:42:48Z"
   },
   "metrics": {
     "sdk_packages": 11,
@@ -45,6 +45,13 @@
     }
   ],
   "commits": [
+    {
+      "sha": "c3560cc",
+      "date": "2026-12-30T00:42:47Z",
+      "author": "github-actions[bot]",
+      "subject": "chore(pages): auto-sync live telemetry, RFCs, llms.txt & sitemap [skip ci]",
+      "url": "https://github.com/waterdolphinkiller/the-seed/commit/c3560cc"
+    },
     {
       "sha": "2e6816f",
       "date": "2026-12-30T08:42:09+08:00",
@@ -93,13 +100,6 @@
       "author": "HentaiP",
       "subject": "Honor a hiding heading after a plain map item as well as a bold one",
       "url": "https://github.com/waterdolphinkiller/the-seed/commit/8a9f4cc"
-    },
-    {
-      "sha": "301e9e1",
-      "date": "2026-12-30T01:06:46+08:00",
-      "author": "HentaiP",
-      "subject": "Keep an interrupted retry on its original id unless refusal is known",
-      "url": "https://github.com/waterdolphinkiller/the-seed/commit/301e9e1"
     }
   ],
   "ecosystem": [
@@ -111,7 +111,7 @@
       "demo": "https://waterdolphinkiller.github.io/sao-100-floors/",
       "stars": 249,
       "forks": 83,
-      "pushed_at": "2026-12-29T20:14:58Z"
+      "pushed_at": "2026-12-30T09:24:32Z"
     },
     {
       "id": "world-pack-002",
@@ -121,7 +121,7 @@
       "demo": "https://kttcat.github.io/ProjectGO/townplace/",
       "stars": 1,
       "forks": 0,
-      "pushed_at": "2026-12-30T00:26:59Z"
+      "pushed_at": "2026-12-30T02:29:46Z"
     }
   ],
   "architects": [
