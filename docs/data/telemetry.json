@@ -2,20 +2,20 @@
   "schema": "the-seed/pages-telemetry/v1",
   "base_url": "https://waterdolphinkiller.github.io/the-seed/",
   "repository": "https://github.com/waterdolphinkiller/the-seed",
-  "content_hash": "e334c20093aaf6cc",
-  "last_modified": "2026-12-28T11:24:56Z",
-  "last_modified_date": "2026-12-28",
+  "content_hash": "5a44676dffccdfbe",
+  "last_modified": "2026-12-30T08:42:09+08:00",
+  "last_modified_date": "2026-12-30",
   "data_source": "github-api",
   "repo": {
-    "head_sha": "0ce1940",
+    "head_sha": "2e6816f",
     "stars": 1,
     "forks": 4,
-    "open_issues": 3,
-    "pushed_at": "2026-12-28T11:24:58Z"
+    "open_issues": 2,
+    "pushed_at": "2026-12-30T00:42:09Z"
   },
   "metrics": {
     "sdk_packages": 11,
-    "sdk_tests": 33,
+    "sdk_tests": 55,
     "skill_refs": 10,
     "golden_scenarios": 10,
     "compat_cases": 26,
@@ -27,14 +27,6 @@
     "ecosystem_worlds": 2
   },
   "open_prs": [
-    {
-      "number": 14,
-      "title": "feat: 共用世界、玩家 API、網頁客戶端與 GM 後台（0.2.0）",
-      "author": "HentaiP",
-      "draft": false,
-      "updated_at": "2026-12-29T09:21:20Z",
-      "url": "https://github.com/waterdolphinkiller/the-seed/pull/14"
-    },
     {
       "number": 13,
       "title": "fix(session): 強化敘事一致性、事實延續與選項差異",
@@ -54,60 +46,60 @@
   ],
   "commits": [
     {
-      "sha": "0ce1940",
-      "date": "2026-12-28T11:24:56Z",
-      "author": "github-actions[bot]",
-      "subject": "chore(pages): auto-sync live telemetry, RFCs, llms.txt & sitemap [skip ci]",
-      "url": "https://github.com/waterdolphinkiller/the-seed/commit/0ce1940"
+      "sha": "2e6816f",
+      "date": "2026-12-30T08:42:09+08:00",
+      "author": "waterdolphin",
+      "subject": "Merge pull request #14 from HentaiP/feat/shared-world-pr",
+      "url": "https://github.com/waterdolphinkiller/the-seed/commit/2e6816f"
     },
     {
-      "sha": "538286f",
-      "date": "2026-12-27T10:14:03Z",
-      "author": "github-actions[bot]",
-      "subject": "chore(pages): auto-sync live telemetry, RFCs, llms.txt & sitemap [skip ci]",
-      "url": "https://github.com/waterdolphinkiller/the-seed/commit/538286f"
+      "sha": "5c04c57",
+      "date": "2026-12-30T06:30:30+08:00",
+      "author": "HentaiP",
+      "subject": "Serialize taking and withdrawing an operator command from the inbox",
+      "url": "https://github.com/waterdolphinkiller/the-seed/commit/5c04c57"
     },
     {
-      "sha": "11444f6",
-      "date": "2026-12-26T09:54:39Z",
-      "author": "github-actions[bot]",
-      "subject": "chore(pages): auto-sync live telemetry, RFCs, llms.txt & sitemap [skip ci]",
-      "url": "https://github.com/waterdolphinkiller/the-seed/commit/11444f6"
+      "sha": "18e5dc4",
+      "date": "2026-12-30T03:50:10+08:00",
+      "author": "HentaiP",
+      "subject": "Give slow runners longer to reach the points the thread tests wait for",
+      "url": "https://github.com/waterdolphinkiller/the-seed/commit/18e5dc4"
     },
     {
-      "sha": "2e53632",
-      "date": "2026-12-25T10:27:35Z",
-      "author": "github-actions[bot]",
-      "subject": "chore(pages): auto-sync live telemetry, RFCs, llms.txt & sitemap [skip ci]",
-      "url": "https://github.com/waterdolphinkiller/the-seed/commit/2e53632"
+      "sha": "d270aa8",
+      "date": "2026-12-30T01:27:24+08:00",
+      "author": "HentaiP",
+      "subject": "Keep a successful write distinct from an error reading its outcome",
+      "url": "https://github.com/waterdolphinkiller/the-seed/commit/d270aa8"
     },
     {
-      "sha": "f5f8396",
-      "date": "2026-12-24T10:17:32Z",
-      "author": "github-actions[bot]",
-      "subject": "chore(pages): auto-sync live telemetry, RFCs, llms.txt & sitemap [skip ci]",
-      "url": "https://github.com/waterdolphinkiller/the-seed/commit/f5f8396"
+      "sha": "2c07fc7",
+      "date": "2026-12-30T01:06:48+08:00",
+      "author": "HentaiP",
+      "subject": "Do not count a cache pricing gap for two explicit zero totals",
+      "url": "https://github.com/waterdolphinkiller/the-seed/commit/2c07fc7"
     },
     {
-      "sha": "ae87cf3",
-      "date": "2026-12-23T09:55:36Z",
-      "author": "github-actions[bot]",
-      "subject": "chore(pages): auto-sync live telemetry, RFCs, llms.txt & sitemap [skip ci]",
-      "url": "https://github.com/waterdolphinkiller/the-seed/commit/ae87cf3"
+      "sha": "68e3b3a",
+      "date": "2026-12-30T01:06:47+08:00",
+      "author": "HentaiP",
+      "subject": "Combine repeated Accept fields before choosing the response type",
+      "url": "https://github.com/waterdolphinkiller/the-seed/commit/68e3b3a"
     },
     {
-      "sha": "d1a7725",
-      "date": "2026-12-22T10:09:12Z",
-      "author": "github-actions[bot]",
-      "subject": "chore(pages): auto-sync live telemetry, RFCs, llms.txt & sitemap [skip ci]",
-      "url": "https://github.com/waterdolphinkiller/the-seed/commit/d1a7725"
+      "sha": "8a9f4cc",
+      "date": "2026-12-30T01:06:46+08:00",
+      "author": "HentaiP",
+      "subject": "Honor a hiding heading after a plain map item as well as a bold one",
+      "url": "https://github.com/waterdolphinkiller/the-seed/commit/8a9f4cc"
     },
     {
-      "sha": "5a2daa9",
-      "date": "2026-12-22T06:38:05Z",
-      "author": "github-actions[bot]",
-      "subject": "chore(pages): auto-sync live telemetry, RFCs, llms.txt & sitemap [skip ci]",
-      "url": "https://github.com/waterdolphinkiller/the-seed/commit/5a2daa9"
+      "sha": "301e9e1",
+      "date": "2026-12-30T01:06:46+08:00",
+      "author": "HentaiP",
+      "subject": "Keep an interrupted retry on its original id unless refusal is known",
+      "url": "https://github.com/waterdolphinkiller/the-seed/commit/301e9e1"
     }
   ],
   "ecosystem": [
@@ -118,8 +110,8 @@
       "genre": "100-Floor Action RPG Tower",
       "demo": "https://waterdolphinkiller.github.io/sao-100-floors/",
       "stars": 249,
-      "forks": 82,
-      "pushed_at": "2026-12-29T10:32:29Z"
+      "forks": 83,
+      "pushed_at": "2026-12-29T20:14:58Z"
     },
     {
       "id": "world-pack-002",
@@ -129,7 +121,7 @@
       "demo": "https://kttcat.github.io/ProjectGO/townplace/",
       "stars": 1,
       "forks": 0,
-      "pushed_at": "2026-12-28T16:12:54Z"
+      "pushed_at": "2026-12-30T00:26:59Z"
     }
   ],
   "architects": [

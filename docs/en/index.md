@@ -5,7 +5,7 @@
 - **Website**: https://waterdolphinkiller.github.io/the-seed/en/
 - **Repository**: https://github.com/waterdolphinkiller/the-seed
 - **License**: MIT (code, SDK, server, schemas, scripts, tests); CC BY-SA 4.0 additionally available for `templates/`, `kernel/*.md`, `nexus/*.md`
-- **Snapshot**: `0ce1940` (2026-12-28) · 1 stars · 11 SDK packages · 2 ecosystem worlds
+- **Snapshot**: `2e6816f` (2026-12-30) · 1 stars · 11 SDK packages · 2 ecosystem worlds
 
 ## Core Technologies
 1. **11-Package Python SDK (`theseed`)**: Python 3.11+, stdlib + PyYAML + markdown-it-py only, descriptor-pinned anti-symlink I/O (`O_NOFOLLOW` / Windows handle pinning), strict anti-duplicate-key JSON decoder, enforced invariants (`sdk/python/INVARIANTS.md`).
@@ -17,13 +17,12 @@
 6. **IP Firewall & Multi-OS CI**: Automated trademark scan across 9 core directories + Linux/macOS/Windows CI matrix.
 
 ## Open RFCs
-- [PR #14: feat: 共用世界、玩家 API、網頁客戶端與 GM 後台（0.2.0）](https://github.com/waterdolphinkiller/the-seed/pull/14)
 - [PR #13: fix(session): 強化敘事一致性、事實延續與選項差異](https://github.com/waterdolphinkiller/the-seed/pull/13)
 - [PR #6: RFC-0001｜角色骨架與動畫格式（Humanoid / VRMA）](https://github.com/waterdolphinkiller/the-seed/pull/6)
 
 ## Recent Commits
-- `0ce1940` (2026-12-28) chore(pages): auto-sync live telemetry, RFCs, llms.txt & sitemap [skip ci]
-- `538286f` (2026-12-27) chore(pages): auto-sync live telemetry, RFCs, llms.txt & sitemap [skip ci]
-- `11444f6` (2026-12-26) chore(pages): auto-sync live telemetry, RFCs, llms.txt & sitemap [skip ci]
-- `2e53632` (2026-12-25) chore(pages): auto-sync live telemetry, RFCs, llms.txt & sitemap [skip ci]
-- `f5f8396` (2026-12-24) chore(pages): auto-sync live telemetry, RFCs, llms.txt & sitemap [skip ci]
+- `2e6816f` (2026-12-30) Merge pull request #14 from HentaiP/feat/shared-world-pr
+- `5c04c57` (2026-12-30) Serialize taking and withdrawing an operator command from the inbox
+- `18e5dc4` (2026-12-30) Give slow runners longer to reach the points the thread tests wait for
+- `d270aa8` (2026-12-30) Keep a successful write distinct from an error reading its outcome
+- `2c07fc7` (2026-12-30) Do not count a cache pricing gap for two explicit zero totals

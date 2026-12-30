@@ -5,15 +5,7 @@
   <subtitle>Automated feed of real commits and open RFC proposals for The Seed open-source virtual world kernel.</subtitle>
   <link rel="self" type="application/atom+xml" href="https://waterdolphinkiller.github.io/the-seed/feed.xml" />
   <link rel="alternate" type="text/html" href="https://waterdolphinkiller.github.io/the-seed/" />
-  <updated>2026-12-28T11:24:56Z</updated>
-  <entry>
-    <id>tag:waterdolphinkiller.github.io,2026:the-seed:pr:14</id>
-    <title>[PR #14] feat: 共用世界、玩家 API、網頁客戶端與 GM 後台（0.2.0）</title>
-    <link rel="alternate" href="https://github.com/waterdolphinkiller/the-seed/pull/14" />
-    <updated>2026-12-29T09:21:20Z</updated>
-    <author><name>HentaiP</name></author>
-    <summary type="text">Open RFC pull request by @HentaiP</summary>
-  </entry>
+  <updated>2026-12-30T08:42:09+08:00</updated>
   <entry>
     <id>tag:waterdolphinkiller.github.io,2026:the-seed:pr:13</id>
     <title>[PR #13] fix(session): 強化敘事一致性、事實延續與選項差異</title>
@@ -31,67 +23,67 @@
     <summary type="text">Draft RFC pull request by @CyberNovaPixelPulse</summary>
   </entry>
   <entry>
-    <id>tag:waterdolphinkiller.github.io,2026:the-seed:commit:0ce1940</id>
-    <title>[commit 0ce1940] chore(pages): auto-sync live telemetry, RFCs, llms.txt &amp; sitemap [skip ci]</title>
-    <link rel="alternate" href="https://github.com/waterdolphinkiller/the-seed/commit/0ce1940" />
-    <updated>2026-12-28T11:24:56Z</updated>
-    <author><name>github-actions[bot]</name></author>
-    <summary type="text">chore(pages): auto-sync live telemetry, RFCs, llms.txt &amp; sitemap [skip ci]</summary>
+    <id>tag:waterdolphinkiller.github.io,2026:the-seed:commit:2e6816f</id>
+    <title>[commit 2e6816f] Merge pull request #14 from HentaiP/feat/shared-world-pr</title>
+    <link rel="alternate" href="https://github.com/waterdolphinkiller/the-seed/commit/2e6816f" />
+    <updated>2026-12-30T08:42:09+08:00</updated>
+    <author><name>waterdolphin</name></author>
+    <summary type="text">Merge pull request #14 from HentaiP/feat/shared-world-pr</summary>
   </entry>
   <entry>
-    <id>tag:waterdolphinkiller.github.io,2026:the-seed:commit:538286f</id>
-    <title>[commit 538286f] chore(pages): auto-sync live telemetry, RFCs, llms.txt &amp; sitemap [skip ci]</title>
-    <link rel="alternate" href="https://github.com/waterdolphinkiller/the-seed/commit/538286f" />
-    <updated>2026-12-27T10:14:03Z</updated>
-    <author><name>github-actions[bot]</name></author>
-    <summary type="text">chore(pages): auto-sync live telemetry, RFCs, llms.txt &amp; sitemap [skip ci]</summary>
+    <id>tag:waterdolphinkiller.github.io,2026:the-seed:commit:5c04c57</id>
+    <title>[commit 5c04c57] Serialize taking and withdrawing an operator command from the inbox</title>
+    <link rel="alternate" href="https://github.com/waterdolphinkiller/the-seed/commit/5c04c57" />
+    <updated>2026-12-30T06:30:30+08:00</updated>
+    <author><name>HentaiP</name></author>
+    <summary type="text">Serialize taking and withdrawing an operator command from the inbox</summary>
   </entry>
   <entry>
-    <id>tag:waterdolphinkiller.github.io,2026:the-seed:commit:11444f6</id>
-    <title>[commit 11444f6] chore(pages): auto-sync live telemetry, RFCs, llms.txt &amp; sitemap [skip ci]</title>
-    <link rel="alternate" href="https://github.com/waterdolphinkiller/the-seed/commit/11444f6" />
-    <updated>2026-12-26T09:54:39Z</updated>
-    <author><name>github-actions[bot]</name></author>
-    <summary type="text">chore(pages): auto-sync live telemetry, RFCs, llms.txt &amp; sitemap [skip ci]</summary>
+    <id>tag:waterdolphinkiller.github.io,2026:the-seed:commit:18e5dc4</id>
+    <title>[commit 18e5dc4] Give slow runners longer to reach the points the thread tests wait for</title>
+    <link rel="alternate" href="https://github.com/waterdolphinkiller/the-seed/commit/18e5dc4" />
+    <updated>2026-12-30T03:50:10+08:00</updated>
+    <author><name>HentaiP</name></author>
+    <summary type="text">Give slow runners longer to reach the points the thread tests wait for</summary>
   </entry>
   <entry>
-    <id>tag:waterdolphinkiller.github.io,2026:the-seed:commit:2e53632</id>
-    <title>[commit 2e53632] chore(pages): auto-sync live telemetry, RFCs, llms.txt &amp; sitemap [skip ci]</title>
-    <link rel="alternate" href="https://github.com/waterdolphinkiller/the-seed/commit/2e53632" />
-    <updated>2026-12-25T10:27:35Z</updated>
-    <author><name>github-actions[bot]</name></author>
-    <summary type="text">chore(pages): auto-sync live telemetry, RFCs, llms.txt &amp; sitemap [skip ci]</summary>
+    <id>tag:waterdolphinkiller.github.io,2026:the-seed:commit:d270aa8</id>
+    <title>[commit d270aa8] Keep a successful write distinct from an error reading its outcome</title>
+    <link rel="alternate" href="https://github.com/waterdolphinkiller/the-seed/commit/d270aa8" />
+    <updated>2026-12-30T01:27:24+08:00</updated>
+    <author><name>HentaiP</name></author>
+    <summary type="text">Keep a successful write distinct from an error reading its outcome</summary>
   </entry>
   <entry>
-    <id>tag:waterdolphinkiller.github.io,2026:the-seed:commit:f5f8396</id>
-    <title>[commit f5f8396] chore(pages): auto-sync live telemetry, RFCs, llms.txt &amp; sitemap [skip ci]</title>
-    <link rel="alternate" href="https://github.com/waterdolphinkiller/the-seed/commit/f5f8396" />
-    <updated>2026-12-24T10:17:32Z</updated>
-    <author><name>github-actions[bot]</name></author>
-    <summary type="text">chore(pages): auto-sync live telemetry, RFCs, llms.txt &amp; sitemap [skip ci]</summary>
+    <id>tag:waterdolphinkiller.github.io,2026:the-seed:commit:2c07fc7</id>
+    <title>[commit 2c07fc7] Do not count a cache pricing gap for two explicit zero totals</title>
+    <link rel="alternate" href="https://github.com/waterdolphinkiller/the-seed/commit/2c07fc7" />
+    <updated>2026-12-30T01:06:48+08:00</updated>
+    <author><name>HentaiP</name></author>
+    <summary type="text">Do not count a cache pricing gap for two explicit zero totals</summary>
   </entry>
   <entry>
-    <id>tag:waterdolphinkiller.github.io,2026:the-seed:commit:ae87cf3</id>
-    <title>[commit ae87cf3] chore(pages): auto-sync live telemetry, RFCs, llms.txt &amp; sitemap [skip ci]</title>
-    <link rel="alternate" href="https://github.com/waterdolphinkiller/the-seed/commit/ae87cf3" />
-    <updated>2026-12-23T09:55:36Z</updated>
-    <author><name>github-actions[bot]</name></author>
-    <summary type="text">chore(pages): auto-sync live telemetry, RFCs, llms.txt &amp; sitemap [skip ci]</summary>
+    <id>tag:waterdolphinkiller.github.io,2026:the-seed:commit:68e3b3a</id>
+    <title>[commit 68e3b3a] Combine repeated Accept fields before choosing the response type</title>
+    <link rel="alternate" href="https://github.com/waterdolphinkiller/the-seed/commit/68e3b3a" />
+    <updated>2026-12-30T01:06:47+08:00</updated>
+    <author><name>HentaiP</name></author>
+    <summary type="text">Combine repeated Accept fields before choosing the response type</summary>
   </entry>
   <entry>
-    <id>tag:waterdolphinkiller.github.io,2026:the-seed:commit:d1a7725</id>
-    <title>[commit d1a7725] chore(pages): auto-sync live telemetry, RFCs, llms.txt &amp; sitemap [skip ci]</title>
-    <link rel="alternate" href="https://github.com/waterdolphinkiller/the-seed/commit/d1a7725" />
-    <updated>2026-12-22T10:09:12Z</updated>
-    <author><name>github-actions[bot]</name></author>
-    <summary type="text">chore(pages): auto-sync live telemetry, RFCs, llms.txt &amp; sitemap [skip ci]</summary>
+    <id>tag:waterdolphinkiller.github.io,2026:the-seed:commit:8a9f4cc</id>
+    <title>[commit 8a9f4cc] Honor a hiding heading after a plain map item as well as a bold one</title>
+    <link rel="alternate" href="https://github.com/waterdolphinkiller/the-seed/commit/8a9f4cc" />
+    <updated>2026-12-30T01:06:46+08:00</updated>
+    <author><name>HentaiP</name></author>
+    <summary type="text">Honor a hiding heading after a plain map item as well as a bold one</summary>
   </entry>
   <entry>
-    <id>tag:waterdolphinkiller.github.io,2026:the-seed:commit:5a2daa9</id>
-    <title>[commit 5a2daa9] chore(pages): auto-sync live telemetry, RFCs, llms.txt &amp; sitemap [skip ci]</title>
-    <link rel="alternate" href="https://github.com/waterdolphinkiller/the-seed/commit/5a2daa9" />
-    <updated>2026-12-22T06:38:05Z</updated>
-    <author><name>github-actions[bot]</name></author>
-    <summary type="text">chore(pages): auto-sync live telemetry, RFCs, llms.txt &amp; sitemap [skip ci]</summary>
+    <id>tag:waterdolphinkiller.github.io,2026:the-seed:commit:301e9e1</id>
+    <title>[commit 301e9e1] Keep an interrupted retry on its original id unless refusal is known</title>
+    <link rel="alternate" href="https://github.com/waterdolphinkiller/the-seed/commit/301e9e1" />
+    <updated>2026-12-30T01:06:46+08:00</updated>
+    <author><name>HentaiP</name></author>
+    <summary type="text">Keep an interrupted retry on its original id unless refusal is known</summary>
   </entry>
 </feed>
