@@ -197,7 +197,8 @@ class FightingBagTests(BagCase):
     TOOL = ROOT / "server/keep_bags.py"
 
     def tool(self, what: str, data: Path, ok: bool = True) -> str:
-        ran = subprocess.run([sys.executable, str(self.TOOL), what, str(data)], text=True, capture_output=True)
+        ran = subprocess.run([sys.executable, str(self.TOOL), what, str(data)], capture_output=True,
+                             env={**os.environ, "PYTHONIOENCODING": "utf-8"}, encoding="utf-8")
         self.assertEqual(ran.returncode == 0, ok, ran.stderr)
         return ran.stdout + ran.stderr
 

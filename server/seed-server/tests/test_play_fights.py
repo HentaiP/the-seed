@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -560,6 +561,7 @@ class FightTests(LivingCase):
 
     def test_the_way_back_to_a_server_without_fights(self):
         """What README tells to run takes out all that such a one does not know, whatever moment the server was stopped in, and nothing else."""
+        env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
         aside = [sys.executable, str(ROOT / "server/keep_bags.py"), "aside"]
         self.start(fight_texts_per_minute=0)
         a, b = self.player("1001", "阿石"), self.player("1002", "小滿")
@@ -572,7 +574,7 @@ class FightTests(LivingCase):
             self.play_turn(a, line)
             shutil.rmtree(self.base / "copy", ignore_errors=True)
             copy = shutil.copytree(where.parents[1], self.base / "copy/play", ignore=shutil.ignore_patterns("server.lock", ".lock")) / "world" / where.name       # (world.json lies beside them)
-            subprocess.run([*aside, str(self.base / "copy")], text=True, check=True, capture_output=True)
+            subprocess.run([*aside, str(self.base / "copy")], env=env, encoding="utf-8", check=True, capture_output=True)
             self.assertFalse((self.base / "copy/play/kept-bags.json").exists())      # (a world that counts nothing has nothing to put by)
             states = {path.name: json.loads(path.read_text("utf-8")) for path in copy.glob("*.json")}
             self.assertEqual((copy / f"{b.player_id}.json").read_bytes(), (where / f"{b.player_id}.json").read_bytes())
@@ -582,7 +584,7 @@ class FightTests(LivingCase):
             self.assertNotIn('"living": {}', mine)                           # (such a one takes no empty one either)
             self.assertIn("我看看海面", mine)
         self.assertNotIn("fight", self.me(a))
-        none = subprocess.run([*aside, str(self.base / "nowhere")], text=True, capture_output=True)
+        none = subprocess.run([*aside, str(self.base / "nowhere")], env=env, encoding="utf-8", capture_output=True)
         self.assertNotEqual(none.returncode, 0)                              # (a wrong folder is no clean save)
         self.assertIn("沒有世界檔", none.stderr)
 
