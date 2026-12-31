@@ -83,8 +83,8 @@ class StagedTests(UntilCase):
         model = script(PLAIN[0], scene("浪拍在石階上，風停了一陣。"))
         self.assertTrue(w.act("alice", "我坐下。", model).committed)
         self.assertFalse(any(SPOT in m["content"] for call in model.calls for m in call["messages"]))
-        self.assertNotIn(SPOT, "".join(p.read_text(encoding="utf-8", errors="replace") for p in Path(self.save_dir).rglob("*") if p.is_file()))
         w.close()
+        self.assertNotIn(SPOT, "".join(p.read_text(encoding="utf-8", errors="replace") for p in Path(self.save_dir).rglob("*") if p.is_file()))
 
     def test_no_persona_and_no_player_opens_a_section_like_it(self):
         self.assertTrue(SEC_STAGED.startswith(PERSONA_FORBIDDEN_TAGS))
