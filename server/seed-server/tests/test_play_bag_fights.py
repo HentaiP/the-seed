@@ -231,7 +231,7 @@ class FightingBagTests(BagCase):
         for line in ("#sword 我買短劍。", "攻擊石蟹", "攻擊", "重擊"):
             self.play_turn(a, line)
             shutil.rmtree(copy, ignore_errors=True)
-            shutil.copytree(data / "play", copy / "play")
+            shutil.copytree(data / "play", copy / "play", ignore=shutil.ignore_patterns("server.lock", ".lock"))
             new = self.saved(data)
             self.assertIn("收好 2 個人", self.tool("aside", copy))
             old, kept = self.saved(copy), (copy / "play/kept-bags.json").read_text("utf-8")

@@ -571,7 +571,7 @@ class FightTests(LivingCase):
                 break
             self.play_turn(a, line)
             shutil.rmtree(self.base / "copy", ignore_errors=True)
-            copy = shutil.copytree(where.parents[1], self.base / "copy/play") / "world" / where.name       # (world.json lies beside them)
+            copy = shutil.copytree(where.parents[1], self.base / "copy/play", ignore=shutil.ignore_patterns("server.lock", ".lock")) / "world" / where.name       # (world.json lies beside them)
             subprocess.run([*aside, str(self.base / "copy")], text=True, check=True, capture_output=True)
             self.assertFalse((self.base / "copy/play/kept-bags.json").exists())      # (a world that counts nothing has nothing to put by)
             states = {path.name: json.loads(path.read_text("utf-8")) for path in copy.glob("*.json")}

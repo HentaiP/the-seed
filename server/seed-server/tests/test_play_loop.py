@@ -147,9 +147,9 @@ class DrinkTests(LoopCase):
         """What is on the disk then is all the next one has: the same drink said again is known by it, whether the write came to be or not."""
         self.start(loop=True)
         a = self.player("1001", "阿石")
-        before = shutil.copytree(self.base / "data", self.base / "before")
+        before = shutil.copytree(self.base / "data", self.base / "before", ignore=shutil.ignore_patterns("server.lock", ".lock"))
         self.assertEqual(self.drink(a, "drink-0001")[0], 200)                     # (nobody hears of it)
-        died = shutil.copytree(self.base / "data", self.base / "died")
+        died = shutil.copytree(self.base / "data", self.base / "died", ignore=shutil.ignore_patterns("server.lock", ".lock"))
         for disk, again in ((died, 1), (before, 1)):
             with self.subTest(disk.name):
                 self.stopper()
