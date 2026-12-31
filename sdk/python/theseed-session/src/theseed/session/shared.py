@@ -1963,6 +1963,9 @@ class SharedWorld:
         #: every player-layer exclusive pair of the pack (`player_layer_pairs`), judged in each player's own layer
         self._player_pairs = player_layer_pairs(worlds)
         self._state_lock = threading.RLock()
+        # Views may hold a host lock that commit_check needs under _state_lock. Only copy or replace
+        # player references under this leaf lock; never wait for the world, a callback or I/O here.
+        self._roster_lock = threading.Lock()
         #: zone id -> a World of the zone with no flags, for `_zone_as_seen` alone; as old as this object, as its zones are
         self._bare_zones: dict[str, World] = {}
         #: the zones with an NPC who waits for a flag
@@ -2617,7 +2620,8 @@ class SharedWorld:
             # a file still of an earlier version was not written: what `open` made of it holds, with what the host gave
             # (`adopt_player`), which that file does not have
             if player_id in self.players and not (state.older and self.players[player_id].older):
-                self.players[player_id] = state
+                with self._roster_lock:
+                    self.players[player_id] = state
             if not state.older:
                 self.unmigrated.discard(player_id)
             self._unsettled.discard(player_id)
@@ -2891,7 +2895,8 @@ class SharedWorld:
     def _install_written_player(self, new: PlayerState) -> None:
         """Install a confirmed current-format state, including a rollback or migration that succeeded on retry."""
         new.older = False
-        self.players[new.player_id] = new
+        with self._roster_lock:
+            self.players[new.player_id] = new
         self._unsettled.discard(new.player_id)
         self.unmigrated.discard(new.player_id)
         self._uncommitted.discard(new.player_id)
@@ -3036,7 +3041,8 @@ class SharedWorld:
         for pid in left:
             self._gone(pid)
         self._unsettled.discard(state.player_id)
-        self.players[state.player_id] = state
+        with self._roster_lock:
+            self.players[state.player_id] = state
         self._whose[state.player_id] = object()
         self._player_locks.setdefault(state.player_id, self._removed_locks.get(state.player_id) or threading.Lock())
         if left:
@@ -3081,9 +3087,10 @@ class SharedWorld:
         bag = state.living.get(BAG_KEY)
         if not state.personal_flags or not pending_trades(self.zones, state.personal_flags, set(bag["once"]) if bag else set()):
             return None
-        with self._state_lock:
-            return tuple((p.personal_flags, p.zone_id, p.living.get("fight"))
-                         for p in self.players.values() if p.player_id != state.player_id)
+        with self._roster_lock:
+            players = tuple(self.players.values())
+        return tuple((p.personal_flags, p.zone_id, p.living.get("fight"))
+                     for p in players if p.player_id != state.player_id)
 
     def _living_of(self, state: PlayerState, layer: WorldLayer, zone_id: str, helpers=...) -> dict:
         """What a zone does by itself and what the player keeps of it, as their turn there begins: with their bag as the pack is now."""
@@ -3097,15 +3104,18 @@ class SharedWorld:
             living[BAG_KEY] = bag
         return living
 
-    def bag_of(self, state: PlayerState) -> dict | None:
+    def bag_of(self, state: PlayerState, layer: WorldLayer | None = None) -> dict | None:
         """What a player has, as they are shown it (`theseed.world.bag.listed`); None in a world that keeps no count. One whose file was
         written before anybody counted, or before the pack had a trade for a quest they are in, has what is made up for them
         (`_bag_now`): their next turn writes it."""
         zone = self.zones[state.zone_id]
         if zone.items is None:
             return None
-        with self._state_lock:
-            layer, helpers = self.layer, self._bag_helpers(state)
+        if layer is None:
+            with self._state_lock:
+                layer, helpers = self.layer, self._bag_helpers(state)
+        else:                                    # the host already supplied its committed view
+            helpers = self._bag_helpers(state)
         return listed(zone, self._living_of(state, layer, state.zone_id, helpers)[BAG_KEY])
 
     def enter(self, player_id: str, zone_id: str, *, direct: bool = False) -> PlayerState:
@@ -3239,7 +3249,8 @@ class SharedWorld:
         if lock := self._player_locks.pop(player_id, None):
             self._removed_locks[player_id] = lock       # reused only while somebody still holds it
         self._uncommitted.discard(player_id)
-        self.players.pop(player_id, None)
+        with self._roster_lock:
+            self.players.pop(player_id, None)
         self._told_lately.pop(player_id, None)
         self._whose.pop(player_id, None)
         self.removing.discard(player_id)

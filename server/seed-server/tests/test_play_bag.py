@@ -57,6 +57,23 @@ class BagCase(LivingCase):
 
 
 class BagTests(BagCase):
+    def test_me_does_not_wait_for_the_world_writer(self):
+        self.start()
+        a = self.player("1001", "阿石")
+        service = self.service
+        views = []
+        reader = threading.Thread(target=lambda: views.append(service.me_view(a.player_id)["me"]))
+        # The writer may need the service lock next. Release it even on a regression so teardown can finish.
+        with service.world._state_lock:
+            reader.start()
+            reader.join(5)
+            waited = reader.is_alive()
+        reader.join(5)
+        self.assertFalse(waited, "reading /me waited for the world writer")
+        self.assertEqual(views[0]["bag"], NEW)
+        self.assertEqual(self.play_turn(a, "#oil 我買燈油。")["trade"], PAID)
+        self.assertEqual(self.money(a), 380)
+
     def test_what_a_player_has_and_what_changed_hands(self):
         self.start()
         a, b = self.player("1001", "阿石"), self.player("1002", "小滿")

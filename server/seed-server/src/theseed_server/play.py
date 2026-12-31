@@ -4223,7 +4223,7 @@ class PlayService:
             opening = self._opening_of(state.zone_id, self._held(state, layer), self._hidden_names(state, layer), layer) \
                 if state.opening == state.zone_id else None
             travel = self._travel_view(state)
-            bag = self.world.bag_of(state)
+            bag = self.world.bag_of(state, layer)
             consent = self._consent_view(rec) if self.cfg.consent.enabled else None
             fight = self.world.fight_of(state, layer)
             hunts = self.world.hunts_of(state, layer) if self.cfg.hunts else None
